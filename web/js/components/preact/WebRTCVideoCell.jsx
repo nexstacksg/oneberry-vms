@@ -12,7 +12,8 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { PTZControls } from './PTZControls.jsx';
 import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { ConfirmDialog } from './UI.jsx';
-import { getGo2rtcBaseUrl } from '../../utils/settings-utils.js';
+import { getGo2rtcBaseUrl, getGo2rtcWebSocketUrl } from '../../utils/settings-utils.js';
+import { browserCanPlayMse, startMseLive } from '../../utils/mse-live-player.js';
 import { currentDateInputValue, getLocalDayIsoRange } from '../../utils/date-utils.js';
 import { forceNavigation } from '../../utils/navigation-utils.js';
 import { formatUtils } from './recordings/formatUtils.js';
@@ -61,6 +62,37 @@ let iceServersInflight = null;
 let go2rtcBaseUrlInflight = null;
 const fullscreenSegmentCache = new Map();
 const fullscreenPlaybackWarmups = new Map();
+
+// Sources this browser plays over MSE because it cannot receive their codec
+// over WebRTC (H.265 in most browsers; H.264 in a Firefox without its H.264
+// plugin): no server-side conversion needed. Remembered for the browser
+// session so the next time the camera opens straight away over MSE.
+const MSE_SOURCES_KEY = 'lightnvr-mse-live-sources';
+const mseLiveSources = new Set(readSessionList(MSE_SOURCES_KEY));
+// Sources whose MSE playback failed on this page: WebRTC with conversion
+const mseFailedSources = new Set();
+
+function readSessionList(key) {
+  try {
+    const value = JSON.parse(window.sessionStorage.getItem(key) || '[]');
+    return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+function rememberMseSource(source, useMse) {
+  if (useMse) {
+    mseLiveSources.add(source);
+  } else {
+    mseLiveSources.delete(source);
+  }
+  try {
+    window.sessionStorage.setItem(MSE_SOURCES_KEY, JSON.stringify([...mseLiveSources]));
+  } catch (error) {
+    // Private mode or storage blocked: remembered for this page only
+  }
+}
 
 async function getGo2rtcBaseUrlCached() {
   if (!go2rtcBaseUrlInflight) {
@@ -436,6 +468,10 @@ export function WebRTCVideoCell({
   // H.264 version of the selected source, used when this browser cannot play
   // the camera's own codec (e.g. H.265 or MJPEG) over WebRTC: { from, source }
   const [h264Fallback, setH264Fallback] = useState(null);
+  // Bumped when a source turns out to need MSE (re-runs the connection effect)
+  const [mseRoute, setMseRoute] = useState(0);
+  // How the live video arrives: 'webrtc' or 'mse'
+  const [transport, setTransport] = useState('webrtc');
 
   // Component state
   const [isLoading, setIsLoading] = useState(() => {
@@ -1335,9 +1371,81 @@ export function WebRTCVideoCell({
 
     const cameraStreamSource = selectedStreamSource || stream.name;
     const activeStreamSource = h264Fallback?.from === cameraStreamSource ? h264Fallback.source : cameraStreamSource;
-    console.log(`Initializing WebRTC connection for stream ${stream.name} using go2rtc source ${activeStreamSource}`);
     setIsLoading(true);
     setError(null);
+
+    // The browser cannot play this codec over WebRTC: switch to an H.264
+    // version of the same stream, which the NVR converts only while it is
+    // being watched
+    const requestH264Fallback = (reason) => {
+      console.log(`Requesting H.264 version of ${cameraStreamSource} for this browser`);
+      (async () => {
+        try {
+          const data = await fetchJSON(`/api/streams/${encodeURIComponent(stream.name)}/h264`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ quality: cameraStreamSource.endsWith('__low') ? 'low' : 'high' }),
+            timeout: 15000,
+            retries: 0
+          });
+          if (data?.source) {
+            setH264Fallback({ from: cameraStreamSource, source: data.source });
+            return;
+          }
+        } catch (fallbackError) {
+          console.error(`Could not get an H.264 version of stream ${stream.name}:`, fallbackError);
+        }
+        setError(reason?.message || t('live.failedToEstablishWebrtcConnection'));
+        setIsLoading(false);
+      })();
+    };
+
+    // Source whose codec this browser plays over MSE but not WebRTC
+    if (activeStreamSource === cameraStreamSource && mseLiveSources.has(cameraStreamSource) &&
+        !mseFailedSources.has(cameraStreamSource)) {
+      console.log(`Playing ${cameraStreamSource} over MSE (its codec does not work over WebRTC here)`);
+      setTransport('mse');
+      let stopMse = null;
+      let mseDisposed = false;
+      let playedOnce = false;
+      let reconnectTimer = null;
+      (async () => {
+        const wsBase = await getGo2rtcWebSocketUrl();
+        if (mseDisposed || !videoRef.current) return;
+        stopMse = startMseLive({
+          video: videoRef.current,
+          wsUrl: `${wsBase}/api/ws?src=${encodeURIComponent(cameraStreamSource)}`,
+          onPlaying: () => {
+            playedOnce = true;
+            setIsLoading(false);
+            setIsPlaying(true);
+            setError(null);
+          },
+          onError: (message) => {
+            if (mseDisposed) return;
+            if (playedOnce) {
+              // It played before: a network or server hiccup; connect again
+              console.warn(`MSE stream ${cameraStreamSource} interrupted (${message}); reconnecting`);
+              reconnectTimer = setTimeout(() => setRetryCount((prev) => prev + 1), 2000);
+              return;
+            }
+            // Never played: this browser cannot use it after all
+            console.warn(`MSE playback of ${cameraStreamSource} failed (${message}); using WebRTC with H.264 conversion`);
+            mseFailedSources.add(cameraStreamSource);
+            rememberMseSource(cameraStreamSource, false);
+            setTransport('webrtc');
+            requestH264Fallback(new Error(message));
+          },
+        });
+      })();
+      return () => {
+        mseDisposed = true;
+        clearTimeout(reconnectTimer);
+        if (stopMse) stopMse();
+      };
+    }
+    setTransport('webrtc');
+    console.log(`Initializing WebRTC connection for stream ${stream.name} using go2rtc source ${activeStreamSource}`);
 
     // Reset the refresh flag for this new connection attempt
     connectionRefreshRequestedRef.current = false;
@@ -1837,6 +1945,7 @@ export function WebRTCVideoCell({
                 false
               );
               codecError.unsupportedCodec = true;
+              codecError.codec = codecMatch ? codecMatch[1].toUpperCase() : '';
               throw codecError;
             }
             if (shouldRetryOfferStatus(response.status) && attempt < maxOfferRetries) {
@@ -1889,29 +1998,25 @@ export function WebRTCVideoCell({
       .catch(error => {
         console.error(`Error setting up WebRTC for stream ${stream.name}:`, error);
         clearTimeout(connectionTimeout);
-        // The browser cannot play this codec: switch to an H.264 version of the
-        // same stream, which the NVR converts only while it is being watched
+        // The browser cannot play this codec over WebRTC. If it plays it
+        // smoothly over MSE (H.265 on most current PCs), use that: no
+        // conversion. Otherwise the NVR converts the stream to H.264 while it
+        // is watched.
         if (error?.unsupportedCodec && activeStreamSource === cameraStreamSource) {
-          console.log(`Requesting H.264 version of ${cameraStreamSource} for this browser`);
-          (async () => {
-            try {
-              const data = await fetchJSON(`/api/streams/${encodeURIComponent(stream.name)}/h264`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ quality: cameraStreamSource.endsWith('__low') ? 'low' : 'high' }),
-                timeout: 15000,
-                retries: 0
-              });
-              if (data?.source) {
-                setH264Fallback({ from: cameraStreamSource, source: data.source });
-                return;
+          if (/^(H264|H265|HEVC)$/.test(error.codec || '') && !mseFailedSources.has(cameraStreamSource)) {
+            browserCanPlayMse(error.codec).then((smooth) => {
+              if (disposed) return;
+              if (smooth) {
+                console.log(`Switching ${cameraStreamSource} to MSE: ${error.codec} plays smoothly in this browser`);
+                rememberMseSource(cameraStreamSource, true);
+                setMseRoute((prev) => prev + 1);
+              } else {
+                requestH264Fallback(error);
               }
-            } catch (fallbackError) {
-              console.error(`Could not get an H.264 version of stream ${stream.name}:`, fallbackError);
-            }
-            setError(error.message || t('live.failedToEstablishWebrtcConnection'));
-            setIsLoading(false);
-          })();
+            });
+            return;
+          }
+          requestH264Fallback(error);
           return;
         }
         if (
@@ -2108,7 +2213,7 @@ export function WebRTCVideoCell({
     };
 
     return cleanupWebRTCResources;
-  }, [stream?.name, retryCount, selectedStreamSource, h264Fallback, qualityPending]);
+  }, [stream?.name, retryCount, selectedStreamSource, h264Fallback, qualityPending, mseRoute]);
 
   /**
    * Refresh the stream's go2rtc registration
@@ -2401,6 +2506,7 @@ export function WebRTCVideoCell({
           id={`video-${streamId.replace(/\s+/g, '-')}`}
           className="video-element"
           ref={videoRef}
+          data-transport={transport}
           autoPlay
           muted={!audioEnabled}
           disablePictureInPicture
