@@ -66,6 +66,10 @@ export class TimelinePage extends BasePage {
     return this.page.locator('#time-display, .time-display, [data-testid="time-display"]').first();
   }
 
+  get timeDisplayCamera(): Locator {
+    return this.page.locator('#time-display-camera').first();
+  }
+
   get previousRecordingButton(): Locator {
     return this.page.getByRole('button', { name: 'Previous recording' }).first();
   }

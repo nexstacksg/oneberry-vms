@@ -8,7 +8,7 @@ import { timelineState } from './TimelinePage.jsx';
 import {
   findContainingSegmentIndex,
   findNearestSegmentIndex,
-  formatPlaybackTimeLabel,
+  formatTimestampAsClock,
   getTimelineDayLengthHours,
   resolvePlaybackStreamName,
   timestampToTimelineOffset
@@ -185,16 +185,22 @@ export function TimelineCursor() {
   const updateTimeDisplay = (time) => {
     if (time === null) return;
 
+    // Written directly (not through state) so the clock follows playback
+    // without re-rendering the controls on every frame
     const timeDisplay = document.getElementById('time-display');
+    const cameraDisplay = document.getElementById('time-display-camera');
     const streamName = resolvePlaybackStreamName(
       timelineState.timelineSegments,
       timelineState.currentSegmentIndex,
       time
     );
-    const nextLabel = formatPlaybackTimeLabel(time, streamName) || '00:00:00';
+    const nextLabel = formatTimestampAsClock(time) || '00:00:00';
     setTimeLabel(nextLabel);
     if (timeDisplay) {
       timeDisplay.textContent = nextLabel;
+    }
+    if (cameraDisplay && streamName && cameraDisplay.textContent !== streamName) {
+      cameraDisplay.textContent = streamName;
     }
   };
 
@@ -238,6 +244,10 @@ export function TimelineCursor() {
     }
   }, []);
 
+  // Near the edges the time label is anchored inside the track instead of
+  // centred on the line, so it is never cut off
+  const labelAlign = position < 6 ? 'start' : position > 94 ? 'end' : 'center';
+
   return (
     <div
       ref={cursorRef}
@@ -253,54 +263,12 @@ export function TimelineCursor() {
       {/* Invisible hit-area */}
       <div className="absolute inset-0" />
 
-      {/* Thin vertical line — full height */}
-      <div
-        className="pointer-events-none absolute top-0 bottom-0"
-        style={{
-          left: '50%',
-          width: '2px',
-          marginLeft: '-1px',
-          background: '#fbbf24',
-          boxShadow: '0 0 10px rgba(251,191,36,0.75)'
-        }}
-      />
+      {/* Playhead line, full height */}
+      <div className="tl-playhead-line pointer-events-none" />
 
-      {/* Thumb label */}
-      <div
-        className="pointer-events-none absolute"
-        style={{
-          left: '50%',
-          top: '-4px',
-          transform: 'translateX(-50%)',
-          whiteSpace: 'nowrap'
-        }}
-      >
-        <div
-          style={{
-            margin: '0 auto',
-            height: '16px',
-            width: '2px',
-            borderRadius: '999px',
-            background: '#fbbf24',
-            boxShadow: '0 0 10px rgba(251,191,36,0.75)'
-          }}
-        />
-        <div
-          style={{
-            marginTop: '2px',
-            borderRadius: '3px',
-            border: '1px solid rgba(253, 224, 71, 0.3)',
-            background: 'rgba(245, 158, 11, 0.92)',
-            padding: '2px 6px',
-            color: '#0b0b0c',
-            fontSize: '9px',
-            fontWeight: '600',
-            letterSpacing: '0.12em',
-            boxShadow: '0 8px 16px rgba(0,0,0,0.35)'
-          }}
-        >
-          {timeLabel}
-        </div>
+      {/* Time label at the top of the track */}
+      <div className={`tl-playhead-label tl-playhead-label--${labelAlign} pointer-events-none`}>
+        {timeLabel}
       </div>
     </div>
   );

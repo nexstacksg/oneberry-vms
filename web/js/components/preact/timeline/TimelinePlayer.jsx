@@ -6,7 +6,6 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { timelineState } from './TimelinePage.jsx';
 import { formatPlaybackTimeLabel, resolvePlaybackStreamName } from './timelineUtils.js';
-import { SpeedControls } from './SpeedControls.jsx';
 import { showStatusMessage } from '../ToastContainer.jsx';
 import { ConfirmDialog } from '../UI.jsx';
 import { formatFilenameTimestamp, toUnixSeconds } from '../../../utils/date-utils.js';
@@ -63,6 +62,29 @@ function ControlIcon({ type, className = 'h-3.5 w-3.5' }) {
     );
   }
 
+  if (type === 'detections') {
+    return (
+      <svg {...common}>
+        <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+        <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+        <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+        <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+        <rect x="8" y="8" width="8" height="8" rx="1" />
+      </svg>
+    );
+  }
+
+  if (type === 'exit-fullscreen') {
+    return (
+      <svg {...common}>
+        <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+        <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+        <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+        <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
+      </svg>
+    );
+  }
+
   if (type === 'download') {
     return (
       <svg {...common}>
@@ -92,7 +114,7 @@ function ControlIcon({ type, className = 'h-3.5 w-3.5' }) {
  * TimelinePlayer component
  * @returns {JSX.Element} TimelinePlayer component
  */
-export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false }) {
+export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false, cameraName = '', dateLabel = '' }) {
   const { t } = useI18n();
   // Local state
   const [currentSegmentIndex, setCurrentSegmentIndex] = useState(-1);
@@ -972,68 +994,83 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false 
 
   return (
     <>
-      {/* Top playback toolbar: actions on the left, speed on the right. */}
-      <div className="timeline-player-toolbar flex flex-wrap items-center justify-between gap-3 rounded-t-xl border border-b-0 border-slate-200 bg-white px-3 py-2.5 shadow-sm">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <label className="flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100" data-keyboard-nav-preserve>
+      {/* Top bar: what is playing on the left, recording actions on the right */}
+      <div className="tl-topbar">
+        <div className="tl-topbar-title">
+          <span className="tl-live-dot" aria-hidden="true" />
+          <span className="tl-topbar-camera" title={cameraName}>{cameraName}</span>
+          {dateLabel && <span className="tl-topbar-date">{dateLabel}</span>}
+        </div>
+
+        <div className="tl-topbar-actions">
+          <label
+            className={`tl-btn tl-btn--toggle${detectionOverlayEnabled ? ' is-active' : ''}`}
+            data-keyboard-nav-preserve
+            title={t('recordings.detections')}
+          >
             <input
               type="checkbox"
               id="timeline-detection-overlay"
-              className="h-3.5 w-3.5 accent-red-600"
+              className="tl-visually-hidden"
               checked={detectionOverlayEnabled}
               onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
             />
-            <span>
-              {t('recordings.detections')}{detections.length > 0 ? ` (${detections.length})` : ''}
-            </span>
+            <ControlIcon type="detections" className="tl-icon" />
+            <span className="tl-btn-label">{t('recordings.detections')}</span>
+            {detections.length > 0 && <span className="tl-badge">{detections.length}</span>}
           </label>
+
+          {currentSegmentId && (
+            <>
+              <button
+                type="button"
+                data-keyboard-nav-preserve
+                className="tl-btn"
+                onClick={handleSnapshot}
+                title={t('timeline.takeSnapshot')}
+              >
+                <ControlIcon type="camera" className="tl-icon" />
+                <span className="tl-btn-label">{t('timeline.snapshot')}</span>
+              </button>
+              <a
+                data-keyboard-nav-preserve
+                className="tl-btn"
+                href={`/api/recordings/download/${currentSegmentId}`}
+                download
+                title={t('recordings.download')}
+              >
+                <ControlIcon type="download" className="tl-icon" />
+                <span className="tl-btn-label">{t('recordings.download')}</span>
+              </a>
+            </>
+          )}
 
           <button
             type="button"
             data-keyboard-nav-preserve
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50"
+            className="tl-btn"
             onClick={handleToggleFullscreen}
             title={isFullscreen ? t('timeline.exitFullscreen') : t('timeline.enterFullscreen')}
           >
-            <ControlIcon type="fullscreen" />
-            {isFullscreen ? t('timeline.exitFullscreen') : t('timeline.fullscreen')}
+            <ControlIcon type={isFullscreen ? 'exit-fullscreen' : 'fullscreen'} className="tl-icon" />
+            <span className="tl-btn-label">{isFullscreen ? t('timeline.exitFullscreen') : t('timeline.fullscreen')}</span>
           </button>
 
           {currentSegmentId && (
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <>
+              <span className="tl-divider" aria-hidden="true" />
               <button
+                type="button"
                 data-keyboard-nav-preserve
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50"
-                onClick={handleSnapshot}
-                title={t('timeline.takeSnapshot')}
-              >
-                <ControlIcon type="camera" />
-                {t('timeline.snapshot')}
-              </button>
-              <a
-                data-keyboard-nav-preserve
-                className="inline-flex h-9 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-medium text-white transition-colors hover:bg-slate-800"
-                href={`/api/recordings/download/${currentSegmentId}`}
-                download
-              >
-                <ControlIcon type="download" />
-                {t('recordings.download')}
-              </a>
-              <button
-                data-keyboard-nav-preserve
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-3 text-xs font-medium text-red-700 transition-colors hover:bg-red-100"
+                className="tl-btn tl-btn--danger"
                 onClick={() => setShowDeleteConfirm(true)}
                 title={t('timeline.deleteRecording')}
+                aria-label={t('timeline.deleteRecording')}
               >
-                <ControlIcon type="trash" />
-                {t('common.delete')}
+                <ControlIcon type="trash" className="tl-icon" />
               </button>
-            </div>
+            </>
           )}
-        </div>
-
-        <div className="flex min-h-9 shrink-0 items-center">
-          <SpeedControls />
         </div>
       </div>
 
@@ -1041,7 +1078,7 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false 
         <div
           ref={videoContainerRef}
           data-testid="timeline-video-container"
-          className="timeline-video-surface relative w-full overflow-hidden rounded-none border border-slate-800 bg-black shadow-[0_24px_70px_rgba(15,23,42,0.28)]"
+          className="timeline-video-surface relative w-full overflow-hidden bg-black"
           style={isFullscreen
             ? { width: '100vw', height: '100vh' }
             : {
@@ -1052,8 +1089,6 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false 
           <video
               ref={setVideoRefs}
               className="w-full h-full object-contain"
-              controls
-              controlsList="nofullscreen"
               muted
               playsInline
               onPlay={handlePlay}
@@ -1068,15 +1103,15 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false 
               propagate to the document so the fine-mode keyboard-nav handler
               works normally.  Double-click forwards to the fullscreen toggle
               since the video's own ondblclick is shadowed by this guard.
-              The guard stops just above the native controls bar (~40 px) so
-              play/pause, seek, and volume controls remain accessible. */}
+              Playback is controlled from the console bar and the timeline
+              (the native control bar is not shown). */}
           <div
             style={{
               position: 'absolute',
               top: 0,
               left: 0,
               right: 0,
-              bottom: '40px',
+              bottom: 0,
               zIndex: 1,
             }}
             onDblClick={() => handleToggleFullscreen()}

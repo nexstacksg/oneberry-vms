@@ -2,8 +2,11 @@ import { getClippedSegmentHourRange } from './timelineUtils.js';
 import { formatLocalTime } from '../../../utils/date-utils.js';
 
 const CONTINUOUS_SEGMENT_GAP_SECONDS = 10;
+// Gaps narrower than this share of the visible range (about 2 px on a
+// 1000 px track) are not drawn: back-to-back recordings show as one block
+const INVISIBLE_GAP_SHARE = 0.002;
 
-function getMergedSegments(segments) {
+function getMergedSegments(segments, maxGapSeconds = CONTINUOUS_SEGMENT_GAP_SECONDS) {
   const sorted = [...(segments || [])]
     .map(segment => ({
       ...segment,
@@ -20,7 +23,7 @@ function getMergedSegments(segments) {
   const merged = [];
   for (const segment of sorted) {
     const previous = merged[merged.length - 1];
-    if (previous && segment.start_timestamp - previous.end_timestamp <= CONTINUOUS_SEGMENT_GAP_SECONDS) {
+    if (previous && segment.start_timestamp - previous.end_timestamp <= maxGapSeconds) {
       previous.end_timestamp = Math.max(previous.end_timestamp, segment.end_timestamp);
       previous.has_detection = Boolean(previous.has_detection || segment.has_detection);
       continue;
@@ -60,9 +63,10 @@ export function TimelineTrack({
   const hourRange = Math.max(endHour - startHour, 0);
   const heightClass = compact ? 'h-6' : 'h-11';
   const pointerStyle = interactive ? 'auto' : 'none';
+  const maxGapSeconds = Math.max(CONTINUOUS_SEGMENT_GAP_SECONDS, hourRange * 3600 * INVISIBLE_GAP_SHARE);
 
   const renderedSegments = hourRange > 0
-    ? getMergedSegments(segments).map((segment, index) => {
+    ? getMergedSegments(segments, maxGapSeconds).map((segment, index) => {
       const visibleRange = getClippedSegmentHourRange(segment, selectedDate);
       if (!visibleRange) return null;
 
@@ -79,17 +83,12 @@ export function TimelineTrack({
       return (
         <div
           key={`${segment.id || 'segment'}-${segment.start_timestamp}-${index}`}
-          className="absolute top-1/2 -translate-y-1/2 rounded-sm"
+          className={`timeline-segment tl-block${segment.has_detection ? ' tl-block--event' : ''}`}
           style={{
             left: `${leftPct}%`,
-            width: `${Math.max(widthPct, 0.15)}%`,
-            height: '8px',
-            background: segment.has_detection
-              ? 'linear-gradient(180deg, rgba(245, 158, 11, 0.98) 0%, rgba(34, 197, 94, 0.95) 100%)'
-              : 'linear-gradient(180deg, rgba(100, 220, 118, 0.95) 0%, rgba(58, 181, 74, 0.92) 100%)',
-            boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.08)'
+            width: `${Math.max(widthPct, 0.15)}%`
           }}
-          title={`${startLabel} - ${endLabel}  (${durationLabel})`}
+          title={`${startLabel} – ${endLabel}  (${durationLabel})${segment.has_detection ? ' · motion/detection' : ''}`}
         />
       );
     })
@@ -97,19 +96,12 @@ export function TimelineTrack({
 
   return (
     <div
-      className={`timeline-segments relative w-full overflow-hidden rounded-xl border border-white/10 bg-gradient-to-b from-[#121417] via-[#0d0f12] to-[#07080a] shadow-inner ${heightClass} ${className}`}
+      className={`timeline-segments tl-track relative w-full overflow-hidden ${compact ? 'tl-track--compact' : ''} ${heightClass} ${className}`}
       ref={containerRef}
       aria-label="Recording timeline"
       style={{ pointerEvents: pointerStyle }}
       {...eventHandlers}
     >
-      <div
-        className="absolute inset-0 opacity-45"
-        style={{
-          backgroundImage: 'repeating-linear-gradient(90deg, rgba(255,255,255,0.03) 0 1px, transparent 1px 3.125%)'
-        }}
-      />
-      <div className="absolute inset-x-0 bottom-0 h-[2px] bg-gradient-to-r from-emerald-500/40 via-emerald-300/70 to-emerald-500/40" />
       {renderedSegments}
       {children}
     </div>

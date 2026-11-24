@@ -1289,18 +1289,23 @@ export function TimelinePage() {
     }
 
     return (
-      <>
-        {/* Video player */}
-        <TimelinePlayer videoElementRef={videoElementRef} autoFullscreen={urlParams.fullscreen} />
+      <div className="tl-console" data-testid="timeline-console">
+        {/* Top bar and video */}
+        <TimelinePlayer
+          videoElementRef={videoElementRef}
+          autoFullscreen={urlParams.fullscreen}
+          cameraName={selectedStream || (idsMode ? t('timeline.selectedRecordingsTimeline') : '')}
+          dateLabel={formatDisplayDate(selectedDate)}
+        />
 
-        {/* Playback controls (includes time display) */}
+        {/* Play / pause, time, speed, zoom */}
         <TimelineControls />
 
         {/* Timeline — clicking anywhere on it should not change the keyboard-nav mode */}
         <div
           id="timeline-container"
           data-keyboard-nav-preserve
-          className="timeline-scrubber-panel relative mb-2 w-full overflow-hidden rounded-b-xl rounded-t-none border-x border-b border-white/10 bg-[#070a12] shadow-[0_22px_60px_rgba(15,23,42,0.24)]"
+          className="tl-timeline relative w-full overflow-hidden"
           ref={timelineContainerRef}
         >
           <TimelineBarBody
@@ -1308,7 +1313,6 @@ export function TimelinePage() {
             selectedDate={selectedDate}
             startHour={timelineStartHourView}
             endHour={timelineEndHourView}
-            dateLabel={formatDisplayDate(selectedDate)}
             renderTrackContent={() => (
               <div
                 ref={timelineTrackRef}
@@ -1325,15 +1329,14 @@ export function TimelinePage() {
               </div>
             )}
             footerContent={(
-              <div className="flex items-center justify-end gap-2 px-1 text-[10px] uppercase tracking-[0.22em] text-white/35">
-                <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-white/65">
-                  {t('timeline.inlineHint')}
-                </span>
+              <div className="tl-legend" aria-hidden="true">
+                <span><i className="tl-legend-swatch" />{t('timeline.legendRecording')}</span>
+                <span><i className="tl-legend-swatch tl-legend-swatch--event" />{t('timeline.legendEvent')}</span>
               </div>
             )}
           />
         </div>
-      </>
+      </div>
     );
   };
 

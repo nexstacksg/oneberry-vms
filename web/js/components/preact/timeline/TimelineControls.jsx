@@ -7,10 +7,11 @@ import { useState, useEffect } from 'preact/hooks';
 import { timelineState } from './TimelinePage.jsx';
 import { showStatusMessage } from '../ToastContainer.jsx';
 import { TagIcon, TagsOverlay } from '../recordings/TagsOverlay.jsx';
+import { SpeedControls } from './SpeedControls.jsx';
 import {
   findContainingSegmentIndex,
   findNearestSegmentIndex,
-  formatPlaybackTimeLabel,
+  formatTimestampAsClock,
   getPlayableSegmentTimestamp,
   getTimelineDayLengthHours,
   getTimelineRangeHours,
@@ -32,6 +33,8 @@ export function TimelineControls() {
   const [canZoomIn, setCanZoomIn] = useState(true);
   const [canZoomOut, setCanZoomOut] = useState(true);
   const [timeDisplayText, setTimeDisplayText] = useState('00:00:00');
+  const [cameraLabel, setCameraLabel] = useState('');
+  const [isMuted, setIsMuted] = useState(true);
   const [activeSegmentIndex, setActiveSegmentIndex] = useState(-1);
   const [segmentCount, setSegmentCount] = useState(0);
   const [currentRecordingId, setCurrentRecordingId] = useState(null);
@@ -64,8 +67,8 @@ export function TimelineControls() {
         state.currentSegmentIndex,
         state.currentTime
       );
-      const nextTimeDisplayText = formatPlaybackTimeLabel(state.currentTime, streamName);
-      setTimeDisplayText(nextTimeDisplayText || '00:00:00');
+      setTimeDisplayText(formatTimestampAsClock(state.currentTime) || '00:00:00');
+      setCameraLabel(streamName || '');
     };
 
     syncControlsState(timelineState);
@@ -277,151 +280,142 @@ export function TimelineControls() {
     timelineState.setState({ currentRecordingTags: newTags });
   };
 
-  return (
-    <div className="timeline-transport-panel overflow-hidden rounded-none border-x border-b border-white/10 bg-[#070a12] shadow-[0_18px_55px_rgba(15,23,42,0.24)]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-3 py-2.5">
-        <div className="min-w-0 flex items-center gap-3">
-          <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/25 p-1">
-            <button
-              type="button"
-              id="zoom-out-button"
-              data-keyboard-nav-preserve
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-black/25 text-white/75 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              onClick={zoomOut}
-              title={t('timeline.zoomOut')}
-              disabled={!canZoomOut}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              id="zoom-in-button"
-              data-keyboard-nav-preserve
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-black/25 text-white/75 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              onClick={zoomIn}
-              title={t('timeline.zoomIn')}
-              disabled={!canZoomIn}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              data-keyboard-nav-preserve
-              className="inline-flex h-7 items-center rounded-md border border-white/10 bg-white/5 px-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-white/75 transition-colors hover:bg-white/10 hover:text-white"
-              onClick={fitToSegments}
-              title={t('timeline.fitToRecordings')}
-            >
-              {t('timeline.fit')}
-            </button>
-          </div>
+  const toggleMute = () => {
+    const videoPlayer = document.querySelector('#video-player video');
+    if (!videoPlayer) return;
+    videoPlayer.muted = !videoPlayer.muted;
+    setIsMuted(videoPlayer.muted);
+  };
 
-          <div className="min-w-0">
-            <div
-              id="time-display"
-              data-keyboard-nav-preserve
-              className="font-mono text-[12px] font-semibold tabular-nums tracking-[0.12em] text-sky-200 sm:text-[13px]"
-            >
-              {timeDisplayText}
-            </div>
-            <div className="text-[10px] uppercase tracking-[0.22em] text-white/30">
-              {t('timeline.playFromCursor')}
-            </div>
-          </div>
+  const icon = (path, filled = false) => (
+    <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" aria-hidden="true"
+      fill={filled ? 'currentColor' : 'none'} stroke={filled ? 'none' : 'currentColor'}
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      {path}
+    </svg>
+  );
+
+  return (
+    <div className="tl-transport">
+      <div className="tl-transport-play">
+        <button
+          type="button"
+          data-keyboard-nav-preserve
+          className="tl-btn tl-btn--icon"
+          onClick={() => jumpToAdjacentSegment(-1)}
+          title={t('timeline.previousRecording')}
+          aria-label={t('timeline.previousRecording')}
+          disabled={!canJumpBackward}
+        >
+          {icon(<path d="M11 12 20 5v14l-9-7Zm-1 0 9-7v14l-9-7ZM4 5h2v14H4z" />, true)}
+        </button>
+        <button
+          type="button"
+          id="play-button"
+          data-keyboard-nav-preserve
+          className={`tl-play${isPlaying ? ' is-playing' : ''}`}
+          onClick={togglePlayback}
+          title={isPlaying ? t('timeline.pause') : t('timeline.playFromCurrentPosition')}
+          aria-label={isPlaying ? t('timeline.pause') : t('timeline.playFromCurrentPosition')}
+        >
+          {isPlaying
+            ? icon(<><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></>, true)
+            : icon(<path d="M8 5.1v13.8l11-6.9-11-6.9Z" />, true)}
+        </button>
+        <button
+          type="button"
+          data-keyboard-nav-preserve
+          className="tl-btn tl-btn--icon"
+          onClick={() => jumpToAdjacentSegment(1)}
+          title={t('timeline.nextRecording')}
+          aria-label={t('timeline.nextRecording')}
+          disabled={!canJumpForward}
+        >
+          {icon(<path d="M13 12 4 5v14l9-7Zm1 0-9-7v14l9-7ZM20 5h-2v14h2z" />, true)}
+        </button>
+
+        <div className="tl-clock">
+          <div id="time-display" data-keyboard-nav-preserve className="tl-clock-time">{timeDisplayText}</div>
+          <div id="time-display-camera" className="tl-clock-camera">{cameraLabel}</div>
+        </div>
+      </div>
+
+      <div className="tl-transport-tools">
+        <SpeedControls />
+
+        <button
+          type="button"
+          data-keyboard-nav-preserve
+          className="tl-btn tl-btn--icon"
+          onClick={toggleMute}
+          title={isMuted ? t('timeline.unmute') : t('timeline.mute')}
+          aria-label={isMuted ? t('timeline.unmute') : t('timeline.mute')}
+          aria-pressed={!isMuted}
+        >
+          {isMuted
+            ? icon(<><path d="M11 5 6 9H2v6h4l5 4V5Z" /><path d="m22 9-6 6" /><path d="m16 9 6 6" /></>)
+            : icon(<><path d="M11 5 6 9H2v6h4l5 4V5Z" /><path d="M15.5 8.5a5 5 0 0 1 0 7" /><path d="M19 5a10 10 0 0 1 0 14" /></>)}
+        </button>
+
+        <div className="tl-group" role="group" aria-label={t('timeline.zoomIn')}>
+          <button
+            type="button"
+            id="zoom-out-button"
+            data-keyboard-nav-preserve
+            className="tl-btn tl-btn--icon"
+            onClick={zoomOut}
+            title={t('timeline.zoomOut')}
+            disabled={!canZoomOut}
+          >
+            {icon(<path d="M5 12h14" />)}
+          </button>
+          <button
+            type="button"
+            data-keyboard-nav-preserve
+            className="tl-btn tl-btn--text"
+            onClick={fitToSegments}
+            title={t('timeline.fitToRecordings')}
+          >
+            {t('timeline.fit')}
+          </button>
+          <button
+            type="button"
+            id="zoom-in-button"
+            data-keyboard-nav-preserve
+            className="tl-btn tl-btn--icon"
+            onClick={zoomIn}
+            title={t('timeline.zoomIn')}
+            disabled={!canZoomIn}
+          >
+            {icon(<path d="M12 5v14M5 12h14" />)}
+          </button>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
-          <div className="hidden min-[700px]:flex items-center gap-1 rounded-md border border-white/10 bg-black/25 p-1">
+        {currentRecordingId && (
+          <>
+            <span className="tl-divider" aria-hidden="true" />
             <button
               type="button"
               data-keyboard-nav-preserve
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-black/25 text-white/75 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              onClick={() => jumpToAdjacentSegment(-1)}
-              title={t('timeline.previousRecording')}
-              aria-label={t('timeline.previousRecording')}
-              disabled={!canJumpBackward}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M11 12 20 5v14l-9-7Zm-1 0 9-7v14l-9-7ZM4 5h2v14H4z" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              id="play-button"
-              data-keyboard-nav-preserve
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
-                isPlaying
-                  ? 'border-white/20 bg-white/15 text-white'
-                  : 'border-white/10 bg-black/25 text-white/75 hover:bg-white/10 hover:text-white'
-              }`}
-              onClick={togglePlayback}
-              title={isPlaying ? t('timeline.pause') : t('timeline.playFromCurrentPosition')}
-            >
-              {isPlaying ? (
-                <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                  <rect x="6" y="5" width="4" height="14" rx="1" />
-                  <rect x="14" y="5" width="4" height="14" rx="1" />
-                </svg>
-              ) : (
-                <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                  <path d="M8 5.1v13.8l11-6.9-11-6.9Z" />
-                </svg>
-              )}
-            </button>
-            <button
-              type="button"
-              data-keyboard-nav-preserve
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-black/25 text-white/75 transition-colors hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
-              onClick={() => jumpToAdjacentSegment(1)}
-              title={t('timeline.nextRecording')}
-              aria-label={t('timeline.nextRecording')}
-              disabled={!canJumpForward}
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="currentColor">
-                <path d="M13 12 4 5v14l9-7Zm1 0-9-7v14l9-7ZM20 5h-2v14h2z" />
-              </svg>
-            </button>
-          </div>
-
-          {currentRecordingId && (
-            <button
-              type="button"
-              data-keyboard-nav-preserve
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
-                isProtected
-                  ? 'border-amber-300/30 bg-amber-500/90 text-black'
-                  : 'border-white/10 bg-black/25 text-white/75 hover:bg-white/10 hover:text-white'
-              }`}
+              className={`tl-btn tl-btn--icon${isProtected ? ' is-active is-protected' : ''}`}
               onClick={handleToggleProtection}
               title={isProtected ? t('recordings.unprotect') : t('recordings.protect')}
               aria-label={isProtected ? t('recordings.unprotect') : t('recordings.protect')}
               aria-pressed={isProtected}
             >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 3l7 4v5c0 4.3-2.9 8.2-7 9-4.1-.8-7-4.7-7-9V7l7-4z" />
-              </svg>
+              {icon(<path d="M12 3l7 4v5c0 4.3-2.9 8.2-7 9-4.1-.8-7-4.7-7-9V7l7-4z" />)}
             </button>
-          )}
-
-          {currentRecordingId && (
             <div className="relative inline-block">
               <button
                 type="button"
                 data-keyboard-nav-preserve
-                className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-black/25 text-white/75 transition-colors hover:bg-white/10 hover:text-white"
+                className="tl-btn tl-btn--icon"
                 onClick={() => setShowTagsOverlay(!showTagsOverlay)}
                 title={t('recordings.manageTags')}
                 aria-label={recordingTags.length > 0 ? t('timeline.manageRecordingTagsCount', { count: recordingTags.length }) : t('recordings.manageTags')}
               >
-                <TagIcon className="h-3.5 w-3.5" />
-                {recordingTags.length > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] rounded-full bg-sky-300 px-0.5 text-[9px] leading-[14px] text-black text-center">
-                    {recordingTags.length}
-                  </span>
-                )}
+                <TagIcon className="tl-icon" />
+                {recordingTags.length > 0 && <span className="tl-badge tl-badge--corner">{recordingTags.length}</span>}
               </button>
               {showTagsOverlay && (
                 <TagsOverlay
@@ -431,8 +425,8 @@ export function TimelineControls() {
                 />
               )}
             </div>
-          )}
-        </div>
+          </>
+        )}
       </div>
     </div>
   );

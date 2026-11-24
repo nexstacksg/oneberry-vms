@@ -90,7 +90,8 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
 
     const timelinePage = new TimelinePage(page);
     await expect(timelinePage.timelineContainer).toBeVisible();
-    await expect(timelinePage.timeDisplay).toHaveText(`${stream} - ${expectedTime}`);
+    await expect(timelinePage.timeDisplay).toHaveText(expectedTime);
+    await expect(timelinePage.timeDisplayCamera).toHaveText(stream);
     await expect(timelinePage.tagsRecordingButton).toHaveAttribute('aria-label', 'Manage Recording Tags (1)');
     await expect(timelinePage.protectRecordingButton).toBeVisible();
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/102(?:\?|$)/);
@@ -191,7 +192,8 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
 
     const timelinePage = new TimelinePage(page);
     await expect(timelinePage.timelineContainer).toBeVisible();
-    await expect(timelinePage.timeDisplay).toHaveText('garage - 10:10:00');
+    await expect(timelinePage.timeDisplay).toHaveText('10:10:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('garage');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/302(?:\?|$)/);
   });
 
@@ -209,7 +211,8 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
 
     const timelinePage = new TimelinePage(page);
     await expect(timelinePage.timelineContainer).toBeVisible();
-    await expect(timelinePage.timeDisplay).toHaveText('front_door - 11:10:00');
+    await expect(timelinePage.timeDisplay).toHaveText('11:10:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('front_door');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/312(?:\?|$)/);
 
     await expect(timelinePage.protectRecordingButton).toBeVisible();
@@ -218,16 +221,19 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
     await expect(timelinePage.nextRecordingButton).toBeEnabled();
 
     await timelinePage.previousRecordingButton.click();
-    await expect(timelinePage.timeDisplay).toHaveText('front_door - 11:00:00');
+    await expect(timelinePage.timeDisplay).toHaveText('11:00:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('front_door');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/311(?:\?|$)/);
     await expect(timelinePage.previousRecordingButton).toBeDisabled();
 
     await timelinePage.nextRecordingButton.click();
-    await expect(timelinePage.timeDisplay).toHaveText('front_door - 11:10:00');
+    await expect(timelinePage.timeDisplay).toHaveText('11:10:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('front_door');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/312(?:\?|$)/);
 
     await timelinePage.nextRecordingButton.click();
-    await expect(timelinePage.timeDisplay).toHaveText('front_door - 11:20:00');
+    await expect(timelinePage.timeDisplay).toHaveText('11:20:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('front_door');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/313(?:\?|$)/);
     await expect(timelinePage.nextRecordingButton).toBeDisabled();
   });
@@ -267,12 +273,14 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
     const timelinePage = new TimelinePage(page);
     await expect(timelinePage.timelineContainer).toBeVisible();
     await expect(page.getByText('Loading selected recordings...')).toHaveCount(0);
-    await expect(timelinePage.timeDisplay).toHaveText('front_door - 09:00:00');
+    await expect(timelinePage.timeDisplay).toHaveText('09:00:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('front_door');
 
     // Click near the left edge to keep the selected timestamp close to the
     // recording start while still exercising direct segment selection.
     await timelinePage.timelineSegments.nth(1).click({ position: { x: 3, y: 3 } });
-    await expect(timelinePage.timeDisplay).toContainText('garage - 09:15:');
+    await expect(timelinePage.timeDisplay).toContainText('09:15:');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('garage');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/402(?:\?|$)/);
 
     await page.getByRole('button', { name: '↓ Download All (2)' }).click();
@@ -353,7 +361,8 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
 
     const timelinePage = new TimelinePage(page);
     await expect(timelinePage.timelineContainer).toBeVisible();
-    await expect(timelinePage.timeDisplay).toContainText(`${stream} - 09:00:00`);
+    await expect(timelinePage.timeDisplay).toContainText('09:00:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText(stream);
 
     const playheadBox = await timelinePage.playhead.boundingBox();
     if (!playheadBox) {
@@ -364,10 +373,10 @@ test.describe('Timeline boundary flows @ui @timeline', () => {
     await page.mouse.down();
     await page.mouse.move(playheadBox.x + 80, playheadBox.y + (playheadBox.height / 2), { steps: 4 });
 
-    await expect(timelinePage.timeDisplay).toContainText(`${stream} -`);
+    await expect(timelinePage.timeDisplayCamera).toHaveText(stream);
 
     await page.mouse.up();
-    await expect(timelinePage.timeDisplay).toContainText(`${stream} -`);
+    await expect(timelinePage.timeDisplayCamera).toHaveText(stream);
   });
 });
 
@@ -400,7 +409,8 @@ test.describe('Timeline DST rendering @ui @timeline', () => {
     const ruler = page.locator('.timeline-ruler');
 
     await expect(timelinePage.timelineContainer).toBeVisible();
-    await expect(timelinePage.timeDisplay).toHaveText('front_door - 03:10:00');
+    await expect(timelinePage.timeDisplay).toHaveText('03:10:00');
+    await expect(timelinePage.timeDisplayCamera).toHaveText('front_door');
     await expect(timelinePage.videoPlayer).toHaveAttribute('src', /\/api\/recordings\/play\/602(?:\?|$)/);
     await expect(ruler.getByText('3:00', { exact: true })).toBeVisible();
     await expect(ruler.getByText('2:00', { exact: true })).toHaveCount(0);
