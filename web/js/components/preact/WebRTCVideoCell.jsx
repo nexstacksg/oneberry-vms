@@ -270,6 +270,19 @@ function normalizeFullscreenSegments(rawSegments) {
     .sort((a, b) => Number(a.start_timestamp) - Number(b.start_timestamp));
 }
 
+// The fullscreen timeline bar already loaded this day: reuse its list
+// instead of downloading the same (large) list again
+function primeFullscreenSegments(streamName, selectedDate, rawSegments) {
+  if (!streamName || !selectedDate || !Array.isArray(rawSegments)) {
+    return;
+  }
+  fullscreenSegmentCache.set(getFullscreenSegmentCacheKey(streamName, selectedDate), {
+    segments: normalizeFullscreenSegments(rawSegments),
+    expiresAt: Date.now() + FULLSCREEN_SEGMENT_CACHE_TTL_MS,
+    inflight: null,
+  });
+}
+
 async function fetchFullscreenSegments(streamName, selectedDate) {
   const cacheKey = getFullscreenSegmentCacheKey(streamName, selectedDate);
   const cached = fullscreenSegmentCache.get(cacheKey);
@@ -2939,6 +2952,7 @@ export function WebRTCVideoCell({
           onReturnToLive={handleReturnToLive}
           playbackState={fullscreenPlaybackState}
           onTogglePause={handleFullscreenTogglePause}
+          onDaySegments={(date, segments) => primeFullscreenSegments(stream.name, date, segments)}
         />
       )}
 

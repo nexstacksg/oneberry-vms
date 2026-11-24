@@ -98,6 +98,7 @@ function formatDurationLabel(seconds) {
  * @param {Function} [props.onReturnToLive]
  * @param {'live'|'live-paused'|'playing'|'paused'} [props.playbackState='live'] What the player is actually doing
  * @param {Function} [props.onTogglePause] Pause or resume the live view or the recording
+ * @param {Function} [props.onDaySegments] (date, segments) when a day's recordings are loaded
  * @returns {JSX.Element|null}
  */
 export function FullscreenTimelineOverlay({
@@ -110,7 +111,8 @@ export function FullscreenTimelineOverlay({
   onPreviewSelect,
   onReturnToLive,
   playbackState = 'live',
-  onTogglePause
+  onTogglePause,
+  onDaySegments
 }) {
   const { t } = useI18n();
   const [selectedDate, setSelectedDate] = useState(() => currentDateInputValue());
@@ -219,6 +221,14 @@ export function FullscreenTimelineOverlay({
     const rawSegments = Array.isArray(timelineData?.segments) ? timelineData.segments : [];
     return [...rawSegments].sort((a, b) => a.start_timestamp - b.start_timestamp);
   }, [timelineData]);
+
+  // Share the loaded day with the player, which needs the same list to find
+  // the next recording (saves downloading it twice)
+  useEffect(() => {
+    if (typeof onDaySegments === 'function' && Array.isArray(timelineData?.segments)) {
+      onDaySegments(selectedDate, timelineData.segments);
+    }
+  }, [timelineData, selectedDate]);
 
   const motionSegments = useMemo(() => {
     const rawSegments = Array.isArray(motionTimelineData?.segments) ? motionTimelineData.segments : [];
