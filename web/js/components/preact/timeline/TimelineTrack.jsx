@@ -1,3 +1,4 @@
+import { useMemo } from 'preact/hooks';
 import { getClippedSegmentHourRange } from './timelineUtils.js';
 import { formatLocalTime } from '../../../utils/date-utils.js';
 
@@ -65,7 +66,9 @@ export function TimelineTrack({
   const pointerStyle = interactive ? 'auto' : 'none';
   const maxGapSeconds = Math.max(CONTINUOUS_SEGMENT_GAP_SECONDS, hourRange * 3600 * INVISIBLE_GAP_SHARE);
 
-  const renderedSegments = hourRange > 0
+  // Drawn again only when the recordings or the visible range change, not on
+  // every re-render of the parent (the fullscreen clock ticks every second)
+  const renderedSegments = useMemo(() => (hourRange > 0
     ? getMergedSegments(segments, maxGapSeconds).map((segment, index) => {
       const visibleRange = getClippedSegmentHourRange(segment, selectedDate);
       if (!visibleRange) return null;
@@ -92,7 +95,7 @@ export function TimelineTrack({
         />
       );
     })
-    : null;
+    : null), [segments, selectedDate, startHour, endHour, hourRange, maxGapSeconds]);
 
   return (
     <div

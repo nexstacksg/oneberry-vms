@@ -1200,3 +1200,321 @@
         flex: 1 1 auto;
     }
 }
+
+/* ==========================================================================
+   Live view fullscreen timeline: same look as the playback console
+   ========================================================================== */
+
+.tl-theme {
+    --tl-bg: #0b0f16;
+    --tl-bar: #111620;
+    --tl-raised: #1a202c;
+    --tl-raised-hover: #232b3a;
+    --tl-border: rgba(255, 255, 255, 0.07);
+    --tl-text: #e8ebf1;
+    --tl-muted: #8a93a3;
+    --tl-accent: hsl(var(--primary));
+    color: var(--tl-text);
+}
+
+.fto-panel {
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    background: rgba(11, 15, 22, 0.94);
+    box-shadow: 0 -18px 50px rgba(0, 0, 0, 0.45);
+}
+
+.fto-panel--docked {
+    border-bottom: 0;
+    border-radius: 14px 14px 0 0;
+}
+
+.fto-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid var(--tl-border);
+    background: var(--tl-bar);
+}
+
+.fto-left,
+.fto-center,
+.fto-right {
+    display: flex;
+    align-items: center;
+    gap: 0.375rem;
+    min-width: 0;
+}
+
+.fto-left {
+    gap: 0.75rem;
+}
+
+.fto-right {
+    justify-content: flex-end;
+}
+
+.fto-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex: 0 0 auto;
+    height: 1.5rem;
+    padding: 0 0.6rem;
+    border-radius: 999px;
+    font-size: 0.6875rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.fto-mode--live {
+    background: color-mix(in srgb, var(--tl-accent) 20%, transparent);
+    color: #fff;
+}
+
+.fto-mode--live i {
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 999px;
+    background: var(--tl-accent);
+    animation: fto-pulse 1.6s ease-in-out infinite;
+}
+
+.fto-mode--playback {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--tl-text);
+}
+
+@keyframes fto-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+}
+
+.fto-clock {
+    min-width: 0;
+}
+
+.fto-clock-time {
+    color: #fff;
+    font-size: 1.125rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+    white-space: nowrap;
+}
+
+.fto-date {
+    display: flex;
+    align-items: center;
+    gap: 0.125rem;
+    margin-top: 0.125rem;
+}
+
+.tl-btn.fto-mini {
+    width: 1.5rem;
+    height: 1.5rem;
+}
+
+.fto-mini .tl-icon {
+    width: 0.875rem;
+    height: 0.875rem;
+}
+
+.fto-date-input {
+    height: 1.5rem;
+    padding: 0 0.35rem;
+    border: 1px solid var(--tl-border);
+    border-radius: 6px;
+    background: var(--tl-raised);
+    color: var(--tl-muted);
+    font-size: 0.75rem;
+    color-scheme: dark;
+    outline: none;
+}
+
+.fto-date-input:focus {
+    border-color: var(--tl-accent);
+    color: var(--tl-text);
+}
+
+.tl-btn.fto-step {
+    width: auto;
+    min-width: 2.25rem;
+    padding: 0 0.45rem;
+    color: var(--tl-muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.fto-center .tl-play {
+    margin: 0 0.25rem;
+}
+
+.tl-speed-select:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.fto-live-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    height: 2.125rem;
+    padding: 0 0.8rem;
+    border: 1px solid var(--tl-border);
+    border-radius: 999px;
+    background: var(--tl-raised);
+    color: var(--tl-text);
+    font-size: 0.8125rem;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s, filter 0.15s;
+}
+
+.fto-live-btn i {
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 999px;
+    background: #34d399;
+}
+
+/* while a recording plays, "Go to live" is the main way back */
+.fto-live-btn.is-off-live {
+    border-color: transparent;
+    background: var(--tl-accent);
+    color: #fff;
+    box-shadow: 0 6px 16px -6px color-mix(in srgb, var(--tl-accent) 70%, transparent);
+}
+
+.fto-live-btn.is-off-live i {
+    background: #fff;
+}
+
+.fto-live-btn:hover {
+    filter: brightness(1.12);
+}
+
+.fullscreen-timeline-overlay .tl-ruler,
+.fullscreen-timeline-overlay .tl-track {
+    margin-left: 0;
+    margin-right: 0;
+}
+
+.fullscreen-timeline-overlay .tl-legend {
+    padding: 0 0.125rem;
+}
+
+.fto-clips {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 0.5rem 0.625rem;
+    border-top: 1px solid var(--tl-border);
+    background: rgba(0, 0, 0, 0.18);
+}
+
+@media (min-width: 980px) {
+    .fto-clips {
+        border-top: 0;
+        border-left: 1px solid var(--tl-border);
+    }
+}
+
+.fto-clips-title {
+    margin-bottom: 0.375rem;
+    color: var(--tl-muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+}
+
+.fto-clips-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    max-height: 6.5rem;
+    overflow-y: auto;
+}
+
+.fto-panel--docked .fto-clips-list {
+    max-height: 4.25rem;
+}
+
+.fto-clip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.3rem 0.5rem;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: var(--tl-raised);
+    color: var(--tl-text);
+    font-size: 0.75rem;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s, background-color 0.15s;
+}
+
+.fto-clip:hover {
+    border-color: rgba(245, 165, 36, 0.45);
+    background: rgba(245, 165, 36, 0.12);
+}
+
+.fto-clip-time {
+    font-variant-numeric: tabular-nums;
+}
+
+.fto-clip-duration {
+    color: var(--tl-muted);
+    font-size: 0.6875rem;
+}
+
+.fto-clips-empty {
+    padding: 0.4rem 0.25rem;
+    color: var(--tl-muted);
+    font-size: 0.75rem;
+}
+
+/* docked (inside a fullscreen tile): a little tighter */
+.fto-panel--docked .fto-bar {
+    padding: 0.375rem 0.625rem;
+}
+
+.fto-panel--docked .fto-clock-time {
+    font-size: 1rem;
+}
+
+.fto-panel--docked .tl-play {
+    width: 2.25rem;
+    height: 2.25rem;
+}
+
+@media (max-width: 900px) {
+    .fto-bar {
+        grid-template-columns: 1fr auto;
+    }
+
+    .fto-center {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        justify-content: center;
+    }
+
+    .tl-btn.fto-step:nth-of-type(1),
+    .tl-btn.fto-step:last-of-type {
+        display: none;
+    }
+}
+
+@media (max-width: 560px) {
+    .fto-right .tl-group,
+    .fto-right .tl-speed {
+        display: none;
+    }
+}

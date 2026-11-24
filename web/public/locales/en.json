@@ -1298,5 +1298,10 @@
   "settings.tab.webSecurity": "Web & Security",
   "settings.tab.recordingDetection": "Recording & Detection",
   "settings.tab.streaming": "Streaming",
-  "settings.tab.mqtt": "MQTT"
+  "settings.tab.mqtt": "MQTT",
+  "timeline.playbackBadge": "Playback",
+  "live.liveBadge": "Live",
+  "live.goToLive": "Go to live",
+  "live.motionClips": "Motion clips",
+  "live.noMotionClips": "No motion clips"
 }

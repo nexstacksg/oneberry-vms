@@ -53,7 +53,6 @@ const FULLSCREEN_ARROW_SEEK_SECONDS = 10;
 const FULLSCREEN_CAUGHT_UP_TO_LIVE_SECONDS = 180;
 const FULLSCREEN_SEEK_SETTLE_TOLERANCE_SECONDS = 1.5;
 const FULLSCREEN_SEGMENT_CACHE_TTL_MS = 5 * 60 * 1000;
-const FULLSCREEN_PLAYBACK_WARMUP_TTL_MS = 20 * 1000;
 const FULLSCREEN_SEAMLESS_ADVANCE_REMAINING_SECONDS = 0.85;
 const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
 
@@ -61,7 +60,6 @@ let iceServersCache = null;
 let iceServersInflight = null;
 let go2rtcBaseUrlInflight = null;
 const fullscreenSegmentCache = new Map();
-const fullscreenPlaybackWarmups = new Map();
 
 // Sources this browser plays over MSE because it cannot receive their codec
 // over WebRTC (H.265 in most browsers; H.264 in a Firefox without its H.264
@@ -233,13 +231,12 @@ function getFullscreenPlaybackTimestampFromVideo(sample, video) {
   return startTimestamp + currentTime;
 }
 
-function captureVideoFrame(video) {
+function captureVideoFrame(video, maxWidth = 1920) {
   if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
     return null;
   }
 
   try {
-    const maxWidth = 1920;
     const scale = Math.min(1, maxWidth / video.videoWidth);
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
@@ -321,79 +318,6 @@ async function fetchFullscreenSegments(streamName, selectedDate) {
   });
 
   return inflight;
-}
-
-function warmFullscreenPlaybackUrl(url) {
-  if (!url || typeof document === 'undefined') {
-    return;
-  }
-
-  if (fullscreenPlaybackWarmups.has(url)) {
-    return;
-  }
-
-  const video = document.createElement('video');
-  video.preload = 'auto';
-  video.muted = true;
-  video.playsInline = true;
-  video.src = url;
-
-  const cleanup = () => {
-    video.removeEventListener('loadeddata', cleanup);
-    video.removeEventListener('error', cleanup);
-    try {
-      video.pause();
-    } catch (error) {
-      // Ignore cleanup failures.
-    }
-    video.removeAttribute('src');
-    try {
-      video.load();
-    } catch (error) {
-      // Ignore cleanup failures.
-    }
-
-    const timeoutId = fullscreenPlaybackWarmups.get(url);
-    if (timeoutId) {
-      clearTimeout(timeoutId);
-    }
-    fullscreenPlaybackWarmups.delete(url);
-  };
-
-  video.addEventListener('loadeddata', cleanup, { once: true });
-  video.addEventListener('error', cleanup, { once: true });
-  const timeoutId = window.setTimeout(cleanup, FULLSCREEN_PLAYBACK_WARMUP_TTL_MS);
-  fullscreenPlaybackWarmups.set(url, timeoutId);
-
-  try {
-    video.load();
-  } catch (error) {
-    cleanup();
-  }
-}
-
-function warmFullscreenPlaybackNeighborhood(segments, selectedIndex) {
-  if (!Array.isArray(segments) || selectedIndex < 0) {
-    return;
-  }
-
-  const indexes = new Set([selectedIndex - 1, selectedIndex, selectedIndex + 1]);
-  indexes.forEach((index) => {
-    const segment = segments[index];
-    if (!segment) {
-      return;
-    }
-
-    const segmentStart = Number(segment.start_timestamp);
-    if (!Number.isFinite(segmentStart)) {
-      return;
-    }
-
-    const sample = buildFullscreenPlaybackSample(segment, segmentStart);
-    if (sample?.playbackUrl) {
-      warmFullscreenPlaybackUrl(sample.playbackUrl);
-    }
-  });
 }
 
 function getSafeFullscreenPlaybackSpeed(speed) {
@@ -549,6 +473,28 @@ export function WebRTCVideoCell({
     : (isLivePaused ? 'live-paused' : 'live');
   const [fullscreenPlaybackCoverFrame, setFullscreenPlaybackCoverFrame] = useState(null);
   const [isFullscreenPlaybackFrameReady, setIsFullscreenPlaybackFrameReady] = useState(false);
+  // Live is off while a recording plays in fullscreen
+  const liveSuspended = isFullscreenCell && Boolean(fullscreenPlayback);
+  // Back to live: the last recording frame stays until live shows a picture
+  const [awaitingLive, setAwaitingLive] = useState(false);
+  useEffect(() => {
+    if (!awaitingLive) return undefined;
+    if (fullscreenPlayback || !isFullscreenCell) {
+      setAwaitingLive(false);
+      return undefined;
+    }
+    if (isPlaying) {
+      setAwaitingLive(false);
+      setFullscreenPlaybackCoverFrame(null);
+      return undefined;
+    }
+    // live did not come back: do not hold an old frame forever
+    const timer = setTimeout(() => {
+      setAwaitingLive(false);
+      setFullscreenPlaybackCoverFrame(null);
+    }, 10000);
+    return () => clearTimeout(timer);
+  }, [awaitingLive, isPlaying, fullscreenPlayback, isFullscreenCell]);
 
 
   // Backchannel (two-way audio) state
@@ -606,7 +552,6 @@ export function WebRTCVideoCell({
     fullscreenPlaybackRequestRef.current = nextRequestId;
     fullscreenPlaybackCoverRequestRef.current = nextRequestId;
     fullscreenSeamlessAdvanceSegmentRef.current = null;
-    warmFullscreenPlaybackUrl(sample.playbackUrl);
 
     const playbackVideo = playbackVideoRef.current;
     const lastGoodPlaybackFrame = fullscreenLastGoodPlaybackFrameRef.current;
@@ -663,6 +608,7 @@ export function WebRTCVideoCell({
   };
   const handleReturnToLive = () => {
     fullscreenPlaybackRequestRef.current += 1;
+    const lastRecordingFrame = playbackVideoRef.current ? captureVideoFrame(playbackVideoRef.current) : null;
     if (playbackVideoRef.current) {
       try {
         playbackVideoRef.current.pause();
@@ -689,7 +635,12 @@ export function WebRTCVideoCell({
     fullscreenLastGoodPlaybackFrameRef.current = null;
     fullscreenLastGoodPlaybackFrameAtRef.current = 0;
     fullscreenLastGoodPlaybackFrameSegmentRef.current = null;
-    setFullscreenPlaybackCoverFrame(null);
+    if (lastRecordingFrame && isFullscreenCell) {
+      setFullscreenPlaybackCoverFrame(lastRecordingFrame);
+      setAwaitingLive(true);
+    } else {
+      setFullscreenPlaybackCoverFrame(null);
+    }
   };
 
   const handleFullscreenPlaybackEnded = () => {
@@ -865,12 +816,15 @@ export function WebRTCVideoCell({
       return;
     }
 
+    // A fallback cover for switches; encoding a frame blocks the page for
+    // tens of milliseconds, so it is taken rarely and smaller (the switch
+    // itself captures a fresh full-size frame)
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (!options.force && now - fullscreenLastGoodPlaybackFrameAtRef.current < 750) {
+    if (!options.force && now - fullscreenLastGoodPlaybackFrameAtRef.current < 4000) {
       return;
     }
 
-    const frame = captureVideoFrame(video);
+    const frame = captureVideoFrame(video, options.force ? 1920 : 1280);
     if (!frame) {
       return;
     }
@@ -1092,33 +1046,28 @@ export function WebRTCVideoCell({
       maxForwardGapSeconds = null
     } = options;
     const safeTargetTimestamp = Math.floor(Math.max(targetTimestamp, 0));
-    const dayOffsets = [-2, -1, 0, 1, 2];
-
-    const segmentGroups = await Promise.allSettled(
-      dayOffsets.map(async (dayOffset) => {
-        const dayDate = formatTimestampAsLocalDate(safeTargetTimestamp + (dayOffset * 86400));
-        if (!dayDate) {
-          return [];
-        }
-
-        return fetchFullscreenSegments(stream.name, dayDate);
-      })
-    );
-
+    // Only the day of the target time is loaded; playing on past its end
+    // also loads the next day (not 5 days per click as before)
+    const targetDate = formatTimestampAsLocalDate(safeTargetTimestamp);
+    if (!targetDate) {
+      return null;
+    }
     const allSegmentsMap = new Map();
-    segmentGroups.forEach((result) => {
-      if (result.status !== 'fulfilled' || !Array.isArray(result.value)) {
-        return;
-      }
-
-      result.value.forEach((segment) => {
-        if (!segment || !segment.id || allSegmentsMap.has(segment.id)) {
-          return;
+    const addSegments = (list) => {
+      (Array.isArray(list) ? list : []).forEach((segment) => {
+        if (segment?.id && !allSegmentsMap.has(segment.id)) {
+          allSegmentsMap.set(segment.id, segment);
         }
-
-        allSegmentsMap.set(segment.id, segment);
       });
-    });
+    };
+    addSegments(await fetchFullscreenSegments(stream.name, targetDate));
+    if (mode === 'forward') {
+      const hasLater = [...allSegmentsMap.values()].some((segment) => Number(segment.end_timestamp) >= safeTargetTimestamp);
+      const nextDate = formatTimestampAsLocalDate(safeTargetTimestamp + 86400);
+      if (!hasLater && nextDate && nextDate <= formatTimestampAsLocalDate(Math.floor(Date.now() / 1000))) {
+        addSegments(await fetchFullscreenSegments(stream.name, nextDate));
+      }
+    }
 
     if (!allSegmentsMap.size) {
       return null;
@@ -1144,12 +1093,7 @@ export function WebRTCVideoCell({
         return null;
       }
 
-      const sample = buildFullscreenPlaybackSample(segment, Math.max(safeTargetTimestamp, segmentStart));
-      if (sample?.playbackUrl) {
-        warmFullscreenPlaybackNeighborhood(segments, forwardIndex);
-      }
-
-      return sample;
+      return buildFullscreenPlaybackSample(segment, Math.max(safeTargetTimestamp, segmentStart));
     }
 
     const sampleIndex = containingIndex !== -1
@@ -1159,12 +1103,7 @@ export function WebRTCVideoCell({
       return null;
     }
 
-    const sample = buildFullscreenPlaybackSample(segments[sampleIndex], safeTargetTimestamp);
-    if (sample?.playbackUrl) {
-      warmFullscreenPlaybackNeighborhood(segments, sampleIndex);
-    }
-
-    return sample;
+    return buildFullscreenPlaybackSample(segments[sampleIndex], safeTargetTimestamp);
   }, [stream?.name]);
 
   useEffect(() => {
@@ -1368,6 +1307,14 @@ export function WebRTCVideoCell({
   useEffect(() => {
     if (!stream || !stream.name || !videoRef.current) return;
     if (qualityPending) return;
+    // A recording is playing in fullscreen: no live stream until the user
+    // goes back to live (saves the camera stream, the network and the PC's
+    // decoding; the last frame stays on screen meanwhile)
+    if (liveSuspended) {
+      setIsPlaying(false);
+      setIsLoading(false);
+      return;
+    }
 
     const cameraStreamSource = selectedStreamSource || stream.name;
     const activeStreamSource = h264Fallback?.from === cameraStreamSource ? h264Fallback.source : cameraStreamSource;
@@ -2213,7 +2160,7 @@ export function WebRTCVideoCell({
     };
 
     return cleanupWebRTCResources;
-  }, [stream?.name, retryCount, selectedStreamSource, h264Fallback, qualityPending, mseRoute]);
+  }, [stream?.name, retryCount, selectedStreamSource, h264Fallback, qualityPending, mseRoute, liveSuspended]);
 
   /**
    * Refresh the stream's go2rtc registration

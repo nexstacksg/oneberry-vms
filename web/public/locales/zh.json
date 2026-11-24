@@ -293,5 +293,10 @@
   "fields.role": "角色",
   "footer.github": "GitHub",
   "live.cannotConnectToSource": "无法连接到摄像头源",
-  "timeline.clickToEnterFullscreen": "点击进入全屏"
+  "timeline.clickToEnterFullscreen": "点击进入全屏",
+  "timeline.playbackBadge": "回放",
+  "live.liveBadge": "实时",
+  "live.goToLive": "返回实时",
+  "live.motionClips": "移动片段",
+  "live.noMotionClips": "没有移动片段"
 }

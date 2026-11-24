@@ -293,5 +293,10 @@
   "fields.role": "Ruolo",
   "footer.github": "GitHub",
   "live.cannotConnectToSource": "Impossibile connettersi alla sorgente telecamera",
-  "timeline.clickToEnterFullscreen": "Clicca per attivare la schermata intera"
+  "timeline.clickToEnterFullscreen": "Clicca per attivare la schermata intera",
+  "timeline.playbackBadge": "Riproduzione",
+  "live.liveBadge": "Live",
+  "live.goToLive": "Vai al live",
+  "live.motionClips": "Clip di movimento",
+  "live.noMotionClips": "Nessuna clip di movimento"
 }

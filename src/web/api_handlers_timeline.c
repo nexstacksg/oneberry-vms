@@ -229,7 +229,8 @@ void handle_get_timeline_segments(const http_request_t *req, http_response_t *re
     // Extract start and end parameters (optional)
     http_request_get_query_param(req, "start", start_time_str, sizeof(start_time_str));
     http_request_get_query_param(req, "end", end_time_str, sizeof(end_time_str));
-    if (http_request_get_query_param(req, "has_detection", has_detection_str, sizeof(has_detection_str)) == 0) {
+    /* the getter returns the value's length (-1 when the parameter is missing) */
+    if (http_request_get_query_param(req, "has_detection", has_detection_str, sizeof(has_detection_str)) > 0) {
         char *end_ptr = NULL;
         long parsed_has_detection = strtol(has_detection_str, &end_ptr, 10);
 
@@ -439,7 +440,8 @@ void handle_timeline_manifest(const http_request_t *req, http_response_t *res) {
     // Extract start and end parameters (optional)
     http_request_get_query_param(req, "start", start_time_str, sizeof(start_time_str));
     http_request_get_query_param(req, "end", end_time_str, sizeof(end_time_str));
-    if (http_request_get_query_param(req, "has_detection", has_detection_str, sizeof(has_detection_str)) == 0) {
+    /* the getter returns the value's length (-1 when the parameter is missing) */
+    if (http_request_get_query_param(req, "has_detection", has_detection_str, sizeof(has_detection_str)) > 0) {
         char *end_ptr = NULL;
         long parsed_has_detection = strtol(has_detection_str, &end_ptr, 10);
 
@@ -536,7 +538,8 @@ void handle_timeline_playback(const http_request_t *req, http_response_t *res) {
 
     // Extract start parameter
     http_request_get_query_param(req, "start", start_time_str, sizeof(start_time_str));
-    if (http_request_get_query_param(req, "has_detection", has_detection_str, sizeof(has_detection_str)) == 0) {
+    /* the getter returns the value's length (-1 when the parameter is missing) */
+    if (http_request_get_query_param(req, "has_detection", has_detection_str, sizeof(has_detection_str)) > 0) {
         char *end_ptr = NULL;
         long parsed_has_detection = strtol(has_detection_str, &end_ptr, 10);
 

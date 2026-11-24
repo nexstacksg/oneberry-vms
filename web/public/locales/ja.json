@@ -293,5 +293,10 @@
   "fields.role": "役割",
   "footer.github": "GitHub",
   "live.cannotConnectToSource": "カメラソースに接続できません",
-  "timeline.clickToEnterFullscreen": "クリックしてフルスクリーンに切り替える"
+  "timeline.clickToEnterFullscreen": "クリックしてフルスクリーンに切り替える",
+  "timeline.playbackBadge": "再生",
+  "live.liveBadge": "ライブ",
+  "live.goToLive": "ライブへ",
+  "live.motionClips": "モーションクリップ",
+  "live.noMotionClips": "モーションクリップなし"
 }

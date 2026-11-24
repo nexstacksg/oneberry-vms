@@ -515,5 +515,10 @@
   "fields.email": "Correo electrónico",
   "fields.role": "Rol",
   "footer.github": "GitHub",
-  "recordings.grid": "Cuadrícula"
+  "recordings.grid": "Cuadrícula",
+  "timeline.playbackBadge": "Reproducción",
+  "live.liveBadge": "En vivo",
+  "live.goToLive": "Ir a en vivo",
+  "live.motionClips": "Clips de movimiento",
+  "live.noMotionClips": "Sin clips de movimiento"
 }

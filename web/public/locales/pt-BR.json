@@ -1090,5 +1090,10 @@
   "settings.discoveryIntervalSecondsRangeHelp": "Com que frequência procurar câmeras (30–3600 segundos)",
   "settings.discoveryNetwork": "Rede de descoberta",
   "settings.discoveryNetworkExamples": "Exemplos: 192.168.1.0/24, 10.0.0.0/16, auto",
-  "settings.saveSettings": "Salvar configurações"
+  "settings.saveSettings": "Salvar configurações",
+  "timeline.playbackBadge": "Reprodução",
+  "live.liveBadge": "Ao vivo",
+  "live.goToLive": "Ir para ao vivo",
+  "live.motionClips": "Clipes de movimento",
+  "live.noMotionClips": "Nenhum clipe de movimento"
 }

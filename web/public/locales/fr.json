@@ -293,5 +293,10 @@
   "fields.role": "Rôle",
   "footer.github": "GitHub",
   "live.cannotConnectToSource": "Impossible de se connecter à la source caméra",
-  "timeline.clickToEnterFullscreen": "Cliquez pour activer le plein écran"
+  "timeline.clickToEnterFullscreen": "Cliquez pour activer le plein écran",
+  "timeline.playbackBadge": "Lecture",
+  "live.liveBadge": "Direct",
+  "live.goToLive": "Revenir au direct",
+  "live.motionClips": "Clips de mouvement",
+  "live.noMotionClips": "Aucun clip de mouvement"
 }

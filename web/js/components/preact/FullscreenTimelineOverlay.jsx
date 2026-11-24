@@ -29,17 +29,23 @@ import {
   zoomTimelineRange
 } from './timeline/timelineUtils.js';
 
+// Creating a formatter is costly; one is shared (this runs on every redraw)
+let clockFormatter = null;
+
 function formatClockLabel(timestamp) {
   if (!Number.isFinite(timestamp)) {
     return '';
   }
 
-  return new Intl.DateTimeFormat(undefined, {
-    hour: 'numeric',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: true
-  }).format(new Date(timestamp * 1000));
+  if (!clockFormatter) {
+    clockFormatter = new Intl.DateTimeFormat(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true
+    });
+  }
+  return clockFormatter.format(new Date(timestamp * 1000));
 }
 
 function formatOverlayDate(dateString) {
@@ -53,25 +59,6 @@ function formatOverlayDate(dateString) {
     day: 'numeric',
     year: 'numeric'
   }).format(date);
-}
-
-function IconButton({ title, onClick, children, active = false, disabled = false }) {
-  return (
-    <button
-      type="button"
-      title={title}
-      aria-label={title}
-      onClick={onClick}
-      disabled={disabled}
-      className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
-        active
-          ? 'border-white/20 bg-white/15 text-white'
-          : 'border-white/10 bg-black/25 text-white/75 hover:bg-white/10 hover:text-white'
-      } ${disabled ? 'cursor-not-allowed opacity-40' : ''}`}
-    >
-      {children}
-    </button>
-  );
 }
 
 function stripHours(hours) {
@@ -98,48 +85,6 @@ function formatDurationLabel(seconds) {
     return `${remainingSeconds}s`;
   }
   return `${minutes}m ${remainingSeconds.toString().padStart(2, '0')}s`;
-}
-
-function formatTickLabel(offsetHours, selectedDate, stepSeconds = 3600) {
-  const bounds = getLocalDayBounds(selectedDate);
-  if (!bounds || !Number.isFinite(offsetHours)) {
-    return '';
-  }
-
-  const timestamp = bounds.startTimestamp + (offsetHours * 3600);
-  const date = new Date(timestamp * 1000);
-
-  if (stepSeconds < 60) {
-    return new Intl.DateTimeFormat(undefined, {
-      hour: 'numeric',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: true
-    }).format(date);
-  }
-
-  return new Intl.DateTimeFormat(undefined, {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  }).format(date);
-}
-
-function MiniChevron({ expanded }) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      className={`h-3.5 w-3.5 transition-transform ${expanded ? '' : 'rotate-180'}`}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m6 9 6 6 6-6" />
-    </svg>
-  );
 }
 
 /**
@@ -246,7 +191,9 @@ export function FullscreenTimelineOverlay({
       retryDelay: 1000
     },
     {
-      enabled: !!streamName && isVisible
+      enabled: !!streamName && isVisible,
+      // new recordings appear while following live; a past day does not change
+      refetchInterval: isFollowingLive ? 30000 : false
     }
   );
 
@@ -263,8 +210,8 @@ export function FullscreenTimelineOverlay({
     },
     {
       enabled: !!streamName && isVisible,
-      refetchInterval: 5000,
-      staleTime: 0
+      refetchInterval: isFollowingLive ? 30000 : false,
+      staleTime: 15000
     }
   );
 
@@ -275,7 +222,10 @@ export function FullscreenTimelineOverlay({
 
   const motionSegments = useMemo(() => {
     const rawSegments = Array.isArray(motionTimelineData?.segments) ? motionTimelineData.segments : [];
-    return [...rawSegments].sort((a, b) => Number(b.start_timestamp) - Number(a.start_timestamp));
+    // only recordings with motion/detection (an older server ignores the filter)
+    return rawSegments
+      .filter((segment) => segment && segment.has_detection)
+      .sort((a, b) => Number(b.start_timestamp) - Number(a.start_timestamp));
   }, [motionTimelineData]);
 
   const changeSelectedDate = (nextDate) => {
@@ -371,7 +321,9 @@ export function FullscreenTimelineOverlay({
       segmentEndTimestamp: segmentEnd,
       offsetSeconds,
       thumbUrl: `/api/recordings/thumbnail/${segment.id}/${getTimelinePreviewFrameIndex(segment, safeTimestamp)}`,
-      playbackUrl: `/api/recordings/play/${segment.id}?v=${safeTimestamp}`,
+      // One address per recording (the start offset is in the #t fragment),
+      // the same the player's preloader uses, so a file is downloaded once
+      playbackUrl: `/api/recordings/play/${segment.id}?v=${encodeURIComponent(`${segment.id}-${segmentStart}-${segmentEnd}`)}#t=${Math.max(0, offsetSeconds - 0.05).toFixed(3)}`,
       href: formatUtils.getTimelineUrl(streamName, safeTimestamp, true)
     };
   };
@@ -712,14 +664,11 @@ export function FullscreenTimelineOverlay({
 
   const isPlayerRunning = playbackState === 'live' || playbackState === 'playing';
   const isRecordingPlayback = playbackState === 'playing' || playbackState === 'paused';
-  const statusLabel = {
-    live: 'Live',
-    'live-paused': 'Live paused',
-    playing: 'Playing',
-    paused: 'Paused'
-  }[playbackState] || 'Live';
 
   const currentTimeLabel = formatClockLabel(clockNow);
+  const clockLabel = isRecordingPlayback && Number.isFinite(playbackTimestamp)
+    ? formatClockLabel(playbackTimestamp)
+    : currentTimeLabel;
   const fullDateLabel = formatOverlayDate(selectedDate);
   const dateInputId = `fullscreen-timeline-date-${String(streamName).replace(/[^a-zA-Z0-9_-]/g, '-')}`;
   const todayDate = currentDateInputValue();
@@ -734,7 +683,7 @@ export function FullscreenTimelineOverlay({
   return (
     <div
       ref={rootRef}
-      className={`fullscreen-timeline-overlay cursor-default text-white ${isDocked ? 'is-docked w-full' : 'border-t border-white/10 bg-[#05070d]'}`}
+      className={`fullscreen-timeline-overlay tl-theme cursor-default text-white ${isDocked ? 'is-docked w-full' : 'border-t border-white/10 bg-[#05070d]'}`}
       style={{
         pointerEvents: 'auto',
         position: isDocked ? 'relative' : 'fixed',
@@ -763,135 +712,96 @@ export function FullscreenTimelineOverlay({
 
       {isExpanded && (
         <div className={`fullscreen-timeline-body ${isDocked ? 'px-2 pb-1 pt-1 sm:px-3' : 'px-2 pb-2 pt-2 sm:px-3 sm:pb-3'}`}>
-          <div className={isDocked
-            ? 'overflow-hidden rounded-t-2xl rounded-b-none border border-white/10 bg-[#05070d]/96 shadow-[0_-24px_60px_rgba(0,0,0,0.48)]'
-            : 'overflow-hidden rounded-2xl border border-white/10 bg-black/45 shadow-2xl'
-          }>
-            <div className={`fullscreen-timeline-toolbar flex flex-nowrap items-center justify-between gap-2 overflow-x-auto border-b border-white/10 px-2 ${isDocked ? 'bg-black/35 py-1 sm:px-3' : 'py-2 sm:px-3'}`}>
-              <div className="min-w-0 flex items-center gap-3">
-                <div className="min-w-0">
-                  <div className={`font-mono font-semibold tabular-nums tracking-[0.12em] text-sky-200 ${isDocked ? 'text-[10px] sm:text-[11px]' : 'text-[12px] sm:text-[13px]'}`}>
-                    {currentTimeLabel}
-                  </div>
-                  <div className="mt-0.5 flex items-center gap-1">
-                    <IconButton title="Previous day" onClick={() => shiftSelectedDate(-1)}>
-                      <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="m15 18-6-6 6-6" />
-                      </svg>
-                    </IconButton>
-                    <label className="sr-only" htmlFor={dateInputId}>
-                      Timeline date
-                    </label>
+          <div className={`fto-panel${isDocked ? ' fto-panel--docked' : ''}`}>
+            <div className="fto-bar">
+              <div className="fto-left">
+                {isRecordingPlayback ? (
+                  <span className="fto-mode fto-mode--playback">{t('timeline.playbackBadge')}</span>
+                ) : (
+                  <span className="fto-mode fto-mode--live"><i aria-hidden="true" />{t('live.liveBadge')}</span>
+                )}
+                <div className="fto-clock">
+                  <div className="fto-clock-time">{clockLabel}</div>
+                  <div className="fto-date">
+                    <button type="button" className="tl-btn tl-btn--icon fto-mini" title="Previous day" aria-label="Previous day" onClick={() => shiftSelectedDate(-1)}>
+                      <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>
+                    </button>
+                    <label className="sr-only" htmlFor={dateInputId}>Timeline date</label>
                     <input
                       id={dateInputId}
                       type="date"
                       value={selectedDate}
                       max={todayDate}
                       onChange={(event) => changeSelectedDate(event.currentTarget.value)}
-                      className={`rounded-md border border-white/10 bg-black/25 px-2 uppercase tracking-[0.08em] text-white/75 outline-none transition-colors hover:bg-white/10 focus:border-sky-300/50 focus:text-white ${isDocked ? 'h-5 text-[9px]' : 'h-7 text-[11px]'}`}
+                      className="fto-date-input"
                       title={fullDateLabel}
                     />
-                    <IconButton title="Next day" onClick={() => shiftSelectedDate(1)} disabled={isTodaySelected}>
-                      <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="m9 18 6-6-6-6" />
-                      </svg>
-                    </IconButton>
+                    <button type="button" className="tl-btn tl-btn--icon fto-mini" title="Next day" aria-label="Next day" onClick={() => shiftSelectedDate(1)} disabled={isTodaySelected}>
+                      <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6" /></svg>
+                    </button>
                   </div>
                 </div>
               </div>
 
-              <div className="flex shrink-0 flex-nowrap items-center justify-end gap-2 sm:gap-3">
-                <div className="flex items-center gap-1 rounded-md border border-white/10 bg-black/25 p-1">
-                  {PLAYBACK_SPEEDS.map((speed) => (
-                    <button
-                      key={`fullscreen-speed-${speed}`}
-                      type="button"
-                      title={isRecordingPlayback ? `Playback speed ${speed}x` : 'Playback speed applies to recordings'}
-                      disabled={!isRecordingPlayback}
-                      onClick={() => onPlaybackSpeedChange?.(speed)}
-                      className={`min-w-[30px] rounded px-1 font-semibold tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${isDocked ? 'h-5 text-[8px]' : 'h-6 text-[10px]'} ${
-                        speed === playbackSpeed
-                          ? 'bg-sky-400 text-black'
-                          : 'text-white/65 hover:bg-white/10 hover:text-white'
-                      }`}
-                    >
-                      {speed}x
-                    </button>
-                  ))}
-                </div>
-
-                <div className="hidden min-[700px]:flex items-center gap-1 rounded-md border border-white/10 bg-black/25 p-1">
-                  <IconButton title="Back 5m" onClick={() => stepCursor(-300)}>
-                    <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M6 6h2v12H6zM20 7.4 11.4 12 20 16.6V7.4zM10 7.4 1.4 12 10 16.6V7.4z" />
-                    </svg>
-                  </IconButton>
-                  <IconButton title="Back 1m" onClick={() => stepCursor(-60)}>
-                    <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M11 12 20 5v14l-9-7Zm-1 0 9-7v14l-9-7ZM4 5h2v14H4z" />
-                    </svg>
-                  </IconButton>
-                  <IconButton
-                    title={isPlayerRunning ? t('timeline.pause') : 'Play'}
-                    active={isPlayerRunning}
-                    onClick={handlePlayPauseButton}
-                  >
-                    {isPlayerRunning ? (
-                      <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                        <rect x="6" y="5" width="4" height="14" rx="1" />
-                        <rect x="14" y="5" width="4" height="14" rx="1" />
-                      </svg>
-                    ) : (
-                      <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                        <path d="M8 5.1v13.8l11-6.9-11-6.9Z" />
-                      </svg>
-                    )}
-                  </IconButton>
-                  <IconButton title="Forward 1m" onClick={() => stepCursor(60)}>
-                    <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M13 12 4 5v14l9-7Zm1 0-9-7v14l9-7ZM20 5h-2v14h2z" />
-                    </svg>
-                  </IconButton>
-                  <IconButton title="Forward 5m" onClick={() => stepCursor(300)}>
-                    <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                      <path d="M18 6h-2v12h2zM4 7.4 12.6 12 4 16.6V7.4zM14 7.4 22.6 12 14 16.6V7.4z" />
-                    </svg>
-                  </IconButton>
-                </div>
-
-                <IconButton
-                  title={t('timeline.zoomOut')}
-                  onClick={zoomOut}
-                  disabled={stripHours(endHour - startHour) >= dayLengthHours}
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                  </svg>
-                </IconButton>
-                <IconButton
-                  title={t('timeline.zoomIn')}
-                  onClick={zoomIn}
-                  disabled={stripHours(endHour - startHour) <= MIN_FULLSCREEN_TIMELINE_VIEW_HOURS}
-                >
-                  <svg xmlns="http://www.w3.org/2000/svg" className={isDocked ? 'h-3 w-3' : 'h-3.5 w-3.5'} viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                  </svg>
-                </IconButton>
-
+              <div className="fto-center">
+                <button type="button" className="tl-btn tl-btn--icon fto-step" title="Back 5 minutes" aria-label="Back 5 minutes" onClick={() => stepCursor(-300)}>
+                  <span>-5m</span>
+                </button>
+                <button type="button" className="tl-btn tl-btn--icon fto-step" title="Back 1 minute" aria-label="Back 1 minute" onClick={() => stepCursor(-60)}>
+                  <span>-1m</span>
+                </button>
                 <button
                   type="button"
-                  title={isFollowingLive ? 'Current live position' : 'Back to live'}
-                  onClick={handleLiveButton}
-                  className={`inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/5 px-2 font-semibold uppercase tracking-[0.22em] text-white/75 transition-colors hover:bg-white/10 ${isDocked ? 'h-5 text-[8px]' : 'h-7 text-[10px]'}`}
+                  className={`tl-play${isPlayerRunning ? ' is-playing' : ''}`}
+                  title={isPlayerRunning ? t('timeline.pause') : 'Play'}
+                  aria-label={isPlayerRunning ? t('timeline.pause') : 'Play'}
+                  onClick={handlePlayPauseButton}
                 >
-                  <span className={isDocked ? 'h-1 w-1 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(74,222,128,0.55)]' : 'h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(74,222,128,0.55)]'} />
-                  LIVE
+                  {isPlayerRunning ? (
+                    <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>
+                  ) : (
+                    <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.1v13.8l11-6.9-11-6.9Z" /></svg>
+                  )}
                 </button>
+                <button type="button" className="tl-btn tl-btn--icon fto-step" title="Forward 1 minute" aria-label="Forward 1 minute" onClick={() => stepCursor(60)}>
+                  <span>+1m</span>
+                </button>
+                <button type="button" className="tl-btn tl-btn--icon fto-step" title="Forward 5 minutes" aria-label="Forward 5 minutes" onClick={() => stepCursor(300)}>
+                  <span>+5m</span>
+                </button>
+              </div>
 
-                <div className={`hidden min-[700px]:flex items-center gap-1 rounded-full border border-sky-400/20 bg-sky-400/10 px-2 font-semibold uppercase tracking-[0.22em] text-sky-200 ${isDocked ? 'py-0 text-[8px]' : 'py-1 text-[10px]'}`}>
-                  <span className={isDocked ? 'h-1 w-1 rounded-full bg-sky-300 shadow-[0_0_10px_rgba(125,211,252,0.6)]' : 'h-2 w-2 rounded-full bg-sky-300 shadow-[0_0_10px_rgba(125,211,252,0.6)]'} />
-                  {statusLabel}
+              <div className="fto-right">
+                <label className="tl-speed" title={isRecordingPlayback ? t('timeline.speed') : 'Playback speed applies to recordings'}>
+                  <span className="sr-only">{t('timeline.speed')}</span>
+                  <select
+                    className="tl-speed-select"
+                    value={String(playbackSpeed)}
+                    disabled={!isRecordingPlayback}
+                    onChange={(event) => { onPlaybackSpeedChange?.(Number(event.currentTarget.value)); event.currentTarget.blur(); }}
+                  >
+                    {PLAYBACK_SPEEDS.map((speed) => <option key={`fullscreen-speed-${speed}`} value={String(speed)}>{speed}×</option>)}
+                  </select>
+                </label>
+                <div className="tl-group" role="group" aria-label={t('timeline.zoomIn')}>
+                  <button type="button" className="tl-btn tl-btn--icon" title={t('timeline.zoomOut')} aria-label={t('timeline.zoomOut')} onClick={zoomOut}
+                    disabled={stripHours(endHour - startHour) >= dayLengthHours}>
+                    <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M5 12h14" /></svg>
+                  </button>
+                  <button type="button" className="tl-btn tl-btn--icon" title={t('timeline.zoomIn')} aria-label={t('timeline.zoomIn')} onClick={zoomIn}
+                    disabled={stripHours(endHour - startHour) <= MIN_FULLSCREEN_TIMELINE_VIEW_HOURS}>
+                    <svg xmlns="http://www.w3.org/2000/svg" className="tl-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>
+                  </button>
                 </div>
+                <button
+                  type="button"
+                  className={`fto-live-btn${isRecordingPlayback ? ' is-off-live' : ''}`}
+                  title={isRecordingPlayback ? t('live.goToLive') : t('live.liveBadge')}
+                  onClick={handleLiveButton}
+                >
+                  <i aria-hidden="true" />
+                  {isRecordingPlayback ? t('live.goToLive') : t('live.liveBadge')}
+                </button>
               </div>
             </div>
 
@@ -902,7 +812,6 @@ export function FullscreenTimelineOverlay({
                   selectedDate={selectedDate}
                   startHour={startHour}
                   endHour={endHour}
-                  dateLabel={fullDateLabel}
                   isLoading={isLoading}
                   error={error}
                   loadingText={t('common.loading')}
@@ -927,15 +836,9 @@ export function FullscreenTimelineOverlay({
                       onClick={handleStripClick}
                     >
                       {showCursor && (
-                        <div
-                          className="absolute top-[-4px] z-20"
-                          style={{
-                            left: `${cursorPosition}%`,
-                            transform: 'translateX(-50%)'
-                          }}
-                        >
-                          <div className={isDocked ? 'mx-auto h-2.5 w-[2px] rounded-full bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.75)]' : 'mx-auto h-4 w-[2px] rounded-full bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.75)]'} />
-                          <div className={`mt-0.5 rounded-sm border border-amber-300/30 bg-amber-500/90 px-1 py-0.5 font-semibold tracking-[0.12em] text-black shadow-lg ${isDocked ? 'text-[7px]' : 'text-[9px]'}`}>
+                        <div className="absolute inset-y-0 z-20 pointer-events-none" style={{ left: `${cursorPosition}%`, width: 0 }}>
+                          <div className="tl-playhead-line" />
+                          <div className={`tl-playhead-label tl-playhead-label--${cursorPosition < 6 ? 'start' : cursorPosition > 94 ? 'end' : 'center'}`}>
                             {formatClockLabel(activeCursorTimestamp)}
                           </div>
                         </div>
@@ -943,40 +846,31 @@ export function FullscreenTimelineOverlay({
                     </TimelineTrack>
                   )}
                   footerContent={(
-                    <div className={`flex items-center justify-end gap-1.5 px-1 uppercase tracking-[0.22em] text-white/35 ${isDocked ? 'text-[8px]' : 'text-[10px]'}`}>
-                      <span className="rounded-full border border-white/10 bg-white/5 px-1.5 py-0.5 text-white/65">Click to seek</span>
-                      <span className="rounded-full border border-white/10 bg-white/5 px-1.5 py-0.5 text-white/65">
-                        {statusLabel}
-                      </span>
+                    <div className="tl-legend" aria-hidden="true">
+                      <span><i className="tl-legend-swatch" />{t('timeline.legendRecording')}</span>
+                      <span><i className="tl-legend-swatch tl-legend-swatch--event" />{t('timeline.legendEvent')}</span>
                     </div>
                   )}
                 />
               </div>
 
-              <aside className={`border-t border-white/10 bg-black/30 p-2 min-[980px]:border-l min-[980px]:border-t-0 ${isDocked ? 'min-[980px]:p-1' : ''}`}>
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className={isDocked ? 'text-[9px] font-semibold uppercase tracking-[0.22em] text-white/55' : 'text-[10px] font-semibold uppercase tracking-[0.22em] text-white/55'}>Motion clips</div>
-                  <div className={isDocked ? 'h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(74,222,128,0.55)]' : 'h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(74,222,128,0.55)]'} />
-                </div>
-                <div className={isDocked ? 'max-h-[4rem] space-y-1 overflow-y-auto pr-1' : 'max-h-[7.35rem] space-y-1 overflow-y-auto pr-1'}>
+              <aside className="fto-clips">
+                <div className="fto-clips-title">{t('live.motionClips')}</div>
+                <div className="fto-clips-list">
                   {isMotionLoading && motionSegments.length === 0 ? (
-                    <div className={isDocked ? 'px-1.5 py-1.5 text-[9px] text-white/45' : 'px-2 py-3 text-[11px] text-white/45'}>{t('common.loading')}</div>
+                    <div className="fto-clips-empty">{t('common.loading')}</div>
                   ) : motionSegments.length === 0 ? (
-                    <div className={isDocked ? 'px-1.5 py-1.5 text-[9px] text-white/40' : 'px-2 py-3 text-[11px] text-white/40'}>No motion clips</div>
+                    <div className="fto-clips-empty">{t('live.noMotionClips')}</div>
                   ) : (
                     motionSegments.map((segment) => (
                       <button
                         key={`motion-${segment.id}-${segment.start_timestamp}`}
                         type="button"
                         onClick={(event) => handlePreviewSelect(buildPlaybackSample(segment, segment.start_timestamp), event)}
-                        className={`flex w-full items-center justify-between gap-2 rounded-md border border-white/10 bg-white/5 px-1.5 text-left transition-colors hover:border-amber-300/30 hover:bg-amber-300/10 ${isDocked ? 'py-0.5' : 'py-1.5'}`}
+                        className="fto-clip"
                       >
-                        <span className={isDocked ? 'min-w-0 font-mono text-[9px] tabular-nums text-white/80' : 'min-w-0 font-mono text-[11px] tabular-nums text-white/80'}>
-                          {formatClockLabel(segment.start_timestamp)}
-                        </span>
-                        <span className={isDocked ? 'shrink-0 text-[8px] text-white/45' : 'shrink-0 text-[10px] text-white/45'}>
-                          {formatDurationLabel(Number(segment.end_timestamp) - Number(segment.start_timestamp))}
-                        </span>
+                        <span className="fto-clip-time">{formatClockLabel(segment.start_timestamp)}</span>
+                        <span className="fto-clip-duration">{formatDurationLabel(Number(segment.end_timestamp) - Number(segment.start_timestamp))}</span>
                       </button>
                     ))
                   )}
