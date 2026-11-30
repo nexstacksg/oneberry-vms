@@ -7,6 +7,7 @@
 #include <ctype.h>
 
 #include "web/api_handlers.h"
+#include "video/ffmpeg_utils.h"
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
 #define LOG_COMPONENT "StreamsAPI"
@@ -108,11 +109,7 @@ static int test_stream_connection(const char *url, int protocol,
     *height = codec_params->height;
     
     // Get framerate
-    if (video_stream->avg_frame_rate.den && video_stream->avg_frame_rate.num) {
-        *fps = (double)video_stream->avg_frame_rate.num / (double)video_stream->avg_frame_rate.den;
-    } else {
-        *fps = 0.0;
-    }
+    *fps = stream_reported_fps(video_stream);  /* 0 when not plausible */
     
     // Success
     ret = 0;

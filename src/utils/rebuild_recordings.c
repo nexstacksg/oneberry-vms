@@ -7,6 +7,7 @@
  * soft-deleted stream with the same name and a dummy URL.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -270,10 +271,14 @@ static bool extract_recording_info(const char *file_path, recording_file_info_t 
     }
     
     // Calculate FPS
+    // Same rule as stream_reported_fps(): only 1..120 fps is a frame rate
+    // (90000 is the RTP clock some cameras leave in r_frame_rate)
     AVRational frame_rate = format_ctx->streams[video_stream_index]->avg_frame_rate;
-    if (frame_rate.den != 0) {
-        info->fps = frame_rate.num / frame_rate.den;
-    } else {
+    info->fps = 0;
+    if (frame_rate.num > 0 && frame_rate.den > 0) {
+        info->fps = (int)lround((double)frame_rate.num / frame_rate.den);
+    }
+    if (info->fps < 1 || info->fps > 120) {
         info->fps = 30; // Default to 30 fps if not available
     }
     

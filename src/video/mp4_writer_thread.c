@@ -11,6 +11,7 @@
 // Enable GNU extensions for pthread_timedjoin_np
 #define _GNU_SOURCE
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,7 @@
 #include "storage/storage_manager_streams_cache.h"
 #include "telemetry/stream_metrics.h"
 #include "storage/nas_storage.h"
+#include "video/ffmpeg_utils.h"
 
 // A few hundred ms late is normal with hundreds of cameras; warn only when a
 // rotation is clearly delayed (otherwise the log fills with harmless errors)
@@ -803,25 +805,13 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                     if (vs->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
                         int det_width = vs->codecpar->width;
                         int det_height = vs->codecpar->height;
-                        int det_fps = 0;
+                        // 0 when the camera reports no plausible frame rate: the
+                        // stored value is then kept (see update_stream_video_params)
+                        int det_fps = (int)lround(stream_reported_fps(vs));
                         const char *det_codec = NULL;
-
-                        if (vs->avg_frame_rate.den > 0 && vs->avg_frame_rate.num > 0) {
-                            det_fps = (int)(vs->avg_frame_rate.num / vs->avg_frame_rate.den);
-                        }
-                        // Fallback: older cameras (e.g. Axis M1011) omit avg_frame_rate
-                        // in SDP; use r_frame_rate, then a conservative default.
-                        if (det_fps <= 0 && vs->r_frame_rate.den > 0 && vs->r_frame_rate.num > 0) {
-                            det_fps = (int)(vs->r_frame_rate.num / vs->r_frame_rate.den);
-                            if (det_fps > 0) {
-                                log_debug("[%s] avg_frame_rate unavailable; using r_frame_rate: %d fps",
-                                          stream_name, det_fps);
-                            }
-                        }
                         if (det_fps <= 0) {
-                            det_fps = 15;
-                            log_debug("[%s] FPS unknown from SDP; defaulting to %d fps",
-                                      stream_name, det_fps);
+                            log_debug("[%s] stream reports no plausible frame rate; keeping the saved fps",
+                                      stream_name);
                         }
 
                         const AVCodecDescriptor *desc = avcodec_descriptor_get(vs->codecpar->codec_id);

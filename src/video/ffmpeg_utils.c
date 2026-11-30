@@ -1298,3 +1298,22 @@ cleanup:
 
     return ret;
 }
+
+static double plausible_fps(AVRational rate) {
+    if (rate.num <= 0 || rate.den <= 0) {
+        return 0.0;
+    }
+    double fps = (double)rate.num / (double)rate.den;
+    return (fps >= 1.0 && fps <= STREAM_FPS_MAX) ? fps : 0.0;
+}
+
+double stream_reported_fps(const AVStream *stream) {
+    if (!stream) {
+        return 0.0;
+    }
+    double fps = plausible_fps(stream->avg_frame_rate);
+    if (fps <= 0.0) {
+        fps = plausible_fps(stream->r_frame_rate);
+    }
+    return fps;
+}

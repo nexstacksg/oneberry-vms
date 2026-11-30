@@ -49,9 +49,17 @@ export function parseResolutionValue(value) {
   };
 }
 
-export function formatFpsValue(fps) {
+// A saved fps outside this range is not a frame rate (e.g. 90000, the RTP
+// clock some cameras report) and is shown as unknown
+export const MAX_PLAUSIBLE_FPS = 120;
+
+export function isPlausibleFps(fps) {
   const parsedFps = Number(fps) || 0;
-  return parsedFps > 0 ? String(parsedFps) : '';
+  return parsedFps >= 1 && parsedFps <= MAX_PLAUSIBLE_FPS;
+}
+
+export function formatFpsValue(fps) {
+  return isPlausibleFps(fps) ? String(Number(fps)) : '';
 }
 
 export function parseFpsValue(value) {

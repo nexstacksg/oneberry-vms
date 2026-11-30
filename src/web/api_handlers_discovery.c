@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200112L
 
 #include "web/api_handlers_discovery.h"
+#include "video/ffmpeg_utils.h"
 #include "web/httpd_utils.h"
 #include "web/request_response.h"
 #include "core/config.h"
@@ -471,10 +472,7 @@ static int validate_rtsp_stream(const char *url, rtsp_stream_info_t *info, char 
 
     info->width = codec_params->width;
     info->height = codec_params->height;
-    info->fps = 0.0;
-    if (video_stream->avg_frame_rate.den && video_stream->avg_frame_rate.num) {
-        info->fps = (double)video_stream->avg_frame_rate.num / (double)video_stream->avg_frame_rate.den;
-    }
+    info->fps = stream_reported_fps(video_stream);  /* 0 when not plausible */
     snprintf(info->codec, sizeof(info->codec), "%s", codec ? codec->name : "unknown");
     ret = 0;
 

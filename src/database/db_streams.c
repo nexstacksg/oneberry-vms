@@ -611,6 +611,12 @@ int update_stream_video_params(const char *stream_name, int width, int height, i
         stmt = NULL;
     }
 
+    // An unknown (0) or implausible fps (e.g. 90000, the RTP clock rate some
+    // cameras end up with) keeps the stored value instead of replacing it
+    if (fps <= 0 || fps > 120) {
+        fps = old_fps;
+    }
+
     // Skip the UPDATE entirely if nothing changed — avoids unnecessary writes
     bool same = (old_width == width && old_height == height && old_fps == fps);
     if (same && codec) {

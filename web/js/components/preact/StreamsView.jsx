@@ -22,6 +22,7 @@ import {
   VIDEO_RESOLUTION_PRESETS,
   formatFpsValue,
   formatResolutionValue,
+  isPlausibleFps,
   parseFpsValue,
   parseResolutionValue
 } from './videoOptions.js';
@@ -2534,7 +2535,7 @@ export function StreamsView() {
                 {stream.width || 0}x{stream.height || 0}
               </span>
               <span className="inline-flex items-center rounded-full border border-border bg-muted/35 px-2 py-0.5 text-xs text-muted-foreground">
-                {stream.fps || 0} {t('streams.fps')}
+                {isPlausibleFps(stream.fps) ? stream.fps : '–'} {t('streams.fps')}
               </span>
             </div>
           </div>
@@ -2986,7 +2987,7 @@ export function StreamsView() {
                         </div>
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap">{stream.width}x{stream.height}</td>
-                      <td className="px-6 py-4 whitespace-nowrap">{stream.fps}</td>
+                      <td className="px-6 py-4 whitespace-nowrap">{isPlausibleFps(stream.fps) ? stream.fps : '–'}</td>
                       <td className="px-6 py-4 whitespace-nowrap">
                         {stream.record ? t('common.enabled') : t('common.disabled')}
                         {stream.record && stream.record_on_schedule ? ` (${t('streams.schedule')})` : ''}

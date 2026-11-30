@@ -14,6 +14,19 @@
  */
 void log_ffmpeg_error(int err, const char *message);
 
+/* Highest frame rate accepted from a stream's own timing information */
+#define STREAM_FPS_MAX 120
+
+/**
+ * Frame rate a stream reports, or 0 when it does not report a plausible one.
+ *
+ * Uses avg_frame_rate, then r_frame_rate. Many cameras (and door terminals)
+ * send no frame rate; FFmpeg's r_frame_rate then falls back to the RTP clock
+ * (90000) or a value derived from jittery timestamps, which is not a frame
+ * rate. Only values from 1 to STREAM_FPS_MAX are returned.
+ */
+double stream_reported_fps(const AVStream *stream);
+
 /**
  * Initialize FFmpeg libraries
  */

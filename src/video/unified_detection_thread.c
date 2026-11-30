@@ -18,6 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,7 @@
 #include "core/path_utils.h"
 #include "core/shutdown_coordinator.h"
 #include "video/unified_detection_thread.h"
+#include "video/ffmpeg_utils.h"
 #include "video/packet_buffer.h"
 #include "video/detection.h"
 #include "video/detection_model.h"
@@ -851,19 +853,9 @@ static int connect_to_stream(unified_detection_ctx_t *ctx) {
         const char *det_codec = NULL;
         bool fps_is_provisional = false;
 
-        if (vs->avg_frame_rate.den > 0 && vs->avg_frame_rate.num > 0) {
-            det_fps = (int)(vs->avg_frame_rate.num / vs->avg_frame_rate.den);
-        }
-        // avg_frame_rate is 0 for many older cameras (e.g. Axis M1011); fall back
-        // to the container's r_frame_rate, then to a safe default so the stored
-        // value is always meaningful.
-        if (det_fps <= 0 && vs->r_frame_rate.den > 0 && vs->r_frame_rate.num > 0) {
-            det_fps = (int)(vs->r_frame_rate.num / vs->r_frame_rate.den);
-            if (det_fps > 0) {
-                log_debug("[%s] avg_frame_rate unavailable; using r_frame_rate: %d fps",
-                          ctx->stream_name, det_fps);
-            }
-        }
+        // Plausible frame rate from avg_frame_rate / r_frame_rate (0 if the
+        // camera reports none, e.g. r_frame_rate = 90000, the RTP clock)
+        det_fps = (int)lround(stream_reported_fps(vs));
         if (det_fps <= 0) {
             det_fps = DEFAULT_FPS_FALLBACK; // conservative default for cameras that omit FPS in SDP
             fps_is_provisional = true;
