@@ -1118,7 +1118,12 @@ export function StreamsView() {
         }
         setUrlProbe({ status: 'detected', key, summary: formatDetectedSummary(fields) });
       } else {
-        setUrlProbe({ status: 'failed', key, message: data?.message || 'Could not read the stream' });
+        setUrlProbe({
+          status: 'failed',
+          key,
+          message: data?.message || 'Could not read the stream',
+          detail: data?.detail,
+        });
       }
     } catch (error) {
       if (!controller.signal.aborted) {

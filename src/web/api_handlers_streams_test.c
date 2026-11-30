@@ -25,6 +25,72 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/opt.h>
+#include <errno.h>
+
+/**
+ * @brief Explain an FFmpeg error from a stream test in plain words
+ *
+ * FFmpeg's own text (e.g. "Server returned 5XX Server Error reply") says
+ * what the camera answered, not why or what to do about it.
+ *
+ * @param err FFmpeg error code
+ * @param message Buffer for the explanation shown to the user
+ * @param message_size Size of message buffer
+ * @return Short machine-readable error code
+ */
+static const char *explain_stream_error(int err, char *message, size_t message_size) {
+    const char *code;
+    const char *text;
+
+    switch (err) {
+        case AVERROR_HTTP_SERVER_ERROR:
+            // Seen on Hikvision cameras whose session slots are all taken:
+            // DESCRIBE succeeds, SETUP answers 500 and the connection closes
+            code = "camera_busy";
+            text = "The camera refused to start the stream (RTSP 5XX). This usually means it has "
+                   "reached its maximum number of simultaneous connections: other recorders or "
+                   "viewers are using all of its stream slots. Free a slot or reboot the camera.";
+            break;
+        case AVERROR_HTTP_UNAUTHORIZED:
+            code = "auth_failed";
+            text = "The camera rejected the login. Check the username and password in the URL.";
+            break;
+        case AVERROR_HTTP_FORBIDDEN:
+            code = "forbidden";
+            text = "The camera denied access to this stream. The user may lack permission, "
+                   "or this server's IP address is blocked on the camera.";
+            break;
+        case AVERROR_HTTP_NOT_FOUND:
+            code = "not_found";
+            text = "The camera has no stream at this path. Check the channel/path in the URL.";
+            break;
+        case AVERROR_HTTP_BAD_REQUEST:
+        case AVERROR_HTTP_OTHER_4XX:
+            code = "bad_request";
+            text = "The camera rejected the request (RTSP 4XX). Check the path and parameters in the URL.";
+            break;
+        case AVERROR(ETIMEDOUT):
+            code = "timeout";
+            text = "No answer from the camera within 5 seconds. Check the IP address, port and network.";
+            break;
+        case AVERROR(ECONNREFUSED):
+            code = "connection_refused";
+            text = "The camera refused the connection on this port. Check the RTSP port "
+                   "(usually 554) and that RTSP is enabled on the camera.";
+            break;
+        case AVERROR(EHOSTUNREACH):
+        case AVERROR(ENETUNREACH):
+            code = "unreachable";
+            text = "The camera's address cannot be reached from this server. Check the IP address and network.";
+            break;
+        default:
+            av_strerror(err, message, message_size);
+            return "stream_error";
+    }
+
+    snprintf(message, message_size, "%s", text);
+    return code;
+}
 
 /**
  * @brief Test a stream connection using FFmpeg
@@ -38,12 +104,17 @@
  * @param codec_name_size Size of codec name buffer
  * @param error_msg Buffer to store error message
  * @param error_msg_size Size of error message buffer
+ * @param error_code Set to a short machine-readable code on error
+ * @param error_detail Buffer for FFmpeg's own error text
+ * @param error_detail_size Size of error detail buffer
  * @return int 0 on success, non-zero on error
  */
 static int test_stream_connection(const char *url, int protocol, 
                                  int *width, int *height, double *fps, 
                                  char *codec_name, size_t codec_name_size,
-                                 char *error_msg, size_t error_msg_size) {
+                                 char *error_msg, size_t error_msg_size,
+                                 const char **error_code,
+                                 char *error_detail, size_t error_detail_size) {
     AVFormatContext *format_ctx = NULL;
     AVDictionary *options = NULL;
     int video_stream_index = -1;
@@ -62,16 +133,18 @@ static int test_stream_connection(const char *url, int protocol,
     // Open input
     ret = avformat_open_input(&format_ctx, url, NULL, &options);
     if (ret < 0) {
-        av_strerror(ret, error_msg, error_msg_size);
-        log_error("Could not open stream: %s", error_msg);
+        av_strerror(ret, error_detail, error_detail_size);
+        *error_code = explain_stream_error(ret, error_msg, error_msg_size);
+        log_error("Could not open stream: %s", error_detail);
         goto cleanup;
     }
     
     // Find stream info
     ret = avformat_find_stream_info(format_ctx, NULL);
     if (ret < 0) {
-        av_strerror(ret, error_msg, error_msg_size);
-        log_error("Could not find stream info: %s", error_msg);
+        av_strerror(ret, error_detail, error_detail_size);
+        *error_code = explain_stream_error(ret, error_msg, error_msg_size);
+        log_error("Could not find stream info: %s", error_detail);
         goto cleanup;
     }
     
@@ -85,6 +158,7 @@ static int test_stream_connection(const char *url, int protocol,
     
     if (video_stream_index == -1) {
         snprintf(error_msg, error_msg_size, "No video stream found");
+        *error_code = "no_video";
         log_error("%s", error_msg);
         ret = -1;
         goto cleanup;
@@ -191,12 +265,16 @@ void handle_test_stream(const http_request_t *req, http_response_t *res) {
     int width = 0, height = 0;
     double fps = 0.0;
     char codec_name[64] = {0};
-    char error_msg[256] = {0};
+    char error_msg[512] = {0};
+    char error_detail[128] = {0};
+    const char *error_code = "stream_error";
     
     int result = test_stream_connection(stream_url, stream_protocol, 
                                        &width, &height, &fps, 
                                        codec_name, sizeof(codec_name),
-                                       error_msg, sizeof(error_msg));
+                                       error_msg, sizeof(error_msg),
+                                       &error_code,
+                                       error_detail, sizeof(error_detail));
     
     bool success = (result == 0);
     cJSON_AddBoolToObject(response, "success", success);
@@ -215,6 +293,10 @@ void handle_test_stream(const http_request_t *req, http_response_t *res) {
         }
     } else {
         cJSON_AddStringToObject(response, "message", error_msg);
+        cJSON_AddStringToObject(response, "error_code", error_code);
+        if (error_detail[0]) {
+            cJSON_AddStringToObject(response, "detail", error_detail);
+        }
     }
     
     // Convert to string

@@ -660,6 +660,9 @@ export function StreamConfigModal({
                   {urlProbe.status === 'failed' && (
                     <p className="mt-1 text-xs text-destructive" data-testid="stream-url-probe">
                       Stream test failed: {urlProbe.message}
+                      {urlProbe.detail && (
+                        <span className="block opacity-75">Camera replied: {urlProbe.detail}</span>
+                      )}
                     </p>
                   )}
                 </div>
