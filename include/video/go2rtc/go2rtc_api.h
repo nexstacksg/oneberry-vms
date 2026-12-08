@@ -130,6 +130,18 @@ bool go2rtc_api_preload_stream(const char *stream_id);
 bool go2rtc_api_preload_stream_async(const char *stream_id);
 
 /**
+ * @brief Stop keeping a stream connected, without waiting
+ *
+ * Removes the preload of a stream, also from go2rtc's saved config, so the
+ * stream is pulled from the camera only while something uses it. Does nothing
+ * for a stream that has no preload.
+ *
+ * @param stream_id Identifier of the stream
+ * @return true if the request was queued
+ */
+bool go2rtc_api_remove_preload_async(const char *stream_id);
+
+/**
  * @brief Clean up resources used by the go2rtc API client
  */
 void go2rtc_api_cleanup(void);

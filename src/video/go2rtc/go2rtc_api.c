@@ -816,7 +816,51 @@ typedef struct {
     char stream_id[MAX_STREAM_NAME];
     char api_host[256];
     int api_port;
+    bool remove; // drop the preload instead of adding it
 } preload_async_task_t;
+
+/**
+ * Drop a preload: go2rtc stops keeping the stream connected when nobody uses
+ * it, and forgets the preload in its saved config (go2rtc.yaml), from where it
+ * would otherwise return after every restart.
+ */
+static bool preload_remove_with_endpoint(const char *api_host, int api_port, const char *stream_id) {
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        return false;
+    }
+
+    char encoded_id[URL_BUFFER_SIZE * 3];
+    simple_url_escape(stream_id, encoded_id, URL_BUFFER_SIZE * 3);
+
+    char url[URL_BUFFER_SIZE];
+    snprintf(url, sizeof(url), "http://%s:%d" GO2RTC_BASE_PATH "/api/preload?src=%s", // codeql[cpp/non-https-url] - localhost-only internal API
+             api_host, api_port, encoded_id);
+
+    response_buffer_t resp = { .size = 0 };
+    resp.buffer[0] = '\0';
+
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, PerRequestWriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+    long http_code = 0;
+    CURLcode res = curl_easy_perform(curl);
+    if (res == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    }
+    curl_easy_cleanup(curl);
+
+    // any other status: the stream had no preload, which is what is wanted
+    if (http_code == 200) {
+        log_info("Removed go2rtc preload of stream %s", stream_id);
+    }
+    return res == CURLE_OK;
+}
 
 static void *preload_stream_async_worker(void *arg) {
     preload_async_task_t *task = (preload_async_task_t *)arg;
@@ -825,6 +869,11 @@ static void *preload_stream_async_worker(void *arg) {
     }
 
     log_set_thread_context("go2rtc", task->stream_id);
+    if (task->remove) {
+        preload_remove_with_endpoint(task->api_host, task->api_port, task->stream_id);
+        free(task);
+        return NULL;
+    }
     log_info("Starting background video preload for stream %s", task->stream_id);
 
     if (!preload_attempt_with_endpoint(task->api_host, task->api_port,
@@ -838,7 +887,17 @@ static void *preload_stream_async_worker(void *arg) {
     return NULL;
 }
 
+static bool queue_preload_task(const char *stream_id, bool remove);
+
 bool go2rtc_api_preload_stream_async(const char *stream_id) {
+    return queue_preload_task(stream_id, false);
+}
+
+bool go2rtc_api_remove_preload_async(const char *stream_id) {
+    return queue_preload_task(stream_id, true);
+}
+
+static bool queue_preload_task(const char *stream_id, bool remove) {
     if (!g_initialized) {
         log_error("go2rtc API client not initialized");
         return false;
@@ -865,6 +924,7 @@ bool go2rtc_api_preload_stream_async(const char *stream_id) {
     strncpy(task->api_host, g_api_host, sizeof(task->api_host) - 1);
     task->api_host[sizeof(task->api_host) - 1] = '\0';
     task->api_port = g_api_port;
+    task->remove = remove;
 
     pthread_t thread_id;
     pthread_attr_t attr;

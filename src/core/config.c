@@ -104,6 +104,7 @@ static const env_config_mapping_t env_config_mappings[] = {
     // go2rtc WebRTC settings
     {"GO2RTC_ENABLED",         CONFIG_TYPE_BOOL,   CONFIG_OFFSET(go2rtc_enabled),           0,   NULL, 0, true},
     {"GO2RTC_WEBRTC_ENABLED",  CONFIG_TYPE_BOOL,   CONFIG_OFFSET(go2rtc_webrtc_enabled),    0,   NULL, 0, true},
+    {"GO2RTC_WARM_LOW_STREAMS", CONFIG_TYPE_BOOL,  CONFIG_OFFSET(go2rtc_warm_low_streams),  0,   NULL, 0, true},
     {"GO2RTC_STUN_ENABLED",    CONFIG_TYPE_BOOL,   CONFIG_OFFSET(go2rtc_stun_enabled),      0,   NULL, 0, true},
     {"GO2RTC_STUN_SERVER",     CONFIG_TYPE_STRING, CONFIG_OFFSET(go2rtc_stun_server),       256, "stun.l.google.com:19302", 0, false},
     {"GO2RTC_EXTERNAL_IP",     CONFIG_TYPE_STRING, CONFIG_OFFSET(go2rtc_external_ip),       64,  "",   0, false},
@@ -419,6 +420,7 @@ void load_default_config(config_t *config) {
     config->go2rtc_api_port = 1984;
     config->go2rtc_rtsp_port = 8554;  // Default RTSP listen port
     config->go2rtc_force_native_hls = false;  // Use go2rtc HLS by default
+    config->go2rtc_warm_low_streams = true;   // Low streams open at once in live view
     config->go2rtc_proxy_max_inflight = 16;  // Default: 16 concurrent proxy requests
 
     // go2rtc WebRTC settings for NAT traversal
@@ -912,6 +914,8 @@ static int config_ini_handler(void* user, const char* section, const char* name,
             }
         } else if (strcmp(name, "force_native_hls") == 0) {
             config->go2rtc_force_native_hls = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        } else if (strcmp(name, "warm_low_streams") == 0) {
+            config->go2rtc_warm_low_streams = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         } else if (strcmp(name, "proxy_max_inflight") == 0) {
             config->go2rtc_proxy_max_inflight = safe_atoi(value, 0);
             if (config->go2rtc_proxy_max_inflight < 1) {
@@ -1822,6 +1826,10 @@ int save_config(const config_t *config, const char *path) {
         fprintf(file, "webrtc_transport = %s\n", config->go2rtc_webrtc_transport);
     }
     fprintf(file, "force_native_hls = %s\n", config->go2rtc_force_native_hls ? "true" : "false");
+    fprintf(file, "; Keep each camera's low-quality stream connected while nobody watches it.\n");
+    fprintf(file, "; true: a live tile opens at once. false: the low stream is pulled only while\n");
+    fprintf(file, "; it is watched, which saves network bandwidth between the cameras and this server.\n");
+    fprintf(file, "warm_low_streams = %s\n", config->go2rtc_warm_low_streams ? "true" : "false");
     fprintf(file, "proxy_max_inflight = %d\n", config->go2rtc_proxy_max_inflight);
     // TURN server settings
     fprintf(file, "turn_enabled = %s\n", config->turn_enabled ? "true" : "false");

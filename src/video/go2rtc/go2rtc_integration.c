@@ -477,11 +477,20 @@ static void queue_live_view_preload_if_needed(const stream_config_t *config) {
     // a secondary_url is configured.  We piggyback on the primary's warm-once
     // decision above so this fires exactly once per stream and consumes no extra
     // tracking slot.
+    //
+    // That keeps a second connection to every camera open all the time. Where
+    // the network between the cameras and this server is short of bandwidth,
+    // [go2rtc] warm_low_streams = false leaves the low stream to be pulled only
+    // while somebody watches it.
     if (config->secondary_url[0] != '\0') {
         char secondary_id[MAX_STREAM_NAME];
         int written = snprintf(secondary_id, sizeof(secondary_id), "%s%s",
                                config->name, GO2RTC_SECONDARY_STREAM_SUFFIX);
-        if (written > 0 && written < (int)sizeof(secondary_id)) {
+        if (written > 0 && written < (int)sizeof(secondary_id) && !g_config.go2rtc_warm_low_streams) {
+            // go2rtc remembers preloads in its config file: take out the one
+            // an earlier run left there
+            go2rtc_api_remove_preload_async(secondary_id);
+        } else if (written > 0 && written < (int)sizeof(secondary_id)) {
             if (!go2rtc_api_preload_stream_async(secondary_id)) {
                 log_warn("Failed to queue live-view warmup preload for low-quality stream %s",
                          secondary_id);
