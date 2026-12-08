@@ -118,6 +118,8 @@ Headers mirror `src/` layout under `include/<domain>/`.
 
 **go2rtc**: Compiled as a submodule (`external/go2rtc/`). LightNVR spawns it as a child process and talks to its HTTP API (default port 1984) for stream forwarding, WebRTC signaling, and frame snapshots. Config is generated at `GO2RTC_CONFIG_DIR` (default `/etc/lightnvr/go2rtc/`). In Docker, `GO2RTC_CONFIG_PERSIST=true` (the default) keeps `go2rtc.yaml` across restarts, so stale stream keys can outlive a fix.
 
+**go2rtc changes**: the submodule is built with LightNVR's own changes from `patches/go2rtc/` (`apply.sh`, run by the Dockerfile before `go build`; see its README). One of them repairs the video timestamps of cameras whose clock drifts or jumps, which used to freeze live view; go2rtc reports such a camera as `clock_bad` on the stream's video receiver in `/api/streams`, next to `packets_lost` (video the camera discarded because the network to the server was too slow, the usual cause of the jumps; neither is shown on the live tile), and `GO2RTC_FIX_CAMERA_TIME=0` turns the repair off. Change go2rtc behaviour there, not in the submodule.
+
 **Stream-name escaping**: stream names may contain spaces (e.g. "Back Area"). The `go2rtc_api_*` helpers percent-escape names themselves, so always pass them the raw name. Only escape with `simple_url_escape()` when building a URL by hand, such as `rtsp://localhost:8554/<name>`. Escaping twice registers the stream under the wrong key (`Back%20Area`), and recording then fails with RTSP 404.
 
 ### Web Frontend (`web/`)
@@ -167,6 +169,6 @@ docker compose up -d
 # ⚠️ Mount /var/lib/lightnvr/data NOT /var/lib/lightnvr (the latter overwrites web assets)
 ```
 
-The container mounts `./config` → `/etc/lightnvr` and `./data` → `/var/lib/lightnvr/data`. `docker-entrypoint.sh` initializes config on first run (`LIGHTNVR_AUTO_INIT=true`). For WebRTC on a LAN, set `LIGHTNVR_GO2RTC_EXTERNAL_IP` (and optionally `LIGHTNVR_GO2RTC_PREFERRED_NETWORK`); see `docker-compose.yml` for the full list of settings.
+The container mounts `./config` → `/etc/lightnvr` and `./data` → `/var/lib/lightnvr/data`. `docker-entrypoint.sh` initializes config on first run (`LIGHTNVR_AUTO_INIT=true`). Every camera's low-quality stream is kept connected for instant live tiles; where the network between cameras and server is short of bandwidth, `LIGHTNVR_GO2RTC_WARM_LOW_STREAMS=false` (ini: `[go2rtc] warm_low_streams`) pulls it only while it is watched. For WebRTC on a LAN, set `LIGHTNVR_GO2RTC_EXTERNAL_IP` (and optionally `LIGHTNVR_GO2RTC_PREFERRED_NETWORK`); see `docker-compose.yml` for the full list of settings.
 
 `deploy_and_sync.sh` is for bare-metal systemd installs. It copies `build/bin/lightnvr` to `/usr/local/bin`, restarts the `lightnvr` service, and triggers `/api/recordings/sync`. It does not apply to Docker deployments.

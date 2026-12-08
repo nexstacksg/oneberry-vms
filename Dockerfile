@@ -109,11 +109,11 @@ RUN mkdir -p /usr/lib/pkgconfig && \
 RUN mkdir -p /bin /etc/lightnvr/go2rtc && \
     # Build go2rtc from local submodule (already copied by COPY . .)
     cd /opt/go2rtc && \
-    # Include the camera's RTSP status in "wrong response on <METHOD>" so the
-    # live view can say why (e.g. 404 = wrong path, 453/5XX = camera full)
-    sed -i 's/fmt.Errorf("wrong response on %s", req.Method)/fmt.Errorf("wrong response on %s: %s", req.Method, res.Status)/' pkg/rtsp/client.go && \
-    grep -q 'wrong response on %s: %s' pkg/rtsp/client.go && \
+    # LightNVR's changes to go2rtc (RTSP status in errors, camera clock
+    # repair): see patches/go2rtc/README.md
+    sh /opt/patches/go2rtc/apply.sh /opt/go2rtc && \
     GOTOOLCHAIN=auto go mod tidy && \
+    GOTOOLCHAIN=auto go test ./pkg/rtsp/ -run TimeFix && \
     GOTOOLCHAIN=auto CGO_ENABLED=0 go build -ldflags "-s -w" -trimpath -o /bin/go2rtc . && \
     chmod +x /bin/go2rtc && \
     # Create basic configuration file
