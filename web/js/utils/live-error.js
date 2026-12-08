@@ -5,8 +5,25 @@
  * generic "connection failed".
  */
 
-// Waits between automatic reconnects of a failed tile (last value repeats)
-export const LIVE_RETRY_DELAYS_MS = [5000, 10000, 20000, 30000];
+// Waits between automatic reconnects of a failed tile (last value repeats).
+// Minutes, not seconds: every reconnect redraws the tile and opens a new
+// connection to the camera, and a failure rarely clears within seconds.
+export const LIVE_RETRY_DELAYS_MS = [60000, 120000];
+
+// A tile that has never played has a problem in its camera link (address,
+// port, a second entry for the same camera): after this many automatic
+// reconnects it stops and waits for the Retry button.
+export const LIVE_RETRY_LIMIT_NEVER_PLAYED = 3;
+
+/**
+ * Whether a failed tile reconnects by itself once more.
+ * @param {number} attempt - automatic reconnects made since it last played
+ * @param {boolean} everPlayed - the camera has played on this tile
+ * @returns {boolean}
+ */
+export function shouldAutoRetry(attempt, everPlayed) {
+  return everPlayed || attempt < LIVE_RETRY_LIMIT_NEVER_PLAYED;
+}
 
 /**
  * Delay before automatic reconnect number `attempt` (0-based).

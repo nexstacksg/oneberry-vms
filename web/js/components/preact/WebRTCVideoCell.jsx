@@ -14,6 +14,7 @@ import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { ConfirmDialog } from './UI.jsx';
 import { getGo2rtcBaseUrl, getGo2rtcWebSocketUrl } from '../../utils/settings-utils.js';
 import { browserCanPlayMse, startMseLive } from '../../utils/mse-live-player.js';
+import { decodedFrameCount } from '../../utils/live-progress.js';
 import { currentDateInputValue, getLocalDayIsoRange } from '../../utils/date-utils.js';
 import { forceNavigation } from '../../utils/navigation-utils.js';
 import { formatUtils } from './recordings/formatUtils.js';
@@ -32,6 +33,7 @@ import {
   describeLiveError,
   isMseBrowserFailure,
   liveRetryDelay,
+  shouldAutoRetry,
 } from '../../utils/live-error.js';
 import 'webrtc-adapter';
 import {
@@ -49,8 +51,11 @@ import {
 const MAX_VIDEO_DATA_CHECKS = 12; // 12 checks × 5,000 ms (5s) interval = 60s total
 const VIDEO_DATA_CHECK_INTERVAL_MS = 5000; // 5 seconds between checks
 const MIN_NO_DATA_CHECKS_BEFORE_RETRY = 6; // 6 checks × 5 s = 30 s, longer than a camera GOP
-const MAX_NO_DATA_RECONNECT_ATTEMPTS = 3;
-const MAX_OFFER_FAILURE_RECONNECT_ATTEMPTS = 2;
+// No quick reconnect of a connected tile without video: it fails after
+// MAX_VIDEO_DATA_CHECKS and reconnects with the slow automatic retry
+const MAX_NO_DATA_RECONNECT_ATTEMPTS = 0;
+// One reconnect, and only to re-register a stream go2rtc does not know (404)
+const MAX_OFFER_FAILURE_RECONNECT_ATTEMPTS = 1;
 const OFFER_RETRY_DELAYS_MS = [100, 200, 400, 750, 1000, 1500, 2000, 3000];
 const OFFER_RETRY_JITTER_MS = 250;
 const OFFER_FAILURE_REFRESH_DELAY_MS = 1200;
@@ -442,9 +447,8 @@ export function WebRTCVideoCell({
   // Why the live stream failed: {kind, message, detail, retryable}
   const [errorInfo, setErrorInfo] = useState(null);
   // Seconds until the next automatic reconnect of a failed tile
-  const [retryCountdown, setRetryCountdown] = useState(0);
-  // Seconds the playing picture has had no new frames (camera stopped sending)
-  const [stalledSeconds, setStalledSeconds] = useState(0);
+  const [retryMinutes, setRetryMinutes] = useState(0); // wait before the next automatic reconnect
+  const [retryStopped, setRetryStopped] = useState(false); // automatic reconnects given up
   // What a long "loading" is waiting for: 'offer' (the camera, via go2rtc)
   // or 'media' (connected, video not arrived yet), and for how long
   const [loadingPhase, setLoadingPhase] = useState('offer');
@@ -815,6 +819,11 @@ export function WebRTCVideoCell({
   const connectionRefreshRequestedRef = useRef(false);  // Track if we've already requested a refresh for this connection attempt
   const noDataReconnectAttemptsRef = useRef(0); // Separate counter for ICE-connected-but-no-data retries
   const autoRetryAttemptRef = useRef(0); // Automatic reconnects since the stream last played
+  const everPlayedRef = useRef(false); // This camera has played on this tile
+  useEffect(() => {
+    everPlayedRef.current = false;
+    autoRetryAttemptRef.current = 0;
+  }, [stream?.name]);
   const localStreamRef = useRef(null);
   const audioSenderRef = useRef(null);
   const audioContextRef = useRef(null);
@@ -1396,7 +1405,6 @@ export function WebRTCVideoCell({
       let stopMse = null;
       let mseDisposed = false;
       let playedOnce = false;
-      let reconnectTimer = null;
       (async () => {
         const wsBase = await getGo2rtcWebSocketUrl();
         if (mseDisposed || !videoRef.current) return;
@@ -1405,6 +1413,7 @@ export function WebRTCVideoCell({
           wsUrl: `${wsBase}/api/ws?src=${encodeURIComponent(cameraStreamSource)}`,
           onPlaying: () => {
             playedOnce = true;
+            everPlayedRef.current = true;
             autoRetryAttemptRef.current = 0;
             setIsLoading(false);
             setIsPlaying(true);
@@ -1413,9 +1422,9 @@ export function WebRTCVideoCell({
           onError: (message) => {
             if (mseDisposed) return;
             if (playedOnce) {
-              // It played before: a network or server hiccup; connect again
-              console.warn(`MSE stream ${cameraStreamSource} interrupted (${message}); reconnecting`);
-              reconnectTimer = setTimeout(() => setRetryCount((prev) => prev + 1), 2000);
+              // It played before: a network or server interruption. The tile
+              // reconnects by itself, after the slow automatic retry wait.
+              failLive({ kind: 'connection_lost', detail: message });
               return;
             }
             // Never played because of the camera or the network: say so.
@@ -1435,7 +1444,6 @@ export function WebRTCVideoCell({
       })();
       return () => {
         mseDisposed = true;
-        clearTimeout(reconnectTimer);
         if (stopMse) stopMse();
       };
     }
@@ -1664,6 +1672,7 @@ export function WebRTCVideoCell({
           // future interruptions get a fresh set of auto-reconnect attempts.
           noDataReconnectAttemptsRef.current = 0;
           autoRetryAttemptRef.current = 0;
+          everPlayedRef.current = true;
           // Clear timeouts since video is playing
           if (videoDataTimeout) {
             clearTimeout(videoDataTimeout);
@@ -1738,10 +1747,10 @@ export function WebRTCVideoCell({
         }
         startConnectionMonitoring();
         reconnectAttemptsRef.current = 0;
-        if (error) {
-          console.log(`WebRTC connection restored for stream ${stream.name}`);
-          setError(null);
-        }
+        // Also after a late recovery from 'disconnected', when the tile
+        // already said the connection was lost (`error` here is the value
+        // from when this connection was made, so it is not tested)
+        setError(null);
       } else if (pc.iceConnectionState === 'failed') {
         console.error(`WebRTC ICE connection failed for stream ${stream.name}`);
 
@@ -1751,20 +1760,11 @@ export function WebRTCVideoCell({
           connectionMonitorRef.current = null;
         }
 
-        // Retry the connection if we haven't already for this attempt. ICE
-        // failure is a network problem between this browser and go2rtc, so
-        // the go2rtc registration is not refreshed: re-registering cannot fix
-        // it and would drop the recording and every other viewer.
-        if (!connectionRefreshRequestedRef.current && reconnectAttemptsRef.current < 3) {
-          connectionRefreshRequestedRef.current = true;
-          reconnectAttemptsRef.current++;
-          console.log(`Retrying WebRTC connection for stream ${stream.name} (attempt ${reconnectAttemptsRef.current}/3)`);
-          setTimeout(() => setRetryCount(prev => prev + 1), 800);
-        } else {
-          // Never connected: the media port is blocked between this browser
-          // and the NVR. Connected before: the connection broke.
-          failLive({ kind: iceEverConnected ? 'connection_lost' : 'media_blocked', detail: 'ICE failed' });
-        }
+        // No quick reconnect: ICE failure is a network problem between this
+        // browser and go2rtc. Never connected: the media port is blocked.
+        // Connected before: the connection broke. The tile reconnects by
+        // itself after the slow automatic retry wait.
+        failLive({ kind: iceEverConnected ? 'connection_lost' : 'media_blocked', detail: 'ICE failed' });
       } else if (pc.iceConnectionState === 'disconnected') {
         // Connection is temporarily disconnected, log but don't show error yet
         console.warn(`WebRTC ICE connection disconnected for stream ${stream.name}, attempting to recover...`);
@@ -1793,7 +1793,7 @@ export function WebRTCVideoCell({
           } else if (peerConnectionRef.current) {
             console.log(`WebRTC ICE connection recovered for stream ${stream.name}, current state: ${peerConnectionRef.current.iceConnectionState}`);
           }
-        }, 2000); // Wait 2 seconds to see if connection recovers
+        }, 10000); // Browsers usually recover from 'disconnected' within seconds
       } else if (pc.iceConnectionState === 'closed') {
         // Stop monitoring when closed
         if (connectionMonitorRef.current) {
@@ -2042,7 +2042,7 @@ export function WebRTCVideoCell({
           return;
         }
         if (
-          error?.retryableOfferFailure &&
+          error?.retryableOfferFailure && error.offerStatus === 404 &&
           reconnectAttemptsRef.current < MAX_OFFER_FAILURE_RECONNECT_ATTEMPTS
         ) {
           reconnectAttemptsRef.current++;
@@ -2314,98 +2314,111 @@ export function WebRTCVideoCell({
     setRetryCount(prev => prev + 1);
   };
 
-  // A failure that clears up by itself (camera full, camera or network
-  // briefly down): reconnect automatically, waiting longer each time, so the
-  // tile recovers without a page reload. The countdown pauses while the
-  // page is hidden, and a reconnect starts at once when the network returns.
+  // A failure that can clear up by itself (camera or network down): reconnect
+  // automatically after a minute, then every two minutes, so the tile
+  // recovers without a page reload and without redrawing in between. A camera
+  // that has never played on this tile stops after a few tries: its link is
+  // wrong, and only the Retry button tries again. The reconnect waits while
+  // the page is hidden, and starts at once when the network returns.
   useEffect(() => {
+    setRetryStopped(false);
     if (!error || !errorInfo || errorInfo.message !== error || !errorInfo.retryable || liveSuspended) {
-      setRetryCountdown(0);
+      setRetryMinutes(0);
       return undefined;
     }
-    let remaining = Math.round(liveRetryDelay(autoRetryAttemptRef.current) / 1000);
-    setRetryCountdown(remaining);
-    let timer = null;
+    if (!shouldAutoRetry(autoRetryAttemptRef.current, everPlayedRef.current)) {
+      console.log(`Live view of ${stream?.name} never played; automatic reconnects stopped`);
+      setRetryMinutes(0);
+      setRetryStopped(true);
+      return undefined;
+    }
+    const delay = liveRetryDelay(autoRetryAttemptRef.current);
+    setRetryMinutes(Math.max(1, Math.round(delay / 60000)));
+    let done = false;
     const reconnect = () => {
+      if (done) return;
+      done = true;
       autoRetryAttemptRef.current++;
       console.log(`Reconnecting live view of ${stream?.name} (${errorInfo.kind}, automatic attempt ${autoRetryAttemptRef.current})`);
-      setRetryCountdown(0);
+      setRetryMinutes(0);
       reconnectAttemptsRef.current = 0;
       connectionRefreshRequestedRef.current = false;
       noDataReconnectAttemptsRef.current = 0;
       setRetryCount((prev) => prev + 1);
     };
-    const tick = () => {
-      if (document.hidden) {
-        timer = setTimeout(tick, 1000);
-        return;
-      }
-      remaining -= 1;
-      if (remaining <= 0) {
-        reconnect();
-        return;
-      }
-      setRetryCountdown(remaining);
-      timer = setTimeout(tick, 1000);
+    let due = false;
+    const onVisible = () => {
+      if (due && !document.hidden) reconnect();
     };
-    timer = setTimeout(tick, 1000);
-    const onOnline = () => {
-      clearTimeout(timer);
-      reconnect();
-    };
-    window.addEventListener('online', onOnline);
+    const timer = setTimeout(() => {
+      due = true;
+      onVisible();
+    }, delay);
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', reconnect);
     return () => {
+      done = true;
       clearTimeout(timer);
-      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', reconnect);
     };
   }, [error, errorInfo, liveSuspended]);
 
-  // Count how long the tile has been loading, to say what it waits for
+  // Count how long the tile has been loading, to say what it waits for.
+  // Updated every 5 s, not every second, to keep the tile from redrawing.
   useEffect(() => {
     setLoadingSeconds(0);
     if (!isLoading || error) return undefined;
     const started = Date.now();
-    const timer = setInterval(() => setLoadingSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
-    return () => clearInterval(timer);
+    const update = () => setLoadingSeconds(Math.floor((Date.now() - started) / 1000));
+    let interval = null;
+    const first = setTimeout(() => {
+      update();
+      interval = setInterval(update, 5000);
+    }, 6000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(interval);
+    };
   }, [isLoading, error, retryCount]);
 
   // The connection stays open while the camera stops sending (e.g. it
-  // rebooted or dropped the NVR), which leaves a frozen picture. Say so after
-  // a few seconds, and reconnect after a minute: the reconnect then shows the
-  // exact reason if the camera is still away.
+  // rebooted or dropped the NVR), which leaves a frozen picture. Reconnect
+  // quietly after a minute: the reconnect then shows the exact reason if the
+  // camera is still away.
   useEffect(() => {
     if (!isPlaying || liveSuspended || isLivePaused) {
-      setStalledSeconds(0);
       return undefined;
     }
     let lastFrames = -1;
     let lastProgress = Date.now();
-    const timer = setInterval(() => {
+    let stopped = false;
+    const timer = setInterval(async () => {
       const video = videoRef.current;
       if (!video || document.hidden) {
         lastProgress = Date.now();
         return;
       }
-      const frames = typeof video.getVideoPlaybackQuality === 'function'
-        ? video.getVideoPlaybackQuality().totalVideoFrames
-        : Math.round(video.currentTime * 1000);
-      if (frames !== lastFrames) {
+      // Counted from the WebRTC connection: Firefox reports no frames on the
+      // video element of a playing WebRTC tile, which looked frozen
+      const frames = await decodedFrameCount(video, peerConnectionRef.current);
+      if (stopped) return;
+      if (frames === null || frames !== lastFrames) {
         lastFrames = frames;
         lastProgress = Date.now();
-        setStalledSeconds(0);
         return;
       }
       const stalled = Math.floor((Date.now() - lastProgress) / 1000);
       if (stalled >= 60) {
         console.warn(`Live view of ${stream?.name} has had no new frames for ${stalled} s; reconnecting`);
         lastProgress = Date.now();
-        setStalledSeconds(0);
         setRetryCount((prev) => prev + 1);
-      } else if (stalled >= 8) {
-        setStalledSeconds(stalled);
       }
     }, 2000);
-    return () => clearInterval(timer);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
   }, [isPlaying, liveSuspended, isLivePaused, retryCount]);
 
   const { handlePauseForPrivacy, handleResumeFromPrivacy } = createPrivacyHandlers({
@@ -3158,20 +3171,6 @@ export function WebRTCVideoCell({
         </div>
       )}
 
-      {stalledSeconds > 0 && !error && (
-        <div
-          className="stall-indicator"
-          data-testid="live-stalled"
-          style={{
-            position: 'absolute', left: '50%', bottom: '12%', transform: 'translateX(-50%)', zIndex: 9,
-            maxWidth: '90%', padding: '6px 12px', borderRadius: '6px', fontSize: '12px', lineHeight: 1.35,
-            textAlign: 'center', color: 'white', backgroundColor: 'rgba(0, 0, 0, 0.72)', pointerEvents: 'none'
-          }}
-        >
-          {t('live.error.stalled', { seconds: stalledSeconds })}
-        </div>
-      )}
-
       {/* Error indicator */}
       {error && (
         <div
@@ -3246,9 +3245,13 @@ export function WebRTCVideoCell({
                 {t('live.error.serverSaid', { detail: errorInfo.detail })}
               </p>
             )}
-            {retryCountdown > 0 && (
-              <p className="error-retrying" style={{ marginTop: '-8px', marginBottom: '14px', fontSize: '12px', opacity: 0.85 }}>
-                {t('live.error.retrying', { seconds: retryCountdown })}
+            {(retryMinutes > 0 || retryStopped) && (
+              <p
+                className="error-retrying"
+                data-testid={retryStopped ? 'live-retry-stopped' : 'live-retry-later'}
+                style={{ marginTop: '-8px', marginBottom: '14px', fontSize: '12px', opacity: 0.85 }}
+              >
+                {retryStopped ? t('live.error.retryStopped') : t('live.error.retryingLater', { minutes: retryMinutes })}
               </p>
             )}
             <button

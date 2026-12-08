@@ -318,11 +318,11 @@
   "live.error.connectionLost": "ライブ接続が切断されました。",
   "live.error.noVideoData": "接続しましたが、カメラから映像が届きません。",
   "live.error.unknown": "ライブ表示に失敗しました。",
-  "live.error.retrying": "{seconds} 秒後に自動で再試行します…",
+  "live.error.retryingLater": "約 {minutes} 分後に自動で再接続します。",
+  "live.error.retryStopped": "このカメラはここで一度も再生できていないため、自動再接続を停止しました。カメラのアドレスと設定を確認してから「再試行」をクリックしてください。",
   "live.error.retryingNow": "再接続中…",
   "live.error.serverSaid": "応答: {detail}",
   "live.error.requestRejected": "カメラがストリーム要求を拒否しました。通常、カメラURLのRTSPパスまたはユーザー名/パスワードが間違っています。",
-  "live.error.stalled": "映像が停止中：{seconds} 秒間カメラから新しい映像が届いていません。カメラが映像の送信を再開すると自動で再生されます。",
   "live.error.waitingForCamera": "カメラの応答を待っています…（{seconds} 秒）",
   "live.error.waitingForVideo": "接続済み、カメラの映像を待っています…（{seconds} 秒）"
 }

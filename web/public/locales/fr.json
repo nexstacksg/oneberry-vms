@@ -318,11 +318,11 @@
   "live.error.connectionLost": "Connexion en direct perdue.",
   "live.error.noVideoData": "Connecté, mais aucune vidéo n'arrive de la caméra.",
   "live.error.unknown": "Échec de la vue en direct.",
-  "live.error.retrying": "Nouvel essai automatique dans {seconds} s…",
+  "live.error.retryingLater": "Reconnexion automatique dans environ {minutes} min.",
+  "live.error.retryStopped": "Cette caméra n'a jamais été lue ici, la reconnexion automatique est donc arrêtée. Vérifiez l'adresse et les réglages de la caméra, puis cliquez sur Réessayer.",
   "live.error.retryingNow": "Reconnexion…",
   "live.error.serverSaid": "Réponse : {detail}",
   "live.error.requestRejected": "La caméra a rejeté la demande de flux. En général, le chemin RTSP ou l'identifiant/mot de passe de l'URL de la caméra est incorrect.",
-  "live.error.stalled": "Image figée : aucune nouvelle vidéo de la caméra depuis {seconds} s. Elle reprend d'elle-même dès que la caméra renvoie de la vidéo.",
   "live.error.waitingForCamera": "En attente de la réponse de la caméra… ({seconds} s)",
   "live.error.waitingForVideo": "Connecté, en attente de la vidéo de la caméra… ({seconds} s)"
 }

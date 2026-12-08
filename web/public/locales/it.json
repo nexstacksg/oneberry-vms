@@ -318,11 +318,11 @@
   "live.error.connectionLost": "Connessione live persa.",
   "live.error.noVideoData": "Connesso, ma dalla telecamera non arriva video.",
   "live.error.unknown": "Visualizzazione live non riuscita.",
-  "live.error.retrying": "Nuovo tentativo automatico tra {seconds} s…",
+  "live.error.retryingLater": "Riconnessione automatica tra circa {minutes} min.",
+  "live.error.retryStopped": "Questa telecamera non è mai stata riprodotta qui, quindi la riconnessione automatica è stata interrotta. Controllare indirizzo e impostazioni della telecamera, poi fare clic su Riprova.",
   "live.error.retryingNow": "Riconnessione…",
   "live.error.serverSaid": "Risposta: {detail}",
   "live.error.requestRejected": "La telecamera ha rifiutato la richiesta del flusso. Di solito il percorso RTSP o nome utente/password nell'URL della telecamera sono errati.",
-  "live.error.stalled": "Immagine bloccata: nessun nuovo video dalla telecamera da {seconds} s. Riprende da sola quando la telecamera invia di nuovo video.",
   "live.error.waitingForCamera": "In attesa della risposta della telecamera… ({seconds} s)",
   "live.error.waitingForVideo": "Connesso, in attesa del video dalla telecamera… ({seconds} s)"
 }

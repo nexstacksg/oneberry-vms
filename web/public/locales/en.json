@@ -1323,11 +1323,11 @@
   "live.error.connectionLost": "Live connection lost.",
   "live.error.noVideoData": "Connected, but no video arrived from the camera.",
   "live.error.unknown": "Live view failed.",
-  "live.error.retrying": "Retrying automatically in {seconds} s…",
+  "live.error.retryingLater": "Reconnects automatically in about {minutes} min.",
+  "live.error.retryStopped": "This camera has not played here, so automatic reconnecting has stopped. Check the camera's address and settings, then click Retry.",
   "live.error.retryingNow": "Reconnecting…",
   "live.error.serverSaid": "Reply: {detail}",
   "live.error.requestRejected": "The camera rejected the stream request. This usually means a wrong RTSP path or wrong username/password in the camera's URL.",
-  "live.error.stalled": "Picture frozen: no new video from the camera for {seconds} s. It resumes by itself when the camera sends video again.",
   "live.error.waitingForCamera": "Waiting for the camera to answer… ({seconds} s)",
   "live.error.waitingForVideo": "Connected, waiting for video from the camera… ({seconds} s)"
 }
