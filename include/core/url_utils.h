@@ -74,6 +74,22 @@ int url_build_onvif_device_service_url(const char *url, int onvif_port,
 int url_redact_for_logging(const char *url, char *out_url, size_t out_size);
 
 /**
+ * Build a key that identifies the camera stream a URL points at, to tell when
+ * two camera entries would pull the same stream.
+ *
+ * The key is "host:port/path?query" in lower case: the scheme, credentials
+ * and "#fragment" options are left out, a missing port becomes the default
+ * of the scheme (rtsp 554, rtsps 322, http 80, https 443) and a trailing
+ * slash is dropped. Two URLs with the same key are the same stream of the
+ * same device. Different keys can still be the same camera (another channel
+ * path, or the camera reached through a relay).
+ *
+ * @return 0 on success, -1 when @p url is not an rtsp/rtsps/http/https URL
+ *         or the key does not fit.
+ */
+int url_camera_source_key(const char *url, char *out_key, size_t out_size);
+
+/**
  * Format the URL for the API endpoint with query parameters (simple method)
  *
  * This is the method that works according to user feedback

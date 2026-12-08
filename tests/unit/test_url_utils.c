@@ -115,6 +115,52 @@ void test_url_build_onvif_service_url_https_source_preserved(void) {
     TEST_ASSERT_EQUAL_STRING("https://camera:443/onvif/ptz_service", url);
 }
 
+static const char *source_key(const char *url) {
+    static char key[256];
+    return url_camera_source_key(url, key, sizeof(key)) == 0 ? key : NULL;
+}
+
+void test_url_camera_source_key_ignores_credentials_scheme_and_options(void) {
+    TEST_ASSERT_EQUAL_STRING("192.0.2.19:554/streaming/channels/101?transportmode=unicast&profile=profile_1",
+        source_key("rtsp://admin:p%40ss@192.0.2.19:554/Streaming/Channels/101?transportmode=unicast&profile=Profile_1#transport=tcp#timeout=30"));
+    // no credentials, no port, other case: the same stream
+    TEST_ASSERT_EQUAL_STRING("192.0.2.19:554/streaming/channels/101?transportmode=unicast&profile=profile_1",
+        source_key("RTSP://192.0.2.19/streaming/channels/101?transportmode=unicast&profile=Profile_1"));
+    // '@' in the password
+    TEST_ASSERT_EQUAL_STRING("camera:554/live", source_key("rtsp://user:p@ss@camera/live/"));
+    TEST_ASSERT_EQUAL_STRING("camera:322/live", source_key("rtsps://camera/live"));
+    TEST_ASSERT_EQUAL_STRING("[fe80::1]:8554/live", source_key("rtsp://u:p@[fe80::1]:8554/live"));
+    TEST_ASSERT_EQUAL_STRING("[fe80::1]:554", source_key("rtsp://[fe80::1]"));
+}
+
+void test_url_camera_source_key_keeps_what_tells_streams_apart(void) {
+    char a[256], b[256];
+    // another channel of the same recorder
+    TEST_ASSERT_EQUAL_INT(0, url_camera_source_key("rtsp://nvr/Streaming/Channels/101", a, sizeof(a)));
+    TEST_ASSERT_EQUAL_INT(0, url_camera_source_key("rtsp://nvr/Streaming/Channels/201", b, sizeof(b)));
+    TEST_ASSERT_TRUE(strcmp(a, b) != 0);
+    // main and sub stream chosen in the query
+    TEST_ASSERT_EQUAL_INT(0, url_camera_source_key("rtsp://cam/cam/realmonitor?channel=1&subtype=0", a, sizeof(a)));
+    TEST_ASSERT_EQUAL_INT(0, url_camera_source_key("rtsp://cam/cam/realmonitor?channel=1&subtype=1", b, sizeof(b)));
+    TEST_ASSERT_TRUE(strcmp(a, b) != 0);
+    // another port of a relay
+    TEST_ASSERT_EQUAL_INT(0, url_camera_source_key("rtsp://192.0.2.38:8576/cam", a, sizeof(a)));
+    TEST_ASSERT_EQUAL_INT(0, url_camera_source_key("rtsp://192.0.2.38:8594/cam", b, sizeof(b)));
+    TEST_ASSERT_TRUE(strcmp(a, b) != 0);
+}
+
+void test_url_camera_source_key_rejects_what_is_not_a_camera_address(void) {
+    char key[16];
+    TEST_ASSERT_NULL(source_key(""));
+    TEST_ASSERT_NULL(source_key(NULL));
+    TEST_ASSERT_NULL(source_key("/dev/video0"));
+    TEST_ASSERT_NULL(source_key("ffmpeg:rtsp://camera/live#video=h264"));
+    TEST_ASSERT_NULL(source_key("rtsp://user:pass@/live"));
+    TEST_ASSERT_NULL(source_key("rtsp://camera:port/live"));
+    // does not fit
+    TEST_ASSERT_EQUAL_INT(-1, url_camera_source_key("rtsp://camera/a/long/path/to/the/stream", key, sizeof(key)));
+}
+
 void test_simple_url_escape(void) {
     char url[256];
     simple_url_escape("^.*$ /cgi-bin/httpreq.pl", url, 256);
@@ -139,6 +185,9 @@ int main(void) {
     RUN_TEST(test_url_build_onvif_service_url_strips_credentials);
     RUN_TEST(test_url_build_onvif_service_url_null_path_returns_base_url);
     RUN_TEST(test_url_build_onvif_service_url_https_source_preserved);
+    RUN_TEST(test_url_camera_source_key_ignores_credentials_scheme_and_options);
+    RUN_TEST(test_url_camera_source_key_keeps_what_tells_streams_apart);
+    RUN_TEST(test_url_camera_source_key_rejects_what_is_not_a_camera_address);
     RUN_TEST(test_simple_url_escape);
     return UNITY_END();
 }

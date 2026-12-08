@@ -520,6 +520,54 @@ static void put_stream_worker(put_stream_task_t *task) {
 /**
  * @brief Direct handler for POST /api/streams
  */
+/**
+ * Find a camera that already pulls one of the streams a new camera would.
+ *
+ * Every camera entry opens its own connections to the camera. A camera
+ * entered twice runs out of stream sessions and refuses the later entry
+ * ("camera is full"), and what it does serve is recorded twice.
+ *
+ * Compares the main and the secondary stream address (see
+ * url_camera_source_key) of the new camera with those of every camera
+ * already configured.
+ *
+ * @return true and the name of the existing camera when one is found
+ */
+static bool find_camera_with_same_source(const stream_config_t *config, char *existing_name, size_t name_size) {
+    char new_keys[2][MAX_URL_LENGTH];
+    bool have_new[2];
+    have_new[0] = url_camera_source_key(config->url, new_keys[0], sizeof(new_keys[0])) == 0;
+    have_new[1] = url_camera_source_key(config->secondary_url, new_keys[1], sizeof(new_keys[1])) == 0;
+    if (!have_new[0] && !have_new[1]) {
+        return false;
+    }
+
+    stream_config_t *streams = calloc(MAX_STREAMS, sizeof(stream_config_t));
+    if (!streams) {
+        return false;
+    }
+    bool found = false;
+    int count = get_all_stream_configs(streams, MAX_STREAMS);
+    for (int i = 0; i < count && !found; i++) {
+        const char *urls[2] = { streams[i].url, streams[i].secondary_url };
+        for (int u = 0; u < 2 && !found; u++) {
+            char key[MAX_URL_LENGTH];
+            if (url_camera_source_key(urls[u], key, sizeof(key)) != 0) {
+                continue;
+            }
+            for (int n = 0; n < 2; n++) {
+                if (have_new[n] && strcmp(key, new_keys[n]) == 0) {
+                    snprintf(existing_name, name_size, "%s", streams[i].name);
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    free(streams);
+    return found;
+}
+
 void handle_post_stream(const http_request_t *req, http_response_t *res) {
     log_info("Handling POST /api/streams request");
 
@@ -891,6 +939,10 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         }
     }
 
+    // "allow_duplicate": true adds a camera although another entry already
+    // pulls the same stream
+    bool allow_duplicate = cJSON_IsTrue(cJSON_GetObjectItem(stream_json, "allow_duplicate"));
+
     // Clean up JSON
     cJSON_Delete(stream_json);
 
@@ -899,6 +951,34 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     if (existing_stream) {
         log_error("Stream already exists: %s", config.name);
         http_response_set_json_error(res, 409, "Stream already exists");
+        return;
+    }
+
+    // Refuse the same camera stream under a second name
+    char duplicate_of[MAX_STREAM_NAME];
+    if (!allow_duplicate && find_camera_with_same_source(&config, duplicate_of, sizeof(duplicate_of))) {
+        char message[MAX_STREAM_NAME + 256];
+        snprintf(message, sizeof(message),
+                 "This camera is already added as \"%s\". Adding it again would use up the "
+                 "camera's stream connections and record it twice. To show it in another "
+                 "layout, use the existing camera.", duplicate_of);
+        log_warn("Refusing to add stream %s: same source as %s", config.name, duplicate_of);
+
+        // built with cJSON: the name is quoted in the message
+        cJSON *body = cJSON_CreateObject();
+        char *text = NULL;
+        if (body) {
+            cJSON_AddStringToObject(body, "error", message);
+            cJSON_AddStringToObject(body, "duplicate_of", duplicate_of);
+            text = cJSON_PrintUnformatted(body);
+            cJSON_Delete(body);
+        }
+        if (text) {
+            http_response_set_json(res, 409, text);
+            free(text);
+        } else {
+            http_response_set_json_error(res, 409, "This camera is already added under another name");
+        }
         return;
     }
 

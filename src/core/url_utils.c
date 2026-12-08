@@ -477,6 +477,86 @@ int url_redact_for_logging(const char *url, char *out_url, size_t out_size) {
 }
 
 // Simple URL encoding for special characters
+int url_camera_source_key(const char *url, char *out_key, size_t out_size) {
+    static const struct { const char *scheme; int port; } schemes[] = {
+        {"rtsp://", 554}, {"rtsps://", 322}, {"http://", 80}, {"https://", 443},
+    };
+    const char *authority = NULL;
+    int default_port = 0;
+
+    if (!url || !out_key || out_size == 0) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++) {
+        size_t len = strlen(schemes[i].scheme);
+        if (strncasecmp(url, schemes[i].scheme, len) == 0) {
+            authority = url + len;
+            default_port = schemes[i].port;
+            break;
+        }
+    }
+    if (!authority) {
+        return -1;
+    }
+
+    // authority = [user[:password]@]host[:port], up to the path, query or fragment
+    size_t authority_len = strcspn(authority, "/?#");
+    const char *rest = authority + authority_len;
+    const char *host = authority;
+    for (const char *p = authority; p < rest; p++) {
+        if (*p == '@') {
+            host = p + 1; // a password may contain '@': the last one ends it
+        }
+    }
+    size_t host_len = (size_t)(rest - host);
+    const char *port = NULL;
+    if (host_len > 0 && host[0] == '[') {
+        // IPv6 literal: [::1]:554
+        const char *close = memchr(host, ']', host_len);
+        if (close && close + 1 < rest && close[1] == ':') {
+            port = close + 2;
+        }
+    } else {
+        const char *colon = memchr(host, ':', host_len);
+        if (colon) {
+            port = colon + 1;
+        }
+    }
+    if (port) {
+        host_len = (size_t)(port - 1 - host);
+    }
+    if (host_len == 0) {
+        return -1;
+    }
+
+    int port_number = default_port;
+    if (port && port < rest) {
+        port_number = 0;
+        for (const char *p = port; p < rest; p++) {
+            if (*p < '0' || *p > '9' || port_number > 65535) {
+                return -1;
+            }
+            port_number = port_number * 10 + (*p - '0');
+        }
+    }
+
+    // path and query, without the "#transport=tcp" style options
+    size_t rest_len = strcspn(rest, "#");
+    while (rest_len > 0 && rest[rest_len - 1] == '/') {
+        rest_len--;
+    }
+
+    int written = snprintf(out_key, out_size, "%.*s:%d%.*s",
+                           (int)host_len, host, port_number, (int)rest_len, rest);
+    if (written < 0 || (size_t)written >= out_size) {
+        return -1;
+    }
+    for (char *p = out_key; *p; p++) {
+        *p = (char)tolower((unsigned char)*p);
+    }
+    return 0;
+}
+
 void simple_url_escape(const char *input, char *output, size_t output_size) {
     const char *p;
     char *q;
