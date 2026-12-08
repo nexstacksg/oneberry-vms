@@ -3461,6 +3461,25 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                         )}
                       </>
                     )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="layout-add-camera"
+                      disabled={workspaceLocked}
+                      onClick={() => {
+                        setWorkspaceMenuOpen(false);
+                        // The sidebar owns the camera list and shows the picker; picked
+                        // cameras come back through 'oneberry:add-live-camera'
+                        window.dispatchEvent(new CustomEvent('oneberry:open-layout-camera-picker', {
+                          detail: {
+                            title: activeLayout?.name || activeTab?.title || '',
+                            existing: workspaceTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId).map((tile) => tile.cameraId),
+                          },
+                        }));
+                      }}
+                    >
+                      Add Camera
+                    </button>
                     <button type="button" role="menuitem" disabled={workspaceLocked} onClick={() => { setWorkspaceMenuOpen(false); saveCurrentWorkspaceLayout(); }}>Save Layout</button>
                     <button type="button" role="menuitem" onClick={() => {
                       setWorkspaceMenuOpen(false);

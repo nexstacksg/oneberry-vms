@@ -769,6 +769,10 @@ body > .container {
     font-size: 0.78rem;
     font-weight: 700;
     text-decoration: none;
+    width: 100%;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
     transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 

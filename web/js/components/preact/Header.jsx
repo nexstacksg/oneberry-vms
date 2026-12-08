@@ -201,7 +201,8 @@ const SIDEBAR_COLLAPSED_WIDTH_REM = 5.25;
 const SIDEBAR_MIN_WIDTH_REM = 14;
 const SIDEBAR_MAX_WIDTH_REM = 22;
 const SIDEBAR_COLLAPSE_THRESHOLD_REM = 9;
-const CAMERA_LIST_COLLAPSED_STORAGE_KEY = 'oneberry.sidebarCameraListCollapsed';
+// "2": the list now starts collapsed; the old key held "open" for every browser that had ever loaded the page
+const CAMERA_LIST_COLLAPSED_STORAGE_KEY = 'oneberry.sidebarCameraListCollapsed2';
 const DISCOVERY_CAMERA_HANDOFF_KEY = 'oneberry.discoveryCameraHandoff';
 const PENDING_BLANK_WORKSPACE_CAMERAS_KEY = 'oneberry.pendingBlankWorkspaceCameras';
 
@@ -252,9 +253,10 @@ const getStoredExpandedTree = (storageKey) => {
 
 const getStoredCameraListCollapsed = () => {
   try {
-    return localStorage.getItem(CAMERA_LIST_COLLAPSED_STORAGE_KEY) === 'true';
+    // Collapsed until the user opens it
+    return localStorage.getItem(CAMERA_LIST_COLLAPSED_STORAGE_KEY) !== 'false';
   } catch (error) {
-    return false;
+    return true;
   }
 };
 
@@ -424,6 +426,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   const [newFolderName, setNewFolderName] = useState('');
   const [folderToDelete, setFolderToDelete] = useState(null);
   const [folderPicker, setFolderPicker] = useState(null); // { folderId, selected: Set }
+  const [layoutCameraPicker, setLayoutCameraPicker] = useState(null); // { layoutId ('' = the layout open in Live View), title, existing: Set, selected: Set, search }
   const [isDiscoveringCameras, setIsDiscoveringCameras] = useState(false);
   const { t } = useI18n();
   const suppressNextCameraClickRef = useRef(false);
@@ -1295,6 +1298,51 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
     await saveLiveLayouts(next, previous);
   }, [canEditSidebarLayout, liveLayouts, saveLiveLayouts]);
+
+  // "Add Camera" in the Live View layout menu: pick cameras for the open layout
+  useEffect(() => {
+    const handleOpenPicker = (event) => {
+      setOpenMenu(null);
+      setCameraContextMenu(null);
+      setLayoutCameraPicker({
+        layoutId: '',
+        title: String(event.detail?.title || ''),
+        existing: new Set(Array.isArray(event.detail?.existing) ? event.detail.existing : []),
+        selected: new Set(),
+        search: '',
+      });
+    };
+    window.addEventListener('oneberry:open-layout-camera-picker', handleOpenPicker);
+    return () => window.removeEventListener('oneberry:open-layout-camera-picker', handleOpenPicker);
+  }, []);
+
+  // "Add camera" in a sidebar layout's menu: pick cameras for that saved layout
+  const openLayoutCameraPicker = useCallback((layout) => {
+    setOpenMenu(null);
+    setLayoutCameraPicker({
+      layoutId: layout.id,
+      title: layout.name,
+      existing: new Set((layout.tiles || []).map((tile) => tile.camera)),
+      selected: new Set(),
+      search: '',
+    });
+  }, []);
+
+  const saveLayoutCameraPicker = useCallback(() => {
+    if (!layoutCameraPicker) return;
+    // Keep the sidebar's camera order
+    const cameraNames = sidebarCameraList.map((stream) => stream.name).filter((name) => layoutCameraPicker.selected.has(name));
+    setLayoutCameraPicker(null);
+    if (cameraNames.length === 0) return;
+    if (layoutCameraPicker.layoutId) {
+      setExpandedLayouts((current) => ({ ...current, [layoutCameraPicker.layoutId]: true }));
+      addCamerasToLayout(layoutCameraPicker.layoutId, cameraNames);
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('oneberry:add-live-camera', {
+      detail: { cameraNames, cameraName: cameraNames[0] },
+    }));
+  }, [addCamerasToLayout, layoutCameraPicker, sidebarCameraList]);
 
   const removeCameraFromLayout = useCallback((layoutId, tile) => {
     if (!canEditSidebarLayout(layoutId) || !tile) return;
@@ -2176,6 +2224,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           <div className="sidebar-layout-menu" role="menu">
             {layout ? (
               <>
+                <button type="button" role="menuitem" data-testid="layout-menu-add-camera" onClick={() => openLayoutCameraPicker(layout)}>Add camera</button>
                 <button type="button" role="menuitem" onClick={() => startRenameLayout(layout)}>Rename</button>
                 <button type="button" role="menuitem" onClick={() => deleteLayout(layout.id)}>Delete</button>
               </>
@@ -2200,14 +2249,31 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         <span className="sidebar-section-label">Layouts</span>
         {renderLayoutMenu(null)}
       </div>
-      <a
-        href={makeLiveHref({ layout: 'workspace' })}
-        className={`sidebar-blank-layout-button ${activeNav === 'nav-live' && !liveSelection.layout && !liveSelection.stream ? 'is-active' : ''}`}
-        onClick={(event) => navigateToAppPage(makeLiveHref({ layout: 'workspace' }), event)}
-      >
-        <TreeIcon type="area" />
-        <span>Blank layout</span>
-      </a>
+      {liveLayouts.layouts.length > 0 ? (
+        // With saved layouts the list below is the way in; offer a new one instead of the blank one
+        !creatingLayout && (
+          <button
+            type="button"
+            className="sidebar-blank-layout-button"
+            data-testid="sidebar-create-layout"
+            onClick={startCreateLayout}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M8 3v10M3 8h10" />
+            </svg>
+            <span>Create new layout</span>
+          </button>
+        )
+      ) : (
+        <a
+          href={makeLiveHref({ layout: 'workspace' })}
+          className={`sidebar-blank-layout-button ${activeNav === 'nav-live' && !liveSelection.layout && !liveSelection.stream ? 'is-active' : ''}`}
+          onClick={(event) => navigateToAppPage(makeLiveHref({ layout: 'workspace' }), event)}
+        >
+          <TreeIcon type="area" />
+          <span>Blank layout</span>
+        </a>
+      )}
       {creatingLayout && (
         <form className="sidebar-layout-inline-form" onSubmit={handleCreateLayout}>
           <input
@@ -2515,6 +2581,89 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         </div>,
         document.body
       )}
+      {layoutCameraPicker && createPortal((() => {
+        const inLayout = layoutCameraPicker.existing;
+        const terms = parseCameraSearch(layoutCameraPicker.search);
+        const shown = terms.length > 0
+          ? sidebarCameraList.filter((stream) => matchCameraSearch(stream, terms))
+          : sidebarCameraList;
+        const close = () => setLayoutCameraPicker(null);
+        return (
+          <div
+            className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
+            data-keyboard-nav-preserve
+            data-testid="layout-camera-picker"
+            onClick={(event) => { if (event.target === event.currentTarget) close(); }}
+            onKeyDown={(event) => { if (event.key === 'Escape') close(); }}
+          >
+            <div className="bg-card text-card-foreground rounded-lg shadow-xl p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="layout-camera-picker-title">
+              <h3 id="layout-camera-picker-title" className="text-base font-semibold mb-3">
+                {layoutCameraPicker.title ? `Add cameras to "${layoutCameraPicker.title}"` : 'Add cameras to layout'}
+              </h3>
+              <input
+                type="search"
+                className="w-full mb-3 px-3 py-2 text-sm border border-border rounded-md bg-background text-foreground"
+                placeholder="Search cameras"
+                aria-label="Search cameras"
+                autoFocus
+                value={layoutCameraPicker.search}
+                onInput={(event) => {
+                  const search = event.currentTarget.value;
+                  setLayoutCameraPicker((current) => (current ? { ...current, search } : current));
+                }}
+              />
+              <div className="max-h-72 overflow-y-auto border border-border rounded-md divide-y divide-border">
+                {shown.length === 0 && (
+                  <div className="p-3 text-sm text-muted-foreground">
+                    {sidebarCameraList.length === 0 ? 'No cameras' : `No cameras match "${layoutCameraPicker.search.trim()}"`}
+                  </div>
+                )}
+                {shown.map((stream) => {
+                  const already = inLayout.has(stream.name);
+                  return (
+                    <label
+                      key={stream.name}
+                      className={`flex items-center gap-3 px-3 py-2 text-sm ${already ? 'opacity-60' : 'cursor-pointer hover:bg-muted'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={already || layoutCameraPicker.selected.has(stream.name)}
+                        disabled={already}
+                        onChange={() => setLayoutCameraPicker((current) => {
+                          if (!current) return current;
+                          const selected = new Set(current.selected);
+                          if (selected.has(stream.name)) selected.delete(stream.name); else selected.add(stream.name);
+                          return { ...current, selected };
+                        })}
+                      />
+                      <span className="flex-1 truncate">{stream.name}</span>
+                      {already && <span className="text-xs text-muted-foreground">already in layout</span>}
+                    </label>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-end gap-3 mt-5">
+                <span className="flex-1 text-sm text-muted-foreground">{layoutCameraPicker.selected.size} selected</span>
+                <button
+                  type="button"
+                  className="px-4 py-2 border border-border rounded-md text-sm font-medium hover:bg-muted transition-colors"
+                  onClick={close}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="px-4 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50"
+                  disabled={layoutCameraPicker.selected.size === 0}
+                  onClick={saveLayoutCameraPicker}
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })(), document.body)}
       {isProfileModalOpen && currentUser && (
         <EditUserModal
           currentUser={currentUser}
