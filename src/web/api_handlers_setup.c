@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file api_handlers_setup.c
  * @brief Setup wizard API handlers: GET/POST /api/setup/status
@@ -11,9 +18,12 @@
 #include "web/api_handlers_setup.h"
 #include "web/request_response.h"
 #include "web/http_server.h"
+#include "web/httpd_utils.h"
+#include "web/audit_log.h"
 #include "database/db_system_settings.h"
 #define LOG_COMPONENT "SetupAPI"
 #include "core/logger.h"
+#include "web/api_timing.h"
 #include "cjson/cJSON.h"
 
 /**
@@ -21,15 +31,14 @@
  * No authentication guard – needed so the wizard can show before auth is configured.
  */
 void handle_get_setup_status(const http_request_t *req, http_response_t *res) {
-    (void)req;
-
-    bool complete = db_is_setup_complete();
-
-    /* Read optional completed_at timestamp */
-    char ts_buf[32] = {0};
+    bool complete = false;
     long long completed_at = 0;
-    if (db_get_system_setting("setup_completed_at", ts_buf, sizeof(ts_buf)) == 0) {
-        completed_at = strtoll(ts_buf, NULL, 10);
+    api_phase_timer_t phase = api_phase_begin(req, "setup status database read");
+    int result = db_get_setup_status(&complete, &completed_at);
+    api_phase_end(&phase);
+    if (result != 0) {
+        http_response_set_json_error(res, 503, "Setup status temporarily unavailable");
+        return;
     }
 
     cJSON *obj = cJSON_CreateObject();
@@ -59,6 +68,14 @@ void handle_get_setup_status(const http_request_t *req, http_response_t *res) {
  */
 void handle_post_setup_complete(const http_request_t *req, http_response_t *res) {
     bool mark_complete = true;  /* default: mark done */
+    bool was_complete = db_is_setup_complete();
+    user_t user;
+    memset(&user, 0, sizeof(user));
+    if (was_complete) {
+        authorization_evaluation_t evaluation;
+        if (!httpd_authorize_action(req, res, AUTHZ_SYSTEM_ADMIN, NULL,
+                                    &user, &evaluation)) return;
+    }
 
     /* Parse optional body */
     if (req->body && req->body_len > 0) {
@@ -81,9 +98,20 @@ void handle_post_setup_complete(const http_request_t *req, http_response_t *res)
     }
 
     if (rc != 0) {
+        if (was_complete) {
+            audit_log_operation(req, &user, "system.admin", "system", NULL,
+                                mark_complete ? "setup.complete" : "setup.reset",
+                                "error", NULL);
+        }
         log_error("handle_post_setup_complete: failed to persist setup state");
         http_response_set_json_error(res, 500, "Failed to save setup state");
         return;
+    }
+
+    if (was_complete) {
+        audit_log_operation(req, &user, "system.admin", "system", NULL,
+                            mark_complete ? "setup.complete" : "setup.reset",
+                            "success", NULL);
     }
 
     cJSON *obj = cJSON_CreateObject();
@@ -103,4 +131,3 @@ void handle_post_setup_complete(const http_request_t *req, http_response_t *res)
     http_response_set_json(res, 200, json_str);
     free(json_str);
 }
-

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifdef ENABLE_MQTT
 
 #include <stdio.h>
@@ -8,14 +15,25 @@
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
+#include <dirent.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <mosquitto.h>
 #include <cjson/cJSON.h>
 
 #include "core/mqtt_client.h"
+#include "core/event_identity.h"
 #include "core/logger.h"
 #include "core/path_utils.h"
 #include "core/version.h"
+#include "telemetry/collectors/linux_restart.h"
+#include "telemetry/system_health.h"
+#include "telemetry/system_health_evaluator.h"
 #include "database/db_streams.h"
+#include "utils/uuid.h"
+#include "utils/strings.h"
+#include "utils/interruptible_sleep.h"
 #include "video/go2rtc/go2rtc_snapshot.h"
 
 #define MAX_TOPIC_LENGTH 512
@@ -23,15 +41,37 @@
 // MQTT client state
 static struct mosquitto *mosq = NULL;
 static const config_t *mqtt_config = NULL;
+static bool mqtt_library_initialized = false;
 static bool connected = false;
 static volatile bool shutting_down = false;  // Flag to prevent callbacks from acquiring mutex during shutdown
 static pthread_mutex_t mqtt_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// One confirmed publish is outstanding at a time from the durable delivery
+// worker. Other legacy publishes still receive callbacks but do not match the
+// tracked message ID.
+static pthread_mutex_t publish_ack_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t publish_ack_wake = PTHREAD_COND_INITIALIZER;
+static bool publish_ack_waiting = false;
+static bool publish_ack_received = false;
+static bool publish_ack_failed = false;
+static int publish_ack_mid = -1;
 
 // HA discovery state
 static volatile bool ha_services_running = false;
 static bool ha_snapshot_thread_started = false;
 static pthread_t ha_snapshot_thread;
 static pthread_t ha_motion_thread;
+// Wakeable sleeps so mqtt_stop_ha_services() pulls the HA threads out of their
+// interval sleeps immediately instead of waiting up to a full interval.
+static interruptible_sleep_t ha_snapshot_wake;
+static interruptible_sleep_t ha_motion_wake;
+
+// General default-broker presence runs independently of HA discovery and of
+// the health sampler/evaluator threads.
+static volatile bool presence_running = false;
+static bool presence_thread_started = false;
+static pthread_t presence_thread;
+static interruptible_sleep_t presence_wake;
 
 // Motion state tracking per stream
 #define MAX_MOTION_STREAMS 16
@@ -54,7 +94,130 @@ static pthread_mutex_t motion_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void on_connect(struct mosquitto *mosq, void *userdata, int rc);
 static void on_disconnect(struct mosquitto *mosq, void *userdata, int rc);
 static void on_message(struct mosquitto *mosq, void *userdata, const struct mosquitto_message *msg);
+static void on_publish(struct mosquitto *mosq, void *userdata, int mid);
 static void on_log(struct mosquitto *mosq, void *userdata, int level, const char *str);
+
+static int64_t mqtt_wall_time_ms(void) {
+    struct timespec value;
+    if (clock_gettime(CLOCK_REALTIME, &value) != 0) return 0;
+    return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+}
+
+static mqtt_operational_state_t current_operational_state(
+    size_t *active_count) {
+    if (active_count) *active_count = 0U;
+    system_health_snapshot_t snapshot;
+    bool baseline_known = system_health_snapshot_copy(&snapshot) &&
+                          snapshot.sequence > 0U &&
+                          snapshot.observation_count > 0U;
+    system_health_incident_view_t incidents[SYSTEM_HEALTH_MAX_INCIDENTS];
+    size_t count = system_health_evaluator_service_active_copy(
+        incidents, SYSTEM_HEALTH_MAX_INCIDENTS);
+    if (active_count) *active_count = count;
+    system_health_severity_t maximum = SYSTEM_HEALTH_SEVERITY_NONE;
+    for (size_t index = 0; index < count; ++index) {
+        if (incidents[index].severity > maximum)
+            maximum = incidents[index].severity;
+    }
+    if (maximum == SYSTEM_HEALTH_SEVERITY_CRITICAL)
+        return MQTT_OPERATIONAL_CRITICAL;
+    if (maximum == SYSTEM_HEALTH_SEVERITY_ERROR)
+        return MQTT_OPERATIONAL_ERROR;
+    if (maximum == SYSTEM_HEALTH_SEVERITY_WARNING)
+        return MQTT_OPERATIONAL_WARNING;
+    return baseline_known ? MQTT_OPERATIONAL_HEALTHY
+                          : MQTT_OPERATIONAL_UNKNOWN;
+}
+
+static int publish_presence(mqtt_presence_state_t state) {
+    size_t active_count = 0U;
+    mqtt_operational_state_t operational =
+        current_operational_state(&active_count);
+    char topic[MQTT_PRESENCE_TOPIC_MAX];
+    char payload[MQTT_PRESENCE_PAYLOAD_MAX];
+    int64_t now = mqtt_wall_time_ms();
+    if (mqtt_presence_build(state, operational, active_count, now,
+                            topic, sizeof(topic), payload,
+                            sizeof(payload)) != 0) return -1;
+    int result = mqtt_publish_raw(topic, payload, true);
+    mqtt_presence_record_publish(result == 0, now);
+    return result;
+}
+
+static void *presence_thread_main(void *argument) {
+    (void)argument;
+    while (presence_running) {
+        uint32_t interval = mqtt_config
+            ? mqtt_config->health.presence_interval_seconds : 60U;
+        if (interval == 0U) interval = 60U;
+        interruptible_sleep_wait(&presence_wake, (int)interval);
+        if (!presence_running) break;
+        if (mqtt_is_connected()) (void)publish_presence(MQTT_PRESENCE_ONLINE);
+    }
+    return NULL;
+}
+
+static int mqtt_start_presence_service(void) {
+    if (presence_thread_started) return 0;
+    if (interruptible_sleep_init(&presence_wake) != 0) return -1;
+    presence_running = true;
+    if (pthread_create(&presence_thread, NULL, presence_thread_main, NULL) != 0) {
+        presence_running = false;
+        interruptible_sleep_destroy(&presence_wake);
+        return -1;
+    }
+    presence_thread_started = true;
+    return 0;
+}
+
+static void mqtt_stop_presence_service(bool publish_stopping) {
+    if (!presence_thread_started) return;
+    presence_running = false;
+    interruptible_sleep_wake(&presence_wake);
+    pthread_join(presence_thread, NULL);
+    presence_thread_started = false;
+    interruptible_sleep_destroy(&presence_wake);
+    if (publish_stopping && mqtt_is_connected())
+        (void)publish_presence(MQTT_PRESENCE_STOPPING);
+}
+
+static int configure_presence_will(const config_t *config) {
+    char source[EVENT_SOURCE_MAX];
+    static const char urn_prefix[] = "urn:lightnvr:";
+    if (event_identity_get_source(source, sizeof(source)) != 0 ||
+        strncmp(source, urn_prefix, sizeof(urn_prefix) - 1U) != 0)
+        return -1;
+    const char *installation_uuid = source + sizeof(urn_prefix) - 1U;
+
+    system_health_process_run_t run;
+    memset(&run, 0, sizeof(run));
+    if (!system_health_evaluator_service_copy_run(&run)) {
+        if (lightnvr_uuid_generate_v4(run.run_id) != 0) return -1;
+        linux_restart_evidence_t evidence;
+        if (linux_restart_read_evidence("/proc", run.run_id, 1U,
+                                        &evidence) != 0)
+            return -1;
+        snprintf(run.boot_id, sizeof(run.boot_id), "%s", evidence.boot_id);
+    }
+    if (mqtt_presence_configure(
+            config->mqtt_topic_prefix, installation_uuid, run.run_id,
+            run.boot_id, "process,container,host,filesystem",
+            LIGHTNVR_VERSION_STRING) != 0) return -1;
+
+    char topic[MQTT_PRESENCE_TOPIC_MAX];
+    char payload[MQTT_PRESENCE_PAYLOAD_MAX];
+    if (mqtt_presence_build_will(mqtt_wall_time_ms(), topic, sizeof(topic),
+                                 payload, sizeof(payload)) != 0) return -1;
+    int result = mosquitto_will_set(mosq, topic, (int)strlen(payload), payload,
+                                    config->mqtt_qos, true);
+    if (result != MOSQ_ERR_SUCCESS) {
+        log_warn("MQTT: Failed to configure presence LWT: %s",
+                 mosquitto_strerror(result));
+        return -1;
+    }
+    log_info("MQTT: Presence LWT configured on %s", topic);
+    return 0;
+}
 
 /**
  * Initialize the MQTT client
@@ -65,34 +228,41 @@ int mqtt_init(const config_t *config) {
         return -1;
     }
     
+    pthread_mutex_lock(&mqtt_mutex);
+
+    // Managed destinations share libmosquitto's process-wide runtime even
+    // when the legacy/default broker is disabled.
+    int rc = MOSQ_ERR_SUCCESS;
+    if (!mqtt_library_initialized) {
+        rc = mosquitto_lib_init();
+        if (rc != MOSQ_ERR_SUCCESS) {
+            log_error("MQTT: Failed to initialize mosquitto library: %s",
+                      mosquitto_strerror(rc));
+            pthread_mutex_unlock(&mqtt_mutex);
+            return -1;
+        }
+        mqtt_library_initialized = true;
+    }
+
+    // Store config reference
+    mqtt_config = config;
+
     if (!config->mqtt_enabled) {
-        log_info("MQTT: Disabled in configuration");
+        pthread_mutex_unlock(&mqtt_mutex);
+        log_info("MQTT: Default broker disabled; managed destinations remain available");
         return 0;
     }
-    
+
     if (config->mqtt_broker_host[0] == '\0') {
         log_error("MQTT: Broker host not configured");
-        return -1;
-    }
-    
-    pthread_mutex_lock(&mqtt_mutex);
-    
-    // Initialize mosquitto library
-    int rc = mosquitto_lib_init();
-    if (rc != MOSQ_ERR_SUCCESS) {
-        log_error("MQTT: Failed to initialize mosquitto library: %s", mosquitto_strerror(rc));
         pthread_mutex_unlock(&mqtt_mutex);
         return -1;
     }
-    
-    // Store config reference
-    mqtt_config = config;
     
     // Create mosquitto client instance
     mosq = mosquitto_new(config->mqtt_client_id, true, NULL);
     if (!mosq) {
         log_error("MQTT: Failed to create mosquitto client");
-        mosquitto_lib_cleanup();
         pthread_mutex_unlock(&mqtt_mutex);
         return -1;
     }
@@ -101,6 +271,7 @@ int mqtt_init(const config_t *config) {
     mosquitto_connect_callback_set(mosq, on_connect);
     mosquitto_disconnect_callback_set(mosq, on_disconnect);
     mosquitto_message_callback_set(mosq, on_message);
+    mosquitto_publish_callback_set(mosq, on_publish);
     mosquitto_log_callback_set(mosq, on_log);
     
     // Set username/password if configured
@@ -111,7 +282,6 @@ int mqtt_init(const config_t *config) {
             log_error("MQTT: Failed to set credentials: %s", mosquitto_strerror(rc));
             mosquitto_destroy(mosq);
             mosq = NULL;
-            mosquitto_lib_cleanup();
             pthread_mutex_unlock(&mqtt_mutex);
             return -1;
         }
@@ -119,28 +289,20 @@ int mqtt_init(const config_t *config) {
     
     // Enable TLS if configured
     if (config->mqtt_tls_enabled) {
-        rc = mosquitto_tls_set(mosq, NULL, NULL, NULL, NULL, NULL);
+        rc = mosquitto_int_option(mosq, MOSQ_OPT_TLS_USE_OS_CERTS, 1);
         if (rc != MOSQ_ERR_SUCCESS) {
             log_error("MQTT: Failed to enable TLS: %s", mosquitto_strerror(rc));
             mosquitto_destroy(mosq);
             mosq = NULL;
-            mosquitto_lib_cleanup();
             pthread_mutex_unlock(&mqtt_mutex);
             return -1;
         }
     }
 
-    // Set up Last Will and Testament for HA availability tracking
-    if (config->mqtt_ha_discovery) {
-        char lwt_topic[MAX_TOPIC_LENGTH];
-        snprintf(lwt_topic, sizeof(lwt_topic), "%s/availability", config->mqtt_topic_prefix);
-        rc = mosquitto_will_set(mosq, lwt_topic, (int)strlen("offline"), "offline",
-                                config->mqtt_qos, true);
-        if (rc != MOSQ_ERR_SUCCESS) {
-            log_warn("MQTT: Failed to set LWT: %s (continuing anyway)", mosquitto_strerror(rc));
-        } else {
-            log_info("MQTT: LWT set on topic %s", lwt_topic);
-        }
+    // Presence is a general broker contract, not conditional on HA discovery.
+    // Failure leaves MQTT usable and is reported explicitly in the log.
+    if (configure_presence_will(config) != 0) {
+        log_warn("MQTT: General installation presence is unavailable");
     }
 
     pthread_mutex_unlock(&mqtt_mutex);
@@ -180,6 +342,10 @@ int mqtt_connect(void) {
     }
     
     pthread_mutex_unlock(&mqtt_mutex);
+
+    if (mqtt_start_presence_service() != 0) {
+        log_warn("MQTT: Failed to start presence heartbeat worker");
+    }
     
     log_info("MQTT: Connecting to broker %s:%d...", 
              mqtt_config->mqtt_broker_host, mqtt_config->mqtt_broker_port);
@@ -195,6 +361,10 @@ bool mqtt_is_connected(void) {
     bool result = connected;
     pthread_mutex_unlock(&mqtt_mutex);
     return result;
+}
+
+void mqtt_get_presence_stats(mqtt_presence_stats_t *stats) {
+    mqtt_presence_get_stats(stats);
 }
 
 // Connection callback
@@ -217,6 +387,9 @@ static void on_connect(struct mosquitto *m, void *userdata, int rc) {
         connected = true;
         log_info("MQTT: Connected to broker successfully");
         pthread_mutex_unlock(&mqtt_mutex);
+
+        mqtt_presence_record_connected();
+        (void)publish_presence(MQTT_PRESENCE_ONLINE);
 
         // Publish availability "online" for HA discovery
         if (mqtt_config && mqtt_config->mqtt_ha_discovery) {
@@ -259,6 +432,13 @@ static void on_disconnect(struct mosquitto *m, void *userdata, int rc) {
     if (shutting_down) {
         // Still update the flag without mutex during shutdown - it's a simple write
         connected = false;
+        mqtt_presence_record_disconnected();
+        pthread_mutex_lock(&publish_ack_mutex);
+        if (publish_ack_waiting) {
+            publish_ack_failed = true;
+            pthread_cond_broadcast(&publish_ack_wake);
+        }
+        pthread_mutex_unlock(&publish_ack_mutex);
         if (rc == 0) {
             log_info("MQTT: Disconnected from broker (shutdown)");
         }
@@ -270,16 +450,36 @@ static void on_disconnect(struct mosquitto *m, void *userdata, int rc) {
     if (shutting_down) {
         pthread_mutex_unlock(&mqtt_mutex);
         connected = false;
+        mqtt_presence_record_disconnected();
         return;
     }
     connected = false;
     pthread_mutex_unlock(&mqtt_mutex);
+    mqtt_presence_record_disconnected();
+
+    pthread_mutex_lock(&publish_ack_mutex);
+    if (publish_ack_waiting) {
+        publish_ack_failed = true;
+        pthread_cond_broadcast(&publish_ack_wake);
+    }
+    pthread_mutex_unlock(&publish_ack_mutex);
 
     if (rc == 0) {
         log_info("MQTT: Disconnected from broker");
     } else {
         log_warn("MQTT: Unexpected disconnection (rc=%d), will attempt reconnect", rc);
     }
+}
+
+static void on_publish(struct mosquitto *m, void *userdata, int mid) {
+    (void)m;
+    (void)userdata;
+    pthread_mutex_lock(&publish_ack_mutex);
+    if (publish_ack_waiting && publish_ack_mid == mid) {
+        publish_ack_received = true;
+        pthread_cond_broadcast(&publish_ack_wake);
+    }
+    pthread_mutex_unlock(&publish_ack_mutex);
 }
 
 // Message callback — handles HA birth messages for re-discovery
@@ -333,6 +533,119 @@ static void on_log(struct mosquitto *m, void *userdata, int level, const char *s
     }
 }
 
+// Cap on saved event snapshots per stream; oldest are pruned on each save.
+// Timestamped filenames sort lexicographically, so "oldest" == smallest name.
+#define MAX_DETECTION_SNAPSHOTS_PER_STREAM 100
+
+/**
+ * Prune oldest snapshots in a stream's snapshot directory so at most
+ * MAX_DETECTION_SNAPSHOTS_PER_STREAM files remain after the next save.
+ */
+static void prune_detection_snapshots(const char *dir_path) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) {
+        return;
+    }
+
+    // Two passes: count first, then delete the N oldest.  Directories are
+    // capped at ~100 entries so the rescan is cheap and avoids allocating
+    // a full file list.
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] != '.' && strstr(ent->d_name, ".jpg")) {
+            count++;
+        }
+    }
+
+    while (count >= MAX_DETECTION_SNAPSHOTS_PER_STREAM) {
+        rewinddir(dir);
+        char oldest[NAME_MAX + 1] = "";
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] == '.' || !strstr(ent->d_name, ".jpg")) {
+                continue;
+            }
+            if (oldest[0] == '\0' || strcmp(ent->d_name, oldest) < 0) {
+                safe_strcpy(oldest, ent->d_name, sizeof(oldest), 0);
+            }
+        }
+        if (oldest[0] == '\0') {
+            break;
+        }
+        char victim[MAX_PATH_LENGTH];
+        snprintf(victim, sizeof(victim), "%s/%s", dir_path, oldest);
+        if (unlink(victim) != 0) {
+            break;  // don't loop forever on an undeletable file
+        }
+        count--;
+    }
+
+    closedir(dir);
+}
+
+/**
+ * Save a detection event snapshot to
+ * {storage_path}/snapshots/{captured_camera_uuid}/{YYYYmmdd_HHMMSS}.jpg.
+ *
+ * On success fills out_path with the absolute file path and out_url with the
+ * relative URL served by the /api/snapshots endpoint.  Returns 0 on success.
+ */
+static int save_detection_snapshot(const char *safe_name, time_t timestamp,
+                                   const unsigned char *jpeg_data, size_t jpeg_size,
+                                   char *out_path, size_t out_path_size,
+                                   char *out_url, size_t out_url_size) {
+    if (!mqtt_config || mqtt_config->storage_path[0] == '\0') {
+        return -1;
+    }
+
+    char dir_path[MAX_PATH_LENGTH];
+    snprintf(dir_path, sizeof(dir_path), "%s/snapshots/%s",
+             mqtt_config->storage_path, safe_name);
+    if (ensure_dir(dir_path) != 0) {
+        log_error("MQTT: Failed to create snapshot directory %s", dir_path);
+        return -1;
+    }
+
+    prune_detection_snapshots(dir_path);
+
+    char ts_str[32];
+    struct tm tm_buf;
+    localtime_r(&timestamp, &tm_buf);
+    strftime(ts_str, sizeof(ts_str), "%Y%m%d_%H%M%S", &tm_buf);
+
+    char file_path[MAX_PATH_LENGTH];
+    snprintf(file_path, sizeof(file_path), "%s/%s.jpg", dir_path, ts_str);
+
+    // Write to a temp file first so a reader never sees a partial JPEG
+    char tmp_path[MAX_PATH_LENGTH];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.jpg.tmp", dir_path, ts_str);
+    /* Create with an explicit mode: fopen() would use 0666 & ~umask, and the
+     * daemon clears its umask, which would leave the file world-writable. */
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        log_error("MQTT: Failed to open snapshot file %s: %s", tmp_path, strerror(errno));
+        return -1;
+    }
+    FILE *f = fdopen(fd, "wb");
+    if (!f) {
+        log_error("MQTT: Failed to open snapshot file %s: %s", tmp_path, strerror(errno));
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    size_t written = fwrite(jpeg_data, 1, jpeg_size, f);
+    fclose(f);
+    if (written != jpeg_size || rename(tmp_path, file_path) != 0) {
+        log_error("MQTT: Failed to write snapshot %s", file_path);
+        unlink(tmp_path);
+        return -1;
+    }
+
+    snprintf(out_path, out_path_size, "%s", file_path);
+    snprintf(out_url, out_url_size, "/api/snapshots/%s/%s.jpg", safe_name, ts_str);
+    return 0;
+}
+
 /**
  * Publish a detection event to MQTT
  */
@@ -358,6 +671,50 @@ int mqtt_publish_detection(const char *stream_name, const detection_result_t *re
     snprintf(topic, sizeof(topic), "%s/detections/%s",
              mqtt_config->mqtt_topic_prefix, safe_name);
 
+    // Capture an event snapshot so automations can attach the image to
+    // notifications (issue #449).  The JPEG is published to a companion
+    // topic *before* the JSON event (so it's available when the event
+    // arrives) and saved to disk; the JSON payload then references it by
+    // local path, relative URL, and topic.  All of this is best-effort:
+    // if go2rtc is unavailable the event is simply published without
+    // snapshot fields.
+    char snapshot_path[MAX_PATH_LENGTH] = "";
+    char snapshot_url[MAX_PATH_LENGTH] = "";
+    char snapshot_topic[MAX_TOPIC_LENGTH] = "";
+    {
+        /* Capture identity before fetching media. A later rename/name reuse
+         * must not transfer this stored snapshot to a different camera. */
+        stream_config_t snapshot_camera;
+        const bool snapshot_identity_valid =
+            get_stream_config_by_name(stream_name, &snapshot_camera) == 0 &&
+            lightnvr_uuid_is_valid(snapshot_camera.camera_uuid);
+        unsigned char *jpeg_data = NULL;
+        size_t jpeg_size = 0;
+        if (snapshot_identity_valid &&
+            go2rtc_get_snapshot(stream_name, &jpeg_data, &jpeg_size) &&
+            jpeg_data && jpeg_size > 0) {
+            /* go2rtc capture is blocking and addresses the mutable name. If
+             * that name was removed/reassigned while fetching, the returned
+             * bytes have no trustworthy association with the captured UUID.
+             * Drop them before either disk or MQTT publication. */
+            stream_config_t current_camera;
+            if (get_stream_config_by_name(stream_name, &current_camera) == 0 &&
+                strcmp(snapshot_camera.camera_uuid, current_camera.camera_uuid) == 0) {
+                save_detection_snapshot(snapshot_camera.camera_uuid, timestamp,
+                                        jpeg_data, jpeg_size,
+                                        snapshot_path, sizeof(snapshot_path),
+                                        snapshot_url, sizeof(snapshot_url));
+                snprintf(snapshot_topic, sizeof(snapshot_topic), "%s/detections/%s/snapshot",
+                         mqtt_config->mqtt_topic_prefix, safe_name);
+                if (mqtt_publish_binary(snapshot_topic, jpeg_data, jpeg_size,
+                                        mqtt_config->mqtt_retain) != 0) {
+                    snapshot_topic[0] = '\0';
+                }
+            }
+        }
+        free(jpeg_data);
+    }
+
     // Build JSON payload
     cJSON *root = cJSON_CreateObject();
     if (!root) {
@@ -368,6 +725,16 @@ int mqtt_publish_detection(const char *stream_name, const detection_result_t *re
     cJSON_AddStringToObject(root, "stream", stream_name);
     cJSON_AddNumberToObject(root, "timestamp", (double)timestamp);
     cJSON_AddNumberToObject(root, "count", result->count);
+
+    if (snapshot_path[0] != '\0') {
+        cJSON_AddStringToObject(root, "snapshot_path", snapshot_path);
+    }
+    if (snapshot_url[0] != '\0') {
+        cJSON_AddStringToObject(root, "snapshot_url", snapshot_url);
+    }
+    if (snapshot_topic[0] != '\0') {
+        cJSON_AddStringToObject(root, "snapshot_topic", snapshot_topic);
+    }
 
     cJSON *detections = cJSON_CreateArray();
     if (!detections) {
@@ -450,6 +817,106 @@ int mqtt_publish_raw(const char *topic, const char *payload, bool retain) {
     return 0;
 }
 
+int mqtt_publish_raw_confirmed(const char *topic, const char *payload,
+                               bool retain, int timeout_ms) {
+    if (!topic || !payload || timeout_ms <= 0) return -1;
+    size_t payload_length = strlen(payload);
+    if (payload_length > INT_MAX) return -1;
+    if (!mqtt_is_connected()) return -1;
+
+    pthread_mutex_lock(&publish_ack_mutex);
+    if (publish_ack_waiting) {
+        pthread_mutex_unlock(&publish_ack_mutex);
+        return -1;
+    }
+    publish_ack_waiting = true;
+    publish_ack_received = false;
+    publish_ack_failed = false;
+    publish_ack_mid = -1;
+
+    pthread_mutex_lock(&mqtt_mutex);
+    if (!mosq || !mqtt_config || !mqtt_config->mqtt_enabled ||
+        !connected || shutting_down) {
+        pthread_mutex_unlock(&mqtt_mutex);
+        publish_ack_waiting = false;
+        pthread_mutex_unlock(&publish_ack_mutex);
+        return -1;
+    }
+    int mid = -1;
+    int rc = mosquitto_publish(
+        mosq, &mid, topic, (int)payload_length, payload,
+        mqtt_config->mqtt_qos, retain);
+    publish_ack_mid = mid;
+    pthread_mutex_unlock(&mqtt_mutex);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        log_error("MQTT: Failed to queue confirmed publish to %s: %s",
+                  topic, mosquitto_strerror(rc));
+        publish_ack_waiting = false;
+        publish_ack_mid = -1;
+        pthread_mutex_unlock(&publish_ack_mutex);
+        return -1;
+    }
+
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec++;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    while (!publish_ack_received && !publish_ack_failed) {
+        rc = pthread_cond_timedwait(
+            &publish_ack_wake, &publish_ack_mutex, &deadline);
+        if (rc == ETIMEDOUT) break;
+        if (rc != 0) {
+            publish_ack_failed = true;
+            break;
+        }
+    }
+    bool acknowledged = publish_ack_received && !publish_ack_failed;
+    publish_ack_waiting = false;
+    publish_ack_received = false;
+    publish_ack_failed = false;
+    publish_ack_mid = -1;
+    pthread_mutex_unlock(&publish_ack_mutex);
+    if (!acknowledged) {
+        log_warn("MQTT: Confirmed publish to %s was not acknowledged", topic);
+        return -1;
+    }
+    return 0;
+}
+
+int mqtt_publish_event(const event_envelope_t *event) {
+    if (!mosq || !mqtt_config || !mqtt_config->mqtt_enabled) {
+        return 0;
+    }
+    if (!event) return -1;
+
+    const char *subject_id = strrchr(event->subject, '/');
+    subject_id = subject_id ? subject_id + 1 : event->subject;
+    if (!subject_id[0]) return -1;
+
+    char topic[MAX_TOPIC_LENGTH];
+    int topic_length = snprintf(
+        topic, sizeof(topic), "%s/v1/events/%s/%s",
+        mqtt_config->mqtt_topic_prefix, event->type, subject_id);
+    if (topic_length < 0 || (size_t)topic_length >= sizeof(topic)) {
+        log_error("MQTT: Normalized event topic exceeds maximum length");
+        return -1;
+    }
+
+    char error[256] = {0};
+    char *payload = event_envelope_serialize(event, error, sizeof(error));
+    if (!payload) {
+        log_error("MQTT: Failed to serialize event envelope: %s", error);
+        return -1;
+    }
+    int result = mqtt_publish_raw(topic, payload, false);
+    free(payload);
+    return result;
+}
+
 /**
  * Publish binary data to a topic (e.g., JPEG snapshots)
  */
@@ -510,6 +977,82 @@ static cJSON *build_ha_origin_block(void) {
     return origin;
 }
 
+static int publish_ha_health_discovery(void) {
+    char status_topic[MQTT_PRESENCE_TOPIC_MAX];
+    char installation_uuid[LIGHTNVR_UUID_STRING_SIZE];
+    if (mqtt_presence_copy_topic(status_topic, sizeof(status_topic)) != 0 ||
+        mqtt_presence_copy_installation_uuid(
+            installation_uuid, sizeof(installation_uuid)) != 0)
+        return 0;
+
+    struct health_entity {
+        const char *suffix;
+        const char *name;
+        const char *value_template;
+        const char *icon;
+    } entities[] = {
+        {"system_health", "System Health", "{{ value_json.overall_state }}",
+         "mdi:heart-pulse"},
+        {"active_health_incidents", "Active Health Incidents",
+         "{{ value_json.active_incidents }}", "mdi:alert-circle-outline"},
+    };
+    int published = 0;
+    for (size_t index = 0; index < sizeof(entities) / sizeof(entities[0]);
+         ++index) {
+        char topic[MAX_TOPIC_LENGTH];
+        int written = snprintf(
+            topic, sizeof(topic), "%s/sensor/lightnvr/%s_%s/config",
+            mqtt_config->mqtt_ha_discovery_prefix, installation_uuid,
+            entities[index].suffix);
+        if (written < 0 || (size_t)written >= sizeof(topic)) continue;
+        cJSON *payload = cJSON_CreateObject();
+        if (!payload) continue;
+        char unique_id[160];
+        written = snprintf(unique_id, sizeof(unique_id), "lightnvr_%s_%s",
+                           installation_uuid, entities[index].suffix);
+        if (written < 0 || (size_t)written >= sizeof(unique_id)) {
+            cJSON_Delete(payload);
+            continue;
+        }
+        cJSON_AddStringToObject(payload, "unique_id", unique_id);
+        cJSON_AddStringToObject(payload, "name", entities[index].name);
+        cJSON_AddStringToObject(payload, "state_topic", status_topic);
+        cJSON_AddStringToObject(payload, "value_template",
+                                entities[index].value_template);
+        cJSON_AddStringToObject(payload, "icon", entities[index].icon);
+
+        cJSON *availability = cJSON_CreateObject();
+        cJSON *availability_list = cJSON_CreateArray();
+        cJSON *device = build_ha_device_block();
+        cJSON *origin = build_ha_origin_block();
+        if (!availability || !availability_list || !device || !origin) {
+            cJSON_Delete(availability);
+            cJSON_Delete(availability_list);
+            cJSON_Delete(device);
+            cJSON_Delete(origin);
+            cJSON_Delete(payload);
+            continue;
+        }
+        cJSON_AddStringToObject(availability, "topic", status_topic);
+        cJSON_AddStringToObject(availability, "value_template",
+                                "{{ value_json.state }}");
+        cJSON_AddStringToObject(availability, "payload_available", "online");
+        cJSON_AddStringToObject(availability, "payload_not_available", "offline");
+        cJSON_AddItemToArray(availability_list, availability);
+        cJSON_AddItemToObject(payload, "availability", availability_list);
+        cJSON_AddItemToObject(payload, "device", device);
+        cJSON_AddItemToObject(payload, "origin", origin);
+
+        char *json = cJSON_PrintUnformatted(payload);
+        cJSON_Delete(payload);
+        if (json) {
+            if (mqtt_publish_raw(topic, json, true) == 0) ++published;
+            free(json);
+        }
+    }
+    return published;
+}
+
 /**
  * Publish Home Assistant MQTT discovery messages for all configured streams.
  */
@@ -525,18 +1068,27 @@ int mqtt_publish_ha_discovery(void) {
 
     log_info("MQTT HA: Publishing Home Assistant discovery messages...");
 
-    // Get all configured streams
-    stream_config_t streams[MAX_MOTION_STREAMS];
+    int published = publish_ha_health_discovery();
+
+    // Get all configured streams.
+    // Heap-allocated: sizeof(stream_config_t) is >6 KB today and will grow to
+    // ~12 KB after the T11 `go2rtc_source_override` bump. 16 entries on the
+    // stack (>190 KB post-T11) would blow musl/Alpine's 128 KB default thread
+    // stack. MQTT runs on a libuv worker thread.
+    stream_config_t *streams = calloc(MAX_MOTION_STREAMS, sizeof(stream_config_t));
+    if (!streams) {
+        log_error("MQTT HA: Failed to allocate streams buffer");
+        return -1;
+    }
     int num_streams = get_all_stream_configs(streams, MAX_MOTION_STREAMS);
     if (num_streams <= 0) {
-        log_warn("MQTT HA: No streams configured, skipping discovery");
+        log_warn("MQTT HA: No streams configured; published system discovery only");
+        free(streams);
         return 0;
     }
 
     const char *prefix = mqtt_config->mqtt_ha_discovery_prefix;
     const char *topic_prefix = mqtt_config->mqtt_topic_prefix;
-    int published = 0;
-
     for (int i = 0; i < num_streams; i++) {
         if (!streams[i].enabled || streams[i].name[0] == '\0') {
             continue;
@@ -728,6 +1280,7 @@ int mqtt_publish_ha_discovery(void) {
     }
 
     log_info("MQTT HA: Published %d discovery messages for %d streams", published, num_streams);
+    free(streams);
     return 0;
 }
 
@@ -758,7 +1311,7 @@ void mqtt_set_motion_state(const char *stream_name, const detection_result_t *re
     if (!state && num_motion_states < MAX_MOTION_STREAMS) {
         state = &motion_states[num_motion_states++];
         memset(state, 0, sizeof(*state));
-        strncpy(state->stream_name, stream_name, sizeof(state->stream_name) - 1);
+        safe_strcpy(state->stream_name, stream_name, sizeof(state->stream_name), 0);
     }
 
     if (!state) {
@@ -792,8 +1345,7 @@ void mqtt_set_motion_state(const char *stream_name, const detection_result_t *re
             }
             if (label_idx < 0 && state->num_labels < 32) {
                 label_idx = state->num_labels++;
-                strncpy(state->object_labels[label_idx], label,
-                        sizeof(state->object_labels[0]) - 1);
+                safe_strcpy(state->object_labels[label_idx], label, sizeof(state->object_labels[0]), 0);
             }
             if (label_idx >= 0) {
                 state->object_counts[label_idx]++;
@@ -854,13 +1406,21 @@ static void *ha_snapshot_thread_func(void *arg) {
     log_info("MQTT HA: Snapshot publishing thread started (interval=%ds)",
              mqtt_config->mqtt_ha_snapshot_interval);
 
+    // Heap-allocated once per-thread-lifetime: sizeof(stream_config_t)
+    // exceeds 6 KB (12 KB after T11's go2rtc_source_override bump);
+    // 16-entry stack array would exhaust musl/Alpine pthread stacks.
+    stream_config_t *streams = calloc(MAX_MOTION_STREAMS, sizeof(stream_config_t));
+    if (!streams) {
+        log_error("MQTT HA: Failed to allocate streams buffer, snapshot thread exiting");
+        return NULL;
+    }
+
     while (ha_services_running) {
         if (!mqtt_is_connected() || !mqtt_config) {
-            sleep(1);
+            interruptible_sleep_wait(&ha_snapshot_wake, 1);
             continue;
         }
 
-        stream_config_t streams[MAX_MOTION_STREAMS];
         int num_streams = get_all_stream_configs(streams, MAX_MOTION_STREAMS);
 
         for (int i = 0; i < num_streams && ha_services_running; i++) {
@@ -886,12 +1446,11 @@ static void *ha_snapshot_thread_func(void *arg) {
             }
         }
 
-        // Sleep in 1-second increments so we can check ha_services_running
-        for (int s = 0; s < mqtt_config->mqtt_ha_snapshot_interval && ha_services_running; s++) {
-            sleep(1);
-        }
+        // Sleep until the next interval; mqtt_stop_ha_services() wakes us early.
+        interruptible_sleep_wait(&ha_snapshot_wake, mqtt_config->mqtt_ha_snapshot_interval);
     }
 
+    free(streams);
     go2rtc_snapshot_cleanup_thread();
     log_info("MQTT HA: Snapshot publishing thread stopped");
     return NULL;
@@ -907,7 +1466,7 @@ static void *ha_motion_thread_func(void *arg) {
 
     while (ha_services_running) {
         if (!mqtt_is_connected() || !mqtt_config) {
-            sleep(1);
+            interruptible_sleep_wait(&ha_motion_wake, 1);
             continue;
         }
 
@@ -920,8 +1479,7 @@ static void *ha_motion_thread_func(void *arg) {
 
                 motion_states[i].motion_active = false;
                 char stream_name[256];
-                strncpy(stream_name, motion_states[i].stream_name, sizeof(stream_name) - 1);
-                stream_name[sizeof(stream_name) - 1] = '\0';
+                safe_strcpy(stream_name, motion_states[i].stream_name, sizeof(stream_name), 0);
 
                 char safe_name[256];
                 sanitize_stream_name(stream_name, safe_name, sizeof(safe_name));
@@ -945,7 +1503,7 @@ static void *ha_motion_thread_func(void *arg) {
         }
         pthread_mutex_unlock(&motion_mutex);
 
-        sleep(1); // Check every second
+        interruptible_sleep_wait(&ha_motion_wake, 1); // Check ~every second
     }
 
     log_info("MQTT HA: Motion timeout thread stopped");
@@ -966,11 +1524,26 @@ int mqtt_start_ha_services(void) {
     ha_services_running = true;
     ha_snapshot_thread_started = false;
 
+    // Fresh wakeable-sleep handles for this run (HA services can be cycled).
+    if (interruptible_sleep_init(&ha_snapshot_wake) != 0) {
+        log_error("MQTT HA: Failed to initialize snapshot wake handle");
+        ha_services_running = false;
+        return -1;
+    }
+    if (interruptible_sleep_init(&ha_motion_wake) != 0) {
+        log_error("MQTT HA: Failed to initialize motion wake handle");
+        interruptible_sleep_destroy(&ha_snapshot_wake);
+        ha_services_running = false;
+        return -1;
+    }
+
     // Start snapshot publishing thread if interval > 0
     if (mqtt_config->mqtt_ha_snapshot_interval > 0) {
         if (pthread_create(&ha_snapshot_thread, NULL, ha_snapshot_thread_func, NULL) != 0) {
             log_error("MQTT HA: Failed to create snapshot thread");
             ha_services_running = false;
+            interruptible_sleep_destroy(&ha_snapshot_wake);
+            interruptible_sleep_destroy(&ha_motion_wake);
             return -1;
         }
         ha_snapshot_thread_started = true;
@@ -983,11 +1556,14 @@ int mqtt_start_ha_services(void) {
         log_error("MQTT HA: Failed to create motion timeout thread");
         // Signal any already-started HA service threads to stop
         ha_services_running = false;
-        // If the snapshot thread was started, wait for it to exit
+        // If the snapshot thread was started, wake and wait for it to exit
         if (ha_snapshot_thread_started) {
+            interruptible_sleep_wake(&ha_snapshot_wake);
             pthread_join(ha_snapshot_thread, NULL);
             ha_snapshot_thread_started = false;
         }
+        interruptible_sleep_destroy(&ha_snapshot_wake);
+        interruptible_sleep_destroy(&ha_motion_wake);
         return -1;
     }
 
@@ -1006,12 +1582,19 @@ void mqtt_stop_ha_services(void) {
     log_info("MQTT HA: Stopping background services...");
     ha_services_running = false;
 
-    // Wait for threads to finish (they check ha_services_running each second)
+    // Wake both threads out of their interval sleeps so the joins return now.
+    interruptible_sleep_wake(&ha_snapshot_wake);
+    interruptible_sleep_wake(&ha_motion_wake);
+
+    // Wait for threads to finish
     if (ha_snapshot_thread_started) {
         pthread_join(ha_snapshot_thread, NULL);
         ha_snapshot_thread_started = false;
     }
     pthread_join(ha_motion_thread, NULL);
+
+    interruptible_sleep_destroy(&ha_snapshot_wake);
+    interruptible_sleep_destroy(&ha_motion_wake);
 
     // Reset motion state tracking to avoid stale states on reinit
     pthread_mutex_lock(&motion_mutex);
@@ -1029,11 +1612,14 @@ typedef enum {
     MQTT_OP_LIB_CLEANUP
 } mqtt_cleanup_op_t;
 
-// Thread argument structure - uses a simple volatile flag for completion
+// Thread argument structure for timeout-aware cleanup worker
 typedef struct {
     struct mosquitto *mosq;
     mqtt_cleanup_op_t op;
-    volatile int *done_flag;  // Pointer to completion flag
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    bool done;
+    bool timed_out;
 } mqtt_cleanup_arg_t;
 
 /**
@@ -1042,7 +1628,6 @@ typedef struct {
 static void *mqtt_cleanup_thread(void *arg) {
     log_set_thread_context("MQTT", NULL);
     mqtt_cleanup_arg_t *cleanup_arg = (mqtt_cleanup_arg_t *)arg;
-    volatile int *done_flag = cleanup_arg->done_flag;
 
     switch (cleanup_arg->op) {
         case MQTT_OP_LOOP_STOP:
@@ -1056,58 +1641,105 @@ static void *mqtt_cleanup_thread(void *arg) {
             break;
     }
 
-    // Signal completion by setting the flag
-    // Note: cleanup_arg is on the stack of the caller and remains valid
-    // until the caller returns (after timeout or completion)
-    *done_flag = 1;
+    pthread_mutex_lock(&cleanup_arg->mutex);
+    cleanup_arg->done = true;
+    pthread_cond_signal(&cleanup_arg->cond);
+    bool timed_out = cleanup_arg->timed_out;
+    pthread_mutex_unlock(&cleanup_arg->mutex);
+
+    // On timeout, caller detached and returned; worker owns cleanup.
+    if (timed_out) {
+        pthread_cond_destroy(&cleanup_arg->cond);
+        pthread_mutex_destroy(&cleanup_arg->mutex);
+        free(cleanup_arg);
+    }
 
     return NULL;
 }
 
 /**
  * Run a mosquitto cleanup operation with a timeout
- * Uses simple polling with usleep - portable across glibc and musl
+ * Uses a timed condition wait with a worker thread
  * Returns true if completed within timeout, false if timed out
  */
 static bool mqtt_run_with_timeout(struct mosquitto *m, mqtt_cleanup_op_t op, int timeout_sec, const char *op_name) {
     pthread_t thread;
-    volatile int done_flag = 0;
+    mqtt_cleanup_arg_t *arg = (mqtt_cleanup_arg_t *)calloc(1, sizeof(mqtt_cleanup_arg_t));
 
-    // Argument structure on stack - valid for duration of this function
-    mqtt_cleanup_arg_t arg;
-    arg.mosq = m;
-    arg.op = op;
-    arg.done_flag = &done_flag;
-
-    // Create thread to run the operation
-    if (pthread_create(&thread, NULL, mqtt_cleanup_thread, &arg) != 0) {
-        log_warn("MQTT: Failed to create thread for %s", op_name);
+    if (arg == NULL) {
+        log_warn("MQTT: Failed to allocate resources for %s", op_name);
         return false;
     }
 
-    // Detach the thread so it cleans up automatically if we timeout
-    pthread_detach(thread);
-
-    // Poll for completion with 50ms intervals
-    int timeout_ms = timeout_sec * 1000;
-    int elapsed_ms = 0;
-    const int poll_interval_ms = 50;
-
-    while (elapsed_ms < timeout_ms) {
-        if (done_flag) {
-            // Operation completed successfully
-            return true;
-        }
-        usleep(poll_interval_ms * 1000);
-        elapsed_ms += poll_interval_ms;
+    if (pthread_mutex_init(&arg->mutex, NULL) != 0) {
+        free(arg);
+        log_warn("MQTT: Failed to initialize synchronization objects for %s", op_name);
+        return false;
+    }
+    if (pthread_cond_init(&arg->cond, NULL) != 0) {
+        pthread_mutex_destroy(&arg->mutex);
+        free(arg);
+        log_warn("MQTT: Failed to initialize synchronization objects for %s", op_name);
+        return false;
     }
 
-    // Timeout - the thread is still running but we'll return anyway
-    // The thread will eventually complete (or process will exit)
+    arg->mosq = m;
+    arg->op = op;
+
+    // Create thread to run the operation
+    if (pthread_create(&thread, NULL, mqtt_cleanup_thread, arg) != 0) {
+        log_warn("MQTT: Failed to create thread for %s", op_name);
+        pthread_cond_destroy(&arg->cond);
+        pthread_mutex_destroy(&arg->mutex);
+        free(arg);
+        return false;
+    }
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        log_warn("MQTT: Failed to get clock time for %s timeout", op_name);
+        pthread_mutex_lock(&arg->mutex);
+        arg->timed_out = true;
+        pthread_mutex_unlock(&arg->mutex);
+        pthread_detach(thread);
+        return false;
+    }
+    ts.tv_sec += timeout_sec;
+
+    pthread_mutex_lock(&arg->mutex);
+    int wait_rc = 0;
+    while (!arg->done && wait_rc != ETIMEDOUT) {
+        wait_rc = pthread_cond_timedwait(&arg->cond, &arg->mutex, &ts);
+    }
+    bool completed = arg->done;
+    if (!completed) {
+        arg->timed_out = true;
+    }
+    pthread_mutex_unlock(&arg->mutex);
+
+    if (completed) {
+        // Operation completed successfully; caller reclaims resources.
+        if (pthread_join(thread, NULL) != 0) {
+            log_warn("MQTT: Failed to join thread for %s", op_name);
+        }
+        pthread_cond_destroy(&arg->cond);
+        pthread_mutex_destroy(&arg->mutex);
+        free(arg);
+        return true;
+    }
+
+    // Timeout - detach so worker can finish and free its resources.
+    pthread_detach(thread);
+
     // Use write() first to ensure we see the timeout even if logger is blocked
     char timeout_msg[128];
-    snprintf(timeout_msg, sizeof(timeout_msg), "[MQTT DEBUG] %s timed out after %d seconds\n", op_name, timeout_sec);
-    (void)write(STDERR_FILENO, timeout_msg, strlen(timeout_msg));
+    int written = snprintf(timeout_msg, sizeof(timeout_msg), "[MQTT DEBUG] %s timed out after %d seconds\n", op_name, timeout_sec);
+    if (written >= 0) {
+        size_t msg_len = ((size_t)written < sizeof(timeout_msg)) ? (size_t)written : sizeof(timeout_msg) - 1;
+        if (msg_len > 0) {
+            (void)write(STDERR_FILENO, timeout_msg, msg_len);
+        }
+    }
     log_warn("MQTT: %s timed out after %d seconds", op_name, timeout_sec);
     return false;
 }
@@ -1153,6 +1785,7 @@ static bool mqtt_disconnect_internal(void) {
             had_timeout = true;
         }
         connected = false;
+        mqtt_presence_record_disconnected();
         log_info("MQTT: Forced disconnect without mutex");
         return !had_timeout;
     }
@@ -1166,6 +1799,7 @@ static bool mqtt_disconnect_internal(void) {
     }
 
     connected = false;
+    mqtt_presence_record_disconnected();
 
     pthread_mutex_unlock(&mqtt_mutex);
 
@@ -1177,6 +1811,7 @@ static bool mqtt_disconnect_internal(void) {
  * Disconnect from the MQTT broker (public API)
  */
 void mqtt_disconnect(void) {
+    mqtt_stop_presence_service(true);
     mqtt_disconnect_internal();
 }
 
@@ -1185,6 +1820,10 @@ void mqtt_disconnect(void) {
  */
 void mqtt_cleanup(void) {
     log_info("MQTT: Starting cleanup...");
+
+    // Stop the non-durable heartbeat and publish a best-effort retained
+    // stopping document while the connection and network loop still exist.
+    mqtt_stop_presence_service(true);
 
     // Stop HA background services first
     mqtt_stop_ha_services();
@@ -1197,9 +1836,15 @@ void mqtt_cleanup(void) {
 
     if (!mosq) {
         log_info("MQTT: No client to clean up");
-        // Still need to cleanup the library if it was initialized
-        log_info("MQTT: Calling mosquitto_lib_cleanup with 2 second timeout...");
-        mqtt_run_with_timeout(NULL, MQTT_OP_LIB_CLEANUP, 2, "mosquitto_lib_cleanup");
+        mqtt_config = NULL;
+        if (mqtt_library_initialized) {
+            log_info("MQTT: Calling mosquitto_lib_cleanup with 2 second timeout...");
+            if (mqtt_run_with_timeout(
+                    NULL, MQTT_OP_LIB_CLEANUP, 2,
+                    "mosquitto_lib_cleanup")) {
+                mqtt_library_initialized = false;
+            }
+        }
         log_info("MQTT: Cleaned up");
         return;
     }
@@ -1246,8 +1891,14 @@ void mqtt_cleanup(void) {
         return;
     }
 
-    log_info("MQTT: Calling mosquitto_lib_cleanup with 2 second timeout...");
-    mqtt_run_with_timeout(NULL, MQTT_OP_LIB_CLEANUP, 2, "mosquitto_lib_cleanup");
+    if (mqtt_library_initialized) {
+        log_info("MQTT: Calling mosquitto_lib_cleanup with 2 second timeout...");
+        if (mqtt_run_with_timeout(
+                NULL, MQTT_OP_LIB_CLEANUP, 2,
+                "mosquitto_lib_cleanup")) {
+            mqtt_library_initialized = false;
+        }
+    }
     log_info("MQTT: Cleaned up");
 }
 
@@ -1274,19 +1925,19 @@ int mqtt_reinit(const config_t *config) {
     shutting_down = false;
     __sync_synchronize();
 
-    // Step 3: If MQTT is now disabled, we're done
-    if (!config->mqtt_enabled) {
-        log_info("MQTT reinit: MQTT is disabled, cleanup complete");
-        return 0;
-    }
-
-    // Step 4: Re-initialize with the updated config
+    // Step 3: Re-initialize the shared MQTT runtime. Managed destinations use
+    // it even when the default broker is disabled.
     if (mqtt_init(config) != 0) {
         log_error("MQTT reinit: Failed to initialize MQTT client");
         return -1;
     }
 
-    // Step 5: Connect to broker
+    if (!config->mqtt_enabled) {
+        log_info("MQTT reinit: Default broker disabled; shared runtime ready");
+        return 0;
+    }
+
+    // Step 4: Connect to the default broker
     if (mqtt_connect() != 0) {
         log_warn("MQTT reinit: Failed to connect to MQTT broker, will retry automatically");
         // Not a fatal error — mosquitto loop thread will retry
@@ -1301,4 +1952,3 @@ int mqtt_reinit(const config_t *config) {
 }
 
 #endif /* ENABLE_MQTT */
-

@@ -3,14 +3,22 @@ name: CodeQL
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    # Keep the same gates on the explicitly stacked hardening PRs.
+    branches: [main, 'codex/hardening-*']
   schedule:
     # Run weekly on Mondays at 06:00 UTC to catch new CVE patterns
     - cron: '0 6 * * 1'
   workflow_dispatch:
 
+# A generated Rust follow-up queues behind its source run instead of cancelling
+# work that just passed. Other pushes and PR updates still supersede older runs.
+# Match commit metadata: deploy-key pushes are attributed to the key owner.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: >-
+    ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.author.email == '41898282+github-actions[bot]@users.noreply.github.com' && startsWith(github.event.head_commit.message, 'lightnvr-rs: regenerate from C')) }}
 
 permissions:
   actions: read
@@ -19,6 +27,7 @@ permissions:
 
 jobs:
   analyze:
+    if: github.event.action != 'closed'
     name: CodeQL Analysis
     runs-on: ubuntu-latest
     container: debian:sid-slim
@@ -35,14 +44,20 @@ jobs:
           apt-get update
           apt-get install -y \
             git build-essential cmake pkg-config \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev \
             libsqlite3-dev libuv1-dev libllhttp-dev libcurl4-openssl-dev \
             libcjson-dev libmbedtls-dev libmosquitto-dev
 
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: false
+
+      - name: Checkout FAAC submodule
+        run: |
+          # Keep optional go2rtc/LiteRT sources out of these builds.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/faac
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4

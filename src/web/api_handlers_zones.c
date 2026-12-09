@@ -1,30 +1,31 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <math.h>
+#include <ctype.h>
+
+#define LOG_COMPONENT "ZonesAPI"
+#include "core/logger.h"
 #include "web/api_handlers_zones.h"
 #include "web/api_handlers.h"
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
 #include "core/config.h"
+#include "utils/strings.h"
 #include "database/db_zones.h"
-#define LOG_COMPONENT "ZonesAPI"
-#include "core/logger.h"
 #include <cjson/cJSON.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
 /**
  * Handler for GET /api/streams/:stream_name/zones
  */
 void handle_get_zones(const http_request_t *req, http_response_t *res) {
-    // Check authentication
-    if (g_config.web_auth_enabled) {
-        user_t user;
-        if (!httpd_get_authenticated_user(req, &user)) {
-            log_error("Authentication failed for GET zones request");
-            http_response_set_json_error(res, 401, "Unauthorized");
-            return;
-        }
-    }
-
     char stream_name[MAX_STREAM_NAME];
 
     // Extract stream name from URL
@@ -38,6 +39,8 @@ void handle_get_zones(const http_request_t *req, http_response_t *res) {
     if (zones_suffix) {
         *zones_suffix = '\0';
     }
+    if (!httpd_authorize_stream_action(req, res, AUTHZ_LIVE_VIEW,
+                                       stream_name)) return;
 
     log_info("GET /api/streams/%s/zones", stream_name);
 
@@ -111,16 +114,6 @@ void handle_get_zones(const http_request_t *req, http_response_t *res) {
  * Handler for POST /api/streams/:stream_name/zones
  */
 void handle_post_zones(const http_request_t *req, http_response_t *res) {
-    // Check authentication
-    if (g_config.web_auth_enabled) {
-        user_t user;
-        if (!httpd_get_authenticated_user(req, &user)) {
-            log_error("Authentication failed for POST zones request");
-            http_response_set_json_error(res, 401, "Unauthorized");
-            return;
-        }
-    }
-
     char stream_name[MAX_STREAM_NAME];
 
     // Extract stream name from URL
@@ -134,6 +127,8 @@ void handle_post_zones(const http_request_t *req, http_response_t *res) {
     if (zones_suffix) {
         *zones_suffix = '\0';
     }
+    if (!httpd_authorize_stream_action(req, res, AUTHZ_CAMERA_CONFIGURE,
+                                       stream_name)) return;
 
     log_info("POST /api/streams/%s/zones", stream_name);
 
@@ -178,50 +173,97 @@ void handle_post_zones(const http_request_t *req, http_response_t *res) {
         cJSON *filter_classes = cJSON_GetObjectItem(zone_obj, "filter_classes");
         cJSON *min_confidence = cJSON_GetObjectItem(zone_obj, "min_confidence");
 
-        if (!id || !cJSON_IsString(id) || !name || !cJSON_IsString(name) || 
+        if (!id || !cJSON_IsString(id) || !name || !cJSON_IsString(name) ||
             !polygon || !cJSON_IsArray(polygon)) {
             log_warn("Invalid zone data at index %d", i);
-            continue;
+            cJSON_Delete(json);
+            http_response_set_json_error(res, 400, "Each zone needs an id, name and polygon");
+            return;
+        }
+
+        /* Reject lossy identifiers and malformed options before replacing the
+         * entire zone set; silently truncating can change which zone is edited. */
+        bool valid_options = id->valuestring[0] &&
+            strlen(id->valuestring) < sizeof(zone->id) &&
+            strlen(name->valuestring) < sizeof(zone->name) &&
+            (!enabled || cJSON_IsBool(enabled)) &&
+            (!filter_classes || (cJSON_IsString(filter_classes) &&
+                strlen(filter_classes->valuestring) < sizeof(zone->filter_classes))) &&
+            (!min_confidence || (cJSON_IsNumber(min_confidence) &&
+                isfinite(min_confidence->valuedouble) &&
+                min_confidence->valuedouble >= 0 && min_confidence->valuedouble <= 1));
+        if (color) {
+            valid_options = valid_options && cJSON_IsString(color) &&
+                strlen(color->valuestring) == 7 && color->valuestring[0] == '#';
+            for (int c = 1; valid_options && c < 7; ++c) {
+                valid_options = isxdigit((unsigned char)color->valuestring[c]) != 0;
+            }
+        }
+        for (int previous = 0; valid_options && previous < i; ++previous) {
+            valid_options = strcmp(zones[previous].id, id->valuestring) != 0;
+        }
+        if (!valid_options) {
+            cJSON_Delete(json);
+            http_response_set_json_error(res, 400, "Invalid or duplicate zone identifier or options");
+            return;
         }
 
         // Copy basic fields
-        strncpy(zone->id, id->valuestring, MAX_ZONE_ID - 1);
-        strncpy(zone->stream_name, stream_name, MAX_STREAM_NAME - 1);
-        strncpy(zone->name, name->valuestring, MAX_ZONE_NAME - 1);
+        safe_strcpy(zone->id, id->valuestring, MAX_ZONE_ID, 0);
+        safe_strcpy(zone->stream_name, stream_name, MAX_STREAM_NAME, 0);
+        safe_strcpy(zone->name, name->valuestring, MAX_ZONE_NAME, 0);
         zone->enabled = enabled && cJSON_IsTrue(enabled);
 
         if (color && cJSON_IsString(color)) {
-            strncpy(zone->color, color->valuestring, 7);
-            zone->color[7] = '\0';
+            safe_strcpy(zone->color, color->valuestring, 8, 0);
         } else {
             strcpy(zone->color, "#3b82f6");
         }
 
-        // Parse polygon points
+        // Parse polygon points. Reject rather than alter a shape: dropping points
+        // would save a different area than the one the user drew.
         int point_count = cJSON_GetArraySize(polygon);
-        if (point_count > MAX_ZONE_POINTS) {
-            point_count = MAX_ZONE_POINTS;
+        if (!detection_zone_point_count_valid(point_count)) {
+            log_warn("Invalid polygon point count %d at zone index %d", point_count, i);
+            cJSON_Delete(json);
+            http_response_set_json_error(res, 400, "Zone polygon must have 3 to 32 points");
+            return;
         }
 
         zone->polygon_count = 0;
         for (int j = 0; j < point_count; j++) {
             cJSON *point = cJSON_GetArrayItem(polygon, j);
-            if (!point) continue;
+            cJSON *x = point ? cJSON_GetObjectItem(point, "x") : NULL;
+            cJSON *y = point ? cJSON_GetObjectItem(point, "y") : NULL;
 
-            cJSON *x = cJSON_GetObjectItem(point, "x");
-            cJSON *y = cJSON_GetObjectItem(point, "y");
-
-            if (x && cJSON_IsNumber(x) && y && cJSON_IsNumber(y)) {
-                zone->polygon[zone->polygon_count].x = (float)x->valuedouble;
-                zone->polygon[zone->polygon_count].y = (float)y->valuedouble;
-                zone->polygon_count++;
+            if (!x || !cJSON_IsNumber(x) || !y || !cJSON_IsNumber(y)) {
+                log_warn("Invalid polygon point %d at zone index %d", j, i);
+                cJSON_Delete(json);
+                http_response_set_json_error(res, 400, "Zone polygon points need numeric x and y");
+                return;
             }
+
+            /* Validate before narrowing: out-of-range doubles can round to
+             * 0 or 1 as floats, and very large finite values can overflow. */
+            double x_val = x->valuedouble;
+            double y_val = y->valuedouble;
+            if (!isfinite(x_val) || !isfinite(y_val) ||
+                x_val < 0.0 || x_val > 1.0 ||
+                y_val < 0.0 || y_val > 1.0) {
+                log_warn("Out-of-range polygon point %d at zone index %d: x=%f y=%f", j, i, x_val, y_val);
+                cJSON_Delete(json);
+                http_response_set_json_error(res, 400, "Zone polygon points must be finite and within [0.0, 1.0]");
+                return;
+            }
+
+            zone->polygon[zone->polygon_count].x = (float)x_val;
+            zone->polygon[zone->polygon_count].y = (float)y_val;
+            zone->polygon_count++;
         }
 
         // Parse optional fields
         if (filter_classes && cJSON_IsString(filter_classes)) {
-            strncpy(zone->filter_classes, filter_classes->valuestring, 255);
-            zone->filter_classes[255] = '\0';
+            safe_strcpy(zone->filter_classes, filter_classes->valuestring, 256, 0);
         } else {
             zone->filter_classes[0] = '\0';
         }
@@ -262,16 +304,6 @@ void handle_post_zones(const http_request_t *req, http_response_t *res) {
  * Handler for DELETE /api/streams/:stream_name/zones
  */
 void handle_delete_zones(const http_request_t *req, http_response_t *res) {
-    // Check authentication
-    if (g_config.web_auth_enabled) {
-        user_t user;
-        if (!httpd_get_authenticated_user(req, &user)) {
-            log_error("Authentication failed for DELETE zones request");
-            http_response_set_json_error(res, 401, "Unauthorized");
-            return;
-        }
-    }
-
     char stream_name[MAX_STREAM_NAME];
 
     // Extract stream name from URL
@@ -285,6 +317,8 @@ void handle_delete_zones(const http_request_t *req, http_response_t *res) {
     if (zones_suffix) {
         *zones_suffix = '\0';
     }
+    if (!httpd_authorize_stream_action(req, res, AUTHZ_CAMERA_CONFIGURE,
+                                       stream_name)) return;
 
     log_info("DELETE /api/streams/%s/zones", stream_name);
 
@@ -309,4 +343,3 @@ void handle_delete_zones(const http_request_t *req, http_response_t *res) {
         http_response_set_json_error(res, 500, "Failed to serialize JSON");
     }
 }
-

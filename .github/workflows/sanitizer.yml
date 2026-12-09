@@ -3,13 +3,26 @@ name: Sanitizer Build
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    # Keep the same gates on the explicitly stacked hardening PRs.
+    branches: [main, 'codex/hardening-*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A generated Rust follow-up queues behind its source run instead of cancelling
+# work that just passed. Other pushes and PR updates still supersede older runs.
+# Match commit metadata: deploy-key pushes are attributed to the key owner.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: >-
+    ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.author.email == '41898282+github-actions[bot]@users.noreply.github.com' && startsWith(github.event.head_commit.message, 'lightnvr-rs: regenerate from C')) }}
+
 jobs:
   asan-ubsan:
+    if: github.event.action != 'closed'
     name: AddressSanitizer + UBSan (amd64)
     runs-on: ubuntu-latest
     container: debian:sid-slim
@@ -24,15 +37,21 @@ jobs:
         run: |
           apt-get update
           apt-get install -y \
-            git build-essential cmake pkg-config \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            git build-essential cmake pkg-config python3 \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev \
             libsqlite3-dev libuv1-dev libllhttp-dev libcurl4-openssl-dev \
-            libcjson-dev libmbedtls-dev
+            libcjson-dev libmbedtls-dev libmosquitto-dev
 
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: false
+
+      - name: Checkout FAAC submodule
+        run: |
+          # Keep optional go2rtc/LiteRT sources out of these builds.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/faac
 
       - name: Build with sanitizers (Debug)
         run: |
@@ -42,7 +61,8 @@ jobs:
             -DBUILD_TESTS=ON \
             -DENABLE_SOD=OFF \
             -DENABLE_GO2RTC=OFF \
-            -DENABLE_MQTT=OFF
+            -DENABLE_MQTT=OFF \
+            -DENABLE_SSL=ON
           make -j$(nproc)
           echo "Sanitizer build completed"
           ls -la bin/
@@ -51,8 +71,9 @@ jobs:
         run: |
           cd build
           echo "Running tests with ASan + UBSan enabled..."
-          ctest --output-on-failure -V \
-            -R "test_config|test_logger|test_strings|test_memory|test_request_response|test_shutdown_coordinator|test_detection_config|test_detection_model_motion|test_db_streams|test_db_recordings_extended|test_db_detections|test_db_zones|test_db_events|test_db_auth|test_db_transactions|test_db_maintenance|test_db_query_builder|test_logger_json|test_batch_delete_progress|test_db_motion_config|test_db_recordings_sync|test_httpd_utils|test_zone_filter|test_stream_manager|test_stream_state|test_packet_buffer|test_timestamp_manager|test_storage_pressure$|test_storage_pressure_extended|test_detection_result_structures|test_storage_retention_sqlite"
+          # Snapshot, projection, discovery handler and HTTP worker ownership
+          # regressions belong to this label beside their CMake registrations.
+          ctest --output-on-failure --no-tests=error -V -L '^ci-sanitizer$'
 
       - name: Smoke test - start and stop service
         run: |

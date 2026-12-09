@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file stream_metrics.h
  * @brief In-process stream health metric counters and ring buffers
@@ -41,6 +48,26 @@ typedef enum {
 } stream_health_status_t;
 
 /**
+ * Pipeline reporting a frame observation.
+ *
+ * A single camera packet can pass through several LightNVR consumers at once.
+ * Keeping their counters separate lets the sampler select one observation per
+ * interval instead of reporting the sum as the camera's frame rate.
+ */
+typedef enum {
+    METRICS_SOURCE_GENERIC = 0,
+    METRICS_SOURCE_RECORDING,
+    METRICS_SOURCE_HLS,
+    METRICS_SOURCE_DETECTION,
+    METRICS_SOURCE_COUNT
+} metrics_frame_source_t;
+
+typedef struct {
+    uint64_t frames;
+    uint64_t bytes;
+} metrics_counter_delta_t;
+
+/**
  * Single ring buffer sample for sparkline rendering
  */
 typedef struct {
@@ -63,9 +90,12 @@ typedef struct {
     /* Health status (recomputed by sampler thread) */
     atomic_int health_status;             /* stream_health_status_t */
     atomic_int stream_up;                 /* 1 if UP, 0 otherwise */
+    bool health_observed;                 /* initial health sample completed */
+    time_t health_changed_at;             /* start of current health state */
 
     /* Gauges */
-    atomic_int_fast64_t last_frame_ts;    /* unix epoch seconds of last frame */
+    atomic_int_fast64_t last_packet_ts;   /* unix epoch seconds of last audio/video packet */
+    atomic_int_fast64_t last_frame_ts;    /* unix epoch seconds of last video frame */
     double current_fps;                   /* computed FPS (updated by sampler) */
     double current_bitrate_bps;           /* computed bitrate in bits/s (updated by sampler) */
     double connection_latency_ms;         /* last (re)connect latency */
@@ -89,6 +119,7 @@ typedef struct {
     atomic_uint_fast64_t recording_bytes_written;
     atomic_uint_fast64_t recording_segments_total;
     atomic_uint_fast64_t recording_gaps_total;
+    atomic_int_fast64_t last_completed_segment_ts;
 
     /* Ring buffer for sparkline data (protected by rwlock) */
     metrics_ring_sample_t ring[METRICS_RING_SIZE];
@@ -98,13 +129,16 @@ typedef struct {
     /* Gap detection state */
     time_t last_segment_end_time;
     int expected_segment_duration;
+    time_t observation_persisted_at;
 
     /* Stream start time for uptime calculation */
     time_t stream_start_time;
 
     /* FPS/bitrate computation state (used internally by sampler) */
-    uint64_t prev_frames_total;
-    uint64_t prev_bytes_received;
+    atomic_uint_fast64_t source_frames_total[METRICS_SOURCE_COUNT];
+    atomic_uint_fast64_t source_bytes_received[METRICS_SOURCE_COUNT];
+    uint64_t prev_source_frames[METRICS_SOURCE_COUNT];
+    uint64_t prev_source_bytes[METRICS_SOURCE_COUNT];
     time_t prev_sample_time;
 
     /* Read-write lock for this slot */
@@ -125,15 +159,6 @@ int metrics_init(int max_streams);
 void metrics_shutdown(void);
 
 /**
- * Get or create a metric slot for a stream.
- * Returns NULL if all slots are full and the name doesn't match any existing slot.
- *
- * @param stream_name Stream name
- * @return Pointer to the stream's metric slot, or NULL
- */
-stream_metrics_t *metrics_get_slot(const char *stream_name);
-
-/**
  * Release (deactivate) a metric slot for a stream
  *
  * @param stream_name Stream name
@@ -148,6 +173,30 @@ void metrics_release_slot(const char *stream_name);
  * @param is_video    true for video frames, false for audio
  */
 void metrics_record_frame(const char *stream_name, int bytes, bool is_video);
+
+/**
+ * Record a frame observed by a specific pipeline consumer.
+ *
+ * Parallel consumers of the same stream are de-duplicated by the sampler, so
+ * recording plus HLS does not make a 30 FPS camera appear to run at 60 FPS.
+ *
+ * @param stream_name Stream name
+ * @param bytes       Packet size in bytes
+ * @param is_video    true for video frames, false for audio
+ * @param source      Pipeline reporting the observation
+ */
+void metrics_record_frame_from_source(const char *stream_name, int bytes,
+                                      bool is_video, metrics_frame_source_t source);
+
+/**
+ * Merge per-source counter deltas into one logical stream observation.
+ * Exposed for deterministic regression tests; the sampler uses this directly.
+ */
+metrics_counter_delta_t metrics_merge_source_deltas(
+    const uint64_t current_frames[METRICS_SOURCE_COUNT],
+    const uint64_t current_bytes[METRICS_SOURCE_COUNT],
+    uint64_t previous_frames[METRICS_SOURCE_COUNT],
+    uint64_t previous_bytes[METRICS_SOURCE_COUNT]);
 
 /**
  * Record a dropped frame

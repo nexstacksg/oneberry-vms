@@ -277,10 +277,14 @@ static int mark_done(const backup_item_t *item, const char *backup_path, long lo
 
 /* Point recording @p id at @p backup_path if it is still at @p local_path.
    True when it points at the backup now. Caller holds the database mutex. */
+/* The backup copy lives outside any storage target, so the placement
+ * (storage_target_uuid + object_key) is cleared: the path must not be rebuilt
+ * from it to the local file that is about to be deleted. */
 static bool repoint_locked(sqlite3 *db, long long id, const char *local_path, const char *backup_path) {
     sqlite3_stmt *stmt = NULL;
     bool ok = false;
-    if (sqlite3_prepare_v2(db, "UPDATE recordings SET file_path = ?2 WHERE id = ?1 AND file_path = ?3;",
+    if (sqlite3_prepare_v2(db, "UPDATE recordings SET file_path = ?2, storage_target_uuid = NULL, object_key = NULL "
+                               "WHERE id = ?1 AND file_path = ?3;",
                            -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_int64(stmt, 1, id);
         sqlite3_bind_text(stmt, 2, backup_path, -1, SQLITE_TRANSIENT);

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * Internal header file for MP4 writer implementation
  */
@@ -75,7 +82,9 @@ int transcode_pcm_to_aac(const AVCodecParameters *codec_params,
  * Transcode an audio packet from PCM to AAC
  *
  * @param stream_name Name of the stream
- * @param in_pkt Input packet (PCM format)
+ * @param in_pkt Input PCM packet, or NULL to receive remaining buffered AAC.
+ *               After each input, call with NULL until out_pkt->size is zero.
+ *               This does not flush/end the encoder.
  * @param out_pkt Output packet (AAC) - must be allocated by caller
  * @param input_stream Original input stream
  * @return 0 on success, negative on error
@@ -85,11 +94,42 @@ int transcode_audio_packet(const char *stream_name,
                           AVPacket *out_pkt,
                           const AVStream *input_stream);
 
+/* Drain delayed PCM/AAC data at end of the final recording segment. */
+int transcode_audio_flush(const char *stream_name, AVPacket ***packets_out,
+                          int *packet_count_out, int *discard_padding_out);
+
 /**
  * Clean up the audio transcoder for a stream
  *
  * @param stream_name Name of the stream
  */
 void cleanup_audio_transcoder(const char *stream_name);
+
+/**
+ * Opt the stream's audio transcoder in or out of the voice-enhancement filter
+ * chain (afftdn / highpass / lowpass — see discussion #395).
+ *
+ * Safe to call before the transcoder slot exists; the flag is staged and
+ * applied when the slot is allocated.  Safe to call repeatedly during a
+ * recording session — the filter graph is rebuilt lazily on the next packet
+ * after a state flip.
+ *
+ * @param stream_name Stream name (same key used for transcode_audio_packet)
+ * @param enabled     Whether voice enhancement should be applied
+ */
+void set_audio_voice_enhancement(const char *stream_name, bool enabled);
+
+/**
+ * Query the effective voice-enhancement state for a stream.
+ *
+ * Returns the live transcoder's flag when a slot is allocated, otherwise the
+ * staged opt-in set via set_audio_voice_enhancement(), or false when neither
+ * exists.  Mirrors the lookup init_audio_transcoder() performs, so callers can
+ * read back exactly what the transcode path will use.
+ *
+ * @param stream_name Stream name (same key used for transcode_audio_packet)
+ * @return true if voice enhancement is (or will be) applied for this stream
+ */
+bool get_audio_voice_enhancement(const char *stream_name);
 
 #endif /* MP4_WRITER_INTERNAL_H */

@@ -1,11 +1,18 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include "video/ffmpeg_utils.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "core/url_utils.h"
+#include "utils/strings.h"
 #include "video/ffmpeg_leak_detector.h"
 #include "video/stream_protocol.h"
 
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
@@ -19,6 +26,42 @@
 /**
  * Log FFmpeg error
  */
+uint8_t *ffmpeg_frame_to_rgb24_padded(const AVFrame *frame, size_t *rgb_size_out) {
+    if (rgb_size_out) *rgb_size_out = 0;
+    if (!frame || frame->width <= 0 || frame->height <= 0 ||
+        frame->format == AV_PIX_FMT_NONE || frame->hw_frames_ctx || !frame->data[0]) {
+        return NULL;
+    }
+
+    struct SwsContext *sws_ctx = sws_getContext(
+        frame->width, frame->height, frame->format,
+        frame->width, frame->height, AV_PIX_FMT_RGB24,
+        SWS_BILINEAR, NULL, NULL, NULL);
+    if (!sws_ctx) return NULL;
+
+    size_t rgb_size = (size_t)frame->width * (size_t)frame->height * 3;
+    uint8_t *rgb_buf = malloc(rgb_size + RGB24_SWS_TAIL_PADDING);
+    if (!rgb_buf) {
+        sws_freeContext(sws_ctx);
+        return NULL;
+    }
+    /* Zero the slack so an unconverted right edge or the padding itself never
+     * leaks uninitialised heap bytes into JPEGs sent to a detector. */
+    memset(rgb_buf + rgb_size, 0, RGB24_SWS_TAIL_PADDING);
+
+    uint8_t *rgb_data[4] = {rgb_buf, NULL, NULL, NULL};
+    int rgb_linesize[4]  = {frame->width * 3, 0, 0, 0};
+    int rows = sws_scale(sws_ctx, (const uint8_t * const *)frame->data, frame->linesize,
+                         0, frame->height, rgb_data, rgb_linesize);
+    sws_freeContext(sws_ctx);
+    if (rows <= 0) {
+        free(rgb_buf);
+        return NULL;
+    }
+    if (rgb_size_out) *rgb_size_out = rgb_size;
+    return rgb_buf;
+}
+
 void log_ffmpeg_error(int err, const char *message) {
     char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
     av_strerror(err, error_buf, AV_ERROR_MAX_STRING_SIZE);
@@ -184,74 +227,12 @@ void comprehensive_ffmpeg_cleanup(AVFormatContext **input_ctx, AVCodecContext **
         log_debug("Cleaned up AVCodecContext");
     }
 
-    // Clean up input context with special handling for parsers and internal buffers
+    // The demuxer owns stream codec parameters, including extradata and
+    // channel layouts. Clearing those pointers before closing loses the
+    // allocations; let FFmpeg release them along with the input context.
     if (input_ctx && *input_ctx) {
-        AVFormatContext *ctx = *input_ctx;
-
-        // MEMORY LEAK FIX: Manually clean up parsers and internal buffers
-        // This addresses the memory leaks in avformat_find_stream_info
-        if (ctx->nb_streams > 0) {
-            for (unsigned int i = 0; i < ctx->nb_streams; i++) {
-                if (ctx->streams[i]) {
-                    // Clean up any codec parameters
-                    if (ctx->streams[i]->codecpar) {
-                        // We don't free codecpar directly as it's managed by the stream
-                        // But we can clear any internal buffers
-                        if (ctx->streams[i]->codecpar->extradata) {
-                            // The extradata is freed by avformat_close_input, but we'll
-                            // clear the pointer to prevent potential use-after-free
-                            ctx->streams[i]->codecpar->extradata = NULL;
-                            ctx->streams[i]->codecpar->extradata_size = 0;
-                        }
-
-                        // CRITICAL FIX: Explicitly clean up any internal allocations made by avcodec_parameters_from_context
-                        // This addresses the memory leak shown in Valgrind
-                        AVCodecParameters *codecpar = ctx->streams[i]->codecpar;
-                        if (codecpar) {
-                            // Reset fields that might contain allocated memory
-                            if (codecpar->extradata) {
-                                codecpar->extradata = NULL;
-                                codecpar->extradata_size = 0;
-                            }
-
-                            // Clear any other fields that might have allocated memory
-                            codecpar->ch_layout.u.mask = 0;
-                            if (codecpar->ch_layout.nb_channels > 0) {
-                                codecpar->ch_layout.nb_channels = 0;
-                            }
-
-                            // ENHANCED FIX: Create a temporary codec context to force cleanup of internal allocations
-                            // This is a workaround for FFmpeg's internal memory management issues
-                            const AVCodec *codec = avcodec_find_decoder(codecpar->codec_id);
-                            if (codec) {
-                                AVCodecContext *temp_ctx = avcodec_alloc_context3(codec);
-                                if (temp_ctx) {
-                                    // Copy parameters to the context
-                                    int ret = avcodec_parameters_to_context(temp_ctx, codecpar);
-                                    if (ret >= 0) {
-                                        // Now copy back to parameters - this will reallocate and clean up any leaks
-                                        avcodec_parameters_from_context(codecpar, temp_ctx);
-                                    }
-                                    // Free the temporary context
-                                    avcodec_free_context(&temp_ctx);
-                                }
-                            }
-
-                            // Zero out the entire structure to ensure no pointers remain
-                            memset(codecpar, 0, sizeof(AVCodecParameters));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Now use our safe cleanup function
         safe_avformat_cleanup(input_ctx);
     }
-
-    // Note: We're not using aggressive memory cleanup techniques here
-    // to avoid potential segmentation faults
-    // Instead, we rely on FFmpeg's own memory management
 
     log_info("Comprehensive FFmpeg resource cleanup completed");
 }
@@ -272,7 +253,11 @@ int periodic_ffmpeg_reset(AVFormatContext **input_ctx_ptr, const char *url, int 
         return -1;
     }
 
-    log_info("Performing periodic FFmpeg resource reset for URL: %s", url);
+    char safe_url[MAX_URL_LENGTH];
+    if (url_redact_for_logging(url, safe_url, sizeof(safe_url)) != 0) {
+        safe_strcpy(safe_url, "[invalid-url]", sizeof(safe_url), 0);
+    }
+    log_info("Performing periodic FFmpeg resource reset for URL: %s", safe_url);
 
     // Dump current FFmpeg allocations for debugging
     ffmpeg_dump_allocations();
@@ -334,145 +319,6 @@ int periodic_ffmpeg_reset(AVFormatContext **input_ctx_ptr, const char *url, int 
 
     log_info("Successfully reset FFmpeg resources");
     return 0;
-}
-
-/**
- * Create a directory recursively (like mkdir -p)
- */
-int mkdir_recursive(const char *path) {
-    if (!path || !*path) {
-        return -1;
-    }
-
-    // Make a mutable copy of the path
-    char *path_copy = strdup(path);
-    if (!path_copy) {
-        log_error("Failed to allocate memory for path copy");
-        return -1;
-    }
-
-    // Iterate through path components and create each directory
-    char *p = path_copy;
-
-    // Skip leading slash for absolute paths
-    if (*p == '/') {
-        p++;
-    }
-
-    while (*p) {
-        // Find next slash
-        while (*p && *p != '/') {
-            p++;
-        }
-
-        char saved = *p;
-        *p = '\0';
-
-        // Create this directory level
-        if (mkdir(path_copy, 0755) != 0 && errno != EEXIST) {
-            log_error("Failed to create directory %s: %s", path_copy, strerror(errno));
-            free(path_copy);
-            return -1;
-        }
-
-        *p = saved;
-        if (*p) {
-            p++;
-        }
-    }
-
-    free(path_copy);
-    return 0;
-}
-
-/**
- * Set permissions on a file or directory (like chmod)
- */
-int chmod_path(const char *path, mode_t mode) {
-    if (!path || !*path) {
-        return -1;
-    }
-
-    if (chmod(path, mode) != 0) {
-        log_warn("Failed to chmod %s: %s", path, strerror(errno));
-        return -1;
-    }
-
-    return 0;
-}
-
-/**
- * Recursively set permissions on a directory and its contents (like chmod -R)
- * Note: This is a simplified version that only sets permissions on the directory itself
- * For full recursive chmod, we would need to walk the directory tree
- */
-int chmod_recursive(const char *path, mode_t mode) {
-    if (!path || !*path) {
-        return -1;
-    }
-
-    // Open as a directory first (O_NOFOLLOW prevents following symlinks, eliminating
-    // the TOCTOU race between the old lstat() check and chmod() on the same path).
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    bool is_dir = (fd >= 0);
-
-    if (!is_dir) {
-        if (errno == ENOTDIR) {
-            // Not a directory — open as a regular file, still with O_NOFOLLOW
-            fd = open(path, O_RDONLY | O_NOFOLLOW);
-        }
-        if (fd < 0) {
-            if (errno == ELOOP) {
-                // Path is a symlink — skip without error (don't follow)
-                return 0;
-            }
-            log_warn("Failed to open %s: %s", path, strerror(errno));
-            return -1;
-        }
-    }
-
-    // Apply permissions atomically through the open fd (no TOCTOU)
-    if (fchmod(fd, mode) != 0) {
-        log_warn("Failed to fchmod %s: %s", path, strerror(errno));
-        close(fd);
-        return -1;
-    }
-
-    if (!is_dir) {
-        close(fd);
-        return 0;
-    }
-
-    // Directory: use fdopendir so readdir operates on the already-open fd
-    DIR *dir = fdopendir(fd);
-    if (!dir) {
-        log_warn("Failed to fdopendir %s: %s", path, strerror(errno));
-        close(fd);
-        return -1;
-    }
-    // fd is now owned by dir; do not close it separately
-
-    const struct dirent *entry;
-    char full_path[PATH_MAX];
-    int result = 0;
-
-    while ((entry = readdir(dir)) != NULL) {
-        // Skip . and ..
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-
-        snprintf(full_path, sizeof(full_path), "%s/%s", path, entry->d_name);
-
-        // Recursively chmod (opens each entry with O_NOFOLLOW)
-        if (chmod_recursive(full_path, mode) != 0) {
-            result = -1;
-            // Continue processing other entries
-        }
-    }
-
-    closedir(dir); // also closes fd
-    return result;
 }
 
 /**
@@ -1138,8 +984,10 @@ int ffmpeg_concat_ts_to_mp4(const char **segment_paths, int segment_count,
         dts_offset[i] = 0;
     }
 
-    // Set movflags for faststart (moov atom at beginning)
-    av_dict_set(&opts, "movflags", "+faststart", 0);
+    // Snapshot the live option when opening this MP4 output.
+    if (config_get_mp4_faststart(&g_config)) {
+        av_dict_set(&opts, "movflags", "+faststart", 0);
+    }
 
     // Open output file
     if (!(output_ctx->oformat->flags & AVFMT_NOFILE)) {

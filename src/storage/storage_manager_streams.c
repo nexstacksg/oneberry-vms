@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file storage_manager_streams.c
  * @brief Implementation of stream-specific storage management functions
@@ -14,6 +21,7 @@
 #include "database/db_streams.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "utils/strings.h"
 #include <cjson/cJSON.h>
 
 /**
@@ -36,19 +44,20 @@ int get_stream_storage_usage(const char *storage_path, stream_storage_info_t *st
         return -1;
     }
 
-    // Get all stream names from database
-    char (*stream_names)[MAX_STREAM_NAME] = calloc((size_t)max_streams, MAX_STREAM_NAME);
+    // Get all stream names from database without placing a MAX_STREAMS-sized
+    // buffer on the HTTP worker's stack.
+    int name_limit = MAX_STREAMS < max_streams ? MAX_STREAMS : max_streams;
+    char (*stream_names)[MAX_STREAM_NAME] = calloc((size_t)name_limit, sizeof(*stream_names));
     if (!stream_names) {
-        log_error("Failed to allocate stream names for storage usage");
+        log_error("Failed to allocate stream-name buffer for storage usage");
         return -1;
     }
-
-    int name_count = get_all_stream_names(stream_names, max_streams);
+    int name_count = get_all_stream_names(stream_names, name_limit);
 
     if (name_count <= 0) {
         log_debug("No streams found in database for storage usage");
         free(stream_names);
-        return 0;
+        return name_count;
     }
 
     int stream_count = 0;
@@ -59,17 +68,18 @@ int get_stream_storage_usage(const char *storage_path, stream_storage_info_t *st
             total_bytes = 0; // Treat errors as zero
         }
 
-        // Get recording count from DB
-        int rec_count = get_recording_count(0, 0, stream_names[i], 0, NULL, -1, NULL, 0, NULL, NULL);
+        // Get recording count from DB (completed segments only — matches the
+        // completed-only size accounting above)
+        int rec_count = get_recording_count(0, 0, stream_names[i], 0, NULL, -1,
+                                            NULL, 0, NULL, NULL, false);
         if (rec_count < 0) {
             rec_count = 0; // Treat errors as zero
         }
 
         // Only include streams that have recordings or storage
         // (include all to match previous behavior of including dirs with HLS segments)
-        strncpy(stream_info[stream_count].name, stream_names[i],
-                sizeof(stream_info[stream_count].name) - 1);
-        stream_info[stream_count].name[sizeof(stream_info[stream_count].name) - 1] = '\0';
+        safe_strcpy(stream_info[stream_count].name, stream_names[i],
+                sizeof(stream_info[stream_count].name), 0);
         stream_info[stream_count].size_bytes = (unsigned long)total_bytes;
         stream_info[stream_count].recording_count = rec_count;
         stream_count++;

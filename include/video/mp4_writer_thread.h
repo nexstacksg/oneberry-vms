@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * MP4 Writer Thread Header
  * 
@@ -16,6 +23,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include "core/config.h"
+#include "video/stream_frame_rate.h"
 
 // Forward declaration
 typedef struct mp4_writer mp4_writer_t;
@@ -45,6 +53,7 @@ typedef struct {
 
     // Stream name for telemetry instrumentation
     char stream_name[MAX_STREAM_NAME];
+    stream_frame_rate_measurement_t fps_measurement;
 } segment_info_t;
 
 /**
@@ -52,7 +61,7 @@ typedef struct {
  */
 typedef struct {
     pthread_t thread;         // Recording thread
-    int running;              // Flag indicating if the thread is running
+    atomic_int running;       // Flag indicating if the thread is running
     char rtsp_url[MAX_PATH_LENGTH]; // URL of the RTSP stream to record
     atomic_int shutdown_requested;  // Flag indicating if shutdown was requested
     mp4_writer_t *writer;     // MP4 writer instance

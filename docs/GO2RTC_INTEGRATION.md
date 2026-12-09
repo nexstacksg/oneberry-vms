@@ -10,6 +10,46 @@ go2rtc is a lightweight, high-performance WebRTC server that can be used to stre
 - Maintaining existing HLS and MP4 recording functionality
 - Seamless management of go2rtc alongside the main LightNVR application
 
+### High-resolution and HEVC live video
+
+The camera's original stream remains the first source for recording and native
+playback. When a client needs H.264, LightNVR supplies an on-demand compatibility
+producer. Its default software profile fits video within 1920 × 1080, preserves
+the aspect ratio, avoids upscaling, and outputs 8-bit YUV 4:2:0 without B-frames.
+For example, a 7680 × 2160 panoramic camera produces a 1920 × 540 preview while
+its original HEVC stream remains available at 7680 × 2160 for recording.
+
+Decoder, filter and encoder workers are bounded to avoid allocating a frame
+buffer for every host CPU. The existing FFmpeg memory guard remains enabled.
+When hardware acceleration is enabled, known source dimensions also bound the
+hardware preview. A software producer follows it if hardware startup fails.
+Unknown substream dimensions are not inferred from the main stream.
+
+WebRTC and MSE first try the client's advertised codecs. If HEVC negotiation
+succeeds but video cannot play, the player tries H.264 once before its normal
+transport fallback/error handling. Metadata or audio alone no longer counts as
+successful video startup. This retry changes only that viewer's connection.
+
+These defaults can be customized with the existing
+[go2rtc config override](GO2RTC_CONFIG_OVERRIDE.md) (`ffmpeg.h264`, `ffmpeg.rtsp`)
+or a stream source override. Existing custom templates take precedence. A
+separately configured H.264 substream is still the cheapest option for a grid
+with many cameras; conversion of the main stream is available when a camera
+does not provide a usable substream.
+
+## Live audio and Record Audio
+
+**Record Audio** controls whether recordings contain audio. It does not mute Live
+View. WebRTC can only carry Opus and G.711, so main streams keep a `#audio=opus`
+FFmpeg source for cameras that send AAC. Muted WebRTC tiles do not request audio,
+so that process starts when a viewer first unmutes a tile, which briefly reconnects
+it, and stops when the viewer leaves or reloads. Tiles with two-way talk enabled
+request audio from the start. Sub-streams do not get this source, so a tile on an
+AAC sub-stream is silent over WebRTC.
+To remove audio from Live View entirely, use the instance audio policy
+(`audio_disabled`). Adding `#noaudio` to a stream URL only removes this FFmpeg
+source; audio the camera sends in a codec the player supports still plays.
+
 ## Architecture
 
 The integration consists of three main components:
@@ -43,18 +83,20 @@ The integration consists of three main components:
 ### Prerequisites
 
 - LightNVR installed and configured
-- go2rtc binary (can be installed using the provided script)
+- The OpenSensor go2rtc fork pinned by this repository. Upstream go2rtc lacks
+  the media-policy acknowledgement required for live view in LightNVR 0.48.x.
 
 ### Installing go2rtc
 
-A script is provided to download and install go2rtc:
+Initialize the submodule, then build and install the compatible fork:
 
 ```bash
+git submodule update --init go2rtc
 sudo ./scripts/install_go2rtc.sh
 ```
 
 By default, this will:
-- Download the latest go2rtc binary for your architecture
+- Build the pinned go2rtc source for the host architecture (requires Go)
 - Install it to `/usr/local/bin/go2rtc`
 - Create a configuration directory at `/etc/lightnvr/go2rtc`
 - Generate a basic configuration file
@@ -66,6 +108,10 @@ sudo ./scripts/install_go2rtc.sh --install-dir /custom/path --config-dir /custom
 ```
 
 Run `./scripts/install_go2rtc.sh --help` for more options.
+For an ARMv7 target built on another machine, pass `--arch armv7l` and stage
+the binary in a writable `--install-dir`. Do not substitute an upstream release:
+LightNVR rejects its media responses because it cannot enforce camera and audio
+permissions.
 
 ### Building LightNVR with go2rtc Support
 
@@ -107,19 +153,19 @@ No additional configuration is required for basic functionality.
 
 ### WebRTC URLs
 
-WebRTC stream URLs follow this format:
+Browser signaling uses the dashboard origin through the authenticated routes documented in [Reverse Proxy & HTTPS](REVERSE_PROXY.md). WebRTC SDP is posted to `/go2rtc/api/webrtc?src=<stream-id>`; MSE connects to `/go2rtc/api/ws?src=<stream-id>`. Keep port 1984 on loopback.
 
-```
-http://[server-address]:[go2rtc-port]/webrtc/[stream-id]
-```
-
-For example, if your server is at `192.168.1.100`, go2rtc is running on port `1984`, and your stream ID is `camera1`, the WebRTC URL would be:
-
-```
-http://192.168.1.100:1984/webrtc/camera1
-```
-
-These URLs can be used in web applications that support WebRTC, including the LightNVR web interface.
+Managed go2rtc also binds RTSP to `127.0.0.1` (default port 8554). External direct
+RTSP clients must move to LightNVR playback; the local recorder still uses RTSP.
+A final managed configuration pins both listeners after user overrides and
+disables extra HTTPS/Unix API listeners. It leaves WebRTC ICE media connectivity
+available. Use the maintained OpenSensor fork shipped with LightNVR; older or
+incompatible external binaries fail closed for protected playback. The fork's
+media lease callback requires LightNVR's web listener to be reachable at
+`127.0.0.1` in the same network namespace. A web listener bound only to a
+non-loopback address will deny playback rather than bypass authorization.
+See [media authority requirements and revocation timing](CONFIGURATION.md#media-authority-deployment-requirements)
+and [override behavior and external-service limits](GO2RTC_CONFIG_OVERRIDE.md).
 
 ## Configuration
 
@@ -135,7 +181,7 @@ Example configuration:
 
 ```yaml
 api:
-  listen: :1984
+  listen: 127.0.0.1:1984
 
 webrtc:
   ice_servers:
@@ -170,7 +216,8 @@ LightNVR includes a health monitoring system for go2rtc:
 - **Auto-restart**: Automatically restarts go2rtc if it becomes unresponsive
 
 Key files:
-- `src/video/go2rtc/go2rtc_health.c`: Health monitoring implementation
+- `src/video/go2rtc/go2rtc_integration.c`: the unified health monitor thread and `go2rtc_integration_check_health()`
+- `src/video/go2rtc/go2rtc_process.c`: starting, supervising and restarting the go2rtc child process
 
 ## Frame Extraction for Detection
 
@@ -214,6 +261,36 @@ This approach:
 
 - go2rtc logs are stored in `[GO2RTC_CONFIG_DIR]/go2rtc.log`
 - LightNVR logs contain information about go2rtc integration
+
+### Isolating a main-stream playback failure
+
+1. Record the camera model/firmware, browser/OS, hardware acceleration setting,
+   and whether the failure affects WebRTC, MSE, or both. Set the stream's Codec
+   hint to Auto unless the actual codec has been verified. An RTSP URL containing
+   `h264` does not establish the codec returned by the camera.
+2. Use `ffprobe -rtsp_transport tcp -show_streams '<CAMERA_MAIN_RTSP_URL>'`
+   inside the container to check codec, dimensions, profile and frame rate.
+3. Decode the camera directly, then decode its original go2rtc relay. For an HEVC
+   stream, run each command for 30 seconds (substitute the actual URL/name/port):
+
+   ```sh
+   ffmpeg -hide_banner -loglevel warning -threads:v 2 -rtsp_transport tcp -i '<CAMERA_MAIN_RTSP_URL>' -t 30 -map 0:v:0 -an -f null -
+   ffmpeg -hide_banner -loglevel warning -threads:v 2 -rtsp_transport tcp -i 'rtsp://127.0.0.1:8554/<STREAM_NAME>?video=h265' -t 30 -map 0:v:0 -an -f null -
+   ```
+
+   These commands decode video; a successful `-c copy` test alone cannot prove
+   that frames are decodable. Persistent `PPS changed between slices`, missing
+   POC references, or RPS errors on the direct connection require investigation
+   of the camera firmware/stream/network. Errors only through the relay narrow
+   the investigation to go2rtc. Compare more than the initial keyframe interval.
+4. Check `go2rtc.log` for encoder initialization failures or `ffmpeg guard: ...
+   killing transcoder` while opening Live View. Share sanitized logs and the
+   Settings → Show effective config output, along with both decode results.
+
+The compatibility profile cannot repair an undecodable source bitstream. Its
+failure messages distinguish codec mismatch, decode errors, conversion failure,
+and resource exhaustion when that information is returned by go2rtc; full
+decoder diagnostics remain in the server log.
 
 ## References
 

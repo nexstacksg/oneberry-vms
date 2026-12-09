@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef API_HANDLERS_TIMELINE_H
 #define API_HANDLERS_TIMELINE_H
 
@@ -10,15 +17,31 @@
 typedef struct {
     uint64_t id;
     char stream_name[64];
-    char file_path[256];
+    char camera_uuid[CAMERA_UUID_STRING_SIZE];
+    char file_path[MAX_PATH_LENGTH];
+    time_t start_time;
+    time_t end_time;      // for in_progress segments: effective end ("now")
+    uint64_t size_bytes;
+    uint64_t duration_ms;        // archive segment duration (0 = unknown)
+    time_t first_keyframe_time;  // 0 = unknown
+    time_t last_keyframe_time;   // 0 = unknown
+    bool has_detection;
+    bool protected;
+    bool in_progress;     // segment is still being recorded (#482)
+    char trigger_type[16];
+    int schedule_restricted; // -1 = unknown/legacy, 0 = no, 1 = yes
+} timeline_segment_t;
+
+/** Bounded overview interval produced from any number of recording rows. */
+typedef struct {
+    uint64_t first_recording_id;
     time_t start_time;
     time_t end_time;
     uint64_t size_bytes;
-    uint64_t duration_ms;
-    time_t first_keyframe_time;
-    time_t last_keyframe_time;
+    int source_segment_count;
     bool has_detection;
-} timeline_segment_t;
+    bool protected;
+} timeline_coverage_interval_t;
 
 /**
  * Get timeline segments for a specific stream and time range
@@ -32,7 +55,30 @@ typedef struct {
  * @return Number of segments found, or -1 on error
  */
 int get_timeline_segments(const char *stream_name, time_t start_time, time_t end_time,
-                         timeline_segment_t *segments, int max_segments, int has_detection);
+                         timeline_segment_t *segments, int max_segments);
+
+/**
+ * Get timeline segments by immutable capture-time camera UUID. This continues
+ * to find recordings made before a camera was renamed and intentionally omits
+ * unresolved legacy rows whose camera_uuid is NULL.
+ */
+int get_timeline_segments_by_camera_uuid(
+    const char *camera_uuid, time_t start_time, time_t end_time,
+    timeline_segment_t *segments, int max_segments);
+
+/**
+ * Aggregate all recording rows into zoom-sized coverage buckets. The returned
+ * interval count is bounded while source_segment_count reports the complete
+ * number of rows scanned.
+ */
+int get_timeline_coverage_by_camera_uuid(
+    const char *camera_uuid, time_t start_time, time_t end_time,
+    timeline_coverage_interval_t *intervals, int max_intervals,
+    int *source_segment_count, int *bucket_seconds);
+
+/** Resolve the exact recording that contains a playback cursor. */
+int get_timeline_segment_at_by_camera_uuid(
+    const char *camera_uuid, time_t timestamp, timeline_segment_t *segment);
 
 /**
  * Handle GET request for timeline segments

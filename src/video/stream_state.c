@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +17,7 @@
 #include "video/stream_state.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "utils/strings.h"
 #include "video/stream_reader.h"
 #include "video/hls_streaming.h"
 #include "video/mp4_recording.h"
@@ -33,6 +41,18 @@ static stream_state_manager_t **stream_states = NULL;
 static int states_capacity = 0;  // allocated slot count
 static pthread_mutex_t states_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool initialized = false;
+/* Protected by states_mutex. Teardown retains registry ownership while
+ * releasing the lock for stop callbacks that need to look up their state. */
+static bool states_shutting_down = false;
+
+/* Final disposal only: both mutexes were initialized, registry ownership is
+ * exclusive, and producers/callbacks have already quiesced. This does not
+ * change the lifetime contract of pointers borrowed from registry lookups. */
+static void dispose_stream_state(stream_state_manager_t *state) {
+    pthread_mutex_destroy(&state->mutex);
+    pthread_mutex_destroy(&state->state_mutex);
+    free(state);
+}
 
 // The state array is allocated once for MAX_STREAMS cameras and never moved,
 // so threads walking it never see it reallocated under them.
@@ -48,14 +68,15 @@ static int ensure_stream_state_capacity_locked(int min_capacity) {
  * Initialize the stream state management system
  */
 int init_stream_state_manager(int max_streams) {
-    if (initialized) {
-        return 0;  // Already initialized
-    }
-
     (void)max_streams;  // always sized for MAX_STREAMS cameras
     max_streams = MAX_STREAMS;
 
     pthread_mutex_lock(&states_mutex);
+
+    if (initialized) {
+        pthread_mutex_unlock(&states_mutex);
+        return 0;  // Already initialized
+    }
 
     stream_states = (stream_state_manager_t **)calloc(max_streams, sizeof(stream_state_manager_t *));
     if (!stream_states) {
@@ -76,31 +97,36 @@ int init_stream_state_manager(int max_streams) {
  * Shutdown the stream state management system
  */
 void shutdown_stream_state_manager(void) {
-    if (!initialized) {
+    pthread_mutex_lock(&states_mutex);
+    if (!initialized || states_shutting_down) {
+        pthread_mutex_unlock(&states_mutex);
         return;
     }
+    states_shutting_down = true;
 
-    pthread_mutex_lock(&states_mutex);
-
-    // Stop and clean up all streams
+    /* The caller must quiesce request/stream producers and outstanding users
+     * of borrowed state pointers before final teardown. This guard excludes
+     * registry mutations; it does not make borrowed-pointer use concurrent
+     * with disposal safe or guarantee worker termination after a stop timeout.
+     * Keep each entry discoverable during its synchronous stop callback. */
     for (int i = 0; i < states_capacity; i++) {
         if (stream_states[i]) {
+            stream_state_manager_t *state = stream_states[i];
             // Make a local copy of the stream name for logging
             char stream_name[MAX_STREAM_NAME];
-            strncpy(stream_name, stream_states[i]->name, MAX_STREAM_NAME - 1);
-            stream_name[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(stream_name, state->name, MAX_STREAM_NAME, 0);
 
-            // Stop the stream if it's active
-            if (stream_states[i]->state == STREAM_STATE_ACTIVE ||
-                stream_states[i]->state == STREAM_STATE_STARTING) {
-                stop_stream_with_state(stream_states[i], false);
+            // Stop/wait for stream operations before disposal, including transitional states
+            if (state->state == STREAM_STATE_ACTIVE ||
+                state->state == STREAM_STATE_STARTING ||
+                state->state == STREAM_STATE_RECONNECTING ||
+                state->state == STREAM_STATE_STOPPING) {
+                pthread_mutex_unlock(&states_mutex);
+                stop_stream_with_state(state, false);
+                pthread_mutex_lock(&states_mutex);
             }
 
-            // Destroy mutex
-            pthread_mutex_destroy(&stream_states[i]->mutex);
-
-            // Free the state manager
-            free(stream_states[i]);
+            dispose_stream_state(state);
             stream_states[i] = NULL;
 
             log_info("Cleaned up stream state for '%s' during shutdown", stream_name);
@@ -111,6 +137,7 @@ void shutdown_stream_state_manager(void) {
     stream_states = NULL;
     states_capacity = 0;
     initialized = false;
+    states_shutting_down = false;
     pthread_mutex_unlock(&states_mutex);
 
     log_info("Stream state manager shutdown");
@@ -120,12 +147,17 @@ void shutdown_stream_state_manager(void) {
  * Create a new stream state manager
  */
 stream_state_manager_t *create_stream_state(const stream_config_t *config) {
-    if (!config || !initialized) {
+    if (!config) {
         log_error("Invalid parameters or state manager not initialized");
         return NULL;
     }
 
     pthread_mutex_lock(&states_mutex);
+    if (!initialized || states_shutting_down) {
+        pthread_mutex_unlock(&states_mutex);
+        log_error("State manager is not initialized or is shutting down");
+        return NULL;
+    }
 
     // Find an empty slot
     int slot = -1;
@@ -185,8 +217,7 @@ stream_state_manager_t *create_stream_state(const stream_config_t *config) {
     memcpy(&state->config, config, sizeof(stream_config_t));
 
     // Initialize name
-    strncpy(state->name, config->name, MAX_STREAM_NAME - 1);
-    state->name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(state->name, config->name, MAX_STREAM_NAME, 0);
 
     // Initialize state
     state->state = STREAM_STATE_INACTIVE;
@@ -440,6 +471,41 @@ int set_stream_feature(stream_state_manager_t *state, const char *feature, bool 
 
     pthread_mutex_unlock(&state->mutex);
 
+    // Recording start/stop is driven by the ACTUAL recording-thread state, not by
+    // the cached feature-flag delta (`changed`). Earlier in the PUT stream-update
+    // worker, update_stream_state_config() (via set_stream_detection_params /
+    // set_stream_detection_recording) can pre-sync features.recording_enabled to the
+    // requested value before we reach here. That made the `changed` guard below
+    // evaluate false and silently skip stop_mp4_recording() — the root cause of
+    // "set to No Recording but the stream kept recording" (#460). Handling recording
+    // idempotently and independently of `changed` (start only if not already
+    // recording, stop only if actually recording) fixes that and is safe to run on
+    // every update. The MP4 recording thread is separate from the stream state
+    // machine, so the stop must happen even when the stream is not ACTIVE.
+    if (strcmp(feature, "recording") == 0) {
+        int actively_recording = get_recording_state(state->name);
+        if (enabled) {
+            // Only start a new recording thread when the stream is ACTIVE and not
+            // already recording; otherwise start_stream_with_state() will begin
+            // recording on the next successful connection.
+            if (current_state == STREAM_STATE_ACTIVE && actively_recording != 1) {
+                log_info("Starting recording for stream '%s'", state->name);
+                #ifdef USE_GO2RTC
+                go2rtc_integration_start_recording(state->name);
+                #else
+                start_mp4_recording(state->name);
+                #endif
+            } else if (current_state != STREAM_STATE_ACTIVE) {
+                log_info("Stream '%s' is not ACTIVE (state=%d), recording will start when stream becomes active",
+                        state->name, current_state);
+            }
+        } else if (actively_recording == 1) {
+            // Always stop an in-progress recording regardless of stream state.
+            log_info("Stopping recording for stream '%s' (state=%d)", state->name, current_state);
+            stop_mp4_recording(state->name);
+        }
+    }
+
     if (changed) {
         log_info("Feature '%s' %s for stream '%s'",
                 feature, enabled ? "enabled" : "disabled", state->name);
@@ -447,53 +513,27 @@ int set_stream_feature(stream_state_manager_t *state, const char *feature, bool 
         log_info("Stream '%s' current_state=%d (ACTIVE=%d), applying feature change",
                 state->name, current_state, STREAM_STATE_ACTIVE);
 
-        if (strcmp(feature, "recording") == 0) {
-            // Recording start/stop runs independently of the stream state machine.
-            // The MP4 recording thread is a separate thread that must be explicitly
-            // stopped whenever recording is disabled — even if the stream is currently
-            // reconnecting, starting, or in any other non-ACTIVE state.  Skipping the
-            // stop here was the root cause of "disabled saving to disk but it kept
-            // recording" (the recording thread was already running and the ACTIVE guard
-            // prevented stop_mp4_recording from being called).
-            if (enabled) {
-                // Only start a new recording thread when the stream is ACTIVE and
-                // actually producing data; the start_stream_with_state path will
-                // start recording on the next successful connection otherwise.
-                if (current_state == STREAM_STATE_ACTIVE) {
-                    log_info("Starting recording for stream '%s'", state->name);
-                    #ifdef USE_GO2RTC
-                    go2rtc_integration_start_recording(state->name);
-                    #else
-                    start_mp4_recording(state->name);
-                    #endif
-                } else {
-                    log_info("Stream '%s' is not ACTIVE (state=%d), recording will start when stream becomes active",
-                            state->name, current_state);
+        // Recording is handled above, independently of `changed`.
+        if (strcmp(feature, "recording") != 0) {
+            if (current_state == STREAM_STATE_ACTIVE) {
+                // All other feature changes (streaming, detection) are only applied
+                // when the stream is ACTIVE — they rely on live data flow.
+                if (strcmp(feature, "streaming") == 0) {
+                    if (enabled) {
+                        stream_start_hls(state->name);
+                    } else {
+                        stream_stop_hls(state->name);
+                    }
+                } else if (strcmp(feature, "detection") == 0 || strcmp(feature, "motion_detection") == 0) {
+                    // For detection features, we need to restart the stream
+                    log_info("Restarting stream '%s' to apply detection settings", state->name);
+                    stop_stream_with_state(state, false);
+                    start_stream_with_state(state);
                 }
             } else {
-                // Always stop recording regardless of stream state.
-                log_info("Calling stop_mp4_recording for stream '%s' (state=%d)",
+                log_info("Stream '%s' is not ACTIVE (state=%d), skipping non-recording feature application",
                         state->name, current_state);
-                stop_mp4_recording(state->name);
             }
-        } else if (current_state == STREAM_STATE_ACTIVE) {
-            // All other feature changes (streaming, detection) are only applied
-            // when the stream is ACTIVE — they rely on live data flow.
-            if (strcmp(feature, "streaming") == 0) {
-                if (enabled) {
-                    stream_start_hls(state->name);
-                } else {
-                    stream_stop_hls(state->name);
-                }
-            } else if (strcmp(feature, "detection") == 0 || strcmp(feature, "motion_detection") == 0) {
-                // For detection features, we need to restart the stream
-                log_info("Restarting stream '%s' to apply detection settings", state->name);
-                stop_stream_with_state(state, false);
-                start_stream_with_state(state);
-            }
-        } else {
-            log_info("Stream '%s' is not ACTIVE (state=%d), skipping non-recording feature application",
-                    state->name, current_state);
         }
     }
 
@@ -582,7 +622,6 @@ int start_stream_with_state(stream_state_manager_t *state) {
         log_info("Stream '%s' is now running", state->name);
 
         // Initialize telemetry slot with configured FPS
-        metrics_get_slot(state->name);
         if (state->config.fps > 0) {
             metrics_set_configured_fps(state->name, (double)state->config.fps);
         }
@@ -636,8 +675,7 @@ int stop_stream_with_state(stream_state_manager_t *state, bool wait_for_completi
 
     // Get stream name for logging
     char stream_name[MAX_STREAM_NAME];
-    strncpy(stream_name, state->name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, state->name, MAX_STREAM_NAME, 0);
 
     // Only disable callbacks if we're stopping the entire stream
     // If we're just disabling recording, we still want to keep callbacks enabled for HLS streaming
@@ -733,6 +771,14 @@ int handle_stream_error(stream_state_manager_t *state, int error_code, const cha
     // Log the error
     log_error("Stream '%s' error: %s (code: %d)", state->name, error_message, error_code);
 
+    // Persist the human-readable cause for the streams API / UI tooltip.
+    if (error_message) {
+        snprintf(state->last_error_message, sizeof state->last_error_message,
+                 "%s", error_message);
+    } else {
+        state->last_error_message[0] = '\0';
+    }
+
     // Record error in telemetry metrics (classify by error code)
     {
         const char *error_type = "io";
@@ -742,15 +788,22 @@ int handle_stream_error(stream_state_manager_t *state, int error_code, const cha
             error_type = "protocol";
         } else if (error_code == -EIO) {
             error_type = "io";
+        } else if (error_code == STREAM_ERR_MODEL_LOAD) {
+            error_type = "model";
         }
         metrics_record_error(state->name, error_type);
     }
 
+    // Permanent application-level errors that should NOT trigger reconnect:
+    // they will keep failing on every retry until the operator fixes config.
+    bool permanent_error = (error_code == STREAM_ERR_MODEL_LOAD);
+
     // Check if we should attempt reconnection
     bool should_reconnect = false;
 
-    // Only attempt reconnection if the stream was active
-    if (state->state == STREAM_STATE_ACTIVE) {
+    // Only attempt reconnection if the stream was active AND the error is
+    // transport-level (not a permanent config-level failure).
+    if (state->state == STREAM_STATE_ACTIVE && !permanent_error) {
         should_reconnect = true;
 
         // Update state to reconnecting
@@ -764,7 +817,7 @@ int handle_stream_error(stream_state_manager_t *state, int error_code, const cha
         // Record reconnect in telemetry
         metrics_record_reconnect(state->name);
     } else {
-        // If not active, just set to error state
+        // If not active, or a permanent error, just set to error state.
         state->state = STREAM_STATE_ERROR;
     }
 
@@ -867,11 +920,15 @@ stream_state_manager_t *get_stream_state_by_index(int index) {
  * Remove stream state manager
  */
 int remove_stream_state(stream_state_manager_t *state) {
-    if (!state || !initialized) {
+    if (!state) {
         return -1;
     }
 
     pthread_mutex_lock(&states_mutex);
+    if (!initialized || states_shutting_down) {
+        pthread_mutex_unlock(&states_mutex);
+        return -1;
+    }
 
     // Find the state in the array
     int slot = -1;
@@ -890,8 +947,7 @@ int remove_stream_state(stream_state_manager_t *state) {
 
     // Save stream name for logging
     char stream_name[MAX_STREAM_NAME];
-    strncpy(stream_name, state->name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, state->name, MAX_STREAM_NAME, 0);
 
     // Check reference count
     pthread_mutex_lock(&state->mutex);
@@ -904,6 +960,11 @@ int remove_stream_state(stream_state_manager_t *state) {
                 stream_name, ref_count);
         return -1;
     }
+
+    /* Claim exclusive removal ownership before dropping registry lock.
+     * This prevents concurrent remove_stream_state() calls from finding
+     * the same state while stop_stream_with_state() runs unlocked. */
+    stream_states[slot] = NULL;
 
     // Stop the stream if it's active
     if (state->state == STREAM_STATE_ACTIVE ||
@@ -918,13 +979,7 @@ int remove_stream_state(stream_state_manager_t *state) {
     // Remove timestamp tracker
     remove_timestamp_tracker(stream_name);
 
-    // Destroy mutexes
-    pthread_mutex_destroy(&state->mutex);
-    pthread_mutex_destroy(&state->state_mutex);
-
-    // Free the state manager
-    free(state);
-    stream_states[slot] = NULL;
+    dispose_stream_state(state);
 
     pthread_mutex_unlock(&states_mutex);
 

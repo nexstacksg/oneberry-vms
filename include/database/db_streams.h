@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef LIGHTNVR_DB_STREAMS_H
 #define LIGHTNVR_DB_STREAMS_H
 
@@ -10,8 +17,8 @@
  * Used for per-stream recording retention policies
  */
 typedef struct {
-    int retention_days;              // Regular recordings retention (0 = unlimited)
-    int detection_retention_days;    // Detection recordings retention (0 = unlimited)
+    int retention_days;              // -1 = global, 0 = unlimited, >0 = days
+    int detection_retention_days;    // -1 = global, 0 = unlimited, >0 = days
     uint64_t max_storage_mb;         // Storage quota in MB (0 = unlimited)
 } stream_retention_config_t;
 
@@ -31,6 +38,14 @@ uint64_t add_stream_config(const stream_config_t *stream);
  * @return 0 on success, non-zero on failure
  */
 int update_stream_config(const char *name, const stream_config_t *stream);
+
+/**
+ * Set a stream's privacy mode (the only writer of privacy_mode for an
+ * existing stream; update_stream_config() preserves the stored value).
+ *
+ * @return 0 on success, -1 on error or if the stream does not exist
+ */
+int set_stream_privacy_mode(const char *name, bool privacy_mode);
 
 /**
  * Delete a stream configuration from the database (soft delete by disabling)
@@ -68,6 +83,15 @@ int delete_stream_config_internal(const char *name, bool permanent);
 int get_stream_config_by_name(const char *name, stream_config_t *stream);
 
 /**
+ * Get a stream configuration by its immutable camera UUID.
+ *
+ * @param camera_uuid Camera UUID to look up
+ * @param stream Stream configuration to fill
+ * @return 0 on success, non-zero on failure
+ */
+int get_stream_config_by_uuid(const char *camera_uuid, stream_config_t *stream);
+
+/**
  * Get all stream configurations from the database
  *
  * @param streams Array to fill with stream configurations
@@ -75,6 +99,10 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream);
  * @return Number of streams found, or -1 on error
  */
 int get_all_stream_configs(stream_config_t *streams, int max_count);
+
+/* Read committed configurations on a private read-only connection, without
+ * waiting for the application's writer mutex. Intended for HTTP inventory. */
+int get_all_stream_configs_readonly(stream_config_t *streams, int max_count);
 
 /**
  * Count the number of stream configurations in the database
@@ -124,6 +152,29 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
  * @return Number of streams found, or -1 on error
  */
 int get_all_stream_names(char names[][MAX_STREAM_NAME], int max_count);
+
+/**
+ * Get every configured stream name, enabled or not, for retention processing
+ *
+ * Enabled streams are listed first (each group sorted by name) so a cleanup
+ * pass working under a time budget reaches the live cameras before it works
+ * through a backlog on disabled ones.
+ *
+ * @param names Array of stream name buffers (each should be MAX_STREAM_NAME chars)
+ * @param max_count Maximum number of stream names to return
+ * @return Number of streams found, or -1 on error
+ */
+int get_all_stream_names_including_disabled(char names[][MAX_STREAM_NAME], int max_count);
+
+/**
+ * Get stream names that still own rows in `recordings` but no longer have a
+ * row in `streams` (cameras that were permanently deleted)
+ *
+ * @param names Array of stream name buffers (each should be MAX_STREAM_NAME chars)
+ * @param max_count Maximum number of stream names to return
+ * @return Number of orphaned stream names found (sorted by name), or -1 on error
+ */
+int get_orphaned_recording_stream_names(char names[][MAX_STREAM_NAME], int max_count);
 
 /**
  * Get storage usage for a stream in bytes

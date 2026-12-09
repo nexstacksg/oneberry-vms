@@ -1,6 +1,15 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/device_request.h"
+#include "video/onvif_device_management.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +23,8 @@
 #include "core/logger.h"
 #include "core/config.h"
 #include "core/url_utils.h"
+#include "database/db_onvif_discovery_inventory.h"
+#include "utils/strings.h"
 #include "video/onvif_discovery.h"
 #include "video/onvif_soap.h"
 #include "video/stream_manager.h"
@@ -146,10 +157,62 @@ static int compare_profile_rank_desc(const void *a, const void *b) {
     return strcmp((*profile_a)->name, (*profile_b)->name);
 }
 
+static void add_inventory_metadata(cJSON *json,
+                                   const onvif_device_info_t *device) {
+    cJSON_AddStringToObject(json, "inventory_uuid", device->inventory_uuid);
+    cJSON_AddNumberToObject(json, "first_seen_at",
+                            (double)device->first_seen_at);
+    cJSON_AddNumberToObject(json, "last_seen_at",
+                            (double)device->last_seen_at);
+    cJSON_AddStringToObject(json, "last_scan_network",
+                            device->last_scan_network);
+    cJSON_AddStringToObject(json, "claim_state",
+                            device->claim_state[0]
+                                ? device->claim_state : "unclaimed");
+    cJSON_AddStringToObject(json, "claimed_camera_uuid",
+                            device->claimed_camera_uuid);
+    cJSON_AddBoolToObject(json, "duplicate_suspected",
+                          device->duplicate_suspected);
+    cJSON *addresses_json = cJSON_AddArrayToObject(json, "addresses");
+    if (!addresses_json || !device->inventory_uuid[0]) return;
+    char addresses[ONVIF_DISCOVERY_ADDRESS_MAX][MAX_URL_LENGTH];
+    int count = db_onvif_inventory_list_addresses(
+        device->inventory_uuid, addresses, ONVIF_DISCOVERY_ADDRESS_MAX);
+    for (int index = 0; index < count; index++) {
+        cJSON_AddItemToArray(addresses_json,
+                             cJSON_CreateString(addresses[index]));
+    }
+}
+
 /**
  * @brief Backend-agnostic handler for GET /api/onvif/discovery/status
  */
+static bool valid_onvif_body(const cJSON *body, const char *operation) {
+    static const char *discovery[] = {"network"};
+    static const char *test[] = {"url", "username", "password", "insecure"};
+    static const char *add[] = {"device_url", "profile_token", "stream_name", "username", "password"};
+    static const char *claim[] = {"inventory_uuid", "stream_name"};
+    const char *const *keys = discovery;
+    size_t count = 1;
+    if (!strcmp(operation, "test")) { keys = test; count = 4; }
+    if (!strcmp(operation, "add")) { keys = add; count = 5; }
+    if (!strcmp(operation, "claim")) { keys = claim; count = 2; }
+    if (!device_keys(body, keys, count)) return false;
+    const cJSON *field;
+    cJSON_ArrayForEach(field, body) {
+        if (!strcmp(field->string, "insecure")) { if (!cJSON_IsBool(field)) return false; continue; }
+        size_t maximum = 63;
+        if (!strcmp(field->string, "url") || !strcmp(field->string, "device_url")) maximum = MAX_URL_LENGTH - 1;
+        if (!strcmp(field->string, "stream_name")) maximum = MAX_STREAM_NAME - 1;
+        if (!strcmp(field->string, "network")) maximum = 255;
+        bool empty = !strcmp(field->string, "network") || !strcmp(field->string, "username") || !strcmp(field->string, "password");
+        if (!device_string(field, maximum, empty)) return false;
+    }
+    return true;
+}
+
 void handle_get_onvif_discovery_status(const http_request_t *req, http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
     log_info("Handling GET /api/onvif/discovery/status request");
     
     // Create JSON response
@@ -188,6 +251,7 @@ void handle_get_onvif_discovery_status(const http_request_t *req, http_response_
  * @brief Backend-agnostic handler for GET /api/onvif/devices
  */
 void handle_get_discovered_onvif_devices(const http_request_t *req, http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
     log_info("Handling GET /api/onvif/devices request");
     
     // Get discovered devices
@@ -240,6 +304,7 @@ void handle_get_discovered_onvif_devices(const http_request_t *req, http_respons
         cJSON_AddStringToObject(device, "mac_address", devices[i].mac_address);
         cJSON_AddNumberToObject(device, "discovery_time", (double)devices[i].discovery_time);
         cJSON_AddBoolToObject(device, "online", devices[i].online);
+        add_inventory_metadata(device, &devices[i]);
 
         cJSON_AddItemToArray(devices_array, device);
     }
@@ -267,11 +332,13 @@ void handle_get_discovered_onvif_devices(const http_request_t *req, http_respons
  * @brief Backend-agnostic handler for POST /api/onvif/discovery/discover
  */
 void handle_post_discover_onvif_devices(const http_request_t *req, http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
     log_info("Handling POST /api/onvif/discovery/discover request");
 
     // Parse JSON request
-    cJSON *root = httpd_parse_json_body(req);
-    if (!root) {
+    cJSON *root = device_json_body(req);
+    if (!valid_onvif_body(root, "discovery")) {
+        cJSON_Delete(root);
         log_error("Invalid JSON request");
         http_response_set_json_error(res, 400, "Invalid JSON request");
         return;
@@ -348,6 +415,7 @@ void handle_post_discover_onvif_devices(const http_request_t *req, http_response
         cJSON_AddStringToObject(device, "mac_address", devices[i].mac_address);
         cJSON_AddNumberToObject(device, "discovery_time", (double)devices[i].discovery_time);
         cJSON_AddBoolToObject(device, "online", devices[i].online);
+        add_inventory_metadata(device, &devices[i]);
 
         cJSON_AddItemToArray(devices_array, device);
     }
@@ -398,6 +466,7 @@ static bool respond_with_onvif_fault(http_response_t *res) {
 }
 
 void handle_get_onvif_device_profiles(const http_request_t *req, http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
     log_info("Handling GET /api/onvif/device/profiles request");
 
     // Get URL parameters from headers
@@ -407,7 +476,8 @@ void handle_get_onvif_device_profiles(const http_request_t *req, http_response_t
     const char *manufacturer_param = http_request_get_header(req, "X-Device-Manufacturer");
     const char *model_param = http_request_get_header(req, "X-Device-Model");
 
-    if (!device_url_param) {
+    if (!device_url_param || !*device_url_param || strlen(device_url_param) >= MAX_URL_LENGTH ||
+        (username_param && strlen(username_param) >= 64) || (password_param && strlen(password_param) >= 64)) {
         log_error("Missing device_url parameter");
         http_response_set_json_error(res, 400, "Missing device_url parameter");
         return;
@@ -418,17 +488,14 @@ void handle_get_onvif_device_profiles(const http_request_t *req, http_response_t
     char username[64] = {0};
     char password[64] = {0};
 
-    strncpy(device_url, device_url_param, sizeof(device_url) - 1);
-    device_url[sizeof(device_url) - 1] = '\0';
+    safe_strcpy(device_url, device_url_param, sizeof(device_url), 0);
 
     if (username_param) {
-        strncpy(username, username_param, sizeof(username) - 1);
-        username[sizeof(username) - 1] = '\0';
+        safe_strcpy(username, username_param, sizeof(username), 0);
     }
 
     if (password_param) {
-        strncpy(password, password_param, sizeof(password) - 1);
-        password[sizeof(password) - 1] = '\0';
+        safe_strcpy(password, password_param, sizeof(password), 0);
     }
 
     // Get device profiles
@@ -486,6 +553,11 @@ void handle_get_onvif_device_profiles(const http_request_t *req, http_response_t
 
         cJSON_AddStringToObject(profile, "token", profile_info->token);
         cJSON_AddStringToObject(profile, "name", profile_info->name);
+        cJSON_AddStringToObject(profile, "video_source_token", profile_info->video_source_token);
+        cJSON_AddStringToObject(profile, "ptz_configuration_token",
+                                profile_info->ptz_configuration_token);
+        cJSON_AddBoolToObject(profile, "ptz_supported",
+                              profile_info->ptz_configuration_token[0] != '\0');
         char safe_snapshot_uri[MAX_URL_LENGTH];
         char safe_stream_uri[MAX_URL_LENGTH];
         char normalized_stream_uri[MAX_URL_LENGTH];
@@ -498,12 +570,10 @@ void handle_get_onvif_device_profiles(const http_request_t *req, http_response_t
                                            sizeof(normalized_stream_uri));
 
         if (url_strip_credentials(profile_info->snapshot_uri, safe_snapshot_uri, sizeof(safe_snapshot_uri)) != 0) {
-            strncpy(safe_snapshot_uri, profile_info->snapshot_uri, sizeof(safe_snapshot_uri) - 1);
-            safe_snapshot_uri[sizeof(safe_snapshot_uri) - 1] = '\0';
+            safe_strcpy(safe_snapshot_uri, profile_info->snapshot_uri, sizeof(safe_snapshot_uri), 0);
         }
         if (url_strip_credentials(normalized_stream_uri, safe_stream_uri, sizeof(safe_stream_uri)) != 0) {
-            strncpy(safe_stream_uri, normalized_stream_uri, sizeof(safe_stream_uri) - 1);
-            safe_stream_uri[sizeof(safe_stream_uri) - 1] = '\0';
+            safe_strcpy(safe_stream_uri, normalized_stream_uri, sizeof(safe_stream_uri), 0);
         }
 
         cJSON_AddStringToObject(profile, "snapshot_uri", safe_snapshot_uri);
@@ -542,11 +612,13 @@ void handle_get_onvif_device_profiles(const http_request_t *req, http_response_t
  * @brief Backend-agnostic handler for POST /api/onvif/device/add
  */
 void handle_post_add_onvif_device_as_stream(const http_request_t *req, http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
     log_info("Handling POST /api/onvif/device/add request");
 
     // Parse JSON request
-    cJSON *root = httpd_parse_json_body(req);
-    if (!root) {
+    cJSON *root = device_json_body(req);
+    if (!valid_onvif_body(root, "add")) {
+        cJSON_Delete(root);
         log_error("Invalid JSON request");
         http_response_set_json_error(res, 400, "Invalid JSON request");
         return;
@@ -570,7 +642,8 @@ void handle_post_add_onvif_device_as_stream(const http_request_t *req, http_resp
 
     const char *device_url = device_url_json->valuestring;
     const char *profile_token = profile_token_json->valuestring;
-    const char *stream_name = stream_name_json->valuestring;
+    char stream_name[MAX_STREAM_NAME];
+    safe_strcpy(stream_name, stream_name_json->valuestring, sizeof(stream_name), 0);
     const char *username = username_json && cJSON_IsString(username_json) ? username_json->valuestring : NULL;
     const char *password = password_json && cJSON_IsString(password_json) ? password_json->valuestring : NULL;
 
@@ -612,7 +685,7 @@ void handle_post_add_onvif_device_as_stream(const http_request_t *req, http_resp
     // Create device info
     onvif_device_info_t device_info;
     memset(&device_info, 0, sizeof(device_info));
-    strncpy(device_info.device_service, device_url, sizeof(device_info.device_service) - 1);
+    safe_strcpy(device_info.device_service, device_url, sizeof(device_info.device_service), 0);
 
     // Add ONVIF device as stream
     int result = add_onvif_device_as_stream(&device_info, profile, username, password, stream_name);
@@ -655,15 +728,55 @@ void handle_post_add_onvif_device_as_stream(const http_request_t *req, http_resp
     log_info("Successfully handled POST /api/onvif/device/add request");
 }
 
+void handle_post_claim_onvif_device(const http_request_t *req,
+                                    http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
+    cJSON *root = device_json_body(req);
+    if (!valid_onvif_body(root, "claim")) {
+        cJSON_Delete(root);
+        http_response_set_json_error(res, 400, "Invalid JSON request");
+        return;
+    }
+    const cJSON *inventory_uuid = cJSON_GetObjectItem(root, "inventory_uuid");
+    const cJSON *stream_name = cJSON_GetObjectItem(root, "stream_name");
+    if (!cJSON_IsString(inventory_uuid) || !inventory_uuid->valuestring ||
+        !cJSON_IsString(stream_name) || !stream_name->valuestring) {
+        cJSON_Delete(root);
+        http_response_set_json_error(
+            res, 400, "inventory_uuid and stream_name are required");
+        return;
+    }
+    db_onvif_inventory_result_t result =
+        db_onvif_inventory_claim_stream(inventory_uuid->valuestring,
+                                        stream_name->valuestring);
+    cJSON_Delete(root);
+    if (result == DB_ONVIF_INVENTORY_INVALID) {
+        http_response_set_json_error(res, 400, "Invalid claim request");
+        return;
+    }
+    if (result == DB_ONVIF_INVENTORY_NOT_FOUND) {
+        http_response_set_json_error(
+            res, 404, "Inventory device or stream not found");
+        return;
+    }
+    if (result != DB_ONVIF_INVENTORY_OK) {
+        http_response_set_json_error(res, 500, "Failed to claim ONVIF device");
+        return;
+    }
+    http_response_set_json(res, 200, "{\"success\":true}");
+}
+
 /**
  * @brief Backend-agnostic handler for POST /api/onvif/device/test
  */
 void handle_post_test_onvif_connection(const http_request_t *req, http_response_t *res) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE)) return;
     log_info("Handling POST /api/onvif/device/test request");
 
     // Parse JSON request
-    cJSON *root = httpd_parse_json_body(req);
-    if (!root) {
+    cJSON *root = device_json_body(req);
+    if (!valid_onvif_body(root, "test")) {
+        cJSON_Delete(root);
         log_error("Invalid JSON request");
         http_response_set_json_error(res, 400, "Invalid JSON request");
         return;
@@ -694,16 +807,21 @@ void handle_post_test_onvif_connection(const http_request_t *req, http_response_
     }
 
     // Test ONVIF connection
+    char detail[1024];
     onvif_clear_last_fault();
-    int result = test_onvif_connection(url, username, password);
+    int result = test_onvif_connection_detail(url, username, password, detail, sizeof(detail));
     cJSON_Delete(root);
 
-    if (result != 0) {
-        log_error("Failed to connect to ONVIF device");
-        if (respond_with_onvif_fault(res)) {
+    if (result != ONVIF_TEST_OK) {
+        /* The camera, not this server, failed: 502 with what went wrong. */
+        log_error("[ONVIFAPI] ONVIF connection test failed (%d): %s", result, detail);
+        // The camera refused the ONVIF request itself: explain its fault
+        // (e.g. the user is missing from the camera's ONVIF user list)
+        if ((result == ONVIF_TEST_AUTH_FAILED || result == ONVIF_TEST_DEVICE_ERROR) &&
+            respond_with_onvif_fault(res)) {
             return;
         }
-        http_response_set_json_error(res, 500, "Failed to connect to ONVIF device");
+        http_response_set_json_error(res, 502, detail[0] ? detail : "Failed to connect to ONVIF device");
         return;
     }
 
@@ -716,7 +834,8 @@ void handle_post_test_onvif_connection(const http_request_t *req, http_response_
     }
 
     cJSON_AddBoolToObject(response_json, "success", true);
-    cJSON_AddStringToObject(response_json, "message", "Successfully connected to ONVIF device");
+    cJSON_AddStringToObject(response_json, "message",
+                            detail[0] ? detail : "Successfully connected to ONVIF device");
 
     // Convert to string
     char *json_str = cJSON_PrintUnformatted(response_json);

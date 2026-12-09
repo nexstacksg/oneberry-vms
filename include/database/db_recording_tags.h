@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef LIGHTNVR_DB_RECORDING_TAGS_H
 #define LIGHTNVR_DB_RECORDING_TAGS_H
 
@@ -6,6 +13,11 @@
 
 #define MAX_RECORDING_TAGS 64
 #define MAX_TAG_LENGTH 128
+
+typedef struct {
+    int count;
+    char tags[MAX_RECORDING_TAGS][MAX_TAG_LENGTH];
+} recording_tag_list_t;
 
 /**
  * Add a tag to a recording.
@@ -37,6 +49,22 @@ int db_recording_tag_remove(uint64_t recording_id, const char *tag);
 int db_recording_tag_get(uint64_t recording_id, char tags[][MAX_TAG_LENGTH], int max_tags);
 
 /**
+ * Get tags for multiple recordings with one query per bounded batch.
+ * Results use the same order as recording_ids.
+ *
+ * Runs on a private read-only connection (db_open_readonly_connection), so it
+ * neither takes nor waits for the shared writer mutex and only sees committed
+ * rows.
+ *
+ * @param recording_ids Recording IDs to load
+ * @param count Number of recording IDs and output entries
+ * @param tag_lists Output tag lists, one per recording ID
+ * @return Total number of tags loaded, or -1 on error
+ */
+int db_recording_tag_get_batch(const uint64_t *recording_ids, int count,
+                               recording_tag_list_t *tag_lists);
+
+/**
  * Set the complete list of tags for a recording (replace all existing).
  *
  * @param recording_id Recording ID
@@ -54,6 +82,13 @@ int db_recording_tag_set(uint64_t recording_id, const char **tags, int tag_count
  * @return Number of unique tags found, or -1 on error
  */
 int db_recording_tag_get_all_unique(char tags[][MAX_TAG_LENGTH], int max_tags);
+int db_recording_tag_get_unique_for_streams(
+    const char *const *stream_names, int stream_count,
+    char tags[][MAX_TAG_LENGTH], int max_tags);
+/* Authorized capture UUIDs; an empty scope yields no facets. */
+int db_recording_tag_get_unique_for_cameras(
+    const char *const *camera_uuids, int camera_count,
+    char tags[][MAX_TAG_LENGTH], int max_tags);
 
 /**
  * Add a tag to multiple recordings at once.
@@ -86,4 +121,3 @@ int db_recording_tag_batch_remove(const uint64_t *recording_ids, int count, cons
 int db_recording_tag_get_recordings_by_tag(const char *tag, uint64_t *recording_ids, int max_ids);
 
 #endif // LIGHTNVR_DB_RECORDING_TAGS_H
-

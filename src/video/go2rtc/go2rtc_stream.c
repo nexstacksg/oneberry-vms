@@ -1,19 +1,18 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file go2rtc_stream.c
  * @brief Implementation of the go2rtc stream integration module
  */
 
-#include "video/go2rtc/go2rtc_stream.h"
-#include "video/go2rtc/go2rtc_process.h"
-#include "video/go2rtc/go2rtc_api.h"
-#include "video/go2rtc/go2rtc_integration.h"
-#include "video/go2rtc/dns_cleanup.h"
-#include "core/config.h"
-#include "core/logger.h"
-#include "core/url_utils.h"
-
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -25,6 +24,19 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include "utils/poll_wait.h"
+
+#include "video/go2rtc/go2rtc_stream.h"
+#include "video/go2rtc/go2rtc_process.h"
+#include "video/go2rtc/go2rtc_api.h"
+#include "video/go2rtc/go2rtc_integration.h"
+#include "video/go2rtc/go2rtc_lifecycle.h"
+#include "video/go2rtc/go2rtc_transcode.h"
+#include "video/go2rtc/dns_cleanup.h"
+#include "core/config.h"
+#include "core/logger.h"
+#include "core/url_utils.h"
+#include "utils/strings.h"
+#include "database/db_streams.h"
 
 // Default API host
 #define DEFAULT_API_HOST "localhost"
@@ -109,82 +121,99 @@ bool go2rtc_stream_init(const char *binary_path, const char *config_dir, int api
     return true;
 }
 
-static void prepare_go2rtc_source_url(const char *stream_url,
-                                      const char *username,
-                                      const char *password,
-                                      bool include_backchannel,
-                                      stream_protocol_t protocol,
-                                      char *out_url,
-                                      size_t out_url_size) {
-    if (!stream_url || !out_url || out_url_size == 0) {
-        return;
-    }
-
-    strncpy(out_url, stream_url, out_url_size - 1);
-    out_url[out_url_size - 1] = '\0';
-
-    // Inject or normalize credentials before handing the source to go2rtc.
-    // Raw reserved characters in embedded credentials (notably '@' in camera
-    // passwords) can make RTSP URL parsing ambiguous once go2rtc opens the
-    // producer. Re-applying extracted credentials lets url_utils percent-encode
-    // them consistently.
-    char credentialed_url[URL_BUFFER_SIZE];
-    char embedded_username[128] = {0};
-    char embedded_password[128] = {0};
-    const char *effective_username = username;
-    const char *effective_password = password;
-
-    if ((!effective_username || effective_username[0] == '\0') &&
-        url_extract_credentials(out_url,
-                                embedded_username, sizeof(embedded_username),
-                                embedded_password, sizeof(embedded_password)) == 0 &&
-        embedded_username[0] != '\0') {
-        effective_username = embedded_username;
-        effective_password = embedded_password;
-    }
-
-    if (url_apply_credentials(out_url, effective_username, effective_password,
-                              credentialed_url, sizeof(credentialed_url)) == 0) {
-        if (strcmp(credentialed_url, out_url) != 0) {
-            strncpy(out_url, credentialed_url, out_url_size - 1);
-            out_url[out_url_size - 1] = '\0';
-            log_info("Applied credentials to go2rtc source URL for registration");
+/*
+ * go2rtc's RTSP source only understands a fixed set of '#' fragment keys
+ * (internal/rtsp/rtsp.go: transport, timeout, backchannel, media, pkt_size,
+ * log_level, source, mp4, weak_timeout). It parses the fragment with strings.Cut + ParseQuery,
+ * so any other token an operator appends to the camera URL — most commonly
+ * "#noaudio" — is silently swallowed: it neither errors nor does what the
+ * operator intended, and it rides along in the stored source confusing later
+ * inspection. We sanitize the fragment of native rtsp:// sources here so only
+ * supported keys survive, and we promote the common "#noaudio" intent into an
+ * actual audio-producer suppression instead of a no-op. (#429)
+ *
+ * Only valueless flags and the known keys are considered; non-RTSP sources
+ * (ffmpeg:, wyze://, onvif://, http://, ...) are never passed here, so their
+ * fragments are left untouched.
+ */
+static bool go2rtc_rtsp_fragment_key_supported(const char *key, size_t len) {
+    static const char *const known[] = {
+        "transport", "timeout", "backchannel", "media",
+        "pkt_size", "log_level", "source", "mp4", "weak_timeout"
+    };
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strlen(known[i]) == len && strncmp(known[i], key, len) == 0) {
+            return true;
         }
     }
-
-    // go2rtc uses fragment (#) parameters for source options.
-    char fragment_params[256] = {0};
-    int offset = 0;
-
-    if (strstr(out_url, "#transport=") == NULL) {
-        if (protocol == STREAM_PROTOCOL_UDP) {
-            offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#transport=udp");
-            log_info("Adding UDP transport parameter for stream");
-        } else {
-            offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#transport=tcp");
-            log_info("Adding TCP transport parameter for stream");
-        }
-    }
-
-    if (strstr(out_url, "#timeout=") == NULL) {
-        offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#timeout=30");
-    }
-
-    if (include_backchannel && strstr(out_url, "#backchannel=") == NULL) {
-        snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#backchannel=1");
-    }
-
-    char new_url[URL_BUFFER_SIZE];
-    snprintf(new_url, sizeof(new_url), "%s%s", out_url, fragment_params);
-    strncpy(out_url, new_url, out_url_size - 1);
-    out_url[out_url_size - 1] = '\0';
+    return false;
 }
 
-bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
-                           const char *secondary_stream_url,
-                           const char *username, const char *password,
-                           bool backchannel_enabled, stream_protocol_t protocol,
-                           bool record_audio) {
+// Rewrite `url` in place, dropping unsupported fragment tokens. Returns true if a
+// "#noaudio" intent token was present so the caller can suppress the audio source.
+static bool go2rtc_sanitize_rtsp_fragments(char *url, size_t url_size,
+                                           const char *stream_id,
+                                           bool force_video_only) {
+    char *hash = strchr(url, '#');
+    if (!hash) {
+        return false;
+    }
+
+    bool suppress_audio = false;
+    char rebuilt[URL_BUFFER_SIZE];
+    size_t base_len = (size_t)(hash - url);
+    if (base_len >= sizeof(rebuilt)) {
+        return false; // pathologically long base; leave the URL untouched
+    }
+    memcpy(rebuilt, url, base_len);
+    rebuilt[base_len] = '\0';
+    size_t out = base_len;
+
+    for (const char *p = hash + 1; *p; ) {
+        const char *tok = p;
+        const char *end = strchr(p, '#');
+        size_t tok_len = end ? (size_t)(end - tok) : strlen(tok);
+
+        // Key is the part before '=' (or the whole token for valueless flags).
+        const char *eq = memchr(tok, '=', tok_len);
+        size_t key_len = eq ? (size_t)(eq - tok) : tok_len;
+
+        if ((key_len == 7 && strncasecmp(tok, "noaudio", 7) == 0) ||
+            (key_len == 8 && strncasecmp(tok, "no-audio", 8) == 0)) {
+            suppress_audio = true;
+            log_info("Stream %s: '#noaudio' in source URL -> suppressing go2rtc audio producer",
+                     stream_id);
+        } else if (force_video_only && key_len == 5 &&
+                   strncasecmp(tok, "media", 5) == 0) {
+            // Replace any operator-supplied media selector with the enforced
+            // video-only selector appended by the caller.
+        } else if (go2rtc_rtsp_fragment_key_supported(tok, key_len)) {
+            if (out + tok_len + 1 < url_size && out + tok_len + 1 < sizeof(rebuilt)) {
+                rebuilt[out++] = '#';
+                memcpy(rebuilt + out, tok, tok_len);
+                out += tok_len;
+                rebuilt[out] = '\0';
+            }
+        } else {
+            log_warn("Stream %s: dropping unsupported RTSP source fragment '#%.*s' "
+                     "(value redacted; go2rtc would ignore it)", stream_id, (int)key_len, tok);
+        }
+
+        if (!end) {
+            break;
+        }
+        p = end + 1;
+    }
+
+    safe_strcpy(url, rebuilt, url_size, 0);
+    return suppress_audio;
+}
+
+static bool go2rtc_stream_register_locked(const char *stream_id, const char *stream_url,
+                                          const char *username, const char *password,
+                                          bool backchannel_enabled, stream_protocol_t protocol,
+                                          bool record_audio, const char *codec,
+                                          bool live_audio_fallback) {
     if (!g_initialized) {
         log_error("go2rtc stream integration not initialized");
         return false;
@@ -195,13 +224,15 @@ bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
         return false;
     }
 
-    // Log the input parameters for debugging
-    // NOTE: do NOT pre-encode the stream name here.  go2rtc_api_add_stream()
-    // and go2rtc_api_add_stream_multi() percent-escape the name themselves, so
-    // escaping it first produced a double-encoded key ("Back%2520Area"), which
-    // go2rtc stored literally as "Back%20Area".  RTSP playback then requested
-    // "/Back%20Area", which go2rtc decoded to "Back Area" - a stream that did
-    // not exist - causing permanent 404s on recording.  Pass the raw name.
+    // Use the raw stream_id for registration. The go2rtc API client
+    // (go2rtc_api_add_stream / _multi) URL-escapes the name itself when it
+    // builds the ?name= query parameter, exactly like every other API call
+    // (unregister, webrtc-url, preload, exists) and the recording consumer.
+    // Pre-escaping it here would double-encode the name (e.g. "Front Cam" ->
+    // "Front%2520Cam"), registering the stream under a name that none of the
+    // later lookups can match. The ffmpeg fallback sources below likewise
+    // reference the stream by its raw name; go2rtc_api_add_stream_multi()
+    // escapes each source string as a whole before sending it.
 
     // Ensure go2rtc is running
     if (!go2rtc_stream_is_ready()) {
@@ -225,93 +256,256 @@ bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
         }
     }
 
-    char primary_url[URL_BUFFER_SIZE];
-    prepare_go2rtc_source_url(stream_url, username, password, backchannel_enabled,
-                              protocol, primary_url, sizeof(primary_url));
+    // RTMP/YouTube restream (#455): probe whether this stream has a publish
+    // destination configured. YouTube (and most RTMP ingests) require an H.264
+    // video track AND an AAC audio track; video-only publishes are rejected. The
+    // AAC ffmpeg sub-source below is otherwise added only when record_audio is set,
+    // so a published stream with local audio-recording disabled — or a camera whose
+    // audio is G.711/PCM/Opus — would present no AAC track and go2rtc's FLV/RTMP
+    // consumer would fail with "codecs not matched" and silently retry forever.
+    // Force the AAC source on whenever a publish destination exists so the restream
+    // always has H.264+AAC available (the H.264 fallback source is already added for
+    // any non-h264 codec further below). We reuse this probe for the publish call
+    // after registration instead of re-reading the config.
+    stream_config_t pub_cfg;
+    memset(&pub_cfg, 0, sizeof(pub_cfg));
+    bool have_config = get_stream_config_by_name(stream_id, &pub_cfg) == 0;
+    bool publish_enabled = have_config && pub_cfg.publish_url[0] != '\0';
 
-    bool has_secondary = secondary_stream_url && secondary_stream_url[0] != '\0';
-    char secondary_url[URL_BUFFER_SIZE] = {0};
-    char secondary_stream_id[URL_BUFFER_SIZE] = {0};
-    if (has_secondary) {
-        prepare_go2rtc_source_url(secondary_stream_url, username, password, false,
-                                  protocol, secondary_url, sizeof(secondary_url));
-        if (!build_secondary_stream_id(stream_id, secondary_stream_id, sizeof(secondary_stream_id))) {
-            has_secondary = false;
+    if (g_config.audio_disabled) {
+        backchannel_enabled = false;
+        record_audio = false;
+        log_info("Stream %s: enforcing instance-wide video-only audio policy", stream_id);
+    }
+
+    // Use a static buffer for the modified URL to avoid memory allocation issues
+    char modified_url[URL_BUFFER_SIZE];
+    safe_strcpy(modified_url, stream_url, URL_BUFFER_SIZE, 0);
+
+    // Inject or normalize credentials before handing the source to go2rtc.
+    // Raw reserved characters in embedded credentials (notably '@' in camera
+    // passwords) can make RTSP URL parsing ambiguous once go2rtc opens the
+    // producer. Re-applying extracted credentials lets url_utils percent-encode
+    // them consistently.
+    {
+        char credentialed_url[URL_BUFFER_SIZE];
+        char embedded_username[128] = {0};
+        char embedded_password[128] = {0};
+        const char *effective_username = username;
+        const char *effective_password = password;
+
+        if ((!effective_username || effective_username[0] == '\0') &&
+            url_extract_credentials(modified_url,
+                                    embedded_username, sizeof(embedded_username),
+                                    embedded_password, sizeof(embedded_password)) == 0 &&
+            embedded_username[0] != '\0') {
+            effective_username = embedded_username;
+            effective_password = embedded_password;
+        }
+
+        if (url_apply_credentials(modified_url, effective_username, effective_password,
+                                  credentialed_url, sizeof(credentialed_url)) == 0) {
+            if (strcmp(credentialed_url, modified_url) != 0) {
+                safe_strcpy(modified_url, credentialed_url, URL_BUFFER_SIZE, 0);
+                log_info("Applied credentials to go2rtc source URL for registration");
+            }
         }
     }
 
-    log_info("Prepared go2rtc primary source URL for stream registration of %s: %s", stream_id, primary_url);
-    if (has_secondary) {
-        log_info("Prepared go2rtc secondary source URL for low-quality stream registration of %s as %s: %s",
-                 stream_id, secondary_stream_id, secondary_url);
+    // Build fragment parameters for go2rtc
+    // go2rtc uses fragment (#) parameters for stream options like timeout, backchannel, transport.
+    // These are RTSP-specific — skip them for non-RTSP schemes (wyze://, onvif://, http://, etc.)
+    // so we don't corrupt the source URL for other go2rtc source modules.
+    bool is_rtsp = (strncmp(modified_url, "rtsp://", 7) == 0 ||
+                    strncmp(modified_url, "rtsps://", 8) == 0);
+
+    // Drop fragment tokens go2rtc can't act on (e.g. a hand-added "#noaudio")
+    // before we append our own, and honor a "#noaudio" request by suppressing the
+    // audio producer below. Only native rtsp:// sources are sanitized. (#429)
+    bool suppress_audio = g_config.audio_disabled;
+
+    if (is_rtsp) {
+        suppress_audio = go2rtc_sanitize_rtsp_fragments(
+            modified_url, URL_BUFFER_SIZE, stream_id, g_config.audio_disabled
+        ) || suppress_audio;
+
+        char fragment_params[256] = {0};
+        int offset = 0;
+        bool udp_transport = strstr(modified_url, "#transport=udp") != NULL;
+
+        if (strstr(modified_url, "#transport=") == NULL) {
+            if (protocol == STREAM_PROTOCOL_UDP) {
+                offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#transport=udp");
+                udp_transport = true;
+                log_info("Adding UDP transport parameter for stream");
+            } else {
+                offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#transport=tcp");
+                log_info("Adding TCP transport parameter for stream");
+            }
+        }
+
+        /* With UDP, RTP arrives on separate sockets while the RTSP control
+         * connection is normally quiet until the server's keepalive interval.
+         * A fixed 30-second read timeout can therefore expire before go2rtc's
+         * keepalive (55 seconds for a 60-second session) and reconnect an
+         * otherwise healthy stream every 30 seconds. TCP-interleaved RTP keeps
+         * the control socket active, so retain the shorter fault timeout there. */
+        if (!udp_transport && strstr(modified_url, "#timeout=") == NULL) {
+            offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#timeout=30");
+        }
+
+        if (g_config.audio_disabled) {
+            offset += snprintf(fragment_params + offset,
+                               sizeof(fragment_params) - offset,
+                               "#media=video");
+        }
+
+        if (backchannel_enabled && strstr(modified_url, "#backchannel=") == NULL) {
+            snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#backchannel=1");
+        }
+
+        char new_url[URL_BUFFER_SIZE];
+        snprintf(new_url, URL_BUFFER_SIZE, "%s%s", modified_url, fragment_params);
+        safe_strcpy(modified_url, new_url, URL_BUFFER_SIZE, 0);
+    } else {
+        log_info("Non-RTSP source URL for stream %s, skipping RTSP fragment parameters", stream_id);
+    }
+
+    char safe_source_url[URL_BUFFER_SIZE];
+    if (url_redact_for_logging(modified_url, safe_source_url,
+                               sizeof(safe_source_url)) != 0) {
+        safe_strcpy(safe_source_url, "[invalid-url]",
+                    sizeof(safe_source_url), 0);
+    }
+    log_info("Prepared go2rtc source URL for stream registration of %s: %s",
+             stream_id, safe_source_url);
+
+    /*
+     * Compose the multi-source list for go2rtc.
+     *
+     * Source 0 is always the primary source URL. We optionally append:
+     *
+     *   - ffmpeg:<id>#audio=aac#audio=opus   when record_audio is true.
+     *     A single ffmpeg process emits two audio tracks:
+     *       * AAC  feeds the MP4 recorder and the MPEG-TS HLS consumer.
+     *       * OPUS is what WebRTC needs. go2rtc's pure-Go build does NOT
+     *         transcode AAC -> OPUS: its WebRTC consumer only repackages
+     *         OPUS/PCMU/PCMA (no AAC decode) and codec matching is name-exact
+     *         (pkg/core/codec.go Codec.Match). Without an OPUS producer the
+     *         browser negotiates an opus track in the SDP that never carries
+     *         any audio — the exact "speaker icon but no sound" symptom. (#429)
+     *
+     *   - ffmpeg:<id>#audio=opus             when record_audio is false.
+     *     "Record Audio" only controls what goes into recordings, so live
+     *     WebRTC must not go silent on AAC cameras when it is off; MSE and
+     *     go2rtc HLS carry that audio regardless. (#767) Recording, native HLS
+     *     and detection consumers request ?video, and preload requests video
+     *     only, and muted WebRTC tiles request no audio, so this ffmpeg process
+     *     starts only for a viewer listening to a camera whose audio WebRTC
+     *     cannot carry. Grid sub-streams opt out (#437).
+     *
+     *   - ffmpeg:<id>#video=h264[#hardware]   when the source codec is
+     *     anything other than "h264" (including unknown/empty). Clients
+     *     without native H.265 support need a transcoded fallback — it only spawns its
+     *     ffmpeg process when a consumer actually asks for H.264 and the
+     *     primary doesn't supply it (H.264 sources leave it idle).
+     *     #hardware (VAAPI/NVENC/v4l2m2m) is only appended when
+     *     hw_accel_enabled is set; otherwise we force software libx264 so a
+     *     broken host encoder can't crash the producer. (#429) Keep a software
+     *     source after the optional hardware source so failed hardware setup
+     *     can fall through to the bounded software compatibility profile.
+     *     (Neither #video=copy on the audio source nor transcoding from
+     *     the AAC feed — each ffmpeg: entry opens its own producer.)
+     *
+     * codec may be NULL/empty on first registration since the detection
+     * thread only populates stream_config_t.codec once it has read a
+     * packet. Treat unknown as "might be H.265" — safer to pay the idle
+     * cost of an unused ffmpeg entry than to ship a stream that breaks
+     * WebRTC silently. A later stream reload uses the detected codec.
+     */
+    const char *sources[4];
+    int num_sources = 0;
+    sources[num_sources++] = modified_url;
+
+    char ffmpeg_audio_source[URL_BUFFER_SIZE];
+    // Publishing forces the AAC source on (see publish_enabled probe above), even
+    // when record_audio is off, so the RTMP restream always has an AAC track.
+    if ((record_audio || publish_enabled) && !suppress_audio) {
+        // Emit AAC (for MP4 recording + MPEG-TS HLS) and OPUS (for WebRTC)
+        // from one ffmpeg process — go2rtc cannot transcode AAC->OPUS itself,
+        // so the OPUS track is what actually makes audio audible in the
+        // browser's WebRTC player. (#429)
+        snprintf(ffmpeg_audio_source, sizeof(ffmpeg_audio_source),
+                 "ffmpeg:%s#audio=aac#audio=opus", stream_id);
+        sources[num_sources++] = ffmpeg_audio_source;
+    } else if (live_audio_fallback && !suppress_audio) {
+        snprintf(ffmpeg_audio_source, sizeof(ffmpeg_audio_source),
+                 "ffmpeg:%s#audio=opus", stream_id);
+        sources[num_sources++] = ffmpeg_audio_source;
+    }
+
+    bool is_h264 = (codec && codec[0] != '\0' && strcasecmp(codec, "h264") == 0);
+    char ffmpeg_h264_source[URL_BUFFER_SIZE];
+    char ffmpeg_hardware_source[URL_BUFFER_SIZE];
+    if (!is_h264) {
+        // Only ask go2rtc for the #hardware encoder when the operator opted in
+        // via hw_accel_enabled. Some hosts (e.g. LXC containers where vainfo
+        // probes succeed but VAAPI encoding fails with "Function not
+        // implemented") have a broken hardware encoder that crashes the ffmpeg
+        // producer, leaving go2rtc with a null consumer and a 404 stream.
+        // Falling back to software libx264 keeps the WebRTC fallback working. (#429)
+        if (g_config.hw_accel_enabled) {
+            snprintf(ffmpeg_hardware_source, sizeof(ffmpeg_hardware_source),
+                     "ffmpeg:%s#video=h264#hardware", stream_id);
+            /* go2rtc replaces the software codec template for hardware, so
+             * supply resize parameters separately when this source's geometry
+             * is known. Never borrow main-stream dimensions for a substream. */
+            if (have_config && pub_cfg.width > 0 && pub_cfg.height > 0) {
+                int64_t width = pub_cfg.width, height = pub_cfg.height;
+                if (width > GO2RTC_PREVIEW_MAX_WIDTH) {
+                    height = height * GO2RTC_PREVIEW_MAX_WIDTH / width;
+                    width = GO2RTC_PREVIEW_MAX_WIDTH;
+                }
+                if (height > GO2RTC_PREVIEW_MAX_HEIGHT) {
+                    width = width * GO2RTC_PREVIEW_MAX_HEIGHT / height;
+                    height = GO2RTC_PREVIEW_MAX_HEIGHT;
+                }
+                width = width < 2 ? 2 : width & ~1LL;
+                height = height < 2 ? 2 : height & ~1LL;
+                size_t used = strlen(ffmpeg_hardware_source);
+                snprintf(ffmpeg_hardware_source + used,
+                         sizeof(ffmpeg_hardware_source) - used,
+                         "#width=%d#height=%d", (int)width, (int)height);
+            }
+            sources[num_sources++] = ffmpeg_hardware_source;
+        }
+        snprintf(ffmpeg_h264_source, sizeof(ffmpeg_h264_source),
+                 "ffmpeg:%s#video=h264", stream_id);
+        sources[num_sources++] = ffmpeg_h264_source;
+        log_info("Stream %s codec=%s; adding ffmpeg H.264 fallback source for WebRTC (hw_accel=%s)",
+                 stream_id, (codec && codec[0]) ? codec : "unknown",
+                 g_config.hw_accel_enabled ? "on" : "off");
+    } else {
+        log_info("Stream %s codec=h264; no transcoding fallback needed", stream_id);
     }
 
     bool result;
-    const char *sources[3];
-    int source_count = 0;
-    sources[source_count++] = primary_url;
-
-    // Register the stream with go2rtc.
-    //
-    // Audio strategy: rely on go2rtc's built-in on-demand transcoding rather
-    // than spawning persistent ffmpeg producer processes.  When a WebRTC viewer
-    // connects, go2rtc transcodes audio to OPUS in-process on the fly; no
-    // long-lived ffmpeg process is needed just to keep OPUS available.
-    //
-    // When audio recording is enabled we still need a persistent AAC producer
-    // so that the MP4 recording muxer gets an AAC audio track.  In that case
-    // we register two sources: primary RTSP + ffmpeg AAC.  go2rtc will
-    // transcode to OPUS for WebRTC viewers on demand from the AAC feed.
-    //
-    // NOTE: The FFmpeg AAC source is audio-only.  Do NOT add #video=copy —
-    //       that would open a second connection to the camera, creating a
-    //       duplicate video producer and RTSP 404 errors.  Video is served
-    //       directly from the primary RTSP source.
-    if (record_audio) {
-        log_info("Audio recording enabled for stream %s, adding FFmpeg AAC source for MP4 recording", stream_id);
-
-        // Build the FFmpeg AAC transcoding source URL for recording.
-        // Audio-only: FFmpeg reads from go2rtc's internal RTSP, transcodes to
-        // AAC, and publishes back.  go2rtc will transcode to OPUS for WebRTC
-        // on demand without a separate persistent ffmpeg process.
-        char ffmpeg_aac_source[URL_BUFFER_SIZE];
-        snprintf(ffmpeg_aac_source, URL_BUFFER_SIZE, "ffmpeg:%s#audio=aac", stream_id);
-
-        sources[source_count++] = ffmpeg_aac_source;
-        result = go2rtc_api_add_stream_multi(stream_id, sources, source_count);
-
-        if (result) {
-            log_info("Successfully registered stream with go2rtc (with AAC audio for recording): %s", stream_id);
-        } else {
-            log_error("Failed to register stream with go2rtc (with AAC audio): %s", stream_id);
-            // Fall back to primary RTSP source only
-            log_warn("Falling back to single source registration without audio transcoding");
-            result = go2rtc_api_add_stream(stream_id, primary_url);
+    if (num_sources > 1) {
+        result = go2rtc_api_add_stream_multi(stream_id, sources, num_sources);
+        if (!result) {
+            log_error("Failed to register stream %s with go2rtc (%d sources); falling back to primary-only",
+                      stream_id, num_sources);
+            result = go2rtc_api_add_stream(stream_id, modified_url);
         }
     } else {
-        // No audio recording: register only the primary RTSP source.
-        // go2rtc transcodes audio to OPUS for WebRTC viewers on demand
-        // without requiring a persistent ffmpeg process.
-        log_info("Registering stream %s with primary RTSP source only (on-demand OPUS transcoding by go2rtc)", stream_id);
-
-        result = go2rtc_api_add_stream(stream_id, primary_url);
-
-        if (result) {
-            log_info("Successfully registered stream with go2rtc: %s", stream_id);
-        } else {
-            log_error("Failed to register stream with go2rtc: %s", stream_id);
-        }
+        result = go2rtc_api_add_stream(stream_id, modified_url);
     }
 
-    if (has_secondary) {
-        bool secondary_result = go2rtc_api_add_stream(secondary_stream_id, secondary_url);
-        if (secondary_result) {
-            log_info("Successfully registered low-quality go2rtc stream alias %s for primary stream %s",
-                     secondary_stream_id, stream_id);
-        } else {
-            log_error("Failed to register low-quality go2rtc stream alias %s for primary stream %s",
-                      secondary_stream_id, stream_id);
-        }
+    if (result) {
+        log_info("Successfully registered stream %s with go2rtc (%d source%s)",
+                 stream_id, num_sources, num_sources == 1 ? "" : "s");
+    } else {
+        log_error("Failed to register stream %s with go2rtc", stream_id);
     }
 
     // Intentionally do NOT preload here.
@@ -329,10 +523,105 @@ bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
                   stream_id);
     }
 
+    // RTMP restream (publish) — issue #455.
+    //
+    // The static `publish:` block written into go2rtc.yaml only works for
+    // streams present in go2rtc's config at startup (its publish loop runs once,
+    // ~1s after boot, and silently skips any stream not yet in its map). Streams
+    // registered dynamically via the API — the common case — are never in that
+    // config, so their publish would never fire. Re-issue it here via the API
+    // now that the stream is registered. Re-registration replaces go2rtc's
+    // Stream object (tearing down any prior publisher), so this must run on every
+    // (re-)registration, not just the first.
+    //
+    // publish_url lives on the main stream config only; the "<name>_sub" lookup
+    // for sub-streams simply won't match a row, so sub-streams never publish.
+    if (result && publish_enabled) {
+        char destination[PUBLISH_URL_MAX_LENGTH];
+        const char *cursor = pub_cfg.publish_url;
+        while ((cursor = publish_url_next(cursor, destination, sizeof(destination))) != NULL) {
+            if (!go2rtc_api_publish_stream_async(stream_id, destination)) {
+                log_warn("Failed to schedule RTMP restream for %s; will retry on next registration",
+                         stream_id);
+            }
+        }
+    }
+
     return result;
 }
 
-bool go2rtc_stream_unregister(const char *stream_id) {
+static bool go2rtc_stream_register_with_lifecycle(const char *stream_id, const char *stream_url,
+                                                  const char *username, const char *password,
+                                                  bool backchannel_enabled, stream_protocol_t protocol,
+                                                  bool record_audio, const char *codec,
+                                                  bool live_audio_fallback) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle to register %s",
+                  stream_id ? stream_id : "<null>");
+        return false;
+    }
+
+    bool result = go2rtc_stream_register_locked(
+        stream_id, stream_url, username, password, backchannel_enabled,
+        protocol, record_audio, codec, live_audio_fallback);
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
+bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
+                            const char *secondary_stream_url,
+                            const char *username, const char *password,
+                            bool backchannel_enabled, stream_protocol_t protocol,
+                            bool record_audio, const char *codec) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle to register %s",
+                  stream_id ? stream_id : "<null>");
+        return false;
+    }
+
+    bool result = go2rtc_stream_register_locked(
+        stream_id, stream_url, username, password, backchannel_enabled,
+        protocol, record_audio, codec, true);
+
+    // Optional secondary URL: the same camera's low-quality stream, registered
+    // as "<stream_id>__low" for live tiles. Like upstream's grid sub-streams it
+    // gets no audio transcoder and no backchannel, and its codec is unknown
+    // (never borrow the main stream's), so the H.264 fallback source is kept.
+    // A failure here does not fail the primary registration.
+    if (result && stream_id && secondary_stream_url && secondary_stream_url[0] != '\0') {
+        char secondary_stream_id[URL_BUFFER_SIZE] = {0};
+        if (build_secondary_stream_id(stream_id, secondary_stream_id, sizeof(secondary_stream_id))) {
+            if (go2rtc_stream_register_locked(secondary_stream_id, secondary_stream_url,
+                                              username, password, false, protocol,
+                                              false, NULL, false)) {
+                log_info("Successfully registered low-quality go2rtc stream alias %s for primary stream %s",
+                         secondary_stream_id, stream_id);
+            } else {
+                log_error("Failed to register low-quality go2rtc stream alias %s for primary stream %s",
+                          secondary_stream_id, stream_id);
+            }
+        }
+    }
+
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
+bool go2rtc_stream_register_substream(const char *stream_id, const char *stream_url,
+                                     const char *username, const char *password,
+                                     stream_protocol_t protocol) {
+    /* No independent sub-stream codec is stored yet. Never borrow the main
+     * codec: doing so suppressed JPEG -> H.264 fallback in issue #579.
+     * Sub-streams stay free of audio transcoders (#437). */
+    return go2rtc_stream_register_with_lifecycle(stream_id, stream_url, username, password,
+                                                 false, protocol, false, NULL, false);
+}
+
+static bool go2rtc_stream_unregister_locked(const char *stream_id) {
     if (!g_initialized) {
         log_error("go2rtc stream integration not initialized");
         return false;
@@ -349,6 +638,12 @@ bool go2rtc_stream_unregister(const char *stream_id) {
         return false;
     }
 
+    // Detach the preload consumer first. go2rtc keys preloads by Stream
+    // object, and neither DELETE nor a replacing PUT stops the old object; a
+    // preload left behind keeps the old producer's reconnect loop (and its
+    // RTSP session to the camera) alive until go2rtc restarts (#620).
+    go2rtc_api_delete_preload(stream_id);
+
     // Unregister stream from go2rtc
     bool result = go2rtc_api_remove_stream(stream_id);
     bool secondary_result = true;
@@ -362,6 +657,8 @@ bool go2rtc_stream_unregister(const char *stream_id) {
     char secondary_stream_id[URL_BUFFER_SIZE] = {0};
     if (build_secondary_stream_id(stream_id, secondary_stream_id, sizeof(secondary_stream_id)) &&
         go2rtc_api_stream_exists(secondary_stream_id)) {
+        // Same as above: detach its preload first, or the old producer stays (#620)
+        go2rtc_api_delete_preload(secondary_stream_id);
         secondary_result = go2rtc_api_remove_stream(secondary_stream_id);
         if (secondary_result) {
             log_info("Unregistered low-quality go2rtc stream alias: %s", secondary_stream_id);
@@ -421,6 +718,20 @@ bool go2rtc_stream_ensure_h264_variant(const char *source_id, char *variant_id, 
     }
     log_info("Added on-demand H.264 version of stream %s as %s", source_id, variant_id);
     return true;
+}
+
+bool go2rtc_stream_unregister(const char *stream_id) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle to unregister %s",
+                  stream_id ? stream_id : "<null>");
+        return false;
+    }
+
+    bool result = go2rtc_stream_unregister_locked(stream_id);
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
 }
 
 bool go2rtc_stream_get_webrtc_url(const char *stream_id, char *buffer, size_t buffer_size) {
@@ -592,6 +903,13 @@ static bool is_port_open(const char *host, int port, int timeout_ms) {
     return result;
 }
 
+bool go2rtc_stream_tcp_port_open(const char *host, int port, int timeout_ms) {
+    if (!host || host[0] == '\0' || port <= 0 || port > 65535) {
+        return false;
+    }
+    return is_port_open(host, port, timeout_ms);
+}
+
 bool go2rtc_stream_is_initialized(void) {
     return g_initialized;
 }
@@ -642,8 +960,6 @@ bool go2rtc_stream_is_ready(void) {
     // Use libcurl to check if the API is responsive
     CURL *curl = NULL;
     CURLcode res;
-    char url[URL_BUFFER_SIZE] = {0}; // Initialize to zeros
-    long http_code = 0;
 
     // Initialize curl with safety checks
     curl = curl_easy_init();
@@ -652,8 +968,11 @@ bool go2rtc_stream_is_ready(void) {
         return false;
     }
 
+    char url[URL_BUFFER_SIZE];
+    long http_code = 0;
+
     // Format the URL for the API endpoint with safety checks
-    int url_result = snprintf(url, sizeof(url), "http://localhost:%d" GO2RTC_BASE_PATH "/api/streams", g_api_port);
+    int url_result = snprintf(url, sizeof(url), "http://localhost:%d%s/api/streams", g_api_port, go2rtc_api_get_base_path());
     if (url_result < 0 || url_result >= (int)sizeof(url)) {
         log_warn("go2rtc_stream_is_ready: failed to format URL");
         curl_easy_cleanup(curl);
@@ -727,12 +1046,12 @@ bool go2rtc_stream_is_ready(void) {
         }
 
         // Prepare HTTP request with safety checks
-        // Use GO2RTC_BASE_PATH to match the base_path in go2rtc config
+        // Use the effective prefix from the applied go2rtc config
         int req_result = snprintf(request, sizeof(request),
-                "GET " GO2RTC_BASE_PATH "/api/streams HTTP/1.1\r\n"
+                "GET %s/api/streams HTTP/1.1\r\n"
                 "Host: localhost:%d\r\n"
                 "Connection: close\r\n"
-                "\r\n", g_api_port);
+                "\r\n", go2rtc_api_get_base_path(), g_api_port);
 
         if (req_result < 0 || req_result >= (int)sizeof(request)) {
             log_warn("go2rtc_stream_is_ready: failed to format HTTP request");
@@ -787,8 +1106,8 @@ bool go2rtc_stream_is_ready(void) {
         }
 
         // Log a truncated response to avoid buffer overflows in logging
-        char truncated_response[64] = {0};
-        strncpy(truncated_response, response, sizeof(truncated_response) - 1);
+        char truncated_response[64];
+        safe_strcpy(truncated_response, response, sizeof(truncated_response), 0);
         log_warn("go2rtc_stream_is_ready: socket HTTP request failed: %s...", truncated_response);
 
         close(sockfd);
@@ -849,9 +1168,14 @@ int go2rtc_stream_get_api_port(void) {
     return g_api_port;
 }
 
-bool go2rtc_stream_start_service(void) {
+static bool go2rtc_stream_start_service_locked(void) {
     if (!g_initialized) {
         log_error("go2rtc stream integration not initialized");
+        return false;
+    }
+
+    if (!g_config.go2rtc_enabled) {
+        log_info("go2rtc service start suppressed because go2rtc is disabled");
         return false;
     }
 
@@ -975,12 +1299,12 @@ bool go2rtc_stream_start_service(void) {
                 }
 
                 // Try to get the process log
-                char log_path[1024];
+                char log_path[MAX_PATH_LENGTH];
 
                 // Extract directory from g_config.log_file
-                char log_dir[1024] = {0};
                 if (g_config.log_file[0] != '\0') {
-                    strncpy(log_dir, g_config.log_file, sizeof(log_dir) - 1);
+                    char log_dir[MAX_PATH_LENGTH];
+                    safe_strcpy(log_dir, g_config.log_file, sizeof(log_dir), 0);
 
                     // Find the last slash to get the directory
                     char *last_slash = strrchr(log_dir, '/');
@@ -1055,19 +1379,35 @@ bool go2rtc_stream_start_service(void) {
     return result;
 }
 
+bool go2rtc_stream_start_service(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_PROCESS_START, true, false,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for service start");
+        return false;
+    }
+    if (guard.coalesced) {
+        return guard.result;
+    }
+
+    bool result = go2rtc_stream_start_service_locked();
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
 bool go2rtc_stream_stop_service(void) {
     if (!g_initialized) {
         log_error("go2rtc stream integration not initialized");
         return false;
     }
 
-    // Stop all go2rtc processes, even if we didn't start them
+    // Stop only the verified process managed by this LightNVR instance.
     bool result = go2rtc_process_stop();
 
     if (result) {
-        log_info("All go2rtc processes stopped successfully");
+        log_info("Managed go2rtc process stopped successfully");
     } else {
-        log_warn("Some go2rtc processes may still be running");
+        log_warn("Managed go2rtc process may still be running");
     }
 
     return result;

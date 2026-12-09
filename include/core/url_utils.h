@@ -1,6 +1,14 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef LIGHTNVR_URL_UTILS_H
 #define LIGHTNVR_URL_UTILS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 /**
@@ -69,9 +77,16 @@ int url_build_onvif_device_service_url(const char *url, int onvif_port,
                                        char *out_url, size_t out_size);
 
 /**
- * Redact credentials for safe logging.
+ * Redact URL userinfo, query strings and fragments for logging.
+ * Control characters produce an invalid-URL placeholder.
  */
 int url_redact_for_logging(const char *url, char *out_url, size_t out_size);
+
+/** Parse only the connection endpoint of an RTSP URL; never return its secrets. */
+int url_rtsp_endpoint(const char *url, char *host, size_t host_size, int *port);
+
+/** HTTP(S) endpoint with a host and no embedded userinfo or control characters. */
+bool url_is_http_endpoint(const char *url);
 
 /**
  * Build a key that identifies the camera stream a URL points at, to tell when
@@ -102,5 +117,26 @@ int url_camera_source_key(const char *url, char *out_key, size_t out_size);
  */
 void simple_url_escape(const char *input, char *output, size_t output_size);
 
+/* Per-destination length limit for restream URLs (matches MAX_URL_LENGTH). */
+#define PUBLISH_URL_MAX_LENGTH 512
+
+/**
+ * Iterate the restream (publish) destinations in a list. Destinations are
+ * separated by commas and/or whitespace.
+ *
+ * @param cursor   Position to scan from (start with the list itself)
+ * @param out      Receives the next destination (truncated to out_size)
+ * @param out_size Size of out
+ * @return Position after the destination to pass back in, or NULL when no
+ *         destinations remain
+ */
+const char *publish_url_next(const char *cursor, char *out, size_t out_size);
+
+/**
+ * Validate a restream (publish) destination list: every destination must use
+ * rtmp:// or rtmps://, fit in MAX_URL_LENGTH-sized buffers and contain only
+ * printable, non-space ASCII. An empty list is valid (restreaming disabled).
+ */
+bool publish_url_list_is_valid(const char *list);
 
 #endif /* LIGHTNVR_URL_UTILS_H */

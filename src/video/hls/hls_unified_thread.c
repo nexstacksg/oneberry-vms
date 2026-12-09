@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
@@ -21,8 +28,6 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
-#include <signal.h>
-#include <sys/signal.h>
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -43,8 +48,10 @@
 #include "core/logger.h"
 #include "core/config.h"
 #include "core/url_utils.h"
+#include "video/rtsp_probe.h"
 #include "core/path_utils.h"
 #include "core/shutdown_coordinator.h"
+#include "utils/strings.h"
 #include "telemetry/stream_metrics.h"
 
 // MEMORY LEAK FIX: Forward declaration for FFmpeg buffer cleanup function
@@ -72,16 +79,6 @@ static void global_ffmpeg_cleanup(void) {
 
     log_info("Global FFmpeg cleanup called during program exit");
 
-    // CRITICAL FIX: Use try/catch-like approach with signal handling to prevent crashes
-    struct sigaction sa_old, sa_new;
-    sigaction(SIGSEGV, NULL, &sa_old);
-    sa_new = sa_old;
-    sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-    sigaction(SIGSEGV, &sa_new, NULL);
-
-    // Set alarm to prevent hanging if memory is inaccessible
-    alarm(1); // 1 second timeout
-
     // Call FFmpeg's internal memory cleanup functions - safely
     log_debug("Calling avformat_network_deinit() during global cleanup");
     avformat_network_deinit();
@@ -100,10 +97,6 @@ static void global_ffmpeg_cleanup(void) {
     if (dummy) {
         av_free(dummy);
     }
-
-    // Cancel the alarm and restore signal handler
-    alarm(0);
-    sigaction(SIGSEGV, &sa_old, NULL);
 
     log_info("Global FFmpeg cleanup completed");
     in_global_cleanup = 0;
@@ -241,50 +234,7 @@ static bool is_context_already_freed(void *ctx) {
 
     pthread_mutex_unlock(&freed_contexts_mutex);
 
-    // If not found in the freed contexts list, perform additional checks
-    if (!result) {
-        // Check if the memory appears to be invalid
-        // This is a heuristic to detect freed memory
-        bool appears_invalid = false;
-
-        // Try to access the first few bytes to see if they're zeroed out
-        // This might indicate that the memory has been freed
-        const unsigned char *ptr = (const unsigned char *)ctx;
-        bool all_zeros = true;
-
-        // Use a try/catch-like approach with signal handling to prevent crashes
-        struct sigaction sa_old, sa_new;
-        sigaction(SIGSEGV, NULL, &sa_old);
-        sa_new = sa_old;
-        sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-        sigaction(SIGSEGV, &sa_new, NULL);
-
-        // Set alarm to prevent hanging if memory is inaccessible
-        alarm(1); // 1 second timeout
-
-        // Check the first few bytes
-        for (int i = 0; i < 16 && i < sizeof(hls_unified_thread_ctx_t); i++) {
-            if (ptr[i] != 0) {
-                all_zeros = false;
-                break;
-            }
-        }
-
-        // Cancel the alarm and restore signal handler
-        alarm(0);
-        sigaction(SIGSEGV, &sa_old, NULL);
-
-        if (all_zeros) {
-            // Memory appears to be zeroed out, which might indicate it's been freed
-            appears_invalid = true;
-        }
-
-        if (appears_invalid) {
-            log_warn("Context %p appears to be invalid or already freed", ctx);
-            result = true;
-        }
-    }
-
+    // Never probe memory through a pointer that may already have been freed.
     return result;
 }
 
@@ -631,80 +581,11 @@ static void safe_cleanup_resources(AVFormatContext **input_ctx, AVPacket **pkt, 
         }
     }
 
-    // Clean up HLS writer with safety checks
     if (writer) {
-        // CRITICAL FIX: Check if the pointer to pointer is valid before dereferencing
-        hls_writer_t *writer_to_free = NULL;
-
-        // CRITICAL FIX: Add additional validation of the writer pointer
-        if (!*writer) {
-            log_debug("Writer is already NULL, nothing to clean up");
-        } else {
-            // CRITICAL FIX: Use atomic pointer exchange to safely get and clear the writer pointer
-            // This ensures that no other thread can access the writer after we've taken ownership of it
-            writer_to_free = __atomic_exchange_n(writer, NULL, __ATOMIC_SEQ_CST);
-
-            // CRITICAL FIX: Validate the writer pointer before using it
-            if (!writer_to_free) {
-                log_warn("Writer became NULL between checks");
-            } else {
-                // CRITICAL FIX: Validate the writer structure before freeing
-                // This helps catch cases where the memory has been corrupted
-                bool writer_valid = true;
-
-                // Basic validation of writer structure
-                if (writer_to_free->stream_name == NULL) {
-                    log_warn("Writer has NULL stream_name, may be corrupted");
-                    writer_valid = false;
-                }
-
-                if (writer_valid) {
-                    // Get a copy of the stream name for logging
-                    char writer_stream_name[MAX_STREAM_NAME] = {0};
-                    if (writer_to_free->stream_name) {
-                        strncpy(writer_stream_name, writer_to_free->stream_name, MAX_STREAM_NAME - 1);
-                        writer_stream_name[MAX_STREAM_NAME - 1] = '\0';
-                    } else {
-                        strcpy(writer_stream_name, "unknown");
-                    }
-
-                    log_debug("Preparing to close HLS writer for stream %s", writer_stream_name);
-
-                    // Clear the pointer first to prevent double-free
-                    *writer = NULL;
-
-                    // CRITICAL FIX: Add memory barrier to ensure memory operations are completed
-                    __sync_synchronize();
-
-                    // Safely free the HLS writer
-                    log_debug("Safely closing HLS writer during cleanup for stream %s", writer_stream_name);
-
-                    // CRITICAL FIX: Add memory barrier before closing to ensure all accesses are complete
-                    __sync_synchronize();
-
-                    // Use a try/catch-like approach with signal handling to prevent crashes
-                    struct sigaction sa_old, sa_new;
-                    sigaction(SIGALRM, NULL, &sa_old);
-                    sa_new = sa_old;
-                    sa_new.sa_handler = SIG_IGN; // Ignore alarm signal
-                    sigaction(SIGALRM, &sa_new, NULL);
-
-                    // Set alarm
-                    alarm(15); // 15 second timeout for writer close
-
-                    // Close the writer with additional protection
-                    hls_writer_close(writer_to_free);
-
-                    // Cancel the alarm and restore signal handler
-                    alarm(0);
-                    sigaction(SIGALRM, &sa_old, NULL);
-
-                    log_debug("Successfully closed HLS writer for stream %s", writer_stream_name);
-                } else {
-                    log_warn("Skipping cleanup of invalid writer");
-                    *writer = NULL; // Still clear the pointer to prevent future access
-                }
-            }
+        hls_writer_t *writer_to_free =
+            __atomic_exchange_n(writer, NULL, __ATOMIC_SEQ_CST);
+        if (writer_to_free) {
+            hls_writer_close(writer_to_free);
         }
     }
 
@@ -723,10 +604,16 @@ static void safe_cleanup_resources(AVFormatContext **input_ctx, AVPacket **pkt, 
 static int calculate_reconnect_delay(int attempt) {
     if (attempt <= 0) return BASE_RECONNECT_DELAY_MS;
 
-    // Exponential backoff: delay = base_delay * 2^(attempt-1)
-    // Cap at maximum delay
-    int delay = BASE_RECONNECT_DELAY_MS * (1 << (attempt - 1));
-    return (delay < MAX_RECONNECT_DELAY_MS) ? delay : MAX_RECONNECT_DELAY_MS;
+    // Saturate before multiplying. An unchecked shift/multiply can overflow
+    // for an offline camera and turn a capped wait into zero or a negative
+    // delay, which interruptible_sleep_ms would skip entirely.
+    int delay = BASE_RECONNECT_DELAY_MS;
+    while (attempt > 1 && delay < MAX_RECONNECT_DELAY_MS) {
+        if (delay >= MAX_RECONNECT_DELAY_MS / 2) return MAX_RECONNECT_DELAY_MS;
+        delay *= 2;
+        attempt--;
+    }
+    return delay;
 }
 
 /**
@@ -767,136 +654,7 @@ static int interruptible_sleep_ms(int total_ms, hls_unified_thread_ctx_t *ctx,
     return 0;  // Completed normally
 }
 
-/**
- * Check RTSP connection by sending an OPTIONS request
- *
- * @param rtsp_url The RTSP URL to check
- * @param host Buffer to store the extracted hostname
- * @param port Pointer to store the extracted port
- * @return 0 on success, negative on error
- */
-static int check_rtsp_connection(const char *rtsp_url, char *host, int *port) {
-    if (!rtsp_url || !host || !port || strncmp(rtsp_url, "rtsp://", 7) != 0) {
-        return -1;
-    }
 
-    // Skip the rtsp:// prefix
-    const char *host_start = rtsp_url + 7;
-
-    // Skip any authentication info (user:pass@)
-    const char *at_sign = strchr(host_start, '@');
-    if (at_sign) {
-        host_start = at_sign + 1;
-    }
-
-    // Find the end of the host part
-    const char *host_end = strchr(host_start, ':');
-    if (!host_end) {
-        host_end = strchr(host_start, '/');
-        if (!host_end) {
-            host_end = host_start + strlen(host_start);
-        }
-    }
-
-    // Copy the host part with bounds checking
-    size_t host_len = host_end - host_start;
-    if (host_len >= 256) {
-        host_len = 255;
-    }
-    if (host_len == 0) {
-        // Empty hostname
-        return -1;
-    }
-    memcpy(host, host_start, host_len);
-    host[host_len] = '\0';
-
-    // Extract the port if specified
-    *port = 554; // Default RTSP port
-    if (*host_end == ':') {
-        const char *port_start = host_end + 1;
-        char *port_end;
-        long port_val = strtol(port_start, &port_end, 10);
-        if (port_start == port_end || port_val <= 0 || port_val > 65535) {
-            *port = 554; // Invalid port, use default
-        } else {
-            *port = (int)port_val;
-        }
-    }
-
-    // Create a socket with error handling
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-        log_error("Failed to create socket for RTSP connection check: %s", strerror(errno));
-        return -1;
-    }
-
-    // Set a short timeout for the connection
-    struct timeval tv;
-    tv.tv_sec = 1;
-    tv.tv_usec = 0;
-    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0 ||
-        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
-        log_warn("Failed to set socket timeout: %s", strerror(errno));
-        // Continue anyway
-    }
-
-    // Connect to the server
-    struct sockaddr_in server_addr;
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(*port);
-
-    // Convert hostname to IP address
-    const struct hostent *he = gethostbyname(host);
-    if (!he) {
-        close(sock);
-        return -1;
-    }
-
-    memcpy(&server_addr.sin_addr, he->h_addr_list[0], he->h_length);
-
-    // Connect to the server
-    if (connect(sock, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
-        close(sock);
-        return -1;
-    }
-
-    // Extract the path part of the URL
-    const char *path = strchr(host_start, '/');
-    if (!path) {
-        path = "/";
-    }
-
-    // Send a simple RTSP OPTIONS request
-    char request[1024];
-    snprintf(request, sizeof(request),
-             "OPTIONS %s RTSP/1.0\r\n"
-             "CSeq: 1\r\n"
-             "User-Agent: LightNVR\r\n"
-             "\r\n",
-             path);
-
-    if (send(sock, request, strlen(request), 0) < 0) {
-        close(sock);
-        return -1;
-    }
-
-    // Receive the response
-    char response[1024] = {0};
-    ssize_t bytes_received = recv(sock, response, sizeof(response) - 1, 0);
-    close(sock);
-
-    if (bytes_received <= 0) {
-        return -1;
-    }
-
-    // Check if the response contains "404 Not Found"
-    if (strstr(response, "404 Not Found") != NULL) {
-        return -1;
-    }
-
-    return 0;
-}
 
 /**
  * Unified HLS thread function
@@ -907,6 +665,7 @@ void *hls_unified_thread_func(void *arg) {
     AVFormatContext *input_ctx = NULL;
     AVPacket *pkt = NULL;
     int video_stream_idx = -1;
+    int audio_stream_idx = -1;
     int ret;
     hls_thread_state_t thread_state = HLS_THREAD_INITIALIZING;
     int reconnect_attempt = 0;
@@ -941,8 +700,7 @@ void *hls_unified_thread_func(void *arg) {
 
     // Create a local copy of the stream name for thread safety
     char stream_name[MAX_STREAM_NAME];
-    strncpy(stream_name, ctx->stream_name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, ctx->stream_name, MAX_STREAM_NAME, 0);
 
     log_set_thread_context("HLSWriter", stream_name);
     log_info("Starting unified HLS thread for stream %s", stream_name);
@@ -1080,12 +838,12 @@ void *hls_unified_thread_func(void *arg) {
                 // Close any existing connection first
                 safe_cleanup_resources(&input_ctx, NULL, NULL);
 
-                // Check if the RTSP URL exists before trying to connect
+                // Probe availability without sending any resource URL or credentials.
                 if (strncmp(ctx->rtsp_url, "rtsp://", 7) == 0) {
                     char host[256] = {0};
                     int port = 554; // Default RTSP port
 
-                    if (check_rtsp_connection(ctx->rtsp_url, host, &port) < 0) {
+                    if (rtsp_probe_server(ctx->rtsp_url, host, sizeof(host), &port) < 0) {
                         log_error("Failed to connect to RTSP server: %s:%d", host, port);
 
                         // Mark connection as invalid
@@ -1132,8 +890,7 @@ void *hls_unified_thread_func(void *arg) {
 
                 // Copy the URL and protocol with safety checks
                 if (ctx && ctx->rtsp_url[0] != '\0') {
-                    strncpy(local_rtsp_url, ctx->rtsp_url, MAX_PATH_LENGTH - 1);
-                    local_rtsp_url[MAX_PATH_LENGTH - 1] = '\0';
+                    safe_strcpy(local_rtsp_url, ctx->rtsp_url, MAX_PATH_LENGTH, 0);
                     local_protocol = ctx->protocol;
                 } else {
                     log_error("Invalid RTSP URL for stream %s", stream_name);
@@ -1234,10 +991,11 @@ void *hls_unified_thread_func(void *arg) {
                     break;
                 }
 
-                // Find video stream
+                // Find video stream (and audio, only when audio is enabled for the stream)
                 video_stream_idx = find_video_stream_index(input_ctx);
+                audio_stream_idx = ctx->audio_enabled ? find_audio_stream_index(input_ctx) : -1;
                 if (video_stream_idx == -1) {
-                    log_error("No video stream found in %s", ctx->rtsp_url);
+                    log_error("No video stream found for stream %s", stream_name);
 
                     // MEMORY LEAK FIX: Use comprehensive cleanup instead of just avformat_close_input
                     comprehensive_ffmpeg_cleanup(&input_ctx, NULL, NULL, NULL);
@@ -1291,7 +1049,8 @@ void *hls_unified_thread_func(void *arg) {
                 if (!is_shutdown_initiated() && input_ctx->streams[video_stream_idx]) {
                     // CRITICAL FIX: Check if context is still valid before accessing
                     if (ctx && !is_context_pending_deletion(ctx) && !is_context_already_freed(ctx) && ctx->writer) {
-                        ret = hls_writer_initialize(ctx->writer, input_ctx->streams[video_stream_idx]);
+                        ret = hls_writer_initialize_av(ctx->writer, input_ctx->streams[video_stream_idx],
+                                                       audio_stream_idx >= 0 ? input_ctx->streams[audio_stream_idx] : NULL);
                     } else {
                         log_warn("Context for stream %s is no longer valid or writer is NULL, skipping HLS writer initialization", stream_name);
                         // Set thread state to stopping to exit gracefully
@@ -1407,12 +1166,15 @@ void *hls_unified_thread_func(void *arg) {
                     continue;
                 }
 
-                // Process packets based on stream type
-                if (pkt->stream_index == video_stream_idx) {
+                // Process packets based on stream type. audio_stream_idx is -1
+                // when audio is disabled, so audio packets never reach the writer.
+                const bool is_audio_pkt = audio_stream_idx >= 0 && pkt->stream_index == audio_stream_idx;
+                if (pkt->stream_index == video_stream_idx || is_audio_pkt) {
                     // Record frame for telemetry metrics
-                    metrics_record_frame(stream_name, pkt->size, true);
-
-                    // This is a video packet - process it
+                    if (!is_audio_pkt) {
+                        metrics_record_frame_from_source(stream_name, pkt->size, true,
+                                                         METRICS_SOURCE_HLS);
+                    }
 
                     // CRITICAL FIX: Check if context is still valid before accessing
                     if (!ctx || is_context_pending_deletion(ctx) || is_context_already_freed(ctx)) {
@@ -1452,10 +1214,17 @@ void *hls_unified_thread_func(void *arg) {
                         continue;
                     }
 
+                    // A writer recreated after reconnection is initialized here so
+                    // that its audio output is set up before the header is written
+                    if (!writer->initialized) {
+                        hls_writer_initialize_av(writer, input_ctx->streams[video_stream_idx],
+                                                 audio_stream_idx >= 0 ? input_ctx->streams[audio_stream_idx] : NULL);
+                    }
+
                     ret = hls_writer_write_packet(writer, pkt, input_stream);
 
                     // Log key frames for debugging
-                    bool is_key_frame = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+                    bool is_key_frame = !is_audio_pkt && (pkt->flags & AV_PKT_FLAG_KEY) != 0;
                     if (is_key_frame && ret >= 0) {
                         log_debug("Processed video key frame for stream %s", stream_name);
                     }
@@ -1464,13 +1233,17 @@ void *hls_unified_thread_func(void *arg) {
                     if (ret < 0) {
                         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
                         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
-                        log_warn("Error writing video packet to HLS for stream %s: %s", stream_name, error_buf);
+                        log_warn("Error writing %s packet to HLS for stream %s: %s",
+                                 is_audio_pkt ? "audio" : "video", stream_name, error_buf);
                     } else {
-                        // Successfully processed a packet
-                        last_packet_time = time(NULL);
-                        atomic_store(&ctx->last_packet_time, (int_fast64_t)last_packet_time);
-                        atomic_store(&ctx->consecutive_failures, 0);
-                        atomic_store(&ctx->connection_valid, 1);
+                        // Successfully processed a packet. Only video refreshes the
+                        // liveness timestamp so flowing audio cannot mask a video stall.
+                        if (!is_audio_pkt) {
+                            last_packet_time = time(NULL);
+                            atomic_store(&ctx->last_packet_time, (int_fast64_t)last_packet_time);
+                            atomic_store(&ctx->consecutive_failures, 0);
+                            atomic_store(&ctx->connection_valid, 1);
+                        }
 
                         // Mark that we've successfully written packets
                         // This is used to determine if we need to recreate the writer on reconnection
@@ -1480,9 +1253,7 @@ void *hls_unified_thread_func(void *arg) {
                     // Unlock the writer mutex
                     pthread_mutex_unlock(&writer->mutex);
                 } else {
-                    // This is a non-video packet (likely audio)
-                    // For now, we'll just log it and skip processing
-                    // This prevents the "Invalid packet stream index" errors
+                    // Non-video packet that is not muxed (audio disabled, extra tracks, data)
                     if (pkt->stream_index >= 0 && pkt->stream_index < input_ctx->nb_streams) {
                         const AVStream *stream = input_ctx->streams[pkt->stream_index];
                         const AVCodecParameters *codecpar = stream->codecpar;
@@ -1503,10 +1274,10 @@ void *hls_unified_thread_func(void *arg) {
                 // Unref packet
                 av_packet_unref(pkt);
 
-                // Check if we haven't received a packet in a while
+                // This timestamp tracks successful HLS writes, not input reads.
                 time_t now = time(NULL);
                 if (now - last_packet_time > MAX_PACKET_TIMEOUT) {
-                    log_error("No packets received from stream %s for %ld seconds, reconnecting",
+                    log_error("No video packets successfully written to HLS for stream %s for %ld seconds, reconnecting",
                              stream_name, now - last_packet_time);
                     thread_state = HLS_THREAD_RECONNECTING;
                     reconnect_attempt = 1;
@@ -1560,8 +1331,7 @@ void *hls_unified_thread_func(void *arg) {
 
                 // Copy the URL and protocol with safety checks
                 if (ctx && ctx->rtsp_url[0] != '\0') {
-                    strncpy(reconnect_rtsp_url, ctx->rtsp_url, MAX_PATH_LENGTH - 1);
-                    reconnect_rtsp_url[MAX_PATH_LENGTH - 1] = '\0';
+                    safe_strcpy(reconnect_rtsp_url, ctx->rtsp_url, MAX_PATH_LENGTH, 0);
                     reconnect_protocol = ctx->protocol;
                 } else {
                     log_error("Invalid RTSP URL for stream %s during reconnection", stream_name);
@@ -1638,10 +1408,12 @@ void *hls_unified_thread_func(void *arg) {
                     break;
                 }
 
-                // Find video stream
+                // Find video stream (and audio, only when audio is enabled for the stream)
                 video_stream_idx = find_video_stream_index(input_ctx);
+                audio_stream_idx = ctx->audio_enabled ? find_audio_stream_index(input_ctx) : -1;
                 if (video_stream_idx == -1) {
-                    log_error("No video stream found in %s during reconnection", ctx->rtsp_url);
+                    log_error("No video stream found for stream %s during reconnection",
+                              stream_name);
 
                     // Close input context
                     avformat_close_input(&input_ctx);
@@ -1796,11 +1568,6 @@ void *hls_unified_thread_func(void *arg) {
     // This prevents accessing invalid memory during cleanup
     bool context_valid_for_exit = ctx_for_exit && !is_context_already_freed(ctx_for_exit) && !is_context_pending_deletion(ctx_for_exit);
 
-    // Store stream name in local buffer for logging even if context becomes invalid
-    char stream_name_buf[MAX_STREAM_NAME] = {0};
-    strncpy(stream_name_buf, stream_name, MAX_STREAM_NAME - 1);
-    stream_name_buf[MAX_STREAM_NAME - 1] = '\0';
-
     // CRITICAL FIX: Ensure all resources are cleaned up before exiting
     // This is a safety measure in case we exited the loop without proper cleanup
     if (input_ctx != NULL || pkt != NULL) {
@@ -1813,25 +1580,12 @@ void *hls_unified_thread_func(void *arg) {
         // CRITICAL FIX: Only access writer if context is still valid
         hls_writer_t *writer_to_cleanup = NULL;
         if (context_valid_for_exit) {
-            // Use a try/catch-like approach with signal handling to prevent crashes
-            struct sigaction sa_old, sa_new;
-            sigaction(SIGSEGV, NULL, &sa_old);
-            sa_new = sa_old;
-            sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-            sigaction(SIGSEGV, &sa_new, NULL);
-
-            // Set alarm to prevent hanging if memory is inaccessible
-            alarm(1); // 1 second timeout
-
             // Safely check if writer exists and clean it up
             if (ctx_for_exit->writer) {
                 log_warn("Writer for stream %s still exists after loop exit, cleaning up now", stream_name);
                 writer_to_cleanup = __atomic_exchange_n(&ctx_for_exit->writer, NULL, __ATOMIC_SEQ_CST);
             }
 
-            // Cancel the alarm and restore signal handler
-            alarm(0);
-            sigaction(SIGSEGV, &sa_old, NULL);
         } else {
             log_warn("Context for stream %s is no longer valid, skipping writer cleanup", stream_name);
         }
@@ -1848,16 +1602,6 @@ void *hls_unified_thread_func(void *arg) {
 
         // Only access ctx members if the context is not already freed
         if (context_valid_for_exit) {
-            // Use a try/catch-like approach with signal handling to prevent crashes
-            struct sigaction sa_old, sa_new;
-            sigaction(SIGSEGV, NULL, &sa_old);
-            sa_new = sa_old;
-            sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-            sigaction(SIGSEGV, &sa_new, NULL);
-
-            // Set alarm to prevent hanging if memory is inaccessible
-            alarm(1); // 1 second timeout
-
             // CRITICAL FIX: Check if context is still valid before accessing its members
             // This prevents use-after-free errors when the context has been freed
             if (!is_context_already_freed(ctx_for_exit) && !is_context_pending_deletion(ctx_for_exit)) {
@@ -1869,14 +1613,11 @@ void *hls_unified_thread_func(void *arg) {
                     update_component_state(ctx_for_exit->shutdown_component_id, COMPONENT_STOPPED);
                 }
             } else {
-                log_warn("Context for stream %s is no longer valid, skipping connection_valid update", stream_name_buf);
+                log_warn("Context for stream %s is no longer valid, skipping connection_valid update", stream_name);
             }
 
             log_info("Updated component state to STOPPED for stream %s after loop exit", stream_name);
 
-            // Cancel the alarm and restore signal handler
-            alarm(0);
-            sigaction(SIGSEGV, &sa_old, NULL);
         }
     }
 
@@ -1897,20 +1638,20 @@ void *hls_unified_thread_func(void *arg) {
         }
     }
 
-    // Stream name is already stored in stream_name_buf
+    // Stream name is already stored in stream_name
 
     // CRITICAL FIX: Add safety checks before cleaning up resources
-    log_info("Cleaning up all resources for stream %s", stream_name_buf);
+    log_info("Cleaning up all resources for stream %s", stream_name);
 
     // CRITICAL FIX: Ensure all resources are cleaned up before exiting
     // This is a final safety check to prevent memory leaks
     if (input_ctx || pkt) {
-        log_info("Final cleanup of FFmpeg resources for stream %s", stream_name_buf);
+        log_info("Final cleanup of FFmpeg resources for stream %s", stream_name);
         if (input_ctx) {
-            log_debug("Cleaning up input context for stream %s", stream_name_buf);
+            log_debug("Cleaning up input context for stream %s", stream_name);
         }
         if (pkt) {
-            log_debug("Cleaning up packet for stream %s", stream_name_buf);
+            log_debug("Cleaning up packet for stream %s", stream_name);
         }
         // Clean up any remaining FFmpeg resources
         safe_cleanup_resources(&input_ctx, &pkt, NULL);
@@ -1933,7 +1674,7 @@ void *hls_unified_thread_func(void *arg) {
         writer_ptr = __atomic_load_n(&ctx_local->writer, __ATOMIC_SEQ_CST);
 
         if (writer_ptr) {
-            log_debug("Cleaning up HLS writer for stream %s", stream_name_buf);
+            log_debug("Cleaning up HLS writer for stream %s", stream_name);
 
             // CRITICAL FIX: Use atomic exchange to safely get and clear the writer pointer
             // This ensures that no other thread can access the writer after we've taken ownership of it
@@ -1941,9 +1682,8 @@ void *hls_unified_thread_func(void *arg) {
 
             // CRITICAL FIX: Store a local copy of the stream name for logging
             if (writer_to_cleanup && writer_to_cleanup->stream_name) {
-                char writer_stream_name[MAX_STREAM_NAME] = {0};
-                strncpy(writer_stream_name, writer_to_cleanup->stream_name, MAX_STREAM_NAME - 1);
-                writer_stream_name[MAX_STREAM_NAME - 1] = '\0';
+                char writer_stream_name[MAX_STREAM_NAME];
+                safe_strcpy(writer_stream_name, writer_to_cleanup->stream_name, MAX_STREAM_NAME, 0);
                 log_info("Preparing to clean up HLS writer for stream %s", writer_stream_name);
             }
         }
@@ -1952,7 +1692,7 @@ void *hls_unified_thread_func(void *arg) {
         shutdown_id = ctx_local->shutdown_component_id;
     } else {
         // This is expected during shutdown when multiple cleanup paths run
-        log_debug("Context for stream %s is no longer valid during cleanup (already cleaned up)", stream_name_buf);
+        log_debug("Context for stream %s is no longer valid during cleanup (already cleaned up)", stream_name);
     }
 
     // CRITICAL FIX: Add memory barrier before cleanup to ensure all threads see consistent state
@@ -1965,39 +1705,24 @@ void *hls_unified_thread_func(void *arg) {
     // No need to clear it again
 
     // CRITICAL FIX: Add additional safety checks before cleanup
-    log_info("About to clean up remaining resources for stream %s", stream_name_buf);
+    log_info("About to clean up remaining resources for stream %s", stream_name);
 
     // CRITICAL FIX: Add memory barrier before cleanup
     __sync_synchronize();
 
     // CRITICAL FIX: Only clean up the writer if it's still valid
     if (writer_to_cleanup) {
-        log_debug("Writer is valid for stream %s, cleaning up", stream_name_buf);
+        log_debug("Writer is valid for stream %s, cleaning up", stream_name);
 
-        // Clean up the writer with additional try/catch-like protection
-        log_info("Closing HLS writer for stream %s", stream_name_buf);
+        log_info("Closing HLS writer for stream %s", stream_name);
 
-        // Use a try/catch-like approach with signal handling to prevent crashes
-        struct sigaction sa_old, sa_new;
-        sigaction(SIGALRM, NULL, &sa_old);
-        sa_new = sa_old;
-        sa_new.sa_handler = SIG_IGN; // Ignore alarm signal
-        sigaction(SIGALRM, &sa_new, NULL);
-
-        // Set alarm
-        alarm(15); // 15 second timeout for writer close
-
-        // Close the writer with additional protection
+        // Close the writer
         hls_writer_close(writer_to_cleanup);
         writer_to_cleanup = NULL;
 
-        // Cancel the alarm and restore signal handler
-        alarm(0);
-        sigaction(SIGALRM, &sa_old, NULL);
-
-        log_info("Successfully closed HLS writer for stream %s", stream_name_buf);
+        log_info("Successfully closed HLS writer for stream %s", stream_name);
     } else {
-        log_debug("No writer to clean up for stream %s", stream_name_buf);
+        log_debug("No writer to clean up for stream %s", stream_name);
     }
 
     // Update component state in shutdown coordinator only if we have a valid ID
@@ -2005,19 +1730,19 @@ void *hls_unified_thread_func(void *arg) {
         // CRITICAL FIX: Ensure the component is marked as STOPPED in the shutdown coordinator
         // This is critical to prevent the shutdown coordinator from waiting indefinitely
         update_component_state(shutdown_id, COMPONENT_STOPPED);
-        log_info("Updated unified HLS thread %s state to STOPPED in shutdown coordinator", stream_name_buf);
+        log_info("Updated unified HLS thread %s state to STOPPED in shutdown coordinator", stream_name);
     }
 
     // CRITICAL FIX: Ensure the thread is marked as exited in the pending deletion list
     // This is a final safety check to prevent memory leaks and deadlocks
     if (ctx_local) {
         mark_thread_exited(ctx_local);
-        log_info("Final marking of thread as exited for stream %s", stream_name_buf);
+        log_info("Final marking of thread as exited for stream %s", stream_name);
     }
 
     // Unmark the stream as stopping to indicate we've completed our shutdown
-    unmark_stream_stopping(stream_name_buf);
-    log_info("Unmarked stream %s as stopping before thread exit", stream_name_buf);
+    unmark_stream_stopping(stream_name);
+    log_info("Unmarked stream %s as stopping before thread exit", stream_name);
 
     // CRITICAL FIX: Add additional safety checks before freeing the context
     if (ctx_local) {
@@ -2036,8 +1761,8 @@ void *hls_unified_thread_func(void *arg) {
         bool context_valid = true;
 
         // Basic validation of context structure
-        if (ctx_to_free->stream_name == NULL || ctx_to_free->stream_name[0] == '\0') {
-            log_warn("Context has NULL or empty stream_name, may be corrupted");
+        if (ctx_to_free->stream_name[0] == '\0') {
+            log_warn("Context has empty stream_name, may be corrupted");
             context_valid = false;
         }
 
@@ -2061,20 +1786,10 @@ void *hls_unified_thread_func(void *arg) {
         if (context_valid) {
             // CRITICAL FIX: Check if the context has already been freed
             if (is_context_already_freed(ctx_to_free)) {
-                log_warn("Context for stream %s has already been freed, skipping", stream_name_buf);
+                log_warn("Context for stream %s has already been freed, skipping", stream_name);
             } else {
                 // Free the context
-                log_info("Freeing context for stream %s", stream_name_buf);
-
-                // Use a try/catch-like approach with signal handling to prevent crashes
-                struct sigaction sa_old, sa_new;
-                sigaction(SIGALRM, NULL, &sa_old);
-                sa_new = sa_old;
-                sa_new.sa_handler = SIG_IGN; // Ignore alarm signal
-                sigaction(SIGALRM, &sa_new, NULL);
-
-                // Set alarm
-                alarm(15); // 15 second timeout for context free
+                log_info("Freeing context for stream %s", stream_name);
 
                 // Mark the context as pending deletion to signal the thread
                 mark_context_pending_deletion(ctx_to_free);
@@ -2091,38 +1806,24 @@ void *hls_unified_thread_func(void *arg) {
                 // Free the context with additional protection
                 hls_guarded_free(ctx_to_free);
 
-                // Cancel the alarm and restore signal handler
-                alarm(0);
-                sigaction(SIGALRM, &sa_old, NULL);
-
-                log_info("Successfully freed context for stream %s", stream_name_buf);
+                log_info("Successfully freed context for stream %s", stream_name);
             }
         } else {
-            log_debug("Skipping cleanup of potentially invalid context for stream %s (already cleaned up)", stream_name_buf);
+            log_debug("Skipping cleanup of potentially invalid context for stream %s (already cleaned up)", stream_name);
         }
     } else {
         // This is expected during shutdown when multiple cleanup paths run
-        log_debug("Context is NULL during cleanup for stream %s (already cleaned up)", stream_name_buf);
+        log_debug("Context is NULL during cleanup for stream %s (already cleaned up)", stream_name);
     }
 
-    log_info("Unified HLS thread for stream %s exited", stream_name_buf);
+    log_info("Unified HLS thread for stream %s exited", stream_name);
 
     // MEMORY LEAK FIX: Enhanced final FFmpeg resource cleanup
     // This is a comprehensive cleanup to ensure no FFmpeg resources are leaked
     // CRITICAL FIX: Added safety checks to prevent segfaults during shutdown
 
-    // Use try/catch-like approach with signal handling to prevent crashes
-    struct sigaction sa_old, sa_new;
-    sigaction(SIGSEGV, NULL, &sa_old);
-    sa_new = sa_old;
-    sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-    sigaction(SIGSEGV, &sa_new, NULL);
-
-    // Set alarm to prevent hanging if memory is inaccessible
-    alarm(1); // 1 second timeout
-
     if (input_ctx) {
-        log_warn("Input context still exists at thread exit for stream %s, forcing cleanup", stream_name_buf);
+        log_warn("Input context still exists at thread exit for stream %s, forcing cleanup", stream_name);
 
         // First try to close the input context properly
         // CRITICAL FIX: Use a local copy of the pointer to prevent race conditions
@@ -2134,7 +1835,7 @@ void *hls_unified_thread_func(void *arg) {
     }
 
     if (pkt) {
-        log_warn("Packet still exists at thread exit for stream %s, forcing cleanup", stream_name_buf);
+        log_warn("Packet still exists at thread exit for stream %s, forcing cleanup", stream_name);
 
         // CRITICAL FIX: Use a local copy of the pointer to prevent race conditions
         AVPacket *pkt_to_cleanup = pkt;
@@ -2147,15 +1848,11 @@ void *hls_unified_thread_func(void *arg) {
         }
     }
 
-    // Cancel the alarm and restore signal handler
-    alarm(0);
-    sigaction(SIGSEGV, &sa_old, NULL);
-
     // MEMORY LEAK FIX: Force FFmpeg to release any cached memory
     // This is a more aggressive approach to ensure all memory is freed
     // We call this directly here to ensure it happens before the thread exits
     // CRITICAL FIX: Only call this if we're not in shutdown or during stream deletion to prevent segfaults
-    if (!is_shutdown_initiated() && !is_stream_stopping(stream_name_buf)) {
+    if (!is_shutdown_initiated() && !is_stream_stopping(stream_name)) {
         // Use a safer approach to release memory
         log_info("Using safer approach to release FFmpeg memory during thread exit");
 
@@ -2185,12 +1882,12 @@ void *hls_unified_thread_func(void *arg) {
         // Mark thread as exited to ensure proper cleanup
         mark_thread_exited(ctx_for_exit);
 
-        log_info("Thread for stream %s marked as STOPPED", stream_name_buf);
+        log_info("Thread for stream %s marked as STOPPED", stream_name);
     } else {
-        log_info("Context for stream %s is no longer valid, skipping final thread exit marking", stream_name_buf);
+        log_info("Context for stream %s is no longer valid, skipping final thread exit marking", stream_name);
     }
 
-    log_info("Unified HLS thread for stream %s has completed all cleanup steps", stream_name_buf);
+    log_info("Unified HLS thread for stream %s has completed all cleanup steps", stream_name);
     return NULL;
 }
 
@@ -2338,13 +2035,11 @@ int start_hls_unified_stream(const char *stream_name) {
 
     // Initialize the memory to zero
     memset(ctx, 0, sizeof(hls_unified_thread_ctx_t));
-    strncpy(ctx->stream_name, stream_name, MAX_STREAM_NAME - 1);
-    ctx->stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(ctx->stream_name, stream_name, MAX_STREAM_NAME, 0);
 
     // Get RTSP URL
     char actual_url[MAX_PATH_LENGTH];
-    strncpy(actual_url, config.url, sizeof(actual_url) - 1);
-    actual_url[sizeof(actual_url) - 1] = '\0';
+    safe_strcpy(actual_url, config.url, sizeof(actual_url), 0);
 
     // If the stream is using go2rtc for HLS, get the go2rtc RTSP URL
     if (go2rtc_integration_is_using_go2rtc_for_hls(stream_name)) {
@@ -2378,7 +2073,7 @@ int start_hls_unified_stream(const char *stream_name) {
 
         // Keep go2rtc URLs clean for HLS input as well; query selectors are
         // removed to avoid 404 behavior in mixed go2rtc versions.
-        if (rtsp_url_success && !config.record_audio) {
+        if (rtsp_url_success && (!config.record_audio || g_config.audio_disabled)) {
             char *query = strchr(actual_url, '?');
             if (query) {
                 *query = '\0';
@@ -2397,17 +2092,18 @@ int start_hls_unified_stream(const char *stream_name) {
                                   config.onvif_username[0] ? config.onvif_username : NULL,
                                   config.onvif_password[0] ? config.onvif_password : NULL,
                                   credentialed_url, sizeof(credentialed_url)) == 0) {
-            strncpy(actual_url, credentialed_url, sizeof(actual_url) - 1);
-            actual_url[sizeof(actual_url) - 1] = '\0';
+            safe_strcpy(actual_url, credentialed_url, sizeof(actual_url), 0);
         }
     }
 
     // Copy the URL to the context
-    strncpy(ctx->rtsp_url, actual_url, MAX_PATH_LENGTH - 1);
-    ctx->rtsp_url[MAX_PATH_LENGTH - 1] = '\0';
+    safe_strcpy(ctx->rtsp_url, actual_url, MAX_PATH_LENGTH, 0);
 
     // Set protocol information in the context
     ctx->protocol = config.protocol;
+
+    // Respect per-stream and instance-wide audio settings
+    ctx->audio_enabled = config.record_audio && !g_config.audio_disabled;
 
     // Set HLS segment duration.
     // config.segment_duration is the MP4/recording segment duration (often 900s = 15 min).
@@ -2420,79 +2116,10 @@ int start_hls_unified_stream(const char *stream_name) {
     }
 
     // Create output paths
-    const config_t *global_config = get_streaming_config();
-
-    // Use storage_path_hls if specified, otherwise fall back to storage_path
-    const char *base_storage_path = global_config->storage_path;
-    if (global_config->storage_path_hls[0] != '\0') {
-        base_storage_path = global_config->storage_path_hls;
-        log_info("Using dedicated HLS storage path: %s", base_storage_path);
-    } else {
-        log_info("Using default storage path for HLS: %s", base_storage_path);
-    }
-
-    // Make sure we're using a valid path.
-    char stream_path[MAX_STREAM_NAME];
-    sanitize_stream_name(stream_name, stream_path, MAX_STREAM_NAME);
-
-    // Create HLS output path
-    snprintf(ctx->output_path, MAX_PATH_LENGTH, "%s/hls/%s",
-             base_storage_path, stream_path);
-
-    // Create HLS directory if it doesn't exist using direct C functions to handle paths with spaces
-    struct stat st;
-    if (stat(ctx->output_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        log_info("Creating HLS directory: %s", ctx->output_path);
-
-        // Create parent directories one by one
-        char temp_path[MAX_PATH_LENGTH];
-        strncpy(temp_path, ctx->output_path, MAX_PATH_LENGTH - 1);
-        temp_path[MAX_PATH_LENGTH - 1] = '\0';
-
-        for (char *p = temp_path + 1; *p; p++) {
-            if (*p == '/') {
-                *p = '\0';
-                if (mkdir(temp_path, 0777) != 0 && errno != EEXIST) {
-                    log_warn("Failed to create parent directory: %s (error: %s)", temp_path, strerror(errno));
-                }
-                *p = '/';
-            }
-        }
-
-        // Create the final directory
-        if (mkdir(temp_path, 0777) != 0 && errno != EEXIST) {
-            log_error("Failed to create output directory: %s (error: %s)", temp_path, strerror(errno));
-            hls_guarded_free(ctx);
-            return -1;
-        }
-
-        // Verify the directory was created
-        if (stat(ctx->output_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            log_error("Failed to verify output directory: %s", ctx->output_path);
-            hls_guarded_free(ctx);
-            return -1;
-        }
-    }
-
-    // Set directory permissions to ensure FFmpeg can write files
-    if (chmod(ctx->output_path, 0755) != 0) {
-        log_warn("Failed to set permissions on HLS directory: %s (error: %s)", ctx->output_path, strerror(errno));
-    }
-
-    // Also ensure the parent directory of the HLS directory exists and is writable
-    char parent_dir[MAX_PATH_LENGTH];
-    snprintf(parent_dir, sizeof(parent_dir), "%s/hls", global_config->storage_path);
-
-    // Create parent directory if it doesn't exist
-    if (stat(parent_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        if (mkdir(parent_dir, 0777) != 0 && errno != EEXIST) {
-            log_warn("Failed to create parent HLS directory: %s (error: %s)", parent_dir, strerror(errno));
-        }
-    }
-
-    // Set permissions on parent directory
-    if (chmod(parent_dir, 0755) != 0) {
-        log_warn("Failed to set permissions on parent HLS directory: %s (error: %s)", parent_dir, strerror(errno));
+    if (ensure_hls_directory(ctx->output_path, MAX_PATH_LENGTH, stream_name)) {
+        log_error("Failed to create output directory %s", ctx->output_path);
+        hls_guarded_free(ctx);
+        return -1;
     }
 
     log_info("Created HLS directory with full permissions: %s", ctx->output_path);
@@ -2577,29 +2204,7 @@ int restart_hls_unified_stream(const char *stream_name) {
     // Wait a bit to ensure resources are released
     usleep(500000); // 500ms
 
-    // Verify that the HLS directory exists and is writable
-    const config_t *global_config = get_streaming_config();
-    if (global_config) {
-        // Use storage_path_hls if specified, otherwise fall back to storage_path
-        const char *base_storage_path = global_config->storage_path;
-        if (global_config->storage_path_hls[0] != '\0') {
-            base_storage_path = global_config->storage_path_hls;
-            log_info("Using dedicated HLS storage path for restart: %s", base_storage_path);
-        }
-
-        // Make sure we're using a valid path.
-        char stream_path[MAX_STREAM_NAME];
-        sanitize_stream_name(stream_name, stream_path, MAX_STREAM_NAME);
-
-        char hls_dir[MAX_PATH_LENGTH];
-        snprintf(hls_dir, MAX_PATH_LENGTH, "%s/hls/%s",
-                base_storage_path, stream_path);
-
-        // Ensure the directory exists and has proper permissions
-        log_info("Ensuring HLS directory exists and is writable: %s", hls_dir);
-        ensure_hls_directory(hls_dir, stream_name);
-    }
-
+    // Verify that the HLS directory will be created and permissions set in start_hls_stream
     // Start the stream again
     int start_result = start_hls_stream(stream_name);
     if (start_result != 0) {
@@ -2744,19 +2349,9 @@ int stop_hls_unified_stream(const char *stream_name) {
 
         // CRITICAL FIX: Clear the writer reference in the context before freeing to prevent double free
         if (ctx && !is_context_already_freed(ctx)) {
-            // Use a try/catch-like approach with signal handling to prevent crashes
-            struct sigaction sa_old, sa_new;
-            sigaction(SIGSEGV, NULL, &sa_old);
-            sa_new = sa_old;
-            sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-            sigaction(SIGSEGV, &sa_new, NULL);
-
-            // Set alarm to prevent hanging if memory is inaccessible
-            alarm(1); // 1 second timeout
-
             // Store a local copy of the stream name for logging
-            char writer_stream_name[MAX_STREAM_NAME] = {0};
-            snprintf(writer_stream_name, sizeof(writer_stream_name), "%s", stream_name); // Use the stream_name we already have
+            char writer_stream_name[MAX_STREAM_NAME];
+            safe_strcpy(writer_stream_name, stream_name, sizeof(writer_stream_name), 0); // Use the stream_name we already have
 
             // Safely get and clear the writer pointer
             const hls_writer_t *writer_to_cleanup = NULL;
@@ -2764,10 +2359,6 @@ int stop_hls_unified_stream(const char *stream_name) {
                 writer_to_cleanup = __atomic_exchange_n(&ctx->writer, NULL, __ATOMIC_SEQ_CST);
                 log_info("Clearing writer reference in context for stream %s", writer_stream_name);
             }
-
-            // Cancel the alarm and restore signal handler
-            alarm(0);
-            sigaction(SIGSEGV, &sa_old, NULL);
 
             // CRITICAL FIX: Safely close the writer if needed
             if (writer_to_cleanup) {
@@ -2805,8 +2396,8 @@ int stop_hls_unified_stream(const char *stream_name) {
             bool context_valid = true;
 
             // Basic validation of context structure
-            if (ctx_to_free->stream_name == NULL || ctx_to_free->stream_name[0] == '\0') {
-                log_warn("Context has NULL or empty stream_name, may be corrupted");
+            if (ctx_to_free->stream_name[0] == '\0') {
+                log_warn("Context has empty stream_name, may be corrupted");
                 context_valid = false;
             }
 
@@ -2835,16 +2426,6 @@ int stop_hls_unified_stream(const char *stream_name) {
                     // Free the context
                     log_info("Freeing context for stream %s", stream_name);
 
-                    // Use a try/catch-like approach with signal handling to prevent crashes
-                    struct sigaction sa_old, sa_new;
-                    sigaction(SIGALRM, NULL, &sa_old);
-                    sa_new = sa_old;
-                    sa_new.sa_handler = SIG_IGN; // Ignore alarm signal
-                    sigaction(SIGALRM, &sa_new, NULL);
-
-                    // Set alarm
-                    alarm(15); // 15 second timeout for context free
-
                     // CRITICAL FIX: Mark the context as pending deletion to signal the thread
                     mark_context_pending_deletion(ctx_to_free);
 
@@ -2866,10 +2447,6 @@ int stop_hls_unified_stream(const char *stream_name) {
 
                     // Free the context with additional protection
                     hls_guarded_free(ctx_to_free);
-
-                    // Cancel the alarm and restore signal handler
-                    alarm(0);
-                    sigaction(SIGALRM, &sa_old, NULL);
 
                     log_info("Successfully freed context for stream %s", stream_name);
                 }
@@ -2977,19 +2554,8 @@ static void ffmpeg_buffer_cleanup(void) {
 
     log_info("Forcing FFmpeg to release cached memory");
 
-    // CRITICAL FIX: Use try/catch-like approach with signal handling to prevent crashes
-    struct sigaction sa_old, sa_new;
-    sigaction(SIGSEGV, NULL, &sa_old);
-    sa_new = sa_old;
-    sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-    sigaction(SIGSEGV, &sa_new, NULL);
-
-    // Set alarm to prevent hanging if memory is inaccessible
-    alarm(1); // 1 second timeout
-
     // Force garbage collection in FFmpeg - safely
     // This will help release any memory that might be cached
-    // CRITICAL FIX: Wrap in try/catch to prevent segfaults
     log_debug("Calling av_freep(NULL) to release cached memory");
 
     // CRITICAL FIX: Skip direct av_freep(NULL) call during shutdown or hard deletion
@@ -3075,10 +2641,6 @@ static void ffmpeg_buffer_cleanup(void) {
         log_info("Skipping complex FFmpeg allocations during shutdown to prevent crashes");
     }
 
-    // Cancel the alarm and restore signal handler
-    alarm(0);
-    sigaction(SIGSEGV, &sa_old, NULL);
-
     log_info("FFmpeg memory cleanup completed");
     in_cleanup = 0;
 }
@@ -3162,16 +2724,6 @@ void cleanup_hls_unified_thread_system(void) {
     // Stop the watchdog thread
     stop_hls_watchdog();
 
-    // CRITICAL FIX: Use try/catch-like approach with signal handling to prevent crashes
-    struct sigaction sa_old, sa_new;
-    sigaction(SIGSEGV, NULL, &sa_old);
-    sa_new = sa_old;
-    sa_new.sa_handler = SIG_IGN; // Ignore segmentation fault signal
-    sigaction(SIGSEGV, &sa_new, NULL);
-
-    // Set alarm to prevent hanging if memory is inaccessible
-    alarm(2); // 2 second timeout
-
     // MEMORY LEAK FIX: Force cleanup of any remaining FFmpeg resources
     log_info("Performing final FFmpeg resource cleanup during system shutdown");
 
@@ -3202,10 +2754,6 @@ void cleanup_hls_unified_thread_system(void) {
 
     // Clean up the freed contexts tracking system
     cleanup_freed_contexts_tracking();
-
-    // Cancel the alarm and restore signal handler
-    alarm(0);
-    sigaction(SIGSEGV, &sa_old, NULL);
 
     log_info("HLS unified thread system cleaned up");
     in_system_cleanup = 0;
@@ -3317,8 +2865,7 @@ static void *hls_watchdog_thread_func(void *arg) {
 
                 // Store the stream name before unlocking the mutex
                 char stream_name[MAX_STREAM_NAME];
-                strncpy(stream_name, ctx->stream_name, MAX_STREAM_NAME - 1);
-                stream_name[MAX_STREAM_NAME - 1] = '\0';
+                safe_strcpy(stream_name, ctx->stream_name, MAX_STREAM_NAME, 0);
 
                 // Unlock the mutex before restarting the stream
                 pthread_mutex_unlock(&unified_contexts_mutex);

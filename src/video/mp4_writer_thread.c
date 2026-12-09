@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * MP4 Writer Thread Implementation
  *
@@ -23,6 +30,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <stdatomic.h>
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -30,22 +38,33 @@
 #include <libavutil/time.h>
 
 #include "core/logger.h"
+#include "core/config.h"
 #include "core/shutdown_coordinator.h"
+#include "utils/strings.h"
 #include "video/mp4_writer.h"
 #include "video/mp4_writer_internal.h"
 #include "video/mp4_writer_thread.h"
 #include "video/mp4_segment_recorder.h"
+#include "video/recording_path.h"
+#include "video/streams.h"
 #include "database/database_manager.h"
 #include "database/db_recordings.h"
 #include "database/db_streams.h"
 #include "storage/storage_manager_streams_cache.h"
+#include "storage/storage_manager.h"
 #include "telemetry/stream_metrics.h"
-#include "storage/nas_storage.h"
-#include "video/ffmpeg_utils.h"
+#include "video/go2rtc/go2rtc_integration.h"
 
 // A few hundred ms late is normal with hundreds of cameras; warn only when a
 // rotation is clearly delayed (otherwise the log fills with harmless errors)
 #define ROTATION_LATE_WARN_MS 2000
+
+// A segment that closes this close to its wall-clock boundary (the recorder
+// also ends segments on media time) still counts as ending on the boundary.
+#define ROTATION_EARLY_TOLERANCE_S 2
+
+// Segment length used when none is configured
+#define DEFAULT_SEGMENT_DURATION_S 60
 
 static time_t align_segment_start(time_t timestamp, int segment_duration) {
     if (segment_duration <= 0) {
@@ -77,26 +96,6 @@ static void format_utc_time(time_t timestamp, char *buffer, size_t buffer_size) 
     }
 
     strftime(buffer, buffer_size, "%Y-%m-%dT%H:%M:%SZ", tm_info);
-}
-
-static void build_segment_output_path(char *buffer, size_t buffer_size,
-                                      const char *output_dir, time_t timestamp,
-                                      int segment_count) {
-    if (!buffer || buffer_size == 0 || !output_dir) {
-        return;
-    }
-
-    char timestamp_str[32];
-    struct tm tm_buf;
-    const struct tm *tm_info = localtime_r(&timestamp, &tm_buf);
-    if (tm_info) {
-        strftime(timestamp_str, sizeof(timestamp_str), "%Y%m%d_%H%M%S", tm_info);
-    } else {
-        snprintf(timestamp_str, sizeof(timestamp_str), "%ld", (long)timestamp);
-    }
-
-    snprintf(buffer, buffer_size, "%s/recording_%s_%06d.mp4",
-             output_dir, timestamp_str, segment_count);
 }
 
 static void log_rotation_event(const char *stream_name,
@@ -197,7 +196,8 @@ static void discard_current_recording(mp4_writer_thread_t *thread_ctx,
                  (unsigned long long)recording_id,
                  stream_name ? stream_name : "unknown",
                  reason ? reason : "recording failed");
-        delete_recording_metadata(recording_id);
+        // The row is still incomplete: the ordinary delete refuses those
+        delete_stale_incomplete_recording_metadata(recording_id);
         thread_ctx->writer->current_recording_id = 0;
     }
 
@@ -212,6 +212,15 @@ static void discard_current_recording(mp4_writer_thread_t *thread_ctx,
                      thread_ctx->writer->output_path,
                      strerror(errno));
         }
+    }
+}
+
+static void update_writer_directory_from_path(mp4_writer_t *writer,
+                                              const char *path) {
+    safe_strcpy(writer->output_dir, path, sizeof(writer->output_dir), 0);
+    char *last_slash = strrchr(writer->output_dir, '/');
+    if (last_slash) {
+        *last_slash = '\0';
     }
 }
 
@@ -236,18 +245,38 @@ static void on_segment_started_cb(void *user_ctx, time_t keyframe_time, int64_t 
             : actual_keyframe_time;
 
         recording_metadata_t metadata;
-        recording_metadata_init(&metadata);
-        strncpy(metadata.stream_name, stream_name, sizeof(metadata.stream_name) - 1);
-        strncpy(metadata.file_path, thread_ctx->writer->output_path, sizeof(metadata.file_path) - 1);
+        memset(&metadata, 0, sizeof(recording_metadata_t));
+        safe_strcpy(metadata.stream_name, stream_name, sizeof(metadata.stream_name), 0);
+        safe_strcpy(metadata.camera_uuid, thread_ctx->writer->camera_uuid,
+                    sizeof(metadata.camera_uuid), 0);
+        safe_strcpy(metadata.file_path, thread_ctx->writer->output_path, sizeof(metadata.file_path), 0);
+        safe_strcpy(metadata.storage_target_uuid,
+                    thread_ctx->writer->placement.target_uuid,
+                    sizeof(metadata.storage_target_uuid), 0);
+        safe_strcpy(metadata.object_key,
+                    thread_ctx->writer->placement.object_key,
+                    sizeof(metadata.object_key), 0);
+        safe_strcpy(metadata.placement_reason,
+                    thread_ctx->writer->placement.reason,
+                    sizeof(metadata.placement_reason), 0);
+        metadata.storage_policy_version =
+            thread_ctx->writer->placement.policy_version;
         metadata.start_time = start_time;
         metadata.end_time = 0;
         metadata.size_bytes = 0;
         metadata.is_complete = false;
-        strncpy(metadata.container, "mp4", sizeof(metadata.container) - 1);
+        // Archive segment metadata for timeline lookup and playback
+        safe_strcpy(metadata.container, "mp4", sizeof(metadata.container), 0);
         metadata.first_keyframe_time = actual_keyframe_time > 0 ? actual_keyframe_time : start_time;
         metadata.first_pts = keyframe_pts;
         metadata.last_pts = INT64_MIN;
-        strncpy(metadata.trigger_type, thread_ctx->writer->trigger_type, sizeof(metadata.trigger_type) - 1);
+        // Continuous/scheduled segments are STANDARD tier and eligible for
+        // disk-pressure eviction. Without these, memset() would leave the row
+        // at tier CRITICAL (0) with disk_pressure_eligible = 0.
+        metadata.retention_tier = RETENTION_TIER_STANDARD;
+        metadata.disk_pressure_eligible = true;
+        metadata.schedule_restricted = thread_ctx->writer->schedule_restricted;
+        safe_strcpy(metadata.trigger_type, thread_ctx->writer->trigger_type, sizeof(metadata.trigger_type), 0);
 
         uint64_t recording_id = add_recording_metadata(&metadata);
         if (recording_id == 0) {
@@ -269,6 +298,70 @@ static void on_segment_started_cb(void *user_ctx, time_t keyframe_time, int64_t 
     }
 }
 
+static void on_segment_activity_cb(void *user_ctx) {
+    mp4_writer_thread_t *thread_ctx = (mp4_writer_thread_t *)user_ctx;
+    if (!thread_ctx || !thread_ctx->writer) return;
+
+    atomic_store_explicit(&thread_ctx->writer->last_packet_time,
+                          (int_fast64_t)time(NULL),
+                          memory_order_relaxed);
+}
+
+
+/* Persist metadata after a successful segment, revisiting provisional rates
+ * until enough arrivals have been measured across one or more segments. */
+static void update_recording_video_params(mp4_writer_thread_t *thread_ctx,
+                                           const char *stream_name) {
+    if (!thread_ctx->video_params_detected && thread_ctx->input_ctx) {
+        for (unsigned int i = 0; i < thread_ctx->input_ctx->nb_streams; i++) {
+            AVStream *vs = thread_ctx->input_ctx->streams[i];
+            if (vs->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                int det_width = vs->codecpar->width;
+                int det_height = vs->codecpar->height;
+                const char *det_codec = NULL;
+                bool fps_is_provisional;
+                int det_fps = stream_frame_rate_round(stream_frame_rate_select(
+                    vs->avg_frame_rate, vs->r_frame_rate, &fps_is_provisional));
+                if (fps_is_provisional && thread_ctx->segment_info.fps_measurement.fps > 0) {
+                    det_fps = thread_ctx->segment_info.fps_measurement.fps;
+                    fps_is_provisional = false;
+                }
+                // 0 = the camera reports no credible frame rate (e.g. only the
+                // RTP clock, 90000): the saved fps is then kept, see
+                // update_stream_video_params().
+                log_debug("[%s] Recording FPS probe: avg=%d/%d, nominal=%d/%d, "
+                          "time_base=%d/%d; selected=%d%s",
+                          stream_name, vs->avg_frame_rate.num, vs->avg_frame_rate.den,
+                          vs->r_frame_rate.num, vs->r_frame_rate.den,
+                          vs->time_base.num, vs->time_base.den, det_fps,
+                          fps_is_provisional ? " (provisional)" : "");
+
+                const AVCodecDescriptor *desc = avcodec_descriptor_get(vs->codecpar->codec_id);
+                if (desc) {
+                    det_codec = desc->name;
+                }
+
+                bool has_valid_dimensions = (det_width > 0 && det_height > 0);
+                if (has_valid_dimensions) {
+                    log_info("[%s] Recording thread detected video params: %dx%d @ %d fps, codec=%s",
+                             stream_name, det_width, det_height, det_fps,
+                             det_codec ? det_codec : "unknown");
+                    update_stream_video_params(stream_name, det_width, det_height,
+                                               det_fps, det_codec);
+                    if (det_fps > 0) {
+                        metrics_set_configured_fps(stream_name, det_fps);
+                    }
+                }
+                // Short segments may finish before the measurement window.
+                // Revisit provisional rates after the next segment.
+                // Mark as detected only when FPS is final and dimensions are valid.
+                thread_ctx->video_params_detected =
+                    (!fps_is_provisional && has_valid_dimensions);
+                break;
+            }
+        }
+    }
+}
 
 /**
  * RTSP stream reading thread function
@@ -284,14 +377,8 @@ static void *mp4_writer_rtsp_thread(void *arg) {
     // Set running flag at start of thread
     thread_ctx->running = 1;
 
-    // Create a local copy of needed values to prevent use-after-free
-    char rtsp_url[MAX_PATH_LENGTH];
-    strncpy(rtsp_url, thread_ctx->rtsp_url, sizeof(rtsp_url) - 1);
-    rtsp_url[sizeof(rtsp_url) - 1] = '\0';
-
     int segment_duration;
 
-    AVPacket *pkt = NULL;
     int ret;
 
     // BUGFIX: Initialize per-stream context and segment info
@@ -307,8 +394,8 @@ static void *mp4_writer_rtsp_thread(void *arg) {
     thread_ctx->segment_info.last_keyframe_pts = INT64_MIN;
     memset(thread_ctx->segment_info.stream_name, 0, sizeof(thread_ctx->segment_info.stream_name));
     if (thread_ctx->writer && thread_ctx->writer->stream_name[0] != '\0') {
-        strncpy(thread_ctx->segment_info.stream_name, thread_ctx->writer->stream_name,
-                MAX_STREAM_NAME - 1);
+        safe_strcpy(thread_ctx->segment_info.stream_name, thread_ctx->writer->stream_name,
+                MAX_STREAM_NAME, 0);
     }
     thread_ctx->video_params_detected = false;
     pthread_mutex_init(&thread_ctx->context_mutex, NULL);
@@ -325,10 +412,9 @@ static void *mp4_writer_rtsp_thread(void *arg) {
     // Make a local copy of the stream name for thread safety
     char stream_name[MAX_STREAM_NAME];
     if (thread_ctx->writer && thread_ctx->writer->stream_name[0] != '\0') {
-        strncpy(stream_name, thread_ctx->writer->stream_name, MAX_STREAM_NAME - 1);
-        stream_name[MAX_STREAM_NAME - 1] = '\0';
+        safe_strcpy(stream_name, thread_ctx->writer->stream_name, MAX_STREAM_NAME, 0);
     } else {
-        strncpy(stream_name, "unknown", MAX_STREAM_NAME - 1);
+        safe_strcpy(stream_name, "unknown", MAX_STREAM_NAME, 0);
     }
 
     log_set_thread_context("MP4Writer", stream_name);
@@ -339,7 +425,8 @@ static void *mp4_writer_rtsp_thread(void *arg) {
     // Check if we're still running (might have been stopped during initialization)
     if (!thread_ctx->running || thread_ctx->shutdown_requested) {
         log_info("RTSP reading thread for %s exiting early due to shutdown", stream_name);
-        return NULL;
+        thread_ctx->running = false;
+        goto thread_cleanup;
     }
 
     // BUGFIX: Segment info is already initialized in the thread context initialization above
@@ -351,6 +438,10 @@ static void *mp4_writer_rtsp_thread(void *arg) {
     metrics_set_recording_active(stream_name, true);
 
     // Main loop to record segments
+    bool segment_attempted = false;
+    time_t last_segment_end = 0;
+    // The last attempt wrote a complete segment that no rotation has closed yet
+    bool last_segment_ok = false;
     while (thread_ctx->running && !thread_ctx->shutdown_requested) {
         // Check if shutdown has been initiated
         if (is_shutdown_initiated()) {
@@ -368,6 +459,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 avformat_close_input(&thread_ctx->input_ctx);
                 thread_ctx->input_ctx = NULL;
             }
+            cleanup_audio_transcoder(stream_name);
 
             // If we were carrying a keyframe for overlap, it belongs to the old connection.
             if (thread_ctx->segment_info.pending_video_keyframe) {
@@ -380,11 +472,19 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             // Reset retry count to give the reconnection a clean slate
             thread_ctx->retry_count = 0;
 
-            // Re-detect video params after reconnect — the stream resolution
+            // Re-detect video params after reconnect — stream characteristics
             // may have changed (e.g., camera firmware update, stream switch).
             thread_ctx->video_params_detected = false;
             thread_ctx->pending_segment_start_time = 0;
             thread_ctx->pending_segment_boundary_time = 0;
+            // The next segment starts on a new connection, not at the boundary
+            last_segment_ok = false;
+
+            // FPS measurement is connection-specific; discard any samples/finalized
+            // value from the previous connection to avoid carrying stale FPS into
+            // metadata updates for the new stream.
+            memset(&thread_ctx->segment_info.fps_measurement, 0,
+                   sizeof(thread_ctx->segment_info.fps_measurement));
 
             // Wait a moment for the upstream to be ready (go2rtc may still be initializing streams)
             // Check for shutdown every 500ms during the wait
@@ -408,7 +508,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         int db_config_result = get_stream_config_by_name(stream_name, &db_stream_config);
 
         // Define segment_duration variable outside the if block
-        segment_duration = thread_ctx->writer->segment_duration;
+        segment_duration = atomic_load(&thread_ctx->writer->segment_duration);
 
         // Update configuration from database if available
         if (db_config_result == 0) {
@@ -417,15 +517,24 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 segment_duration = db_stream_config.segment_duration;
 
                 // Update the writer's segment duration if it has changed
-                if (thread_ctx->writer->segment_duration != segment_duration) {
+                int current_segment_duration = atomic_load(&thread_ctx->writer->segment_duration);
+                if (current_segment_duration != segment_duration) {
                     log_info("Updating segment duration for stream %s from %d to %d seconds (from database)",
-                            stream_name, thread_ctx->writer->segment_duration, segment_duration);
-                    thread_ctx->writer->segment_duration = segment_duration;
+                            stream_name, current_segment_duration, segment_duration);
+                    atomic_store(&thread_ctx->writer->segment_duration, segment_duration);
                 }
             }
 
+            // Propagate the per-stream voice-enhancement opt-in to the audio
+            // transcoder pool every segment.  set_audio_voice_enhancement()
+            // either flips the flag on the live transcoder slot or stages it
+            // for the next init.  Cheap: just two pool walks under a mutex
+            // (discussion #395).
+            set_audio_voice_enhancement(stream_name,
+                                        db_stream_config.audio_voice_enhancement);
+
             // Update audio recording setting if it has changed
-            int has_audio = db_stream_config.record_audio ? 1 : 0;
+            int has_audio = (db_stream_config.record_audio && !g_config.audio_disabled) ? 1 : 0;
             if (thread_ctx->writer->has_audio != has_audio) {
                 log_info("Updating audio recording setting for stream %s from %s to %s (from database)",
                         stream_name,
@@ -434,12 +543,15 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 thread_ctx->writer->has_audio = has_audio;
 
                 // Audio-toggle only changes FFmpeg handling, not RTSP path.
-                // Keep go2rtc relay URLs query-free to avoid 404s.
-                char *query = strchr(thread_ctx->rtsp_url, '?');
+                // Keep go2rtc relay URLs query-free to avoid 404s. A camera's
+                // own URL keeps its query (e.g. ?channel=1&subtype=0).
+                bool go2rtc_relay_url = strstr(thread_ctx->rtsp_url, "localhost") != NULL ||
+                                        strstr(thread_ctx->rtsp_url, "127.0.0.1") != NULL;
+                char *query = go2rtc_relay_url ? strchr(thread_ctx->rtsp_url, '?') : NULL;
                 if (query) {
                     *query = '\0';
-                    log_info("Normalized RTSP URL for stream %s (removed query selector): %s",
-                             stream_name, thread_ctx->rtsp_url);
+                    log_info("Normalized go2rtc RTSP URL for stream %s (removed query selector)",
+                             stream_name);
                 }
 
                 // Close the existing RTSP connection so the next call to
@@ -468,56 +580,98 @@ static void *mp4_writer_rtsp_thread(void *arg) {
 
         // Check if it's time to create a new segment based on segment duration
         // Force segment rotation every segment_duration seconds
-        if (segment_duration > 0) {
+        if (segment_duration > 0 || segment_attempted) {
+            int slot_duration = segment_duration > 0 ? segment_duration : DEFAULT_SEGMENT_DURATION_S;
+
+            // Segments follow wall-clock slots (with 60 s: every full minute)
             if (thread_ctx->scheduled_segment_start_time == 0 ||
                 thread_ctx->scheduled_segment_end_time == 0) {
-                update_wallclock_schedule(thread_ctx, stream_name, segment_duration,
+                update_wallclock_schedule(thread_ctx, stream_name, slot_duration,
                                           current_time, "initial_schedule");
-                build_segment_output_path(thread_ctx->writer->output_path,
-                                          MAX_PATH_LENGTH,
-                                          thread_ctx->writer->output_dir,
-                                          thread_ctx->scheduled_segment_start_time,
-                                          thread_ctx->segment_count + 1);
                 thread_ctx->pending_segment_start_time = thread_ctx->scheduled_segment_start_time;
             }
 
-            if (current_time >= thread_ctx->scheduled_segment_end_time) {
-                time_t scheduled_boundary = thread_ctx->scheduled_segment_end_time;
-                time_t next_slot_start = scheduled_boundary;
-                long long actual_ms = realtime_epoch_ms();
-                long long scheduled_ms = ((long long)scheduled_boundary) * 1000LL;
-                long long delay_ms = actual_ms - scheduled_ms;
-                if (delay_ms < 0) {
-                    delay_ms = 0;
+            time_t scheduled_boundary = thread_ctx->scheduled_segment_end_time;
+            bool boundary_reached = current_time >= scheduled_boundary;
+
+            // Every attempt, completed or failed, gets a new path (including
+            // same-second retries and wall-clock rollback).
+            if (segment_attempted || boundary_reached) {
+                // The previous segment ran up to its boundary and the next one
+                // follows at once: both recordings meet at the planned boundary
+                // time, so the timeline shows no artificial gap. After a
+                // failure, a pause or a segment cut short, real times are used.
+                bool continuous = last_segment_ok &&
+                    current_time >= scheduled_boundary - ROTATION_EARLY_TOLERANCE_S &&
+                    current_time < scheduled_boundary + slot_duration;
+                time_t next_slot_start = continuous ? scheduled_boundary : current_time;
+                time_t previous_end_time = continuous
+                    ? scheduled_boundary
+                    : (last_segment_end ? last_segment_end : current_time);
+
+                if (continuous) {
+                    long long delay_ms = realtime_epoch_ms() - ((long long)scheduled_boundary) * 1000LL;
+                    if (delay_ms < 0) {
+                        delay_ms = 0;
+                    }
+                    log_rotation_event(stream_name,
+                                       scheduled_boundary,
+                                       current_time,
+                                       delay_ms,
+                                       "wall_clock_boundary");
+                } else {
+                    log_info("Time to create new segment for stream %s outside the wall-clock schedule "
+                             "(segment duration: %d seconds)", stream_name, slot_duration);
                 }
 
-                log_rotation_event(stream_name,
-                                   scheduled_boundary,
-                                   current_time,
-                                   delay_ms,
-                                   "wall_clock_boundary");
-
-                // NAS connected or lost since the last segment: switch folder
-                nas_retarget_recording_dir(thread_ctx->writer->output_dir,
-                                           sizeof(thread_ctx->writer->output_dir));
-
-                // Create new output path
+                // Re-evaluate the configured directory for every segment so a
+                // long-running stream rolls into the correct month/day.
                 char new_path[MAX_PATH_LENGTH];
-                build_segment_output_path(new_path, sizeof(new_path),
-                                          thread_ctx->writer->output_dir,
-                                          next_slot_start,
-                                          thread_ctx->segment_count + 1);
+                storage_placement_t new_placement;
+                if (prepare_placed_mp4_recording_path(
+                        get_streaming_config(), stream_name, next_slot_start,
+                        new_path, sizeof(new_path), &new_placement) != 0) {
+                    log_warn("Storage placement blocked rotated MP4 path for %s (reason: %s)",
+                             stream_name, new_placement.reason);
+                    /* The previous segment has already ended. Keep its ID
+                     * from being attached to later detections while placement
+                     * is blocked. */
+                    if (thread_ctx->writer->current_recording_id > 0) {
+                        struct stat st;
+                        uint64_t size_bytes = 0;
+                        if (stat(thread_ctx->writer->output_path, &st) == 0) {
+                            size_bytes = (uint64_t)st.st_size;
+                        }
+                        update_recording_archive_metadata(thread_ctx->writer->current_recording_id,
+                                                          "mp4",
+                                                          0,
+                                                          thread_ctx->segment_info.last_keyframe_wall_time,
+                                                          INT64_MIN,
+                                                          thread_ctx->segment_info.last_keyframe_pts);
+                        update_recording_metadata(thread_ctx->writer->current_recording_id,
+                                                  previous_end_time,
+                                                  size_bytes, true);
+                        update_stream_storage_cache_add_recording(stream_name, size_bytes);
+                        thread_ctx->writer->current_recording_id = 0;
+                    }
+                    // The next segment no longer follows the previous one directly
+                    last_segment_ok = false;
+                    // Failed segments now retry through this branch too; don't spin.
+                    // Placement backoff is deliberate activity, not a stalled stream.
+                    thread_ctx->writer->last_packet_time = time(NULL);
+                    av_usleep(1000000);
+                    continue;
+                }
 
                 // Get the current output path before closing
                 char current_path[MAX_PATH_LENGTH];
-                strncpy(current_path, thread_ctx->writer->output_path, MAX_PATH_LENGTH - 1);
-                current_path[MAX_PATH_LENGTH - 1] = '\0';
+                safe_strcpy(current_path, thread_ctx->writer->output_path, MAX_PATH_LENGTH, 0);
 
                 // Defer creation of DB metadata for the new file until first keyframe
                 // via callback, but remember the planned rotation boundary so normal
                 // adjacent segments do not show artificial gaps in the timeline.
-                thread_ctx->pending_segment_start_time = next_slot_start;
-                thread_ctx->pending_segment_boundary_time = scheduled_boundary;
+                thread_ctx->pending_segment_start_time = continuous ? next_slot_start : 0;
+                thread_ctx->pending_segment_boundary_time = continuous ? scheduled_boundary : 0;
 
                 // Mark the previous recording as complete
                 if (thread_ctx->writer->current_recording_id > 0) {
@@ -529,11 +683,11 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                         log_info("File size for %s: %llu bytes",
                                 current_path, (unsigned long long)size_bytes);
 
-                        // Use current_time as end_time directly instead of probing
-                        // the MP4 file with avformat_open_input + avformat_find_stream_info.
-                        // The probing was taking ~3-4 seconds of blocking I/O between
-                        // segments, causing consistent gaps in continuous recording.
-                        time_t end_time = thread_ctx->pending_segment_boundary_time;
+                        // Use the planned boundary (or, after a gap, the time
+                        // record_segment returned) as end_time instead of probing
+                        // the MP4 file: probing took ~3-4 seconds of blocking I/O
+                        // between segments and caused gaps in continuous recording.
+                        time_t end_time = previous_end_time;
 
                         update_recording_archive_metadata(thread_ctx->writer->current_recording_id,
                                                           "mp4",
@@ -559,7 +713,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                                                           INT64_MIN,
                                                           thread_ctx->segment_info.last_keyframe_pts);
                         update_recording_metadata(thread_ctx->writer->current_recording_id,
-                                                  thread_ctx->pending_segment_boundary_time,
+                                                  previous_end_time,
                                                   0,
                                                   true);
                         log_info("Marked previous recording (ID: %llu) as complete for stream %s (size unknown)",
@@ -569,18 +723,55 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 }
 
                 // Update the output path
-                strncpy(thread_ctx->writer->output_path, new_path, MAX_PATH_LENGTH - 1);
-                thread_ctx->writer->output_path[MAX_PATH_LENGTH - 1] = '\0';
+                safe_strcpy(thread_ctx->writer->output_path, new_path, MAX_PATH_LENGTH, 0);
+                update_writer_directory_from_path(thread_ctx->writer, new_path);
+                thread_ctx->writer->placement = new_placement;
 
                 // Reset current recording ID; new ID will be assigned on first keyframe of next segment
                 thread_ctx->writer->current_recording_id = 0;
 
+                // Reset creation_time to the rotation wall-clock time.
+                // Note: mp4_writer_close() now derives end_time from st.st_mtime
+                // (the file's last-modified timestamp after avio_closep), so
+                // creation_time is no longer used as a baseline for end_time.
+                // It is kept here for diagnostics and any future callers that
+                // may still reference it.
+                thread_ctx->writer->creation_time = current_time;
 
+                // Reset the start_time_corrected flag for the new segment.
+                thread_ctx->writer->start_time_corrected = false;
 
-                advance_wallclock_schedule_to_slot(thread_ctx,
-                                                   next_slot_start,
-                                                   segment_duration);
+                if (continuous) {
+                    advance_wallclock_schedule_to_slot(thread_ctx,
+                                                       next_slot_start,
+                                                       slot_duration);
+                } else if (boundary_reached) {
+                    // Also reports the slots that got no recording
+                    update_wallclock_schedule(thread_ctx, stream_name, slot_duration,
+                                              current_time, "recording_gap");
+                } else {
+                    thread_ctx->writer->last_rotation_time = current_time;
+                }
+                last_segment_ok = false;
             }
+        }
+
+        // Disk-pressure backpressure: at EMERGENCY pressure the volume is
+        // effectively full. Rather than open a new segment and spin on ENOSPC
+        // (retrying every 1-60s and leaving truncated partial files behind, which
+        // is how the disk corrupts the database), wake the storage controller to
+        // reclaim space and wait for recovery. Footage during this short window is
+        // unavoidably lost, but the alternative is a wedged, self-corrupting disk.
+        if (storage_should_pause_recording()) {
+            log_warn("Stream %s: disk at EMERGENCY pressure, pausing recording and requesting cleanup",
+                     stream_name);
+            trigger_storage_cleanup(true);
+            for (int w = 0; w < 30 && thread_ctx->running && !thread_ctx->shutdown_requested; w++) {
+                if (!storage_should_pause_recording()) break;
+                thread_ctx->writer->last_packet_time = time(NULL);
+                av_usleep(1000000);  // 1s between pressure re-checks
+            }
+            continue;  // Re-evaluate connection/rotation state before recording.
         }
 
         // Record a segment using the record_segment function
@@ -609,32 +800,6 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         thread_ctx->segment_count++;
         if (thread_ctx->segment_count % 10 == 0) {
             log_info("Stream %s has processed %d segments since startup", stream_name, thread_ctx->segment_count);
-
-            // Recycle the AVPacket every 10 segments to release any accumulated buffer
-            // memory without disturbing the live RTSP connection.
-            //
-            // BUGFIX (#156): The previous code also called avformat_close_input() here,
-            // which forced a full RTSP reconnect + avformat_find_stream_info() probe on
-            // every 10th segment boundary (~every 5 minutes at the default 30-second
-            // segment duration).  That probe takes 3-4 seconds and creates a visible
-            // recording gap.  The input context is designed to be reused across segments
-            // and must NOT be closed during this housekeeping pass.
-            log_info("Recycling AVPacket for stream %s after %d segments (RTSP connection kept alive)",
-                    stream_name, thread_ctx->segment_count);
-
-            // Free and reallocate the packet to release any retained buffer memory.
-            if (pkt) {
-                av_packet_unref(pkt);
-                av_packet_free(&pkt);
-                pkt = NULL;
-            }
-            pkt = av_packet_alloc();
-            if (!pkt) {
-                log_error("Failed to allocate packet during periodic recycle for stream %s", stream_name);
-                // Continue anyway — record_segment will allocate its own packet if needed
-            }
-
-            log_info("Successfully recycled AVPacket for stream %s", stream_name);
         }
 
         // Record the segment with timestamp continuity and keyframe handling
@@ -649,6 +814,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         // can interrupt blocking calls when this specific thread needs to be stopped
         // (e.g., during dead recording recovery), not just during global shutdown.
         time_t segment_start = time(NULL);
+        // Record up to the end of the current wall-clock slot
         int seconds_until_boundary = segment_duration;
         if (segment_duration > 0 && thread_ctx->scheduled_segment_end_time > 0) {
             time_t now_before_record = time(NULL);
@@ -658,16 +824,18 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             }
         }
 
-        if (thread_ctx->writer) {
-            thread_ctx->writer->last_packet_time = time(NULL);
-        }
-
+        on_segment_activity_cb(thread_ctx);
         ret = record_segment(thread_ctx->rtsp_url, thread_ctx->writer->output_path,
                            seconds_until_boundary, thread_ctx->writer->has_audio,
                            &thread_ctx->input_ctx, &thread_ctx->segment_info,
-                           on_segment_started_cb, thread_ctx,
+                           on_segment_started_cb, on_segment_activity_cb, thread_ctx,
                            &thread_ctx->shutdown_requested);
         time_t segment_end = time(NULL);
+        last_segment_end = segment_end;
+        // A completed or failed attempt always gets a new path on the next
+        // iteration, including same-second retries and wall-clock rollback.
+        segment_attempted = true;
+        last_segment_ok = (ret >= 0);
 
         log_info("Finished segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d",
                 thread_ctx->segment_info.segment_index, thread_ctx->segment_info.has_audio,
@@ -688,6 +856,24 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                      stream_name, ret);
 
             discard_current_recording(thread_ctx, stream_name, "segment recording failed before completion");
+
+            // A failed segment may discard/replace the current input connection.
+            // Clear connection-scoped detection/measurement so the next
+            // connection does not inherit stale parameters or finalized FPS.
+            thread_ctx->video_params_detected = false;
+            memset(&thread_ctx->segment_info.fps_measurement, 0,
+                   sizeof(thread_ctx->segment_info.fps_measurement));
+
+            // "404 Not Found" from rtsp://localhost:<port>/<stream> means go2rtc
+            // cannot produce media for this stream right now (missing entry or
+            // producer cannot reach the camera). Retrying the open alone never
+            // fixes that, so tell the health monitor; after repeated reports it
+            // re-registers the stream with go2rtc (#620). Recording-only
+            // streams have no other way to raise this.
+            if (ret == AVERROR_HTTP_NOT_FOUND &&
+                go2rtc_integration_is_using_go2rtc_for_recording(stream_name)) {
+                go2rtc_integration_report_proxy_open_failure(stream_name);
+            }
 
             // Tiered backoff: give the stream progressively more time to heal.
             // Exponential for the first few retries (1 s → 16 s), then hold at
@@ -711,7 +897,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             // BUGFIX: Signal to the death detector that this thread is still
             // alive and actively retrying.  Without this, a stream whose
             // upstream (go2rtc) takes >60 s to connect to the camera will be
-            // killed by mp4_writer_is_recording() ("never wrote any packets")
+            // killed by mp4_writer_is_recording() ("never reported activity")
             // and restarted in an infinite death-loop.  Setting last_packet_time
             // resets the 45-second inactivity timer; the thread's own retry
             // backoff ensures we don't spin.
@@ -753,28 +939,6 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 thread_ctx->video_params_detected = false;
             }
 
-            // Refresh the output path so the next attempt writes to a new file.
-            // Without this the same timestamp-based filename from writer creation is
-            // reused on every retry, producing "Output file already exists" warnings
-            // for every attempt after the first partial (261-byte) file is written.
-            if (thread_ctx->writer && thread_ctx->writer->output_dir[0] != '\0') {
-                // A failing NAS is a likely cause: move to the local disk if it is gone
-                nas_retarget_recording_dir(thread_ctx->writer->output_dir,
-                                           sizeof(thread_ctx->writer->output_dir));
-                time_t retry_ts = time(NULL);
-                struct tm retry_tm_buf;
-                const struct tm *retry_tm = localtime_r(&retry_ts, &retry_tm_buf);
-                if (retry_tm) {
-                    build_segment_output_path(thread_ctx->writer->output_path,
-                                              MAX_PATH_LENGTH,
-                                              thread_ctx->writer->output_dir,
-                                              retry_ts,
-                                              thread_ctx->segment_count + thread_ctx->retry_count + 1);
-                    log_debug("Updated output path for retry attempt: %s",
-                              thread_ctx->writer->output_path);
-                }
-            }
-
             log_info("Waiting %d seconds before retrying segment recording for %s (retry #%d)",
                     backoff_seconds, stream_name, thread_ctx->retry_count);
 
@@ -785,6 +949,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                     thread_ctx->running = 0;
                     goto thread_cleanup;
                 }
+                on_segment_activity_cb(thread_ctx);
                 av_usleep(500000);  // 500ms
             }
 
@@ -798,47 +963,23 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 thread_ctx->retry_count = 0;
             }
 
-            // Auto-detect and persist video parameters once after first successful segment
-            if (!thread_ctx->video_params_detected && thread_ctx->input_ctx) {
-                for (unsigned int i = 0; i < thread_ctx->input_ctx->nb_streams; i++) {
-                    AVStream *vs = thread_ctx->input_ctx->streams[i];
-                    if (vs->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                        int det_width = vs->codecpar->width;
-                        int det_height = vs->codecpar->height;
-                        // 0 when the camera reports no plausible frame rate: the
-                        // stored value is then kept (see update_stream_video_params)
-                        int det_fps = (int)lround(stream_reported_fps(vs));
-                        const char *det_codec = NULL;
-                        if (det_fps <= 0) {
-                            log_debug("[%s] stream reports no plausible frame rate; keeping the saved fps",
-                                      stream_name);
-                        }
-
-                        const AVCodecDescriptor *desc = avcodec_descriptor_get(vs->codecpar->codec_id);
-                        if (desc) {
-                            det_codec = desc->name;
-                        }
-
-                        if (det_width > 0 && det_height > 0) {
-                            log_info("[%s] Recording thread detected video params: %dx%d @ %d fps, codec=%s",
-                                     stream_name, det_width, det_height, det_fps,
-                                     det_codec ? det_codec : "unknown");
-                            update_stream_video_params(stream_name, det_width, det_height,
-                                                       det_fps, det_codec);
-                        }
-                        thread_ctx->video_params_detected = true;
-                        break;
-                    }
-                }
-            }
+            update_recording_video_params(thread_ctx, stream_name);
         }
 
         // Update the last packet time for activity tracking
         thread_ctx->writer->last_packet_time = time(NULL);
 
-        if (thread_ctx->writer && segment_duration > 0 &&
-            time(NULL) >= thread_ctx->scheduled_segment_end_time) {
-            thread_ctx->writer->last_rotation_time = thread_ctx->scheduled_segment_start_time;
+        // Update the recording metadata with the current file size
+        if (thread_ctx->writer->current_recording_id > 0) {
+            struct stat st;
+            if (stat(thread_ctx->writer->output_path, &st) == 0) {
+                uint64_t size_bytes = st.st_size;
+                // Update size but don't mark as complete yet
+                update_recording_metadata(thread_ctx->writer->current_recording_id, 0, size_bytes, false);
+                log_debug("Updated recording metadata for ID: %llu, size: %llu bytes",
+                        (unsigned long long)thread_ctx->writer->current_recording_id,
+                        (unsigned long long)size_bytes);
+            }
         }
     }
 
@@ -846,20 +987,7 @@ thread_cleanup:
     // MEMORY LEAK FIX: Aggressive cleanup of all FFmpeg resources
     log_info("Performing aggressive cleanup of all FFmpeg resources for stream %s", stream_name);
 
-    // 1. Clean up packet resources
-    if (pkt) {
-        // Make a local copy of the packet pointer and NULL out the original
-        // to prevent double-free if another thread accesses it
-        AVPacket *pkt_to_free = pkt;
-        pkt = NULL;
-
-        // Now safely free the packet - first unref then free to prevent memory leaks
-        av_packet_unref(pkt_to_free);
-        av_packet_free(&pkt_to_free);
-        log_debug("Freed packet resources");
-    }
-
-    // 2. BUGFIX: Always ensure per-stream input_ctx is properly closed to prevent memory leaks
+    // Always ensure per-stream input_ctx is properly closed to prevent memory leaks
     if (thread_ctx->input_ctx) {
         // Make a local copy of the context pointer and NULL out the original
         AVFormatContext *ctx_to_close = thread_ctx->input_ctx;
@@ -894,7 +1022,7 @@ thread_cleanup:
         log_info("Closed input context for stream %s to prevent memory leaks", stream_name);
     }
 
-    // 2b. BUGFIX: Destroy the context mutex and free any carried-over packet
+    // Free any carried-over packet and mark thread state as stopped
     // Free any carried-over packet to avoid leaking if the thread exits between segments
     if (thread_ctx->segment_info.pending_video_keyframe) {
         av_packet_unref(thread_ctx->segment_info.pending_video_keyframe);
@@ -902,6 +1030,9 @@ thread_cleanup:
         thread_ctx->segment_info.pending_video_keyframe = NULL;
         log_debug("Freed pending keyframe during thread cleanup for stream %s", stream_name);
     }
+
+    // Every path through thread cleanup must publish the stopped state.
+    thread_ctx->running = 0;
 
     pthread_mutex_destroy(&thread_ctx->context_mutex);
 
@@ -929,9 +1060,16 @@ int mp4_writer_start_recording_thread(mp4_writer_t *writer, const char *rtsp_url
         return -1;
     }
 
+    pthread_mutex_lock(&writer->thread_mutex);
+    if (writer->thread_closing || writer->thread_ctx) {
+        pthread_mutex_unlock(&writer->thread_mutex);
+        return -1;
+    }
+
     // Allocate and initialize thread context
     writer->thread_ctx = (mp4_writer_thread_t *)calloc(1, sizeof(mp4_writer_thread_t));
     if (!writer->thread_ctx) {
+        pthread_mutex_unlock(&writer->thread_mutex);
         return -1;
     }
 
@@ -940,14 +1078,14 @@ int mp4_writer_start_recording_thread(mp4_writer_t *writer, const char *rtsp_url
     writer->thread_ctx->running = 0;
     atomic_store(&writer->thread_ctx->shutdown_requested, 0);
     atomic_store(&writer->thread_ctx->force_reconnect, 0);
-    strncpy(writer->thread_ctx->rtsp_url, rtsp_url, sizeof(writer->thread_ctx->rtsp_url) - 1);
-    writer->thread_ctx->rtsp_url[sizeof(writer->thread_ctx->rtsp_url) - 1] = '\0';
+    safe_strcpy(writer->thread_ctx->rtsp_url, rtsp_url, sizeof(writer->thread_ctx->rtsp_url), 0);
 
     // Create thread with proper error handling
     int ret = pthread_create(&writer->thread_ctx->thread, NULL, mp4_writer_rtsp_thread, writer->thread_ctx);
     if (ret != 0) {
         free(writer->thread_ctx);
         writer->thread_ctx = NULL;
+        pthread_mutex_unlock(&writer->thread_mutex);
         return -1;
     }
 
@@ -959,8 +1097,8 @@ int mp4_writer_start_recording_thread(mp4_writer_t *writer, const char *rtsp_url
         if (is_shutdown_initiated()) {
             break;
         }
-        usleep(1000);  // Sleep for 1ms
-        waited_ms += 1;
+        usleep(50000);  // Sleep for 50ms
+        waited_ms += 50;
     }
 
     // If the thread did not report running within the timeout, treat as failure
@@ -976,6 +1114,7 @@ int mp4_writer_start_recording_thread(mp4_writer_t *writer, const char *rtsp_url
 
         free(writer->thread_ctx);
         writer->thread_ctx = NULL;
+        pthread_mutex_unlock(&writer->thread_mutex);
         return -1;
     }
 
@@ -996,6 +1135,7 @@ int mp4_writer_start_recording_thread(mp4_writer_t *writer, const char *rtsp_url
 
     log_info("Started self-managing RTSP reading thread for %s", writer->stream_name);
 
+    pthread_mutex_unlock(&writer->thread_mutex);
     return 0;
 }
 
@@ -1004,7 +1144,12 @@ int mp4_writer_start_recording_thread(mp4_writer_t *writer, const char *rtsp_url
  * This function signals the recording thread to stop and waits for it to exit
  */
 void mp4_writer_stop_recording_thread(mp4_writer_t *writer) {
-    if (!writer || !writer->thread_ctx) {
+    if (!writer) {
+        return;
+    }
+    pthread_mutex_lock(&writer->thread_mutex);
+    if (!writer->thread_ctx) {
+        pthread_mutex_unlock(&writer->thread_mutex);
         return;
     }
 
@@ -1015,20 +1160,14 @@ void mp4_writer_stop_recording_thread(mp4_writer_t *writer) {
     // copy ensures we always have a safe string for logging.
     char sname[MAX_STREAM_NAME];
     if (writer->stream_name[0] > 0x1F && writer->stream_name[0] < 0x7F) {
-        strncpy(sname, writer->stream_name, MAX_STREAM_NAME - 1);
-        sname[MAX_STREAM_NAME - 1] = '\0';
+        safe_strcpy(sname, writer->stream_name, MAX_STREAM_NAME, 0);
     } else {
-        strncpy(sname, "unknown", MAX_STREAM_NAME - 1);
-        sname[MAX_STREAM_NAME - 1] = '\0';
+        safe_strcpy(sname, "unknown", MAX_STREAM_NAME, 0);
     }
 
-    // Capture thread handle locally before any operations that might
-    // race with thread context being freed.
+    // Keep the context published while joining. A concurrent stopper or
+    // reader waits here until the worker has exited and the context is freed.
     mp4_writer_thread_t *tctx = writer->thread_ctx;
-    // cppcheck-suppress knownConditionTrueFalse
-    if (!tctx) {
-        return;
-    }
     pthread_t thread_handle = tctx->thread;
 
     // Signal thread to stop — the interrupt callback now checks this flag,
@@ -1047,28 +1186,21 @@ void mp4_writer_stop_recording_thread(mp4_writer_t *writer) {
 
     int join_ret = pthread_timedjoin_np(thread_handle, NULL, &ts);
     if (join_ret == ETIMEDOUT) {
-        // SAFETY FIX: Do NOT use pthread_cancel() here.
-        // Cancelling a thread that is in the middle of FFmpeg operations
-        // (av_read_frame, avformat_open_input, etc.) corrupts the heap
-        // because FFmpeg's internal allocations are left in an inconsistent
-        // state.  Instead, detach the thread and let it exit on its own.
-        // The interrupt callback will eventually cause the blocking FFmpeg
-        // call to return, and the thread will clean up after itself.
-        // We accept the small resource leak — the OS will reclaim
-        // everything when the process exits during shutdown.
-        log_warn("Recording thread for %s did not exit within 10 seconds, "
-                 "detaching thread to avoid heap corruption (thread will "
-                 "clean up on its own)", sname);
-        pthread_detach(thread_handle);
-
-        // Do NOT free tctx — the detached thread may still be using it.
-        // Mark writer->thread_ctx = NULL so no one else tries to use it.
-        writer->thread_ctx = NULL;
-    } else if (join_ret != 0) {
-        log_warn("pthread_timedjoin_np for %s returned error %d", sname, join_ret);
-        // Thread is in an unknown state — detach to be safe
-        pthread_detach(thread_handle);
-        writer->thread_ctx = NULL;
+        // Do NOT use pthread_cancel() here: cancelling during FFmpeg calls can
+        // corrupt internal allocator state. Also do NOT detach and return as
+        // "stopped": the worker may still access tctx->writer.
+        // The caller may close and free the writer immediately after this
+        // function returns, so wait for the worker to finish before returning.
+        log_warn("Recording thread for %s did not exit within 10 seconds; "
+                 "waiting for cleanup to finish", sname);
+        join_ret = pthread_join(thread_handle, NULL);
+    }
+    if (join_ret != 0) {
+        log_error("Unable to join recording thread for %s (error %d)",
+                  sname, join_ret);
+        /* Continuing to close the writer would leave the worker with a
+         * dangling pointer. Treat an unexpected join failure as fatal. */
+        abort();
     } else {
         // Thread exited cleanly — safe to free resources
         tctx->running = 0;
@@ -1088,78 +1220,83 @@ void mp4_writer_stop_recording_thread(mp4_writer_t *writer) {
     }
 
     log_info("Stopped RTSP reading thread for %s", sname);
+    pthread_mutex_unlock(&writer->thread_mutex);
 }
 
 /**
  * Check if the recording thread is running and actively producing recordings
  *
  * This function checks not only if the thread is running, but also if it has
- * written packets recently. A thread that is "running" but hasn't written
- * packets in a long time is considered dead and should be restarted.
+ * observed packet/retry activity recently. A thread that is "running" but has
+ * not made progress in a long time is considered dead and should be restarted.
  */
 int mp4_writer_is_recording(mp4_writer_t *writer) {
+    int is_recording = 0;
+
     if (!writer) {
         return 0;
     }
 
+    pthread_mutex_lock(&writer->thread_mutex);
+
     // If the writer is in the process of rotating, consider it as still recording
     if (writer->is_rotating) {
-        return 1;
+        is_recording = 1;
+        goto done;
     }
 
     const mp4_writer_thread_t *thread_ctx = (const mp4_writer_thread_t *)writer->thread_ctx;
     if (!thread_ctx) {
-        return 0;
+        is_recording = 0;
+        goto done;
     }
 
     // Check if the thread is running
     if (!thread_ctx->running) {
-        return 0;
+        is_recording = 0;
+        goto done;
     }
 
-    // CRITICAL FIX: Check if the recording is actually producing output
-    // A thread can be "running" but stuck or not actually writing packets
-    // If no packets have been written in the last 45 seconds, consider it dead
-    // (45 seconds = segment duration of 30 seconds + 15 second buffer for retries)
+    // CRITICAL FIX: Check if the recording is actually making progress.
+    // A thread can be "running" but stuck in FFmpeg or not receiving packets.
+    // Use at least 45 seconds, and extend the allowance for installations with
+    // longer MP4 segments so a valid in-progress segment is not interrupted.
     time_t now = time(NULL);
     time_t last_packet = writer->last_packet_time;
+    int inactivity_timeout = 45;
+    if (writer->segment_duration > 0 && writer->segment_duration + 15 > inactivity_timeout) {
+        inactivity_timeout = writer->segment_duration + 15;
+    }
 
     // If last_packet_time is 0, the recording just started - give it time to initialize
     // Allow up to 60 seconds for initial connection and first packet
     if (last_packet == 0) {
         time_t creation_time = writer->creation_time;
         if (creation_time > 0 && (now - creation_time) > 60) {
-            log_debug("MP4 recording for stream %s has been running for %ld seconds but never wrote any packets - considering it dead",
+            log_debug("MP4 recording for stream %s has been running for %ld seconds but never reported activity - considering it dead",
                     writer->stream_name, (long)(now - creation_time));
-            return 0;
+            is_recording = 0;
+            goto done;
         }
         // Still initializing, consider it running
-        return 1;
+        is_recording = 1;
+        goto done;
     }
 
-    // Check if packets have been written recently. The timeout must be longer
-    // than the configured segment duration; otherwise healthy 60-second
-    // recordings are killed near the end of each segment before record_segment()
-    // returns and refreshes last_packet_time.
+    // Check if packet/retry activity has been observed recently
     long seconds_since_last_packet = (long)(now - last_packet);
-    int stale_timeout = 45;
-    if (writer->segment_duration > 0) {
-        stale_timeout = writer->segment_duration + 45;
-        if (stale_timeout < 90) {
-            stale_timeout = 90;
-        }
-    }
-    if (seconds_since_last_packet > stale_timeout) {
-        log_debug("MP4 recording for stream %s hasn't reported activity in %ld seconds "
-                  "(timeout=%d, segment_duration=%d) - considering it dead",
-                  writer->stream_name,
-                  seconds_since_last_packet,
-                  stale_timeout,
-                  writer->segment_duration);
-        return 0;
+    if (seconds_since_last_packet > inactivity_timeout) {
+        log_debug("MP4 recording for stream %s has had no activity in %ld seconds (timeout %d) - considering it dead",
+                writer->stream_name, seconds_since_last_packet, inactivity_timeout);
+        is_recording = 0;
+        goto done;
     }
 
-    return 1;
+    is_recording = 1;
+
+done:
+    pthread_mutex_unlock(&writer->thread_mutex);
+    return is_recording;
 }
 
 /**
@@ -1171,13 +1308,13 @@ void mp4_writer_signal_reconnect(mp4_writer_t *writer) {
         return;
     }
 
-    mp4_writer_thread_t *thread_ctx = (mp4_writer_thread_t *)writer->thread_ctx;
-    if (!thread_ctx) {
-        return;
-    }
+    pthread_mutex_lock(&writer->thread_mutex);
 
-    if (thread_ctx->running) {
+    mp4_writer_thread_t *thread_ctx = (mp4_writer_thread_t *)writer->thread_ctx;
+    if (thread_ctx && thread_ctx->running) {
         log_info("Signaling force reconnect for recording thread: %s", writer->stream_name);
         atomic_store(&thread_ctx->force_reconnect, 1);
     }
+
+    pthread_mutex_unlock(&writer->thread_mutex);
 }

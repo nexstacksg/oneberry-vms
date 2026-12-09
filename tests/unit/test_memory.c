@@ -2,8 +2,7 @@
  * @file test_memory.c
  * @brief Layer 2 unit tests — memory utility functions
  *
- * Tests safe_malloc, safe_calloc, safe_strdup, safe_strcpy, safe_strcat,
- * secure_zero_memory, and the memory tracking counters.
+ * Tests safe_malloc, safe_calloc, secure_zero_memory, and the memory tracking counters.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -11,6 +10,9 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "unity.h"
 #include "utils/memory.h"
 #include "core/logger.h"
@@ -61,70 +63,6 @@ void test_safe_calloc_nmemb_zero_returns_null(void) {
 void test_safe_calloc_size_zero_returns_null(void) {
     void *p = safe_calloc(8, 0);
     TEST_ASSERT_NULL(p);
-}
-
-/* ================================================================
- * safe_strdup
- * ================================================================ */
-
-void test_safe_strdup_basic(void) {
-    char *dup = safe_strdup("hello");
-    TEST_ASSERT_NOT_NULL(dup);
-    TEST_ASSERT_EQUAL_STRING("hello", dup);
-    free(dup);
-}
-
-void test_safe_strdup_empty_string(void) {
-    char *dup = safe_strdup("");
-    TEST_ASSERT_NOT_NULL(dup);
-    TEST_ASSERT_EQUAL_STRING("", dup);
-    free(dup);
-}
-
-void test_safe_strdup_null_returns_null(void) {
-    char *dup = safe_strdup(NULL);
-    TEST_ASSERT_NULL(dup);
-}
-
-/* ================================================================
- * safe_strcpy
- * ================================================================ */
-
-void test_safe_strcpy_success(void) {
-    char buf[16];
-    int rc = safe_strcpy(buf, "hello", sizeof(buf));
-    TEST_ASSERT_EQUAL_INT(0, rc);
-    TEST_ASSERT_EQUAL_STRING("hello", buf);
-}
-
-void test_safe_strcpy_truncation_returns_error(void) {
-    char buf[4];
-    memset(buf, 0, sizeof(buf));
-    int rc = safe_strcpy(buf, "hello_world", sizeof(buf));
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-    /* buf should still be null-terminated and contain truncated data */
-    TEST_ASSERT_EQUAL_INT('\0', buf[sizeof(buf) - 1]);
-    TEST_ASSERT_EQUAL_STRING("hel", buf);
-}
-
-/* ================================================================
- * safe_strcat
- * ================================================================ */
-
-void test_safe_strcat_success(void) {
-    char buf[32] = "hello";
-    int rc = safe_strcat(buf, " world", sizeof(buf));
-    TEST_ASSERT_EQUAL_INT(0, rc);
-    TEST_ASSERT_EQUAL_STRING("hello world", buf);
-}
-
-void test_safe_strcat_overflow_returns_error(void) {
-    char buf[8] = "hello";
-    int rc = safe_strcat(buf, "_overflow", sizeof(buf));
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-    /* Buffer should remain a valid, null-terminated string and keep its safe content */
-    TEST_ASSERT_EQUAL_INT('\0', buf[sizeof(buf) - 1] == '\0' ? '\0' : buf[sizeof(buf) - 1]);
-    TEST_ASSERT_EQUAL_STRING_LEN("hello", buf, 5);
 }
 
 /* ================================================================
@@ -209,48 +147,6 @@ void test_safe_free_valid_pointer(void) {
 }
 
 /* ================================================================
- * safe_strcpy — additional NULL guard cases
- * ================================================================ */
-
-void test_safe_strcpy_null_dest_returns_error(void) {
-    int rc = safe_strcpy(NULL, "hello", 10);
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-}
-
-void test_safe_strcpy_null_src_returns_error(void) {
-    char buf[16];
-    int rc = safe_strcpy(buf, NULL, sizeof(buf));
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-}
-
-void test_safe_strcpy_zero_size_returns_error(void) {
-    char buf[16];
-    int rc = safe_strcpy(buf, "hello", 0);
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-}
-
-/* ================================================================
- * safe_strcat — additional NULL guard cases
- * ================================================================ */
-
-void test_safe_strcat_null_dest_returns_error(void) {
-    int rc = safe_strcat(NULL, "world", 10);
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-}
-
-void test_safe_strcat_null_src_returns_error(void) {
-    char buf[16] = "hello";
-    int rc = safe_strcat(buf, NULL, sizeof(buf));
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-}
-
-void test_safe_strcat_zero_size_returns_error(void) {
-    char buf[16] = "hello";
-    int rc = safe_strcat(buf, " world", 0);
-    TEST_ASSERT_NOT_EQUAL(0, rc);
-}
-
-/* ================================================================
  * secure_zero_memory — edge cases
  * ================================================================ */
 
@@ -292,6 +188,45 @@ void test_track_memory_underflow_handled(void) {
 }
 
 /* ================================================================
+ * Filesystem page-cache control
+ * ================================================================ */
+
+void test_file_cache_release_due_uses_bounded_intervals(void) {
+    const off_t interval = 32 * 1024 * 1024;
+
+    TEST_ASSERT_FALSE(file_cache_release_due(0, interval - 1, interval));
+    TEST_ASSERT_TRUE(file_cache_release_due(0, interval, interval));
+    TEST_ASSERT_FALSE(file_cache_release_due(interval, interval * 2 - 1, interval));
+    TEST_ASSERT_TRUE(file_cache_release_due(interval, interval * 2, interval));
+    TEST_ASSERT_FALSE(file_cache_release_due(100, 99, interval));
+    TEST_ASSERT_FALSE(file_cache_release_due(0, interval, 0));
+}
+
+void test_file_cache_flush_and_release_preserves_file_contents(void) {
+    char path[] = "/tmp/lightnvr-file-cache-XXXXXX";
+    const char payload[] = "recording-data-must-survive-cache-release";
+    char readback[sizeof(payload)] = {0};
+    int fd = mkstemp(path);
+
+    TEST_ASSERT_GREATER_OR_EQUAL(0, fd);
+    TEST_ASSERT_EQUAL_INT(0, unlink(path));
+    TEST_ASSERT_EQUAL_INT((int)sizeof(payload),
+                          (int)write(fd, payload, sizeof(payload)));
+    TEST_ASSERT_EQUAL_INT(0, file_cache_flush_and_release(fd, 0, 0));
+    TEST_ASSERT_EQUAL_INT(0, (int)lseek(fd, 0, SEEK_SET));
+    TEST_ASSERT_EQUAL_INT((int)sizeof(readback),
+                          (int)read(fd, readback, sizeof(readback)));
+    TEST_ASSERT_EQUAL_MEMORY(payload, readback, sizeof(payload));
+    TEST_ASSERT_EQUAL_INT(0, close(fd));
+}
+
+void test_file_cache_flush_and_release_rejects_invalid_ranges(void) {
+    TEST_ASSERT_EQUAL_INT(EINVAL, file_cache_flush_and_release(-1, 0, 0));
+    TEST_ASSERT_EQUAL_INT(EINVAL, file_cache_flush_and_release(0, -1, 0));
+    TEST_ASSERT_EQUAL_INT(EINVAL, file_cache_flush_and_release(0, 0, -1));
+}
+
+/* ================================================================
  * main
  * ================================================================ */
 
@@ -308,22 +243,6 @@ int main(void) {
     RUN_TEST(test_safe_calloc_nmemb_zero_returns_null);
     RUN_TEST(test_safe_calloc_size_zero_returns_null);
 
-    RUN_TEST(test_safe_strdup_basic);
-    RUN_TEST(test_safe_strdup_empty_string);
-    RUN_TEST(test_safe_strdup_null_returns_null);
-
-    RUN_TEST(test_safe_strcpy_success);
-    RUN_TEST(test_safe_strcpy_truncation_returns_error);
-    RUN_TEST(test_safe_strcpy_null_dest_returns_error);
-    RUN_TEST(test_safe_strcpy_null_src_returns_error);
-    RUN_TEST(test_safe_strcpy_zero_size_returns_error);
-
-    RUN_TEST(test_safe_strcat_success);
-    RUN_TEST(test_safe_strcat_overflow_returns_error);
-    RUN_TEST(test_safe_strcat_null_dest_returns_error);
-    RUN_TEST(test_safe_strcat_null_src_returns_error);
-    RUN_TEST(test_safe_strcat_zero_size_returns_error);
-
     RUN_TEST(test_safe_realloc_grow);
     RUN_TEST(test_safe_realloc_shrink);
     RUN_TEST(test_safe_realloc_zero_frees_and_returns_null);
@@ -339,8 +258,11 @@ int main(void) {
     RUN_TEST(test_peak_memory_never_decreases);
     RUN_TEST(test_track_memory_underflow_handled);
 
+    RUN_TEST(test_file_cache_release_due_uses_bounded_intervals);
+    RUN_TEST(test_file_cache_flush_and_release_preserves_file_contents);
+    RUN_TEST(test_file_cache_flush_and_release_rejects_invalid_ranges);
+
     int result = UNITY_END();
     shutdown_logger();
     return result;
 }
-

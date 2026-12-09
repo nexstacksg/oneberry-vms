@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file db_auth.h
  * @brief Database authentication functions
@@ -10,8 +17,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define USER_ALLOWED_TAGS_MAX 256
 #define USER_ALLOWED_LOGIN_CIDRS_MAX 1024
+#define USER_AUTHORIZATION_MODE_MAX 16
+#define USER_API_TOKEN_UUID_MAX 37
+#define USER_AUTH_METHOD_MAX 24
 
 /**
  * @brief User roles
@@ -37,11 +46,14 @@ typedef struct {
     int64_t last_login;      /**< Last login timestamp */
     bool is_active;          /**< Whether the user is active */
     bool password_change_locked; /**< Whether password changes are locked (for demo accounts) */
+    bool must_change_password; /**< Whether password auth is restricted pending a password change */
     bool totp_enabled;       /**< Whether TOTP MFA is enabled */
-    char allowed_tags[USER_ALLOWED_TAGS_MAX];  /**< Comma-separated tag whitelist for RBAC (empty + restricted = no matches) */
-    bool has_tag_restriction; /**< Whether allowed_tags is set (true) or NULL/unrestricted (false) */
     char allowed_login_cidrs[USER_ALLOWED_LOGIN_CIDRS_MAX]; /**< Newline-separated CIDR whitelist for login/auth IPs */
     bool has_login_cidr_restriction; /**< Whether allowed_login_cidrs is set (true) or NULL/unrestricted (false) */
+    char authorization_mode[USER_AUTHORIZATION_MODE_MAX]; /**< legacy compatibility or default-deny policy evaluation */
+    bool authenticated_via_scoped_token; /**< Request used a scoped, hashed API token */
+    char api_token_uuid[USER_API_TOKEN_UUID_MAX]; /**< Scoped token constraint for this request */
+    char authentication_method[USER_AUTH_METHOD_MAX]; /**< session/basic/legacy_api_key/scoped_token */
 } user_t;
 
 /**
@@ -109,6 +121,16 @@ int db_auth_create_user(const char *username, const char *password, const char *
  */
 int db_auth_update_user(int64_t user_id, const char *username, const char *email, int role, int is_active);
 
+/** Update account fields, optional password/CIDRs, and session revocation atomically.
+ * NULL password leaves credentials unchanged. Return 0 on success, -2 for a
+ * duplicate username, -3 for a locked password, or -1 on any other failure.
+ */
+int db_auth_update_user_account(int64_t user_id, const char *username,
+                                const char *email, int role, int is_active,
+                                const char *password, bool set_login_cidrs,
+                                const char *allowed_login_cidrs);
+
+
 /**
  * @brief Change a user's password
  * 
@@ -117,6 +139,11 @@ int db_auth_update_user(int64_t user_id, const char *username, const char *email
  * @return 0 on success, non-zero on failure
  */
 int db_auth_change_password(int64_t user_id, const char *new_password);
+/* Atomic old-password verification, update, session/challenge/device revocation.
+ * NULL old_password is for an independently authorized administrator reset.
+ * -4 means the supplied old password is no longer valid. */
+int db_auth_change_password_verified(int64_t user_id, const char *new_password,
+                                     const char *old_password);
 
 /**
  * @brief Delete a user
@@ -128,7 +155,9 @@ int db_auth_delete_user(int64_t user_id);
 
 /**
  * @brief Get a user by ID
- * 
+ *
+ * Reads a private read-only connection (see db_auth_validate_session_with_context).
+ *
  * @param user_id User ID
  * @param user Pointer to store the user information
  * @return 0 on success, non-zero on failure
@@ -146,7 +175,9 @@ int db_auth_get_user_by_username(const char *username, user_t *user);
 
 /**
  * @brief Get a user by API key
- * 
+ *
+ * Reads a private read-only connection (see db_auth_validate_session_with_context).
+ *
  * @param api_key API key
  * @param user Pointer to store the user information
  * @return 0 on success, non-zero on failure
@@ -205,9 +236,45 @@ int db_auth_set_password_lock(int64_t user_id, bool locked);
 int db_auth_create_session(int64_t user_id, const char *ip_address, const char *user_agent,
                           int expiry_seconds, char *token, size_t token_size);
 
+/* Credential-transition results distinguish denial, throttling and DB failure. */
+enum {
+    DB_AUTH_IDENTITY_ERROR = -1,
+    DB_AUTH_IDENTITY_INVALID = -2,
+    DB_AUTH_IDENTITY_LIMITED = -3,
+    DB_AUTH_IDENTITY_CONFLICT = -4
+};
+int db_auth_verify_totp_enrollment(int64_t user_id, const char *code, const char *keep_session);
+int db_auth_disable_totp(int64_t user_id, const char *keep_session);
+/* Exactly one of challenge/password identifies the password proof. Credential
+ * buffers are 33 bytes and are empty unless the entire transaction commits. */
+int db_auth_complete_totp_login(int64_t user_id, const char *code,
+        const char *challenge, const char *password, const char *ip, const char *agent,
+        int trusted_seconds, char session[33], char trusted[33]);
+int db_auth_create_password_session(int64_t user_id, const char *password,
+        const char *trusted_token, const char *ip, const char *agent, char session[33]);
+
+/* Password-verified challenges cannot authenticate requests. Each is bound to
+ * its original client context, expires after five minutes, allows five checks,
+ * and must be consumed exactly once before issuing an authenticated session. */
+int db_auth_create_mfa_challenge(int64_t user_id, const char *ip_address,
+                                const char *user_agent, char *token, size_t token_size);
+int db_auth_create_mfa_challenge_verified(int64_t user_id, const char *password,
+        const char *ip_address, const char *user_agent, char *token, size_t token_size);
+int db_auth_validate_mfa_challenge(const char *token, int64_t *user_id,
+                                  const char *ip_address, const char *user_agent);
+int db_auth_consume_mfa_challenge(const char *token, int64_t user_id);
+
 /**
  * @brief Validate a session token
- * 
+ *
+ * The session/user lookup runs on a private read-only connection
+ * (db_open_readonly_connection) and therefore never waits for the shared
+ * writer mutex or a long-running statement on the shared handle; it only sees
+ * committed rows. The only write is the session-tracking UPDATE on the shared
+ * handle, which is throttled: last_activity_at / idle_expires_at are rewritten
+ * at most once per 60 s per session (or when the idle deadline is within 60 s),
+ * and ip_address / user_agent only when they differ from the stored values.
+ *
  * @param token Session token
  * @param user_id Pointer to store the user ID (optional, can be NULL)
  * @param ip_address Current client IP address for session tracking (optional, can be NULL)
@@ -254,9 +321,14 @@ int db_auth_cleanup_sessions(void);
  */
 int db_auth_list_user_sessions(int64_t user_id, session_t *sessions, int max_count);
 
-/**
- * @brief Delete a single session by ID for a user.
- */
+/* Owner-scoped, atomic revocation: 0 deleted, 1 absent/other owner, -1 DB error.
+ * deleted_current is set only after success; pending MFA rows are not sessions. */
+int db_auth_revoke_session(int64_t user_id, int64_t session_id,
+                           const char *current_token, bool *deleted_current);
+int db_auth_revoke_trusted_device(int64_t user_id, int64_t device_id,
+                                  const char *current_token, bool *deleted_current);
+
+/** Delete a single session by ID for a user (internal cleanup helper). */
 int db_auth_delete_session_by_id(int64_t user_id, int64_t session_id);
 
 /**
@@ -308,7 +380,7 @@ int db_auth_get_role_id(const char *role_name);
  * @param secret Buffer to store the base32-encoded TOTP secret
  * @param secret_size Size of the secret buffer
  * @param enabled Pointer to store whether TOTP is enabled
- * @return 0 on success (secret exists), -1 if no secret configured or error
+ * @return 0 on successful read (secret may be empty), -1 on missing user or error
  */
 int db_auth_get_totp_info(int64_t user_id, char *secret, size_t secret_size, bool *enabled);
 
@@ -329,15 +401,6 @@ int db_auth_set_totp_secret(int64_t user_id, const char *secret);
  * @return 0 on success, non-zero on failure
  */
 int db_auth_enable_totp(int64_t user_id, bool enabled);
-
-/**
- * @brief Set the allowed_tags restriction for a user
- *
- * @param user_id User ID
- * @param allowed_tags Comma-separated tag list, or NULL to remove restriction
- * @return 0 on success, non-zero on failure
- */
-int db_auth_set_allowed_tags(int64_t user_id, const char *allowed_tags);
 
 /**
  * @brief Validate a per-user allowed_login_cidrs list.
@@ -371,18 +434,5 @@ int db_auth_set_allowed_login_cidrs(int64_t user_id, const char *allowed_login_c
  * @return true if authentication is permitted from client_ip
  */
 bool db_auth_ip_allowed_for_user(const user_t *user, const char *client_ip);
-
-/**
- * @brief Check whether a stream's tags satisfy a user's allowed_tags restriction
- *
- * Returns true when:
- *   - The user has no tag restriction (has_tag_restriction == false), OR
- *   - The stream has at least one tag that appears in the user's allowed_tags list
- *
- * @param user Pointer to the authenticated user
- * @param stream_tags Comma-separated tags from the stream (may be empty)
- * @return true if access is permitted, false otherwise
- */
-bool db_auth_stream_allowed_for_user(const user_t *user, const char *stream_tags);
 
 #endif /* LIGHTNVR_DB_AUTH_H */

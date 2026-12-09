@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +27,11 @@
 
 #include "../../include/video/detection.h"
 #include "../../include/video/detection_model.h"
+#include "../../include/video/detection_model_internal.h"
 #include "../../include/video/sod_detection.h"
+#ifdef HAVE_LITERT
+#include "video/detection/litert_engine.h"
+#endif
 #include "../../include/video/sod_realnet.h"
 #include "../../include/video/motion_detection.h"
 #include "../../include/video/api_detection.h"
@@ -29,6 +40,8 @@
 #include "../../include/video/ffmpeg_utils.h"  // For comprehensive_ffmpeg_cleanup
 #include "../../include/core/logger.h"
 #include "../../include/core/config.h"  // For MAX_PATH_LENGTH
+#include "../../include/core/url_utils.h"
+#include "../../include/utils/strings.h"
 
 // Global variables for timeout handling in video detection
 static jmp_buf video_timeout_jmp_buf;
@@ -60,8 +73,6 @@ int init_detection_system(void) {
     int motion_ret = init_motion_detection_system();
     if (motion_ret != 0) {
         log_error("Failed to initialize motion detection system");
-    } else {
-        log_info("Motion detection system initialized");
     }
 
     // Initialize API detection system
@@ -69,8 +80,6 @@ int init_detection_system(void) {
     if (api_ret != 0) {
         log_error("Failed to initialize API detection system");
         log_warn("API detection will not be available");
-    } else {
-        log_info("API detection system initialized");
     }
 
     // Initialize ONVIF detection system
@@ -78,8 +87,6 @@ int init_detection_system(void) {
     if (onvif_ret != 0) {
         log_error("Failed to initialize ONVIF detection system");
         log_warn("ONVIF detection will not be available");
-    } else {
-        log_info("ONVIF detection system initialized");
     }
 
     // Initialize unified detection thread system
@@ -87,8 +94,6 @@ int init_detection_system(void) {
     if (unified_ret != 0) {
         log_error("Failed to initialize unified detection thread system");
         log_warn("Unified detection recording will not be available");
-    } else {
-        log_info("Unified detection thread system initialized");
     }
 
     log_info("Detection system initialized");
@@ -101,7 +106,6 @@ int init_detection_system(void) {
 void shutdown_detection_system(void) {
     // Shutdown unified detection thread system first (it may depend on models)
     shutdown_unified_detection_system();
-    log_info("Unified detection thread system shutdown");
 
     // Shutdown the model system
     shutdown_detection_model_system();
@@ -111,11 +115,9 @@ void shutdown_detection_system(void) {
 
     // Shutdown API detection system
     shutdown_api_detection_system();
-    log_info("API detection system shutdown");
 
     // Shutdown ONVIF detection system
     shutdown_onvif_detection_system();
-    log_info("ONVIF detection system shutdown");
 
     log_info("Detection system shutdown");
 }
@@ -190,7 +192,11 @@ int clear_video_timeout(void) {
  * @return AVERROR(ETIMEDOUT) to indicate timeout
  */
 int handle_hls_timeout(const char *url, AVFormatContext **input_ctx) {
-    log_warn("HLS timeout occurred for stream: %s", url ? url : "unknown");
+    char safe_url[MAX_URL_LENGTH];
+    if (url_redact_for_logging(url, safe_url, sizeof(safe_url)) != 0) {
+        safe_strcpy(safe_url, "[invalid-url]", sizeof(safe_url), 0);
+    }
+    log_warn("HLS timeout occurred for stream: %s", safe_url);
 
     // MEMORY LEAK FIX: Use our comprehensive cleanup function instead of manual cleanup
     // This ensures all resources are properly freed, including internal buffers
@@ -235,8 +241,25 @@ int detect_objects(detection_model_t model, const unsigned char *frame_data,
         }
     }
     else if (strcmp(model_type, MODEL_TYPE_TFLITE) == 0) {
-        log_error("TFLite detection not implemented yet");
+#ifdef HAVE_LITERT
+        model_t *m = (model_t *)model;
+        if (channels != 3) {
+            log_error("LiteRT engine requires RGB24 input (channels=3), got %d", channels);
+            ret = -1;
+        } else if (!m->tflite.engine) {
+            log_error("LiteRT engine handle is NULL for model %s", m->path);
+            ret = -1;
+        } else {
+            ret = litert_engine_detect(m->tflite.engine, frame_data, width, height,
+                                       m->threshold, result);
+            if (ret != 0) {
+                log_error("LiteRT inference failed for %s", m->path);
+            }
+        }
+#else
+        log_error("LiteRT not compiled in (rebuild with -DENABLE_LITERT=ON)");
         ret = -1;
+#endif
     }
     else if (strcmp(model_type, MODEL_TYPE_API) == 0) {
         // For API models, the model_path contains the API URL
@@ -249,7 +272,9 @@ int detect_objects(detection_model_t model, const unsigned char *frame_data,
             // The stream name will be set by the caller when storing the detections
             // A negative threshold tells detect_objects_api to use the default (0.5)
             // recording_id of 0 means no recording linkage
-            ret = detect_objects_api(api_url, frame_data, width, height, channels, result, NULL, -1.0f, 0);
+            // Legacy stop-gap caller: no frame-arrival timestamp available
+            // here, so pass 0 to let the DB layer fall back to time(NULL).
+            ret = detect_objects_api(api_url, frame_data, width, height, channels, result, NULL, -1.0f, 0, 0);
         }
     }
     else {

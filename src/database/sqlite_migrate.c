@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file sqlite_migrate.c
  * @brief Lightweight SQLite migration library implementation
@@ -16,6 +23,7 @@
 
 #include "database/sqlite_migrate.h"
 #include "core/logger.h"
+#include "utils/strings.h"
 
 /**
  * Internal migration context
@@ -39,15 +47,16 @@ static int create_migrations_table(sqlite_migrate_t *ctx) {
     const char *table_name = ctx->config.migrations_table ? 
                              ctx->config.migrations_table : DEFAULT_MIGRATIONS_TABLE;
     
-    char sql[512];
-    snprintf(sql, sizeof(sql),
-        "CREATE TABLE IF NOT EXISTS %s ("
+    char *sql = sqlite3_mprintf(
+        "CREATE TABLE IF NOT EXISTS \"%w\" ("
         "  version TEXT PRIMARY KEY,"
         "  applied_at INTEGER NOT NULL DEFAULT (strftime('%%s', 'now'))"
         ");", table_name);
+    if (!sql) return -1;
     
     char *err_msg = NULL;
     int rc = sqlite3_exec(ctx->db, sql, NULL, NULL, &err_msg);
+    sqlite3_free(sql);
     if (rc != SQLITE_OK) {
         log_error("Failed to create migrations table: %s", err_msg);
         sqlite3_free(err_msg);
@@ -64,12 +73,13 @@ static bool is_migration_applied(sqlite_migrate_t *ctx, const char *version) {
     const char *table_name = ctx->config.migrations_table ? 
                              ctx->config.migrations_table : DEFAULT_MIGRATIONS_TABLE;
     
-    char sql[256];
-    snprintf(sql, sizeof(sql), 
-        "SELECT 1 FROM %s WHERE version = ?;", table_name);
+    char *sql = sqlite3_mprintf(
+        "SELECT 1 FROM \"%w\" WHERE version = ?;", table_name);
+    if (!sql) return false;
     
     sqlite3_stmt *stmt;
     int rc = sqlite3_prepare_v2(ctx->db, sql, -1, &stmt, NULL);
+    sqlite3_free(sql);
     if (rc != SQLITE_OK) {
         return false;
     }
@@ -89,12 +99,13 @@ static int record_migration_applied(sqlite_migrate_t *ctx, const char *version) 
     const char *table_name = ctx->config.migrations_table ? 
                              ctx->config.migrations_table : DEFAULT_MIGRATIONS_TABLE;
     
-    char sql[256];
-    snprintf(sql, sizeof(sql),
-        "INSERT INTO %s (version) VALUES (?);", table_name);
+    char *sql = sqlite3_mprintf(
+        "INSERT INTO \"%w\" (version) VALUES (?);", table_name);
+    if (!sql) return -1;
     
     sqlite3_stmt *stmt;
     int rc = sqlite3_prepare_v2(ctx->db, sql, -1, &stmt, NULL);
+    sqlite3_free(sql);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare migration record: %s", sqlite3_errmsg(ctx->db));
         return -1;
@@ -120,12 +131,13 @@ static int remove_migration_record(sqlite_migrate_t *ctx, const char *version) {
     const char *table_name = ctx->config.migrations_table ? 
                              ctx->config.migrations_table : DEFAULT_MIGRATIONS_TABLE;
     
-    char sql[256];
-    snprintf(sql, sizeof(sql),
-        "DELETE FROM %s WHERE version = ?;", table_name);
+    char *sql = sqlite3_mprintf(
+        "DELETE FROM \"%w\" WHERE version = ?;", table_name);
+    if (!sql) return -1;
     
     sqlite3_stmt *stmt;
     int rc = sqlite3_prepare_v2(ctx->db, sql, -1, &stmt, NULL);
+    sqlite3_free(sql);
     if (rc != SQLITE_OK) {
         return -1;
     }
@@ -158,28 +170,25 @@ static int parse_migration_filename(const char *filename, char *version, char *d
     // Version is everything before the underscore
     size_t version_len = underscore - filename;
     if (version_len >= MIGRATE_VERSION_LEN) {
+        log_error("Migration file version too long in %s", filename);
         return -1;
     }
     
     // Verify version is all digits
     for (size_t i = 0; i < version_len; i++) {
         if (!isdigit((unsigned char)filename[i])) {
+            log_warn("Unexpected version character in %s", filename);
             return -1;
         }
     }
     
-    strncpy(version, filename, version_len);
-    version[version_len] = '\0';
+    safe_strcpy(version, filename, MIGRATE_VERSION_LEN, version_len);
 
     // Description is everything after underscore, minus .sql
     const char *desc_start = underscore + 1;
     size_t desc_len = len - 4 - (desc_start - filename);
-    if (desc_len >= MIGRATE_DESC_LEN) {
-        desc_len = MIGRATE_DESC_LEN - 1;
-    }
 
-    strncpy(description, desc_start, desc_len);
-    description[desc_len] = '\0';
+    safe_strcpy(description, desc_start, MIGRATE_DESC_LEN, desc_len);
 
     // Replace underscores with spaces for readability
     for (char *p = description; *p; p++) {
@@ -220,6 +229,88 @@ static int validate_migration_file_security(const char *filepath) {
         return -1;
     }
     return 0;
+}
+
+/*
+ * Return a pointer to the terminating semicolon of the statement starting at
+ * `start` (or to the trailing NUL when there is none).
+ *
+ * A CREATE TRIGGER body is a sequence of statements wrapped in BEGIN..END, so
+ * splitting on the first semicolon would cut it in half: the allowlist would
+ * reject the dangling END and sqlite3_exec would report "incomplete input".
+ * As in SQLite's complete.c, a trigger ends with the token sequence ; END ;.
+ * Counting BEGIN/CASE is incorrect because they can also be identifier names.
+ * Quoted literals/identifiers and comments are skipped everywhere.
+ */
+static bool is_word_char(char c) {
+    return isalnum((unsigned char)c) || c == '_' || c == '$' || (unsigned char)c >= 0x80;
+}
+
+/* Match `word` at `cursor` on identifier boundaries, so a column such as
+ * "MYBEGIN" or "ENDPOINT" is not mistaken for a block keyword. `start` marks
+ * the beginning of the buffer so the preceding character can be inspected. */
+static bool word_matches(const char *start, const char *cursor,
+                         const char *word, size_t length) {
+    if (cursor > start && is_word_char(cursor[-1])) return false;
+    if (strncasecmp(cursor, word, length) != 0) return false;
+    return !is_word_char(cursor[length]);
+}
+
+static const char *statement_end(const char *start) {
+    const char *cursor = start;
+    while (*cursor && isspace((unsigned char)*cursor)) cursor++;
+    bool trigger = word_matches(start, cursor, "CREATE", 6);
+    if (trigger) {
+        const char *after = cursor + 6;
+        while (*after && isspace((unsigned char)*after)) after++;
+        trigger = word_matches(start, after, "TRIGGER", 7);
+    }
+
+    char quote = 0;
+    unsigned terminator = 0; /* 0: other token, 1: semicolon, 2: semicolon END */
+    for (cursor = start; *cursor; cursor++) {
+        if (quote) {
+            if (*cursor == quote) {
+                /* SQLite doubles quote delimiters inside strings/identifiers;
+                 * bracket identifiers instead end at the first closing ]. */
+                if (quote != ']' && cursor[1] == quote) cursor++;
+                else quote = 0;
+            }
+            continue;
+        }
+        if (*cursor == '\'' || *cursor == '"' || *cursor == '`' || *cursor == '[') {
+            terminator = 0;
+            quote = *cursor == '[' ? ']' : *cursor;
+            continue;
+        }
+        if (cursor[0] == '-' && cursor[1] == '-') {
+            while (*cursor && *cursor != '\n') cursor++;
+            if (!*cursor) return cursor;
+            continue;
+        }
+        if (cursor[0] == '/' && cursor[1] == '*') {
+            cursor += 2;
+            while (*cursor && !(cursor[0] == '*' && cursor[1] == '/')) cursor++;
+            if (!*cursor) return cursor;
+            cursor++;
+            continue;
+        }
+        if (!trigger) {
+            if (*cursor == ';') return cursor;
+            continue;
+        }
+        if (isspace((unsigned char)*cursor)) continue;
+        if (*cursor == ';') {
+            if (terminator == 2) return cursor;
+            terminator = 1;
+            continue;
+        }
+        if (terminator == 1 && word_matches(start, cursor, "END", 3)) {
+            terminator = 2;
+            cursor += 2;
+        } else terminator = 0;
+    }
+    return cursor;
 }
 
 /**
@@ -297,15 +388,10 @@ static int validate_migration_sql(const char *sql) {
             return -1;
         }
 
-        /* Advance past this statement (to the next semicolon),
-         * respecting single-quoted string literals.              */
-        int in_str = 0;
-        while (*p) {
-            if (*p == '\'' && !in_str) { in_str = 1; p++; continue; }
-            if (*p == '\'' &&  in_str) { in_str = 0; p++; continue; }
-            if (*p == ';'  && !in_str) { p++; break; }
-            p++;
-        }
+        /* Advance past this statement, including a trigger's BEGIN..END
+         * body, which carries semicolons of its own. */
+        p = statement_end(p);
+        if (*p == ';') p++;
     }
 
     return 0;
@@ -372,19 +458,13 @@ static char *extract_sql_section(const char *content, const char *marker) {
     if (!end) {
         end = content + strlen(content);
     }
+    // Trim trailing whitespace
+    end = rtrim_pos(start, end - start);
 
     size_t len = end - start;
-    char *sql = malloc(len + 1);
+    char *sql = strndup(start, len);
     if (!sql) {
         return NULL;
-    }
-
-    memcpy(sql, start, len);
-    sql[len] = '\0';
-
-    // Trim trailing whitespace
-    while (len > 0 && isspace((unsigned char)sql[len - 1])) {
-        sql[--len] = '\0';
     }
 
     return sql;
@@ -610,7 +690,7 @@ static int execute_single_statement(sqlite3 *db, const char *sql) {
     // Check for ALTER TABLE ... ADD COLUMN and handle idempotently
     if (strncasecmp(sql, "ALTER TABLE", 11) == 0) {
         // Parse: ALTER TABLE tablename ADD COLUMN colname ...
-        char table[128] = {0};
+        char table[128];
 
         const char *p = sql + 11;
         while (*p && isspace((unsigned char)*p)) p++;
@@ -632,7 +712,7 @@ static int execute_single_statement(sqlite3 *db, const char *sql) {
                 while (*p && isspace((unsigned char)*p)) p++;
 
                 // Extract column name
-                char column[128] = {0};
+                char column[128];
                 i = 0;
                 while (*p && !isspace((unsigned char)*p) && i < 127) {
                     column[i++] = *p++;
@@ -725,19 +805,9 @@ static int execute_sql(sqlite3 *db, const char *sql) {
             continue;
         }
 
-        // Find end of statement (semicolon)
-        end = start;
-        int in_string = 0;
-        while (*end) {
-            if (*end == '\'' && !in_string) {
-                in_string = 1;
-            } else if (*end == '\'' && in_string) {
-                in_string = 0;
-            } else if (*end == ';' && !in_string) {
-                break;
-            }
-            end++;
-        }
+        // Find end of statement. A trigger's BEGIN..END body carries its own
+        // semicolons, so it must be handed to SQLite whole.
+        end = statement_end(start);
 
         if (end == start) {
             start = end + 1;
@@ -1150,8 +1220,7 @@ int migrate_get_version(const sqlite_migrate_t *ctx, char *version, size_t versi
     // Find the most recent applied migration
     for (int i = ctx->migration_count - 1; i >= 0; i--) {
         if (ctx->migrations[i].status == MIGRATE_STATUS_APPLIED) {
-            strncpy(version, ctx->migrations[i].version, version_len - 1);
-            version[version_len - 1] = '\0';
+            safe_strcpy(version, ctx->migrations[i].version, version_len, 0);
             return 0;
         }
     }

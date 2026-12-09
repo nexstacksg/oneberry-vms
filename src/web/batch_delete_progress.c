@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file batch_delete_progress.c
  * @brief Progress tracking for batch delete operations
@@ -9,9 +16,10 @@
 #include <time.h>
 #include <sys/random.h>
 
-#include "web/batch_delete_progress.h"
 #define LOG_COMPONENT "RecordingsAPI"
 #include "core/logger.h"
+#include "utils/strings.h"
+#include "web/batch_delete_progress.h"
 
 /**
  * @brief Generate a simple UUID v4 without external dependencies
@@ -154,7 +162,9 @@ static int find_job_by_id(const char *job_id) {
 /**
  * @brief Create a new batch delete job
  */
-int batch_delete_progress_create_job(int total, char *job_id_out) {
+int batch_delete_progress_create_job_for_principal(
+    int total, int64_t owner_user_id, const char *owner_api_token_uuid,
+    char *job_id_out) {
     if (!g_initialized) {
         log_error("Batch delete progress tracking not initialized");
         return -1;
@@ -183,22 +193,31 @@ int batch_delete_progress_create_job(int total, char *job_id_out) {
     g_jobs[slot].total = total;
     g_jobs[slot].current = 0;
     g_jobs[slot].succeeded = 0;
+    g_jobs[slot].pending_deletions = 0;
     g_jobs[slot].failed = 0;
     snprintf(g_jobs[slot].status_message, sizeof(g_jobs[slot].status_message), 
              "Preparing to delete %d recordings...", total);
     g_jobs[slot].error_message[0] = '\0';
     g_jobs[slot].created_at = time(NULL);
     g_jobs[slot].updated_at = g_jobs[slot].created_at;
+    g_jobs[slot].owner_user_id = owner_user_id;
+    safe_strcpy(g_jobs[slot].owner_api_token_uuid,
+                owner_api_token_uuid ? owner_api_token_uuid : "",
+                sizeof(g_jobs[slot].owner_api_token_uuid), 0);
     g_jobs[slot].is_active = true;
     
     // Copy job ID to output
-    strncpy(job_id_out, g_jobs[slot].job_id, 64);
-    job_id_out[63] = '\0';
+    safe_strcpy(job_id_out, g_jobs[slot].job_id, 64, 0);
     
     pthread_mutex_unlock(&g_jobs_mutex);
     
     log_info("Created batch delete job: %s (total: %d)", g_jobs[slot].job_id, total);
     return 0;
+}
+
+int batch_delete_progress_create_job(int total, char *job_id_out) {
+    return batch_delete_progress_create_job_for_principal(
+        total, 0, NULL, job_id_out);
 }
 
 /**
@@ -263,8 +282,7 @@ int batch_delete_progress_update(const char *job_id, int current, int succeeded,
     g_jobs[slot].failed = failed;
     
     if (status_message) {
-        strncpy(g_jobs[slot].status_message, status_message, sizeof(g_jobs[slot].status_message) - 1);
-        g_jobs[slot].status_message[sizeof(g_jobs[slot].status_message) - 1] = '\0';
+        safe_strcpy(g_jobs[slot].status_message, status_message, sizeof(g_jobs[slot].status_message), 0);
     }
     
     g_jobs[slot].updated_at = time(NULL);
@@ -278,6 +296,10 @@ int batch_delete_progress_update(const char *job_id, int current, int succeeded,
  * @brief Mark a batch delete job as complete
  */
 int batch_delete_progress_complete(const char *job_id, int succeeded, int failed) {
+    return batch_delete_progress_complete_with_pending(job_id, succeeded, failed, 0);
+}
+
+int batch_delete_progress_complete_with_pending(const char *job_id, int succeeded, int failed, int pending) {
     if (!g_initialized) {
         log_error("Batch delete progress tracking not initialized");
         return -1;
@@ -297,13 +319,14 @@ int batch_delete_progress_complete(const char *job_id, int succeeded, int failed
         return -1;
     }
     
-    // Mark as complete
+    // Mark the submission job complete; physical cleanup may continue.
+    g_jobs[slot].pending_deletions = pending;
     g_jobs[slot].status = BATCH_DELETE_STATUS_COMPLETE;
     g_jobs[slot].current = g_jobs[slot].total;
     g_jobs[slot].succeeded = succeeded;
     g_jobs[slot].failed = failed;
     snprintf(g_jobs[slot].status_message, sizeof(g_jobs[slot].status_message),
-             "Batch delete operation complete");
+             pending ? "Deletion requests accepted; storage cleanup continues in background" : "Batch delete operation complete");
     g_jobs[slot].updated_at = time(NULL);
     
     pthread_mutex_unlock(&g_jobs_mutex);
@@ -339,8 +362,7 @@ int batch_delete_progress_error(const char *job_id, const char *error_message) {
     g_jobs[slot].status = BATCH_DELETE_STATUS_ERROR;
     
     if (error_message) {
-        strncpy(g_jobs[slot].error_message, error_message, sizeof(g_jobs[slot].error_message) - 1);
-        g_jobs[slot].error_message[sizeof(g_jobs[slot].error_message) - 1] = '\0';
+        safe_strcpy(g_jobs[slot].error_message, error_message, sizeof(g_jobs[slot].error_message), 0);
         
         snprintf(g_jobs[slot].status_message, sizeof(g_jobs[slot].status_message),
                  "Error: %s", error_message);
@@ -420,4 +442,3 @@ int batch_delete_progress_delete(const char *job_id) {
     log_info("Deleted batch delete job: %s", job_id);
     return 0;
 }
-

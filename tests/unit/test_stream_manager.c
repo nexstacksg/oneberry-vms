@@ -16,14 +16,15 @@
 
 #include "unity.h"
 #include "core/config.h"
+#include "utils/strings.h"
 #include "video/stream_manager.h"
 #include "video/stream_state.h"
 
 static stream_config_t make_config(const char *name) {
     stream_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    strncpy(cfg.name, name, sizeof(cfg.name) - 1);
-    strncpy(cfg.url,  "rtsp://localhost/unit_test", sizeof(cfg.url) - 1);
+    safe_strcpy(cfg.name, name, sizeof(cfg.name), 0);
+    safe_strcpy(cfg.url,  "rtsp://localhost/unit_test", sizeof(cfg.url), 0);
     cfg.enabled  = true;
     cfg.width    = 1920;
     cfg.height   = 1080;
@@ -41,6 +42,13 @@ void test_init_shutdown_lifecycle(void) {
     TEST_ASSERT_EQUAL_INT(0, rc);
     shutdown_stream_manager();
     TEST_PASS();
+}
+
+/* compile-time ceiling is a usable runtime capacity */
+void test_init_supports_compile_time_ceiling(void) {
+    TEST_ASSERT_EQUAL_INT(0, init_stream_manager(MAX_STREAMS));
+    TEST_ASSERT_EQUAL_INT(MAX_STREAMS, get_stream_capacity());
+    shutdown_stream_manager();
 }
 
 /* double shutdown does not crash */
@@ -197,9 +205,38 @@ void test_get_active_stream_count(void) {
     shutdown_stream_manager();
 }
 
+void test_independent_recording_schedules_use_current_hour(void) {
+    stream_config_t cfg = make_config("scheduled");
+    cfg.record_on_schedule = true;
+    cfg.detection_record_on_schedule = true;
+    memset(cfg.recording_schedule, 0, sizeof(cfg.recording_schedule));
+    memset(cfg.detection_recording_schedule, 0,
+           sizeof(cfg.detection_recording_schedule));
+
+    time_t now = time(NULL);
+    struct tm tm_info;
+    localtime_r(&now, &tm_info);
+    int index = tm_info.tm_wday * 24 + tm_info.tm_hour;
+    cfg.recording_schedule[index] = 1;
+
+    TEST_ASSERT_TRUE(is_recording_scheduled(&cfg));
+    TEST_ASSERT_FALSE(is_detection_recording_scheduled(&cfg));
+
+    cfg.recording_schedule[index] = 0;
+    cfg.detection_recording_schedule[index] = 1;
+    TEST_ASSERT_FALSE(is_recording_scheduled(&cfg));
+    TEST_ASSERT_TRUE(is_detection_recording_scheduled(&cfg));
+
+    cfg.record_on_schedule = false;
+    cfg.detection_record_on_schedule = false;
+    TEST_ASSERT_TRUE(is_recording_scheduled(&cfg));
+    TEST_ASSERT_TRUE(is_detection_recording_scheduled(&cfg));
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_init_shutdown_lifecycle);
+    RUN_TEST(test_init_supports_compile_time_ceiling);
     RUN_TEST(test_double_shutdown);
     RUN_TEST(test_add_stream_returns_handle);
     RUN_TEST(test_get_stream_by_name);
@@ -212,5 +249,6 @@ int main(void) {
     RUN_TEST(test_set_stream_priority);
     RUN_TEST(test_set_stream_recording);
     RUN_TEST(test_get_active_stream_count);
+    RUN_TEST(test_independent_recording_schedules_use_current_hour);
     return UNITY_END();
 }

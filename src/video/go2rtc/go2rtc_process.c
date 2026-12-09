@@ -1,13 +1,15 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file go2rtc_process.c
  * @brief Implementation of the go2rtc process management module
  */
-
-#include "video/go2rtc/go2rtc_process.h"
-#include "video/go2rtc/go2rtc_api.h"
-#include "core/logger.h"
-#include "core/config.h"
-
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +20,6 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <sys/prctl.h>
 #include <netinet/in.h>
 #include <net/if.h>
 #include <fcntl.h>
@@ -26,7 +27,41 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
+#include <poll.h>
+#include <time.h>
 #include <curl/curl.h>
+
+#include "video/go2rtc/go2rtc_process.h"
+#include "video/go2rtc/go2rtc_api.h"
+#include "video/go2rtc/go2rtc_lifecycle.h"
+#include "video/go2rtc/go2rtc_transcode.h"
+#include "core/logger.h"
+#include "core/config.h"
+#include "core/path_utils.h"
+#include "core/url_utils.h"
+#include "core/version.h"
+#include "utils/strings.h"
+#include "utils/yaml_validate.h"
+#include "database/db_core.h"
+#include "database/db_streams.h"
+#include "database/db_system_settings.h"
+
+/**
+ * Escape a string for use inside a YAML double-quoted scalar.
+ * Handles " → \" and \ → \\.  Returns dst.
+ */
+static char *yaml_escape_string(const char *src, char *dst, size_t dst_size) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 2 < dst_size; i++) {
+        if (src[i] == '"' || src[i] == '\\') {
+            dst[j++] = '\\';
+        }
+        dst[j++] = src[i];
+    }
+    dst[j] = '\0';
+    return dst;
+}
+
 
 // Define PATH_MAX if not defined
 #ifndef PATH_MAX
@@ -36,56 +71,6 @@
 extern config_t g_config;
 
 /* ── Shell-free process/network helpers ─────────────────────────────────── */
-
-/**
- * @brief Scan /proc for processes whose cmdline contains @p pattern.
- *
- * Replaces: popen("ps | grep ... | awk '{print $1}'")
- *           popen("pgrep -f '<pattern>'")
- *
- * @param pattern    Substring to search for in each process's cmdline
- * @param pids       Output array to receive matching PIDs
- * @param max_pids   Capacity of @p pids
- * @return Number of PIDs written into @p pids
- */
-static int scan_proc_for_cmdline(const char *pattern, pid_t *pids, int max_pids) {
-    int found = 0;
-    pid_t self = getpid();
-
-    DIR *proc_dir = opendir("/proc");
-    if (!proc_dir) return 0;
-
-    const struct dirent *entry;
-    while ((entry = readdir(proc_dir)) != NULL && found < max_pids) {
-        // Only numeric directory names are processes
-        const char *d = entry->d_name;
-        if (*d < '1' || *d > '9') continue;
-        char *ep;
-        pid_t pid = (pid_t)strtol(d, &ep, 10);
-        if (*ep != '\0' || pid <= 0 || pid == self) continue;
-
-        char cmdline_path[64];
-        snprintf(cmdline_path, sizeof(cmdline_path), "/proc/%d/cmdline", pid);
-        FILE *f = fopen(cmdline_path, "r");
-        if (!f) continue;
-
-        char cmdline[1024] = {0};
-        size_t bytes = fread(cmdline, 1, sizeof(cmdline) - 1, f);
-        fclose(f);
-
-        // cmdline fields are NUL-separated — replace with spaces for strstr
-        for (size_t i = 0; i < bytes; i++) {
-            if (cmdline[i] == '\0') cmdline[i] = ' ';
-        }
-
-        if (strstr(cmdline, pattern)) {
-            pids[found++] = pid;
-        }
-    }
-
-    closedir(proc_dir);
-    return found;
-}
 
 /**
  * @brief Return true when @p path_or_name has basename exactly @p expected_name.
@@ -127,6 +112,28 @@ static bool read_proc_cmdline(pid_t pid, char *cmdline, size_t cmdline_size, siz
     }
 
     return true;
+}
+
+/**
+ * @brief Whether browsers may reach go2rtc's HTTP API directly on its own port.
+ *
+ * Upstream LightNVR binds the go2rtc API to loopback and serves all media
+ * through its authenticated same-origin proxy. The Oneberry web UI still
+ * signals WebRTC, opens MSE and loads snapshots straight from
+ * http://<host>:<go2rtc api port>/go2rtc when the page is served over plain
+ * HTTP, so by default the API stays on all interfaces with CORS open, as it
+ * was before the upstream sync. That API is unauthenticated.
+ * LIGHTNVR_GO2RTC_DIRECT_ACCESS=0 (or "false") restores upstream's
+ * loopback-only listener and media-authority policy, for use once the UI
+ * goes through the proxy. The RTSP listener is loopback-only either way.
+ */
+static bool go2rtc_direct_browser_access(void) {
+    const char *value = getenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS");
+    if (!value || value[0] == '\0') {
+        return true;
+    }
+    return !(strcmp(value, "0") == 0 || strcmp(value, "false") == 0 ||
+             strcmp(value, "no") == 0 || strcmp(value, "off") == 0);
 }
 
 /**
@@ -388,8 +395,7 @@ static bool check_tcp_port_open(int port) {
             char *fields[5] = {NULL};
             char *saveptr = NULL;
             char linecopy[512];
-            strncpy(linecopy, line, sizeof(linecopy) - 1);
-            linecopy[sizeof(linecopy) - 1] = '\0';
+            safe_strcpy(linecopy, line, sizeof(linecopy), 0);
 
             int f = 0;
             char *tok = strtok_r(linecopy, " \t", &saveptr);
@@ -416,8 +422,108 @@ static bool check_tcp_port_open(int port) {
 }
 
 /**
+ * @brief Check that a particular process owns a listening TCP port.
+ *
+ * A port-only readiness check can succeed against the wrong process during a
+ * failed concurrent launch. Match LISTEN socket inodes from /proc/net/tcp{,6}
+ * against /proc/<pid>/fd so only the child actually serving the API is tracked.
+ */
+static bool process_owns_tcp_listen_port(pid_t pid, int port) {
+    if (pid <= 0 || port <= 0 || port > 65535) {
+        return false;
+    }
+
+    unsigned long listen_inodes[64];
+    int inode_count = 0;
+    const char *tcp_files[] = {"/proc/net/tcp", "/proc/net/tcp6", NULL};
+
+    for (int i = 0; tcp_files[i] && inode_count < 64; i++) {
+        FILE *fp = fopen(tcp_files[i], "r");
+        if (!fp) continue;
+
+        char line[512];
+        if (!fgets(line, sizeof(line), fp)) {
+            fclose(fp);
+            continue;
+        }
+        while (fgets(line, sizeof(line), fp) && inode_count < 64) {
+            char local[80] = {0};
+            char remote[80] = {0};
+            char state[8] = {0};
+            unsigned long inode = 0;
+            /* After state: tx/rx queues, timer, retransmits, uid, timeout, inode. */
+            int matched = sscanf(line,
+                                 " %*d: %79s %79s %7s %*s %*s %*s %*u %*u %lu",
+                                 local, remote, state, &inode);
+            if (matched != 4 || strcmp(state, "0A") != 0 || inode == 0) {
+                continue;
+            }
+
+            char *colon = strrchr(local, ':');
+            if (!colon) continue;
+            char *end = NULL;
+            long local_port = strtol(colon + 1, &end, 16);
+            if (!end || *end != '\0' || local_port != port) continue;
+            listen_inodes[inode_count++] = inode;
+        }
+        fclose(fp);
+    }
+
+    if (inode_count == 0) {
+        return false;
+    }
+
+    char fd_dir_path[64];
+    snprintf(fd_dir_path, sizeof(fd_dir_path), "/proc/%d/fd", pid);
+    DIR *fd_dir = opendir(fd_dir_path);
+    if (!fd_dir) {
+        return false;
+    }
+
+    bool owns_port = false;
+    const struct dirent *entry;
+    while (!owns_port && (entry = readdir(fd_dir)) != NULL) {
+        if (entry->d_name[0] == '.') continue;
+
+        char fd_path[PATH_MAX];
+        char target[128];
+        int n = snprintf(fd_path, sizeof(fd_path), "%s/%s",
+                         fd_dir_path, entry->d_name);
+        if (n <= 0 || n >= (int)sizeof(fd_path)) continue;
+        ssize_t target_len = readlink(fd_path, target, sizeof(target) - 1);
+        if (target_len <= 0) continue;
+        target[target_len] = '\0';
+
+        unsigned long inode = 0;
+        if (sscanf(target, "socket:[%lu]", &inode) != 1) continue;
+        for (int i = 0; i < inode_count; i++) {
+            if (listen_inodes[i] == inode) {
+                owns_port = true;
+                break;
+            }
+        }
+    }
+
+    closedir(fd_dir);
+    return owns_port;
+}
+
+static bool find_go2rtc_serving_pid(int api_port, pid_t *serving_pid) {
+    pid_t pids[64];
+    int count = scan_proc_for_argv0_basename("go2rtc", pids, 64);
+    for (int i = 0; i < count; i++) {
+        if (process_owns_tcp_listen_port(pids[i], api_port)) {
+            if (serving_pid) *serving_pid = pids[i];
+            return true;
+        }
+    }
+    if (serving_pid) *serving_pid = -1;
+    return false;
+}
+
+/**
  * @brief Search PATH for an executable named @p name and write its full path
- *        into @p out.  Falls back to writing @p name verbatim if not found.
+ *        into @p out. Writes an empty string if not found.
  *
  * Replaces: popen("which <name> 2>/dev/null")
  */
@@ -426,133 +532,71 @@ static void find_binary_in_path(const char *name, char *out, size_t out_size) {
     if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
 
     char path_copy[4096];
-    strncpy(path_copy, path_env, sizeof(path_copy) - 1);
-    path_copy[sizeof(path_copy) - 1] = '\0';
+    safe_strcpy(path_copy, path_env, sizeof(path_copy), 0);
 
     char *saveptr = NULL;
     const char *dir = strtok_r(path_copy, ":", &saveptr);
     while (dir) {
         char candidate[PATH_MAX];
+        struct stat st;
         int n = snprintf(candidate, sizeof(candidate), "%s/%s", dir, name);
-        if (n > 0 && n < (int)sizeof(candidate) && access(candidate, X_OK) == 0) {
-            strncpy(out, candidate, out_size - 1);
-            out[out_size - 1] = '\0';
-            return;
+        if (n > 0 && n < (int)sizeof(candidate) && access(candidate, X_OK) == 0 && stat(candidate, &st) == 0) {
+            if (S_ISREG(st.st_mode)) {
+                safe_strcpy(out, candidate, out_size, 0);
+                return;
+            }
         }
         dir = strtok_r(NULL, ":", &saveptr);
     }
-    // Not found – use bare name and let execvp search PATH at exec time
-    strncpy(out, name, out_size - 1);
-    out[out_size - 1] = '\0';
-}
-
-/**
- * @brief Read /proc/<pid>/comm and check whether it exactly matches @p name.
- *
- * Replaces: system("ps -p <pid> -o comm= | grep -q <name>")
- *
- * @return true if /proc/<pid>/comm exactly matches @p name
- */
-static bool proc_comm_equals(pid_t pid, const char *name) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-    FILE *fp = fopen(path, "r");
-    if (!fp) return false;
-    char comm[256] = {0};
-    bool ok = (fgets(comm, sizeof(comm), fp) != NULL);
-    fclose(fp);
-
-    if (!ok) {
-        return false;
-    }
-
-    comm[strcspn(comm, "\n")] = '\0'; // NOLINT(clang-analyzer-security.ArrayBound)
-    return strcmp(comm, name) == 0;
-}
-
-/**
- * @brief fd-based recursive helper for recursive_remove().
- *
- * All stat/unlink/rmdir operations are performed relative to an open directory
- * file descriptor, eliminating the TOCTOU window that exists when using full
- * path strings (CWE-367).
- *
- * @param parent_dfd  Open O_RDONLY|O_DIRECTORY fd for the parent directory.
- * @param name        Name of the entry inside parent_dfd to remove.
- */
-static void recursive_remove_at(int parent_dfd, const char *name) {
-    if (parent_dfd < 0) return;
-    struct stat st;
-    if (fstatat(parent_dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return;
-
-    if (!S_ISDIR(st.st_mode)) {
-        /* Plain file or symlink – unlink relative to the parent fd. */
-        unlinkat(parent_dfd, name, 0);
-        return;
-    }
-
-    /* Open the subdirectory relative to the parent fd (never follow symlinks). */
-    int dfd = openat(parent_dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    if (dfd < 0) return;
-
-    DIR *d = fdopendir(dfd); /* fdopendir takes ownership of dfd */
-    if (!d) {
-        close(dfd);
-        return;
-    }
-
-    const struct dirent *entry;
-    while ((entry = readdir(d)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        recursive_remove_at(dirfd(d), entry->d_name);
-    }
-    closedir(d); /* also closes dfd */
-
-    unlinkat(parent_dfd, name, AT_REMOVEDIR);
-}
-
-/**
- * @brief Recursively remove a directory and all its contents without a shell.
- *
- * Replaces: system("rm -rf <path>")
- */
-static void recursive_remove(const char *path) {
-    char parent[PATH_MAX];
-    strncpy(parent, path, sizeof(parent) - 1);
-    parent[sizeof(parent) - 1] = '\0';
-
-    const char *name;
-    int parent_fd;
-    char *sep = strrchr(parent, '/');
-
-    if (sep && sep != parent) {
-        /* e.g. "/dev/shm/logs/go2rtc"  →  parent="/dev/shm/logs", name="go2rtc" */
-        *sep = '\0';
-        name = sep + 1;
-        parent_fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-    } else if (sep == parent) {
-        /* path is "/foo" – parent is the filesystem root */
-        name = path + 1;
-        parent_fd = open("/", O_RDONLY | O_DIRECTORY);
-    } else {
-        /* Relative path with no slash – parent is cwd */
-        name = path;
-        parent_fd = open(".", O_RDONLY | O_DIRECTORY);
-    }
-
-    if (parent_fd < 0) return;
-    recursive_remove_at(parent_fd, name);
-    close(parent_fd);
+    // Not found
+    out[0] = '\0';
 }
 
 // Process management variables
 static char *g_binary_path = NULL;
 static char *g_config_dir = NULL;
 static char *g_config_path = NULL;
+static char *g_override_path = NULL;
+static char *g_override_quarantined_path = NULL;
 static pid_t g_process_pid = -1;
+static unsigned long long g_process_start_ticks = 0;
 static bool g_initialized = false;
+static bool g_using_external_service = false; // true when init detected a live service
+/* Exact final --config argument of the last successfully launched child. */
+static char g_managed_listener_policy[512];
 static int g_rtsp_port = 8554; // Default RTSP port
 static int g_api_port = 1984;  // Configured API port (updated during init)
+
+/* T4b — crash-loop quarantine bookkeeping.
+ *
+ * g_last_start_time:  monotonic (well, wall-clock) timestamp of the most
+ *                     recent successful go2rtc_process_start.  Used to
+ *                     compute "how long did the previous instance live"
+ *                     when start is called again.
+ *
+ * g_fast_death_history: ring of timestamps when a fast-death was recorded
+ *                       (i.e., go2rtc_process_start was called and the
+ *                       previous lifetime was < FAST_DEATH_THRESHOLD_SEC).
+ *                       Counted in a sliding window; if QUARANTINE_THRESHOLD
+ *                       events appear within QUARANTINE_WINDOW_SEC AND the
+ *                       override file is in use, we quarantine it.
+ */
+#define FAST_DEATH_THRESHOLD_SEC   10
+#define QUARANTINE_FAST_DEATH_COUNT 3
+#define QUARANTINE_WINDOW_SEC      60
+#define FAST_DEATH_RING_SIZE       8
+
+static time_t g_last_start_time = 0;
+/* Set when lightNVR itself stopped a live managed go2rtc (config apply,
+ * settings change, restart).  The next start consumes it so intentional
+ * restarts are not counted as fast deaths. */
+static bool   g_last_stop_was_managed = false;
+static time_t g_fast_death_history[FAST_DEATH_RING_SIZE];
+static int    g_fast_death_history_idx = 0;
+
+// Forward declarations for helpers defined later in this file.
+static int write_stream_overrides(FILE *fp);
+static int write_publish_config(FILE *fp);
 
 // Callback function for libcurl to discard response data
 static size_t discard_response_data(void *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -571,11 +615,11 @@ static bool is_go2rtc_running_as_service(int api_port) {
     bool port_in_use = check_tcp_port_open(api_port);
 
     if (port_in_use) {
-        // Also confirm that a go2rtc process is among those found by /proc scan
-        pid_t pids[64];
-        int n = scan_proc_for_argv0_basename("go2rtc", pids, 64);
-        if (n > 0) {
-            log_debug("go2rtc is already running as a service on port %d", api_port);
+        // Confirm which go2rtc process actually owns the listening API socket.
+        pid_t serving_pid = -1;
+        if (find_go2rtc_serving_pid(api_port, &serving_pid)) {
+            log_debug("go2rtc PID %d is already serving API port %d",
+                      serving_pid, api_port);
             return true;
         }
 
@@ -593,7 +637,7 @@ static bool is_go2rtc_running_as_service(int api_port) {
         }
 
         // Format the URL for the API endpoint
-        snprintf(url, sizeof(url), "http://localhost:%d" GO2RTC_BASE_PATH "/api/streams", api_port);
+        snprintf(url, sizeof(url), "http://localhost:%d%s/api/streams", api_port, go2rtc_api_get_base_path());
 
         // Set curl options
         curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -619,41 +663,348 @@ static bool is_go2rtc_running_as_service(int api_port) {
         curl_easy_cleanup(curl);
 
         if (http_code == 200 || http_code == 401) {
-            log_debug("Port %d is responding like go2rtc (HTTP %ld)", api_port, http_code);
-            return true;
+            log_warn("Port %d responds like go2rtc (HTTP %ld), but no go2rtc PID owns the socket",
+                     api_port, http_code);
+        } else {
+            log_warn("Port %d returned HTTP %ld, not a verified go2rtc service",
+                     api_port, http_code);
         }
-
-        log_warn("Port %d returned HTTP %ld, not a go2rtc service", api_port, http_code);
     }
 
     return false;
 }
 
 /**
- * @brief Check if go2rtc is available in PATH
+ * @brief Well-known absolute paths where a go2rtc binary may live.
  *
- * @param binary_path Buffer to store the found binary path
- * @param buffer_size Size of the buffer
- * @return true if binary was found, false otherwise
+ * Probed in order before falling back to the PATH walk.  Covers common
+ * container layouts (lightNVR Docker → /bin/go2rtc, Frigate → /rootfs/...,
+ * Alpine root → /go2rtc, native package installs → /usr/{local/,}bin/go2rtc,
+ * /opt/go2rtc/go2rtc).
  */
-static bool check_go2rtc_in_path(char *binary_path, size_t buffer_size) {
-    // Use find_binary_in_path() which searches PATH directories directly
-    // (no shell / popen needed)
-    char path[PATH_MAX] = {0};
-    find_binary_in_path("go2rtc", path, sizeof(path));
+static const char *const k_well_known_go2rtc_paths[] = {
+    "/bin/go2rtc",
+    "/usr/local/bin/go2rtc",
+    "/usr/bin/go2rtc",
+    "/opt/go2rtc/go2rtc",
+    "/rootfs/usr/local/go2rtc/go2rtc",
+    "/go2rtc",
+    NULL,
+};
 
-    if (path[0] != '\0' && access(path, X_OK) == 0) {
-        log_info("Found go2rtc binary in PATH: %s", path);
-        strncpy(binary_path, path, buffer_size - 1);
-        binary_path[buffer_size - 1] = '\0';
-        return true;
+/**
+ * @brief Diagnostic state populated during binary/service discovery in
+ *        go2rtc_process_init() and rendered by go2rtc_process_start() when
+ *        startup fails.  Purely informational; never consulted for control
+ *        flow.
+ */
+static struct {
+    char configured_path[PATH_MAX];
+    bool configured_path_present;      /* user supplied a non-NULL, non-empty value */
+    bool configured_path_exists;       /* access(path, F_OK) == 0 */
+    bool configured_path_executable;   /* access(path, X_OK) == 0 */
+    bool configured_path_version_ok;   /* probe_go2rtc_version returned 1 */
+    char probe_paths_tried[1024];      /* comma-joined list */
+    bool service_port_open;
+    bool service_http_ok;
+} g_discovery_diag;
+
+static void discovery_diag_reset(void) {
+    memset(&g_discovery_diag, 0, sizeof(g_discovery_diag));
+}
+
+static void discovery_diag_append_probe(const char *path) {
+    if (!path) return;
+    size_t used = strlen(g_discovery_diag.probe_paths_tried);
+    size_t cap = sizeof(g_discovery_diag.probe_paths_tried);
+    if (used + 1 >= cap) return;
+    const char *sep = (used > 0) ? "," : "";
+    size_t need = strlen(sep) + strlen(path);
+    if (used + need + 1 >= cap) return;
+    snprintf(g_discovery_diag.probe_paths_tried + used,
+             cap - used, "%s%s", sep, path);
+}
+
+/**
+ * @brief Spawn `path --version` with a 2-second timeout and check the output
+ *        for the "go2rtc version " signature.
+ *
+ * @param path           Path to the candidate executable.
+ * @param version_out    Optional buffer that receives the first line of stdout
+ *                       that contained the signature.  May be NULL.
+ * @param version_out_sz Size of @p version_out including the NUL terminator.
+ * @return 1 if @p path is a valid go2rtc binary, 0 otherwise.
+ *
+ * Zombie-safety: the child is ALWAYS reaped before this function returns.
+ * Pipe FDs are closed in every exit path.
+ */
+static int probe_go2rtc_version(const char *path,
+                                char *version_out,
+                                size_t version_out_sz) {
+    if (version_out && version_out_sz > 0) {
+        version_out[0] = '\0';
     }
 
-    // If not found in PATH, just use "go2rtc" and let execl resolve it
-    strncpy(binary_path, "go2rtc", buffer_size - 1);
-    binary_path[buffer_size - 1] = '\0';
-    log_info("Using 'go2rtc' from PATH");
-    return true;
+    if (!path || path[0] == '\0') {
+        return 0;
+    }
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        log_warn("probe_go2rtc_version: pipe() failed for %s: %s",
+                 path, strerror(errno));
+        return 0;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        log_warn("probe_go2rtc_version: fork() failed for %s: %s",
+                 path, strerror(errno));
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return 0;
+    }
+
+    if (pid == 0) {
+        /* Child: redirect stdout+stderr to the pipe write-end, then exec. */
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDOUT_FILENO) == -1 ||
+            dup2(pipefd[1], STDERR_FILENO) == -1) {
+            _exit(127);
+        }
+        close(pipefd[1]);
+
+        /* Close standard input so the child cannot block on a TTY read. */
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+
+        execl(path, path, "--version", (char *)NULL);
+        _exit(127);
+    }
+
+    /* Parent: poll the read end for up to 2 seconds, collect up to 4 KB. */
+    close(pipefd[1]);
+
+    char buf[4096];
+    size_t buf_used = 0;
+    const int timeout_ms_total = 2000;
+    struct timespec t_start;
+    clock_gettime(CLOCK_MONOTONIC, &t_start);
+
+    bool timed_out = false;
+    for (;;) {
+        struct timespec t_now;
+        clock_gettime(CLOCK_MONOTONIC, &t_now);
+        long elapsed_ms =
+            (t_now.tv_sec - t_start.tv_sec) * 1000L +
+            (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
+        int remain_ms = timeout_ms_total - (int)elapsed_ms;
+        if (remain_ms <= 0) {
+            timed_out = true;
+            break;
+        }
+
+        struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN };
+        int pr = poll(&pfd, 1, remain_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
+
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (buf_used >= sizeof(buf) - 1) {
+                /* Buffer full — drain the pipe so the child isn't blocked,
+                 * but stop saving data. */
+                char scratch[512];
+                ssize_t drained = read(pipefd[0], scratch, sizeof(scratch));
+                if (drained <= 0) break;
+                continue;
+            }
+            ssize_t n = read(pipefd[0], buf + buf_used,
+                             sizeof(buf) - 1 - buf_used);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) {
+                /* EOF */
+                break;
+            }
+            buf_used += (size_t)n;
+        }
+    }
+    buf[buf_used] = '\0';
+    close(pipefd[0]);
+
+    /* Reap the child.  If we timed out or the read loop exited via an error
+     * path (poll/read failure) while the child is still alive, force-kill it
+     * first so the final blocking waitpid() is guaranteed to return
+     * promptly.  SIGKILL on an already-exited child is harmless (ESRCH). */
+    if (timed_out) {
+        log_warn("probe_go2rtc_version: timeout waiting for %s --version", path);
+        kill(pid, SIGKILL);
+    } else {
+        /* Non-blocking check: is the child still running? */
+        int status_nb = 0;
+        pid_t w_nb;
+        do {
+            w_nb = waitpid(pid, &status_nb, WNOHANG);
+        } while (w_nb == -1 && errno == EINTR);
+        if (w_nb == 0) {
+            /* Still running after read loop ended (e.g. poll error). */
+            kill(pid, SIGKILL);
+        } else if (w_nb == pid) {
+            /* Already exited — check status now and skip the blocking wait. */
+            if (!WIFEXITED(status_nb) || WEXITSTATUS(status_nb) != 0) {
+                return 0;
+            }
+            goto check_signature;
+        }
+        /* w_nb == -1 (ECHILD etc.): fall through to the blocking wait, which
+         * will also return -1 and we'll treat as failure. */
+    }
+
+    {
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+
+        if (timed_out) {
+            return 0;
+        }
+        if (waited != pid) {
+            return 0;
+        }
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            return 0;
+        }
+    }
+
+check_signature:;
+    const char *match = strstr(buf, "go2rtc version ");
+    if (!match) {
+        return 0;
+    }
+
+    if (version_out && version_out_sz > 0) {
+        /* Copy the line containing the match (up to newline) into version_out. */
+        const char *line_end = strchr(match, '\n');
+        size_t len = line_end ? (size_t)(line_end - match) : strlen(match);
+        if (len >= version_out_sz) len = version_out_sz - 1;
+        memcpy(version_out, match, len);
+        version_out[len] = '\0';
+    }
+
+    return 1;
+}
+
+/**
+ * @brief Public wrapper around @ref probe_go2rtc_version.  Exposed for
+ *        unit testing of the Docker binary-detection hardening.
+ */
+int go2rtc_process_probe_version(const char *path,
+                                 char *version_out,
+                                 size_t version_out_sz) {
+    return probe_go2rtc_version(path, version_out, version_out_sz);
+}
+
+/**
+ * @brief Log a single probe attempt at INFO level in a consistent shape.
+ *
+ * Shape:
+ *   tried <path>: exists=yes|no, executable=yes|no|n/a, version_ok=yes|no|n/a
+ */
+static void log_probe_attempt(const char *path,
+                              bool exists,
+                              bool executable,
+                              bool checked_version,
+                              bool version_ok) {
+    log_info("go2rtc binary probe: tried %s: exists=%s, executable=%s, version_ok=%s",
+             path,
+             exists ? "yes" : "no",
+             !exists ? "n/a" : (executable ? "yes" : "no"),
+             !checked_version ? "n/a" : (version_ok ? "yes" : "no"));
+}
+
+/**
+ * @brief Try a single candidate path: access() + probe_go2rtc_version().
+ *        Appends to the diagnostic trace on every attempt.
+ *
+ * @return true if the candidate is a valid go2rtc binary (stored in @p out).
+ */
+static bool try_go2rtc_candidate(const char *candidate,
+                                 char *out,
+                                 size_t out_size) {
+    discovery_diag_append_probe(candidate);
+
+    bool exists = (access(candidate, F_OK) == 0);
+    bool executable = exists && (access(candidate, X_OK) == 0);
+    bool version_ok = false;
+    bool checked_version = false;
+
+    if (executable) {
+        checked_version = true;
+        version_ok = (probe_go2rtc_version(candidate, NULL, 0) == 1);
+    }
+
+    log_probe_attempt(candidate, exists, executable, checked_version, version_ok);
+
+    if (executable && version_ok) {
+        safe_strcpy(out, candidate, out_size, 0);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * @brief Check if go2rtc is available — first in well-known absolute paths,
+ *        then in PATH.  Every candidate is version-probed so a wrong-arch
+ *        or wrong-tool binary with the same name is rejected.
+ *
+ * @param binary_path Buffer to store the found binary path.
+ * @param buffer_size Size of the buffer.
+ * @return true if a verified go2rtc binary was found, false otherwise.
+ */
+static bool check_go2rtc_in_path(char *binary_path, size_t buffer_size) {
+    if (!binary_path || buffer_size == 0) {
+        return false;
+    }
+    binary_path[0] = '\0';
+
+    /* 1) Well-known absolute paths first (covers /bin/go2rtc for the
+     *    ghcr.io/opensensor/lightnvr:latest Docker image — issue #394). */
+    for (int i = 0; k_well_known_go2rtc_paths[i] != NULL; i++) {
+        if (try_go2rtc_candidate(k_well_known_go2rtc_paths[i],
+                                 binary_path, buffer_size)) {
+            log_info("Found go2rtc binary at well-known path: %s", binary_path);
+            return true;
+        }
+    }
+
+    /* 2) PATH walk.  find_binary_in_path() performs its own access(X_OK),
+     *    so we only need to version-probe whatever it returns. */
+    char path_candidate[PATH_MAX] = {0};
+    find_binary_in_path("go2rtc", path_candidate, sizeof(path_candidate));
+    if (path_candidate[0] != '\0') {
+        if (try_go2rtc_candidate(path_candidate, binary_path, buffer_size)) {
+            log_info("Found go2rtc binary in PATH: %s", binary_path);
+            return true;
+        }
+    } else {
+        discovery_diag_append_probe("<PATH:not-found>");
+        log_info("go2rtc binary probe: PATH walk found no 'go2rtc' entry");
+    }
+
+    return false;
 }
 
 bool go2rtc_process_init(const char *binary_path, const char *config_dir, int api_port) {
@@ -668,12 +1019,9 @@ bool go2rtc_process_init(const char *binary_path, const char *config_dir, int ap
     }
 
     // Check if config directory exists, create if not
-    struct stat st = {0};
-    if (stat(config_dir, &st) == -1) {
-        if (mkdir(config_dir, 0755) == -1) {
-            log_error("Failed to create go2rtc config directory: %s", config_dir);
-            return false;
-        }
+    if (mkdir_recursive(config_dir)) {
+        log_error("Failed to create go2rtc config directory: %s", config_dir);
+        return false;
     }
 
     // Store config directory
@@ -691,54 +1039,142 @@ bool go2rtc_process_init(const char *binary_path, const char *config_dir, int ap
 
     snprintf(g_config_path, config_path_len, "%s/go2rtc.yaml", config_dir);
 
+    size_t override_path_len = strlen(config_dir) + strlen("/override.yaml") + 1;
+    g_override_path = malloc(override_path_len);
+    if (!g_override_path) {
+        log_error("Memory allocation failed for override path");
+        free(g_config_dir);
+        free(g_config_path);
+        g_config_dir = NULL;
+        g_config_path = NULL;
+        return false;
+    }
+    snprintf(g_override_path, override_path_len, "%s/override.yaml", config_dir);
+
+    size_t quar_path_len = strlen(config_dir) + strlen("/override.quarantined.yaml") + 1;
+    g_override_quarantined_path = malloc(quar_path_len);
+    if (!g_override_quarantined_path) {
+        log_error("Memory allocation failed for override quarantine path");
+        free(g_config_dir);
+        free(g_config_path);
+        free(g_override_path);
+        g_config_dir = NULL;
+        g_config_path = NULL;
+        g_override_path = NULL;
+        return false;
+    }
+    snprintf(g_override_quarantined_path, quar_path_len,
+             "%s/override.quarantined.yaml", config_dir);
+
     // Store the configured API port so all runtime checks use the right port
     g_api_port = api_port > 0 ? api_port : 1984;
 
-    // Check if go2rtc is already running as a service
-    if (is_go2rtc_running_as_service(g_api_port)) {
-        log_info("go2rtc is already running as a service, will use the existing service");
-        // Set an empty binary path to indicate we're using an existing service
-        g_binary_path = strdup("");
-    } else {
-        // Check if binary exists at the specified path
-        char final_binary_path[PATH_MAX] = {0};
-
-        if (binary_path && access(binary_path, X_OK) == 0) {
-            // Use the provided binary path
-            strncpy(final_binary_path, binary_path, sizeof(final_binary_path) - 1);
-            log_info("Using provided go2rtc binary: %s", final_binary_path);
-        } else {
-            if (binary_path) {
-                log_warn("go2rtc binary not found or not executable at specified path: %s", binary_path);
-            }
-
-            // Use go2rtc from PATH
-            if (!check_go2rtc_in_path(final_binary_path, sizeof(final_binary_path))) {
-                log_error("go2rtc binary not found in PATH and no running service detected");
-                free(g_config_dir);
-                free(g_config_path);
-                return false;
-            }
+    // Reset diagnostic state for this init pass so go2rtc_process_start can
+    // render a structured failure log if discovery fails later.
+    discovery_diag_reset();
+    if (binary_path && binary_path[0] != '\0') {
+        g_discovery_diag.configured_path_present = true;
+        safe_strcpy(g_discovery_diag.configured_path, binary_path,
+                    sizeof(g_discovery_diag.configured_path), 0);
+        g_discovery_diag.configured_path_exists =
+            (access(binary_path, F_OK) == 0);
+        g_discovery_diag.configured_path_executable =
+            g_discovery_diag.configured_path_exists &&
+            (access(binary_path, X_OK) == 0);
+        if (g_discovery_diag.configured_path_executable) {
+            g_discovery_diag.configured_path_version_ok =
+                (probe_go2rtc_version(binary_path, NULL, 0) == 1);
         }
+    }
 
-        // Store binary path
+    /* Pre-compute service-check diagnostic details (the helper below only
+     * returns a boolean).  These feed the structured failure log and do not
+     * affect control flow on their own. */
+    if (go2rtc_process_generate_override_file(g_override_path) != 0) {
+        log_warn("Unable to resolve go2rtc override before service discovery");
+    }
+    g_discovery_diag.service_port_open = check_tcp_port_open(g_api_port);
+    bool service_running = is_go2rtc_running_as_service(g_api_port);
+    g_discovery_diag.service_http_ok = service_running;
+
+    // Always probe for a binary, even when a service is detected — that way,
+    // if the external service dies later, we still have a binary to fall back
+    // on (issue #394 follow-up).
+    char final_binary_path[PATH_MAX] = {0};
+    bool found_binary = false;
+
+    if (g_discovery_diag.configured_path_version_ok) {
+        // Configured path is a fully-verified go2rtc binary — prefer it.
+        safe_strcpy(final_binary_path, binary_path, sizeof(final_binary_path), 0);
+        log_info("Using provided go2rtc binary: %s", final_binary_path);
+        found_binary = true;
+    } else if (g_discovery_diag.configured_path_executable) {
+        /* Executable but failed version probe — warn, don't trust it, but
+         * still record in the diagnostic that we tried. */
+        log_warn("Configured go2rtc binary at %s is executable but did not "
+                 "respond to --version as expected; falling back to discovery",
+                 binary_path);
+    } else if (g_discovery_diag.configured_path_present) {
+        log_warn("go2rtc binary not found or not executable at specified path: %s",
+                 binary_path);
+    }
+
+    if (!found_binary) {
+        if (check_go2rtc_in_path(final_binary_path, sizeof(final_binary_path))) {
+            found_binary = true;
+        }
+    }
+
+    if (service_running) {
+        log_info("go2rtc is already running as a service, will use the existing service");
+        g_using_external_service = true;
+        if (found_binary) {
+            log_info("Also caching fallback binary for service-death recovery: %s",
+                     final_binary_path);
+            g_binary_path = strdup(final_binary_path);
+        } else {
+            log_warn("No local go2rtc binary found; running service is the only "
+                     "option (no fallback if the service dies)");
+            g_binary_path = strdup("");
+        }
+    } else {
+        g_using_external_service = false;
+        if (!found_binary) {
+            log_error("go2rtc binary not found in well-known paths or PATH, "
+                      "and no running service detected");
+            free(g_config_dir);
+            g_config_dir = NULL;
+            free(g_config_path);
+            g_config_path = NULL;
+            free(g_override_path);
+            g_override_path = NULL;
+            free(g_override_quarantined_path);
+            g_override_quarantined_path = NULL;
+            return false;
+        }
         g_binary_path = strdup(final_binary_path);
     }
 
     g_initialized = true;
 
-    if (g_binary_path[0] != '\0') {
+    if (g_using_external_service) {
+        if (g_binary_path && g_binary_path[0] != '\0') {
+            log_info("go2rtc process manager initialized to use existing service "
+                     "(fallback binary cached: %s), config dir: %s",
+                     g_binary_path, g_config_dir);
+        } else {
+            log_info("go2rtc process manager initialized to use existing service, "
+                     "config dir: %s", g_config_dir);
+        }
+    } else {
         log_info("go2rtc process manager initialized with binary: %s, config dir: %s",
                 g_binary_path, g_config_dir);
-    } else {
-        log_info("go2rtc process manager initialized to use existing service, config dir: %s",
-                g_config_dir);
     }
 
     return true;
 }
 
-bool go2rtc_process_generate_config(const char *config_path, int api_port) {
+static bool go2rtc_process_generate_config_locked(const char *config_path, int api_port) {
     if (!g_initialized) {
         log_error("go2rtc process manager not initialized");
         return false;
@@ -747,9 +1183,16 @@ bool go2rtc_process_generate_config(const char *config_path, int api_port) {
     // Use 0600 permissions so credentials written to the go2rtc config file
     // are not world-readable. open()+fdopen() instead of fopen() lets us specify
     // the mode explicitly without relying on the process umask.
-    int config_fd = open(config_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int config_fd = open(config_path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (config_fd < 0) {
         log_error("Failed to open go2rtc config file for writing: %s", config_path);
+        return false;
+    }
+    struct stat private_config;
+    if (fstat(config_fd, &private_config) != 0 || !S_ISREG(private_config.st_mode) ||
+        private_config.st_nlink != 1 || fchmod(config_fd, 0600) != 0 || ftruncate(config_fd, 0) != 0) {
+        log_error("Cannot prepare private go2rtc config file");
+        close(config_fd);
         return false;
     }
     FILE *config_file = fdopen(config_fd, "w");
@@ -767,27 +1210,34 @@ bool go2rtc_process_generate_config(const char *config_path, int api_port) {
 
     // API configuration
     fprintf(config_file, "api:\n");
-    fprintf(config_file, "  listen: :%d\n", api_port);
-	// base_path must match GO2RTC_BASE_PATH in go2rtc_api.h so all C API calls resolve correctly.
+    bool direct_access = go2rtc_direct_browser_access();
+    if (direct_access) {
+        fprintf(config_file, "  listen: :%d\n", api_port);
+    } else {
+        fprintf(config_file, "  listen: 127.0.0.1:%d\n", api_port);
+    }
+	// The base config uses the default prefix; applying an override updates the client prefix.
 	// IMPORTANT: do not include a trailing slash here. go2rtc registers routes as:
 	//   pattern = base_path + "/" + "api/..."
 	// so a trailing slash would produce double slashes ("/go2rtc//api") and can cause 404s.
 	fprintf(config_file, "  base_path: %s\n", GO2RTC_BASE_PATH);
 
-    // Use wildcard for CORS origin to support both localhost and 127.0.0.1
-    // This allows the web interface to access go2rtc API from any local address
-    fprintf(config_file, "  origin: '*'\n");
-    // NOTE: Do NOT pass username/password to go2rtc. go2rtc's middleware chain
-    // runs Auth before CORS, so when auth is enabled, unauthenticated browser
-    // requests (including CORS preflights) get rejected with 401 before the
-    // CORS headers are added — causing the browser to block the response.
-    // lightNVR's own auth on port 8080 protects the main application; go2rtc
-    // on its local port does not need a separate auth layer.
+    // Upstream: browsers reach media through authenticated same-origin proxies
+    // and cross-origin access stays disabled. No go2rtc credentials are
+    // generated: its administrative config/restart/exit endpoints therefore
+    // remain disabled.
+    // Oneberry UI (see go2rtc_direct_browser_access()): the page on the web
+    // port calls go2rtc on its own port, which is cross-origin.
+    if (direct_access) {
+        fprintf(config_file, "  origin: '*'\n");
+    }
 
     // RTSP configuration - use configured port or default to 8554
     int rtsp_port = global_config->go2rtc_rtsp_port > 0 ? global_config->go2rtc_rtsp_port : 8554;
     fprintf(config_file, "\nrtsp:\n");
-    fprintf(config_file, "  listen: \":%d\"\n", rtsp_port);
+    // Oneberry: other recorders and players pull cameras from this server's
+    // RTSP port, so it stays reachable unless direct access is turned off.
+    fprintf(config_file, "  listen: \"%s:%d\"\n", direct_access ? "" : "127.0.0.1", rtsp_port);
 
     // WebRTC configuration for NAT traversal
     if (global_config->go2rtc_webrtc_enabled) {
@@ -820,10 +1270,10 @@ bool go2rtc_process_generate_config(const char *config_path, int api_port) {
             if (global_config->go2rtc_ice_servers[0] != '\0') {
                 // Parse comma-separated ICE servers
                 char ice_servers_copy[512];
-                strncpy(ice_servers_copy, global_config->go2rtc_ice_servers, sizeof(ice_servers_copy) - 1);
-                ice_servers_copy[sizeof(ice_servers_copy) - 1] = '\0';
+                safe_strcpy(ice_servers_copy, global_config->go2rtc_ice_servers, sizeof(ice_servers_copy), 0);
 
-                char *token = strtok(ice_servers_copy, ",");
+                char *saveptr = NULL;
+                char *token = strtok_r(ice_servers_copy, ",", &saveptr);
                 while (token != NULL) {
                     // Trim whitespace
                     while (*token == ' ') token++;
@@ -832,7 +1282,7 @@ bool go2rtc_process_generate_config(const char *config_path, int api_port) {
                     *(end + 1) = '\0';
 
                     fprintf(config_file, "    - urls: [\"%s\"]\n", token);
-                    token = strtok(NULL, ",");
+                    token = strtok_r(NULL, ",", &saveptr);
                 }
             } else if (global_config->go2rtc_stun_enabled) {
                 // Use default STUN servers - multiple servers for redundancy
@@ -868,23 +1318,33 @@ bool go2rtc_process_generate_config(const char *config_path, int api_port) {
         // Candidates configuration for NAT traversal
         fprintf(config_file, "  candidates:\n");
 
-        // If external IP is specified, use it
-        if (global_config->go2rtc_external_ip[0] != '\0') {
-            fprintf(config_file, "    - \"%s:%d\"\n",
-                    global_config->go2rtc_external_ip, webrtc_port);
-        } else {
+        // External IP is a list: one candidate per entry, so LAN, VPN and
+        // public clients can each reach go2rtc. Empty (or invalid, which the
+        // settings API refuses to save) falls back to auto-detect.
+        char candidates[GO2RTC_MAX_EXTERNAL_CANDIDATES][GO2RTC_CANDIDATE_SIZE];
+        int candidate_count = go2rtc_parse_external_candidates(global_config->go2rtc_external_ip, webrtc_port,
+                                                               candidates, GO2RTC_MAX_EXTERNAL_CANDIDATES);
+        if (candidate_count < 0) {
+            log_warn("go2rtc config: ignoring invalid external_ip list; using auto-detect");
+        }
+        if (candidate_count <= 0) {
+            // Auto-detect: advertise this host's LAN address (honouring
+            // LIGHTNVR_GO2RTC_PREFERRED_NETWORK); wildcard only as a last resort.
             char detected_ip[INET_ADDRSTRLEN] = {0};
             if (go2rtc_get_local_ipv4_candidate(detected_ip, sizeof(detected_ip))) {
                 fprintf(config_file, "    - \"%s:%d\"\n", detected_ip, webrtc_port);
             } else {
-                // Auto-detect fallback to wildcard
                 fprintf(config_file, "    - \"*:%d\"\n", webrtc_port);
             }
         }
+        for (int i = 0; i < candidate_count; i++) {
+            fprintf(config_file, "    - \"%s\"\n", candidates[i]);
+        }
 
-        // Add STUN server as candidate for ICE gathering
+        // go2rtc discovers the public host through ice_servers, then advertises
+        // our WebRTC listening port. A STUN server URL is not a candidate.
         if (global_config->go2rtc_stun_enabled) {
-            fprintf(config_file, "    - \"stun:%s\"\n", global_config->go2rtc_stun_server);
+            fprintf(config_file, "    - \"stun:%d\"\n", webrtc_port);
         }
 
         // The listen suffix alone still lets pion gather host candidates of the
@@ -897,68 +1357,850 @@ bool go2rtc_process_generate_config(const char *config_path, int api_port) {
         fprintf(config_file, "\n");
     }
 
-    // Logging configuration
-    fprintf(config_file, "log:\n");
-    fprintf(config_file, "  level: debug\n\n");  // Use debug level for more verbose logging
-
     fprintf(config_file, "ffmpeg:\n");
-    // Used for on-demand conversions that browsers watch over WebRTC: no
-    // B-frames (zerolatency) and 4:2:0 colour, which WebRTC decoders need.
-    // B-frames made converted cameras play at a couple of frames per second.
-    fprintf(config_file, "  h264: \"-codec:v libx264 -g:v 30 -preset:v superfast -tune:v zerolatency "
-                         "-profile:v high -level:v 4.1 -pix_fmt:v yuv420p\"\n");
+    // The image ships an RSS guard for go2rtc's child transcoders. A single
+    // runaway ffmpeg otherwise charges the whole container's memory cgroup.
+    // Native installations without the guard keep go2rtc's normal ffmpeg bin.
+    static const char *const guard_paths[] = {
+        "/bin/lightnvr-ffmpeg-guard",            // container image
+        "/usr/bin/lightnvr-ffmpeg-guard",        // .deb package
+        "/usr/local/bin/lightnvr-ffmpeg-guard",  // scripts/install.sh default prefix
+    };
+    for (size_t i = 0; i < sizeof(guard_paths) / sizeof(guard_paths[0]); i++) {
+        if (access(guard_paths[i], X_OK) == 0) {
+            fprintf(config_file, "  bin: %s\n", guard_paths[i]);
+            break;
+        }
+    }
+    char escaped_transcode[1024];
+    fprintf(config_file, "  rtsp: \"%s\"\n", yaml_escape_string(
+        GO2RTC_FFMPEG_RTSP_INPUT, escaped_transcode, sizeof(escaped_transcode)));
+    fprintf(config_file, "  h264: \"%s\"\n", yaml_escape_string(
+        GO2RTC_FFMPEG_H264, escaped_transcode, sizeof(escaped_transcode)));
     fprintf(config_file, "  h265: \"-codec:v libx265 -g:v 30 -preset:v superfast\"\n");
 
-    // Streams section (will be populated dynamically)
-    fprintf(config_file, "streams:\n");
-    fprintf(config_file, "  # Streams will be added dynamically\n");
-
-    fclose(config_file);
-    log_info("Generated go2rtc configuration file: %s", config_path);
-
-    // Print the content of the config file for debugging
-    FILE *read_file = fopen(config_path, "r");
-    if (read_file) {
-        char line[256];
-        log_info("Contents of go2rtc config file:");
-        while (fgets(line, sizeof(line), read_file)) {
-            // Remove newline character
-            size_t len = strlen(line);
-            if (len > 0 && line[len-1] == '\n') {
-                line[len-1] = '\0';
-            }
-            log_info("  %s", line);
-        }
-        fclose(read_file);
+    // Streams section — write overridden streams directly into config,
+    // other streams will be registered dynamically via the go2rtc API.
+    fprintf(config_file, "\nstreams:\n");
+    if (write_stream_overrides(config_file) == 0) {
+        // write_stream_overrides() returns 0 when it wrote zero override entries;
+        // keep the comment placeholder so the `streams:` key has a valid body.
+        fprintf(config_file, "  # Streams will be added dynamically via API\n");
     }
 
+    // Publish (restream) section — emit a `publish:` block for streams configured
+    // with an RTMP/RTMPS destination (e.g. YouTube Live). go2rtc pushes the named
+    // stream to the URL(s). See issue #455.
+    write_publish_config(config_file);
+
+    // NOTE: As of the T2 refactor, the global go2rtc config override from
+    // `system_settings.go2rtc_config_override` is NO LONGER appended to this
+    // file. Appending it caused duplicate top-level YAML keys (issue #394).
+    // The override is now emitted to a separate file by
+    // go2rtc_process_generate_override_file() and passed to go2rtc as a
+    // second `--config` argument, letting go2rtc merge the two YAMLs with
+    // its native yaml.v3 logic.
+
+    int write_failed = ferror(config_file);
+    if (fclose(config_file) != 0) write_failed = 1;
+    if (write_failed) {
+        log_error("Failed to write go2rtc configuration file");
+        return false;
+    }
+    log_info("Generated go2rtc configuration file: %s", config_path);
+
+    // Intentionally do not dump generated config contents to logs.
+    // The YAML may contain sensitive values (e.g., TURN credentials and
+    // per-stream URL credentials), and logging full contents can leak secrets.
+
     return true;
+}
+
+bool go2rtc_process_generate_config(const char *config_path, int api_port) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for config generation");
+        return false;
+    }
+
+    bool result = go2rtc_process_generate_config_locked(config_path, api_port);
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
+/**
+ * @brief Write per-stream go2rtc source overrides into the given YAML stream.
+ *
+ * Extracted from go2rtc_process_generate_config() by the T2 refactor.
+ * Preserves the pre-refactor behavior exactly:
+ *   - Skip disabled streams, privacy-mode streams, and streams with empty
+ *     go2rtc_source_override. A privacy-mode stream must not be served after
+ *     a go2rtc (re)start; startup sync and the health monitor skip it too.
+ *   - Escape stream names for YAML double-quoted key safety.
+ *   - Single-line overrides are emitted as an inline scalar.
+ *   - Multi-line overrides are emitted as an indented block under the key.
+ *
+ * @param fp  Open writable FILE * positioned directly after the `streams:` line.
+ * @return Number of per-stream override entries written (>= 0).
+ *         The caller decides whether to emit a placeholder comment when zero.
+ */
+static int write_stream_overrides(FILE *fp) {
+    if (!fp) return 0;
+    if (get_db_handle() == NULL) return 0;
+    if (g_config.audio_disabled) {
+        log_warn("Ignoring per-stream go2rtc source overrides while the global audio policy is enabled");
+        return 0;
+    }
+
+    int ms = configured_stream_slots();
+    stream_config_t *streams = calloc(ms, sizeof(stream_config_t));
+    if (!streams) return 0;
+
+    int count = get_all_stream_configs(streams, ms);
+    int written = 0;
+
+    for (int i = 0; i < count; i++) {
+        if (!streams[i].enabled) continue;
+        if (streams[i].privacy_mode) continue;
+        if (!string_has_non_whitespace(streams[i].go2rtc_source_override)) continue;
+
+        // Escape stream name for YAML double-quoted key safety
+        char escaped_name[MAX_STREAM_NAME * 2];
+        yaml_escape_string(streams[i].name, escaped_name, sizeof(escaped_name));
+
+        const char *override = streams[i].go2rtc_source_override;
+        bool is_single_line = (strchr(override, '\n') == NULL);
+
+        if (is_single_line) {
+            // Single URL: write as inline YAML scalar
+            //   "cam": rtsp://camera/stream
+            fprintf(fp, "  \"%s\": %s\n", escaped_name, override);
+        } else {
+            // Multi-line: write as indented block under the key
+            //   "cam":
+            //     - rtsp://camera/main
+            //     - ffmpeg:cam#video=h264
+            fprintf(fp, "  \"%s\":\n", escaped_name);
+            const char *p = override;
+            while (*p) {
+                const char *eol = strchr(p, '\n');
+                if (eol) {
+                    fprintf(fp, "    %.*s\n", (int)(eol - p), p);
+                    p = eol + 1;
+                } else {
+                    fprintf(fp, "    %s\n", p);
+                    break;
+                }
+            }
+        }
+
+        written++;
+    }
+
+    free(streams);
+    return written;
+}
+
+/**
+ * @brief Write a go2rtc `publish:` block for streams with a restream URL set.
+ *
+ * Emits, at YAML column 0:
+ *   publish:
+ *     "StreamName":
+ *       - rtmp://.../key
+ *
+ * go2rtc then pushes the named stream to the RTMP/RTMPS destination (YouTube,
+ * Telegram, etc.). Only enabled, non-privacy-mode streams with a non-empty
+ * publish_url are included: privacy mode must also stop restreaming. Writes nothing (not even the `publish:` key) when none are set, to
+ * avoid an empty mapping. See issue #455.
+ *
+ * @param fp Open writable FILE *.
+ * @return Number of publish entries written (>= 0).
+ */
+static int write_publish_config(FILE *fp) {
+    if (!fp) return 0;
+    if (get_db_handle() == NULL) return 0;
+
+    int ms = configured_stream_slots();
+    stream_config_t *streams = calloc(ms, sizeof(stream_config_t));
+    if (!streams) return 0;
+
+    int count = get_all_stream_configs(streams, ms);
+    int written = 0;
+
+    for (int i = 0; i < count; i++) {
+        if (!streams[i].enabled) continue;
+        if (streams[i].privacy_mode) continue;
+        if (streams[i].publish_url[0] == '\0') continue;
+
+        // Re-validate: rows written before list validation existed (or edited
+        // directly in the DB) must not be able to inject go2rtc config.
+        if (!publish_url_list_is_valid(streams[i].publish_url)) {
+            log_warn("Skipping invalid publish_url for stream %s", streams[i].name);
+            continue;
+        }
+
+        if (written == 0) {
+            fprintf(fp, "\npublish:\n");
+        }
+
+        char escaped_name[MAX_STREAM_NAME * 2];
+        yaml_escape_string(streams[i].name, escaped_name, sizeof(escaped_name));
+
+        fprintf(fp, "  \"%s\":\n", escaped_name);
+        char destination[PUBLISH_URL_MAX_LENGTH];
+        const char *cursor = streams[i].publish_url;
+        while ((cursor = publish_url_next(cursor, destination, sizeof(destination))) != NULL) {
+            char escaped_dest[PUBLISH_URL_MAX_LENGTH * 2];
+            yaml_escape_string(destination, escaped_dest, sizeof(escaped_dest));
+            fprintf(fp, "    - \"%s\"\n", escaped_dest);
+        }
+        written++;
+    }
+
+    free(streams);
+    return written;
+}
+
+/* ------------------------------------------------------------------
+ * T4b — crash-loop quarantine helpers
+ * ------------------------------------------------------------------ */
+
+/**
+ * In-place mask any URL userinfo (`://user:pass@`) in @p buf so the result
+ * does not leak credentials.  Best-effort scan: walks looking for "://",
+ * then for the next '@' before any of [ '/', '?', '#', ' ', '\t', '\n' ],
+ * and if a ':' appears in [scheme_end, at), overwrites every byte in that
+ * span (excluding '@') with '*'.  Operates on a NUL-terminated buffer in
+ * place so we don't allocate; safe to call on partial UTF-8 since we only
+ * touch ASCII boundary characters.
+ *
+ * Used before persisting the go2rtc.log tail to a DB setting that the UI
+ * surfaces — go2rtc routinely logs RTSP URLs with embedded userinfo.
+ */
+static void mask_url_userinfo_in_place(char *buf)
+{
+    if (!buf) return;
+    char *p = buf;
+    while ((p = strstr(p, "://")) != NULL) {
+        char *scheme_end = p + 3;
+        char *q = scheme_end;
+        char *at = NULL;
+        while (*q && *q != '/' && *q != '?' && *q != '#'
+               && *q != ' ' && *q != '\t' && *q != '\n' && *q != '"'
+               && *q != '\'') {
+            if (*q == '@') { at = q; break; }
+            q++;
+        }
+        if (at) {
+            int has_colon = 0;
+            for (char *r = scheme_end; r < at; r++) {
+                if (*r == ':') { has_colon = 1; break; }
+            }
+            if (has_colon) {
+                for (char *r = scheme_end; r < at; r++) {
+                    *r = '*';
+                }
+            }
+            p = at + 1;
+        } else {
+            p = q;
+            if (*p) p++;  /* skip the terminator we stopped at */
+        }
+    }
+}
+
+/**
+ * Read up to @p cap bytes from the END of @p path into @p out (NUL-terminated).
+ * Best-effort: failures are silent (out becomes empty).
+ */
+static void read_file_tail(const char *path, char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!path || path[0] == '\0') return;
+
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return;
+    }
+
+    size_t want = cap - 1;
+    off_t off = 0;
+    if ((size_t)st.st_size > want) {
+        off = st.st_size - (off_t)want;
+    } else {
+        want = (size_t)st.st_size;
+    }
+
+    if (lseek(fd, off, SEEK_SET) == (off_t)-1) {
+        close(fd);
+        return;
+    }
+
+    size_t read_total = 0;
+    while (read_total < want) {
+        ssize_t n = read(fd, out + read_total, want - read_total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        read_total += (size_t)n;
+    }
+    out[read_total] = '\0';
+    close(fd);
+}
+
+/**
+ * Move override.yaml -> override.quarantined.yaml, save the triggering log
+ * tail to DB setting `go2rtc_config_override_disabled_reason`, and clear
+ * the fast-death history so we don't re-quarantine immediately.
+ *
+ * Best-effort: any failure is logged but not propagated (we still want the
+ * caller to attempt to start go2rtc with base-only config).
+ */
+static void quarantine_override_file(void)
+{
+    if (!g_override_path || !g_override_quarantined_path) return;
+
+    if (rename(g_override_path, g_override_quarantined_path) != 0) {
+        log_error("T4b: failed to quarantine %s -> %s: %s",
+                  g_override_path, g_override_quarantined_path, strerror(errno));
+        return;
+    }
+    log_error("T4b: quarantined go2rtc override after crash loop: %s -> %s",
+              g_override_path, g_override_quarantined_path);
+
+    /* Build the reason payload: header + last 2 KB of go2rtc.log.
+     * The log frequently contains RTSP URLs with embedded userinfo, and
+     * the reason is exposed via GET /api/settings → rendered in the UI
+     * banner. Mask URL userinfo before persisting so we don't broadcast
+     * camera passwords to anyone with admin access to the settings page. */
+    char log_tail[2048] = {0};
+    char log_path[PATH_MAX];
+    snprintf(log_path, sizeof(log_path), "%s/go2rtc.log",
+             g_config_dir ? g_config_dir : "");
+    read_file_tail(log_path, log_tail, sizeof(log_tail));
+    mask_url_userinfo_in_place(log_tail);
+
+    char *reason = malloc(sizeof(log_tail) + 512);
+    if (reason) {
+        snprintf(reason, sizeof(log_tail) + 512,
+                 "go2rtc crashed >= %d times (each within %ds of start) "
+                 "within a %ds rolling window with override.yaml in use. "
+                 "Quarantined to %s.\n\n"
+                 "Last %zu bytes of go2rtc.log:\n%s",
+                 QUARANTINE_FAST_DEATH_COUNT,
+                 FAST_DEATH_THRESHOLD_SEC,
+                 QUARANTINE_WINDOW_SEC,
+                 g_override_quarantined_path,
+                 strlen(log_tail), log_tail);
+        if (db_set_system_setting("go2rtc_config_override_disabled_reason",
+                                  reason) != 0) {
+            log_warn("T4b: failed to persist quarantine reason to DB");
+        }
+        free(reason);
+    }
+
+    /* Clear the ring so the next start sees a fresh window. */
+    memset(g_fast_death_history, 0, sizeof(g_fast_death_history));
+    g_fast_death_history_idx = 0;
+}
+
+/**
+ * Inspect the previous lifetime and decide whether to quarantine.  Called
+ * at the top of go2rtc_process_start so it fires for both the initial
+ * start (no-op since g_last_start_time == 0) and every restart.
+ */
+static void check_and_handle_crash_loop(void)
+{
+    if (g_last_stop_was_managed) {
+        /* Intentional lifecycle restart (e.g., config apply): do not treat as crash. */
+        g_last_stop_was_managed = false;
+        return;
+    }
+
+    if (g_last_start_time == 0) return;  /* first start, nothing to compare */
+
+    time_t now = time(NULL);
+    time_t lifetime = now - g_last_start_time;
+    if (lifetime < 0 || lifetime >= FAST_DEATH_THRESHOLD_SEC) {
+        return;
+    }
+
+    /* Record this fast-death event. */
+    g_fast_death_history[g_fast_death_history_idx] = now;
+    g_fast_death_history_idx =
+        (g_fast_death_history_idx + 1) % FAST_DEATH_RING_SIZE;
+    log_warn("T4b: go2rtc previous instance lived only %lds (< %ds threshold)",
+             (long)lifetime, FAST_DEATH_THRESHOLD_SEC);
+
+    int recent = 0;
+    for (int i = 0; i < FAST_DEATH_RING_SIZE; i++) {
+        if (g_fast_death_history[i] > 0
+            && now - g_fast_death_history[i] < QUARANTINE_WINDOW_SEC) {
+            recent++;
+        }
+    }
+    if (recent < QUARANTINE_FAST_DEATH_COUNT) {
+        return;
+    }
+
+    /* Threshold hit — but only quarantine if the override file is actually
+     * present.  If go2rtc is crashing without an override, the user's base
+     * config has the bug and there's nothing for us to quarantine. */
+    if (g_override_path
+        && access(g_override_path, F_OK) == 0) {
+        log_error("T4b: %d fast-death events in %ds — quarantining override.yaml",
+                  recent, QUARANTINE_WINDOW_SEC);
+        quarantine_override_file();
+    } else {
+        log_warn("T4b: %d fast-death events but override.yaml is not in use; "
+                 "lightNVR cannot mitigate further", recent);
+    }
+}
+
+void go2rtc_process_validate_existing_override_on_upgrade(void)
+{
+    /* Marker key: presence (regardless of value) means we have already
+     * validated for THIS release.  We use the lightNVR version string as
+     * the value so a future release can revalidate by comparing strings. */
+    char *marker = NULL;
+    size_t marker_len = 0;
+    int rc = db_get_system_setting_alloc("go2rtc_override_validated_version",
+                                         &marker, &marker_len);
+    if (rc == 0 && marker
+        && strcmp(marker, LIGHTNVR_VERSION_STRING) == 0) {
+        free(marker);
+        return;  /* Already validated for this release. */
+    }
+    free(marker);
+
+    char *override = NULL;
+    size_t override_len = 0;
+    int orc = db_get_system_setting_alloc("go2rtc_config_override",
+                                          &override, &override_len);
+    if (orc != 0 || !override || override_len == 0) {
+        /* No live override to check. */
+        free(override);
+        if (db_set_system_setting("go2rtc_override_validated_version",
+                                  LIGHTNVR_VERSION_STRING) != 0) {
+            log_warn("T14: failed to set validation marker");
+        }
+        return;
+    }
+
+    yaml_validation_result_t vr;
+    yaml_validate_go2rtc_override(override, override_len, &vr);
+
+    if (vr.valid == 0) {
+        log_warn("T14: existing go2rtc_config_override is INVALID after "
+                 "upgrade (%s); quarantining", vr.err_message);
+
+        /* Copy live → quarantined sibling. */
+        if (db_set_system_setting("go2rtc_config_override_quarantined",
+                                  override) != 0) {
+            log_error("T14: failed to copy override to quarantine slot — "
+                      "leaving live setting alone");
+            free(override);
+            /* Don't set the marker; we'll retry next boot. */
+            return;
+        }
+
+        /* Persist the failure reason so the UI can show why. */
+        char reason[YAML_VALIDATE_ERR_LEN + 64];
+        snprintf(reason, sizeof(reason),
+                 "Pre-existing override quarantined on upgrade: %s",
+                 vr.err_message);
+        if (db_set_system_setting("go2rtc_config_override_disabled_reason",
+                                  reason) != 0) {
+            log_warn("T14: failed to persist quarantine reason");
+        }
+
+        /* Clear the live setting so the next start runs base-only. */
+        if (db_set_system_setting("go2rtc_config_override", "") != 0) {
+            log_error("T14: failed to clear live override after copy");
+        }
+
+        log_warn("T14: original override preserved at "
+                 "system_settings.go2rtc_config_override_quarantined; "
+                 "review and re-save via the UI to re-enable");
+    } else if (vr.valid == 1) {
+        log_info("T14: existing go2rtc_config_override validated cleanly (%d warnings)",
+                 vr.warning_count);
+    }
+    /* vr.valid == -1 (libyaml unavailable): can't validate; let go2rtc's
+     * own parser surface the issue at startup.  Don't set the marker so a
+     * future build with libyaml will revalidate. */
+
+    free(override);
+
+    if (vr.valid != -1) {
+        if (db_set_system_setting("go2rtc_override_validated_version",
+                                  LIGHTNVR_VERSION_STRING) != 0) {
+            log_warn("T14: failed to set validation marker");
+        }
+    }
+}
+
+void go2rtc_process_clear_override_quarantine(void)
+{
+    if (!g_override_quarantined_path) return;
+
+    if (unlink(g_override_quarantined_path) == 0) {
+        log_info("T4b: cleared quarantined go2rtc override file %s",
+                 g_override_quarantined_path);
+    } else if (errno != ENOENT) {
+        log_warn("T4b: failed to remove quarantined override %s: %s",
+                 g_override_quarantined_path, strerror(errno));
+    }
+
+    if (db_set_system_setting("go2rtc_config_override_disabled_reason",
+                              "") != 0) {
+        log_warn("T4b: failed to clear quarantine reason in DB");
+    }
+
+    /* Reset bookkeeping so a single user-driven save fully unblocks. */
+    g_last_start_time = 0;
+    memset(g_fast_death_history, 0, sizeof(g_fast_death_history));
+    g_fast_death_history_idx = 0;
+}
+
+static int go2rtc_process_generate_override_file_locked(const char *override_path) {
+    if (!override_path || override_path[0] == '\0') {
+        log_error("go2rtc_process_generate_override_file: invalid path");
+        return -1;
+    }
+
+    // Arbitrary go2rtc YAML can declare audio producers that bypass LightNVR's
+    // normal stream registration. Keep the saved text dormant while the
+    // compliance policy is active and remove any previously generated file.
+    if (g_config.audio_disabled) {
+        log_warn("Ignoring global go2rtc override while the global audio policy is enabled");
+        if (unlink(override_path) != 0 && errno != ENOENT) {
+            log_error("Failed to remove go2rtc override under audio policy: %s",
+                      strerror(errno));
+            return -1;
+        }
+        go2rtc_api_apply_base_path_override(NULL, 0);
+        return 0;
+    }
+
+    /* T4b — if a prior crash loop quarantined this override, the
+     * `go2rtc_config_override_disabled_reason` DB setting is non-empty.
+     * Honor it: remove any override.yaml on disk (in case one was created
+     * since the rename) and short-circuit to no-override.  The user clears
+     * the quarantine by saving a new override value, which the settings
+     * handler routes through go2rtc_process_clear_override_quarantine(). */
+    {
+        char *reason = NULL;
+        size_t reason_len = 0;
+        if (db_get_system_setting_alloc(
+                "go2rtc_config_override_disabled_reason",
+                &reason, &reason_len) == 0
+            && reason && reason_len > 0) {
+            free(reason);
+            log_warn("go2rtc override is currently QUARANTINED — skipping "
+                     "override.yaml. Save a new override to clear the "
+                     "quarantine.");
+            if (unlink(override_path) != 0 && errno != ENOENT) {
+                log_error("Failed to remove override during quarantine: %s",
+                          strerror(errno));
+                return -1;
+            }
+            go2rtc_api_apply_base_path_override(NULL, 0);
+            return 0;
+        }
+        free(reason);
+    }
+
+    /* Tighten the enclosing directory permissions before writing a file that
+     * may contain credentials. We accept 0700 or 0750; anything looser gets a
+     * best-effort chmod and a WARN log. */
+    if (g_config_dir && g_config_dir[0] != '\0') {
+        struct stat dst;
+        if (stat(g_config_dir, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+            mode_t perm = dst.st_mode & 0777;
+            if (perm != 0700 && perm != 0750) {
+                if (chmod(g_config_dir, 0700) == 0) {
+                    log_warn("go2rtc config dir %s was 0%o; tightened to 0700",
+                             g_config_dir, perm);
+                } else {
+                    log_warn("go2rtc config dir %s is 0%o (want 0700/0750); "
+                             "chmod failed: %s",
+                             g_config_dir, perm, strerror(errno));
+                }
+            }
+        }
+    }
+
+    char *content = NULL;
+    size_t content_len = 0;
+    int db_rc = db_get_system_setting_alloc("go2rtc_config_override",
+                                            &content, &content_len);
+    bool have_content = (db_rc == 0 && content && content_len > 0);
+
+    /* Enforce the same 64 KB cap the HTTP save path enforces.  If the DB
+     * was edited out-of-band (manual sqlite, restored backup), refuse to
+     * write the file rather than handing go2rtc an unexpectedly large
+     * --config that may be a denial-of-service vector. The override is
+     * treated as absent in this case so go2rtc starts on base alone. */
+    if (have_content && content_len > 65535) {
+        log_error("go2rtc override in DB is %zu bytes (cap 65535) — "
+                  "treating as absent and starting on base config alone",
+                  content_len);
+        free(content);
+        content = NULL;
+        content_len = 0;
+        have_content = false;
+    }
+
+    if (!have_content) {
+        free(content);
+        /* No override in the DB — remove any stale file on disk. We MUST
+         * confirm the file is gone, because passing a stale override.yaml as
+         * a second --config to go2rtc would silently mis-merge user config
+         * the operator believed they had cleared. */
+        if (unlink(override_path) != 0 && errno != ENOENT) {
+            log_error("Failed to remove stale go2rtc override file %s: %s",
+                      override_path, strerror(errno));
+            return -1;
+        }
+        struct stat st;
+        if (stat(override_path, &st) == 0) {
+            log_error("Stale go2rtc override file %s still present after unlink",
+                      override_path);
+            return -1;
+        }
+        if (errno != ENOENT) {
+            log_error("Failed to verify go2rtc override file %s removed: %s",
+                      override_path, strerror(errno));
+            return -1;
+        }
+        log_debug("go2rtc override file absent (no DB setting)");
+        go2rtc_api_apply_base_path_override(NULL, 0);
+        return 0;
+    }
+
+    /* Write to a private temporary file first, then atomically rename it over
+     * override.yaml. I/O failures leave the previous file intact. Randomized
+     * exclusive creation also tolerates abandoned files after a crash. */
+    char override_tmp_path[PATH_MAX];
+    if (snprintf(override_tmp_path, sizeof(override_tmp_path), "%s.tmp.XXXXXX",
+                 override_path) >= (int)sizeof(override_tmp_path)) {
+        log_error("Temporary path for go2rtc override file is too long: %s",
+                  override_path);
+        free(content);
+        return -1;
+    }
+
+    int fd = mkostemp(override_tmp_path, O_CLOEXEC);
+    if (fd < 0) {
+        log_error("Failed to open temporary go2rtc override file %s for writing: %s",
+                  override_tmp_path, strerror(errno));
+        free(content);
+        return -1;
+    }
+
+    struct stat private_override;
+    if (fstat(fd, &private_override) != 0 || !S_ISREG(private_override.st_mode) ||
+        private_override.st_nlink != 1 || fchmod(fd, 0600) != 0) {
+        log_error("Cannot prepare private temporary go2rtc override file %s",
+                  override_tmp_path);
+        close(fd);
+        unlink(override_tmp_path);
+        free(content);
+        return -1;
+    }
+
+    size_t written = 0;
+    while (written < content_len) {
+        ssize_t n = write(fd, content + written, content_len - written);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            log_error("Write to temporary go2rtc override file %s failed: %s",
+                      override_tmp_path, strerror(errno));
+            close(fd);
+            unlink(override_tmp_path);
+            free(content);
+            return -1;
+        }
+        written += (size_t)n;
+    }
+
+    if (fsync(fd) != 0) {
+        log_error("fsync on temporary go2rtc override file %s failed: %s",
+                 override_tmp_path, strerror(errno));
+        close(fd);
+        unlink(override_tmp_path);
+        free(content);
+        return -1;
+    }
+
+    if (close(fd) != 0) {
+        log_error("close on temporary go2rtc override file %s failed: %s",
+                  override_tmp_path, strerror(errno));
+        unlink(override_tmp_path);
+        free(content);
+        return -1;
+    }
+
+    if (rename(override_tmp_path, override_path) != 0) {
+        log_error("Failed to atomically publish go2rtc override file %s: %s",
+                  override_path, strerror(errno));
+        unlink(override_tmp_path);
+        free(content);
+        return -1;
+    }
+
+    log_debug("Wrote %zu bytes to go2rtc override file %s",
+              content_len, override_path);
+    bool prefix_ok = go2rtc_api_apply_base_path_override(content, content_len);
+    free(content);
+    if (!prefix_ok) {
+        log_error("Invalid go2rtc api.base_path: use an absolute path without a trailing slash, or an empty string");
+        return -1;
+    }
+    return 0;
+}
+
+int go2rtc_process_generate_override_file(const char *override_path) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for override generation");
+        return -1;
+    }
+
+    int result = go2rtc_process_generate_override_file_locked(override_path);
+    go2rtc_lifecycle_end(&guard, result == 0);
+    return result;
+}
+
+const char *go2rtc_process_get_override_path(void) {
+    return g_override_path;
+}
+
+bool go2rtc_process_get_listener_policy(char *policy, size_t capacity) {
+    if (!policy || capacity == 0) return false;
+    policy[0] = '\0';
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_CHECK, false, false, &guard))
+        return false;
+    bool available = g_initialized && !g_using_external_service &&
+                     g_process_pid > 0 && g_managed_listener_policy[0] &&
+                     strlen(g_managed_listener_policy) < capacity;
+    if (available) strcpy(policy, g_managed_listener_policy);
+    go2rtc_lifecycle_end(&guard, available);
+    return available;
+}
+
+const char *go2rtc_process_get_config_path(void) {
+    return g_config_path;
 }
 
 bool go2rtc_process_generate_startup_config(const char *binary_path,
                                             const char *config_dir,
                                             int api_port) {
+    /* Config generation never exec's a binary — it just writes YAML.  We
+     * therefore intentionally bypass go2rtc_process_init's binary discovery
+     * (well-known paths, version probe, external-service detection) which
+     * was added in T8 and would otherwise reject this call when no real
+     * go2rtc is present on the host (the unit-test scenario, and any
+     * config-bootstrap-only deployment).  We set up the minimum global
+     * state go2rtc_process_generate_config reads, then tear it down. */
+    (void)binary_path;  /* unused: no exec, no probe */
+
     if (!config_dir || config_dir[0] == '\0') {
         log_error("Invalid config_dir for go2rtc startup config generation");
         return false;
     }
 
+    if (g_initialized) {
+        log_warn("Cannot generate startup config: process manager already initialized");
+        return false;
+    }
+
     int resolved_api_port = api_port > 0 ? api_port : 1984;
-    if (!go2rtc_process_init(binary_path, config_dir, resolved_api_port)) {
-        log_error("Failed to initialize go2rtc process manager for startup config generation");
+
+    if (mkdir_recursive(config_dir)) {
+        log_error("Failed to create go2rtc config directory: %s", config_dir);
         return false;
     }
 
-    char config_path[PATH_MAX];
-    int written = snprintf(config_path, sizeof(config_path), "%s/go2rtc.yaml", config_dir);
-    if (written < 0 || (size_t)written >= sizeof(config_path)) {
-        log_error("go2rtc config path too long for startup config generation: %s", config_dir);
-        go2rtc_process_cleanup();
+    g_config_dir = strdup(config_dir);
+    if (!g_config_dir) {
+        log_error("Memory allocation failed for config dir");
         return false;
     }
 
-    bool ok = go2rtc_process_generate_config(config_path, resolved_api_port);
-    go2rtc_process_cleanup();
+    size_t config_path_len = strlen(config_dir) + strlen("/go2rtc.yaml") + 1;
+    g_config_path = malloc(config_path_len);
+    if (!g_config_path) {
+        log_error("Memory allocation failed for config path");
+        free(g_config_dir);
+        g_config_dir = NULL;
+        return false;
+    }
+    snprintf(g_config_path, config_path_len, "%s/go2rtc.yaml", config_dir);
+
+    size_t override_path_len = strlen(config_dir) + strlen("/override.yaml") + 1;
+    g_override_path = malloc(override_path_len);
+    if (!g_override_path) {
+        log_error("Memory allocation failed for override path");
+        free(g_config_dir);
+        free(g_config_path);
+        g_config_dir = NULL;
+        g_config_path = NULL;
+        return false;
+    }
+    snprintf(g_override_path, override_path_len, "%s/override.yaml", config_dir);
+
+    size_t quar_path_len = strlen(config_dir) + strlen("/override.quarantined.yaml") + 1;
+    g_override_quarantined_path = malloc(quar_path_len);
+    if (!g_override_quarantined_path) {
+        log_error("Memory allocation failed for override quarantine path");
+        free(g_config_dir);
+        free(g_config_path);
+        free(g_override_path);
+        g_config_dir = NULL;
+        g_config_path = NULL;
+        g_override_path = NULL;
+        return false;
+    }
+    snprintf(g_override_quarantined_path, quar_path_len,
+             "%s/override.quarantined.yaml", config_dir);
+
+    g_api_port = resolved_api_port;
+    g_rtsp_port = (g_config.go2rtc_rtsp_port > 0) ? g_config.go2rtc_rtsp_port : 8554;
+    g_initialized = true;
+
+    bool ok = go2rtc_process_generate_config(g_config_path, resolved_api_port);
+    if (ok && get_db_handle() != NULL
+        && go2rtc_process_generate_override_file(g_override_path) != 0) {
+        log_error("Failed to generate go2rtc startup override file: %s",
+                  g_override_path);
+        ok = false;
+    }
+
+    /* Tear down the minimal state we set up. */
+    free(g_config_dir);
+    free(g_config_path);
+    free(g_override_path);
+    free(g_override_quarantined_path);
+    g_config_dir = NULL;
+    g_config_path = NULL;
+    g_override_path = NULL;
+    g_override_quarantined_path = NULL;
+    g_initialized = false;
+    g_using_external_service = false;
+
     return ok;
 }
 
@@ -997,26 +2239,41 @@ static bool is_zombie_process(pid_t pid) {
     return false;
 }
 
-/**
- * @brief Reap zombie child processes
- *
- * This function calls waitpid with WNOHANG to reap any zombie children
- * without blocking.
- */
-static void reap_zombie_children(void) {
-    int status;
-    pid_t pid;
+/** Read Linux /proc starttime (field 22) to make PID identity reuse-safe. */
+static unsigned long long process_start_ticks(pid_t pid) {
+    char stat_path[64];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", pid);
+    FILE *fp = fopen(stat_path, "r");
+    if (!fp) return 0;
 
-    // Reap all zombie children with WNOHANG (non-blocking)
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-        if (WIFEXITED(status)) {
-            log_debug("Reaped zombie child process %d (exit code %d)", pid, WEXITSTATUS(status));
-        } else if (WIFSIGNALED(status)) {
-            log_debug("Reaped zombie child process %d (killed by signal %d)", pid, WTERMSIG(status));
-        } else {
-            log_debug("Reaped zombie child process %d", pid);
+    char line[2048];
+    bool read_ok = fgets(line, sizeof(line), fp) != NULL;
+    fclose(fp);
+    if (!read_ok) return 0;
+
+    char *close_paren = strrchr(line, ')');
+    if (!close_paren || close_paren[1] != ' ') return 0;
+
+    char *saveptr = NULL;
+    char *token = strtok_r(close_paren + 2, " ", &saveptr);
+    for (int field = 3; token; field++) {
+        if (field == 22) {
+            return strtoull(token, NULL, 10);
         }
+        token = strtok_r(NULL, " ", &saveptr);
     }
+    return 0;
+}
+
+static bool managed_process_identity_matches(pid_t pid) {
+    if (pid <= 0 || g_process_start_ticks == 0) return false;
+    unsigned long long actual_ticks = process_start_ticks(pid);
+    if (actual_ticks != g_process_start_ticks) {
+        log_warn("Managed go2rtc PID %d identity changed (expected start=%llu, actual=%llu)",
+                 pid, g_process_start_ticks, actual_ticks);
+        return false;
+    }
+    return true;
 }
 
 /**
@@ -1034,7 +2291,11 @@ static bool wait_for_process_termination(pid_t pid, int timeout_ms) {
         // First try to reap if it's our child
         int status;
         pid_t result = waitpid(pid, &status, WNOHANG);
-        if (result == pid) {
+        // pid can be -1 for any child or -group_id for waiting on a group of
+        // processes. It can also be 0 to wait for processes with the same
+        // group ID as this process. In these cases, the pid returned will
+        // be nonzero on success but not match the input pid.
+        if (result == pid || (pid < 0 && result > 0)) {
             // Successfully reaped the process
             log_debug("Process %d successfully reaped", pid);
             return true;
@@ -1057,275 +2318,128 @@ static bool wait_for_process_termination(pid_t pid, int timeout_ms) {
     return false;
 }
 
-/**
- * @brief Check if a process is actually a go2rtc process
- *
- * @param pid Process ID to check
- * @return true if it's a go2rtc process, false otherwise
- */
-static bool is_go2rtc_process(pid_t pid) {
-    // First check if the process exists
-    if (kill(pid, 0) != 0) {
-        return false;
+static void signal_managed_process(pid_t pid, int sig) {
+    pid_t pgid = getpgid(pid);
+    if (pgid == pid && pgid != getpgrp()) {
+        if (kill(-pgid, sig) == 0 || errno == ESRCH) {
+            return;
+        }
     }
-
-    // Check if it's a zombie - zombies don't count as running processes
-    if (is_zombie_process(pid)) {
-        log_debug("Process %d is a zombie, not counting as go2rtc", pid);
-        return false;
+    if (kill(pid, sig) != 0 && errno != ESRCH) {
+        log_warn("Failed to signal managed go2rtc PID %d: %s",
+                 pid, strerror(errno));
     }
+}
 
-    // Check argv[0] basename only so later arguments or directory names do not
-    // produce false positives.
-    if (proc_first_cmdline_arg_basename_equals(pid, "go2rtc")) {
+/** Terminate and synchronously reap a child that never became the server. */
+static bool terminate_and_reap_child(pid_t pid) {
+    if (pid <= 0) return true;
+
+    signal_managed_process(pid, SIGTERM);
+    if (wait_for_process_termination(pid, 2000)) {
         return true;
     }
 
-    // Fallback: read /proc/{pid}/comm and require an exact name match.
-    if (proc_comm_equals(pid, "go2rtc")) {
+    signal_managed_process(pid, SIGKILL);
+    return wait_for_process_termination(pid, 1000);
+}
+
+static bool child_exited_and_reaped(pid_t pid) {
+    int status = 0;
+    pid_t result;
+    do {
+        result = waitpid(pid, &status, WNOHANG);
+    } while (result == -1 && errno == EINTR);
+
+    if (result == pid) {
+        if (WIFEXITED(status)) {
+            log_error("go2rtc child %d exited with status %d",
+                      pid, WEXITSTATUS(status));
+        } else if (WIFSIGNALED(status)) {
+            log_error("go2rtc child %d exited on signal %d",
+                      pid, WTERMSIG(status));
+        }
         return true;
     }
-
-    return false;
+    return result == -1 && errno == ECHILD;
 }
 
-/**
- * @brief Kill all go2rtc and related supervision processes
- *
- * @return true if all processes were killed, false otherwise
- */
-static bool kill_all_go2rtc_processes(void) {
-    bool success = true;
-    pid_t pids_to_kill[64];  // Track PIDs we've sent signals to
-    int num_pids = 0;
+static pid_t process_parent_pid(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
 
-    // Reap any existing zombie children first
-    reap_zombie_children();
-
-    // First kill any s6-supervise processes related to go2rtc
-    {
-        pid_t s6_pids[64];
-        int ns6 = scan_proc_for_cmdline("s6-supervise go2rtc", s6_pids, 64);
-        bool found_s6 = (ns6 > 0);
-        for (int i = 0; i < ns6; i++) {
-            log_info("Killing s6-supervise process with PID: %d", s6_pids[i]);
-            if (kill(s6_pids[i], SIGTERM) != 0 && errno != ESRCH) {
-                log_warn("Failed to send SIGTERM to s6-supervise process %d: %s",
-                         s6_pids[i], strerror(errno));
-            }
-        }
-        if (found_s6) {
-            sleep(2);
-            reap_zombie_children();
-        }
+    char line[256];
+    pid_t parent = -1;
+    while (fgets(line, sizeof(line), fp)) {
+        if (sscanf(line, "PPid:%d", &parent) == 1) break;
     }
-
-    // Also kill any s6-supervise processes related to go2rtc-healthcheck and go2rtc-log
-    {
-        pid_t s6_pids[64];
-        int ns6 = scan_proc_for_cmdline("s6-supervise go2rtc-", s6_pids, 64);
-        bool found_s6 = (ns6 > 0);
-        for (int i = 0; i < ns6; i++) {
-            log_info("Killing s6-supervise process with PID: %d", s6_pids[i]);
-            if (kill(s6_pids[i], SIGTERM) != 0 && errno != ESRCH) {
-                log_warn("Failed to send SIGTERM to s6-supervise process %d: %s",
-                         s6_pids[i], strerror(errno));
-            }
-        }
-        if (found_s6) {
-            sleep(2);
-            reap_zombie_children();
-        }
-    }
-
-    // Scan /proc for go2rtc processes (replaces "ps | grep go2rtc | awk '{print $1}'")
-    {
-        pid_t scan_pids[64];
-        int nscan = scan_proc_for_argv0_basename("go2rtc", scan_pids, 64);
-        num_pids = 0;
-        for (int i = 0; i < nscan && num_pids < 64; i++) {
-            pid_t pid = scan_pids[i];
-            if (is_go2rtc_process(pid)) {
-                pids_to_kill[num_pids++] = pid;
-                log_info("Killing go2rtc process with PID: %d", pid);
-                if (kill(pid, SIGTERM) != 0 && errno != ESRCH) {
-                    log_warn("Failed to send SIGTERM to go2rtc process %d: %s",
-                             pid, strerror(errno));
-                }
-            }
-        }
-
-        // Wait for processes to terminate with proper reaping
-        if (num_pids > 0) {
-            log_info("Waiting for %d go2rtc processes to terminate...", num_pids);
-
-            // Wait up to 3 seconds for graceful termination
-            bool all_terminated = true;
-            for (int i = 0; i < num_pids; i++) {
-                if (!wait_for_process_termination(pids_to_kill[i], 3000)) {
-                    all_terminated = false;
-                }
-            }
-
-            // Reap any zombies that might have been created
-            reap_zombie_children();
-
-            // Check if any processes are still running and force kill them
-            if (!all_terminated) {
-                pid_t still_pids[64];
-                int nstill = scan_proc_for_argv0_basename("go2rtc", still_pids, 64);
-                for (int j = 0; j < nstill; j++) {
-                    if (is_go2rtc_process(still_pids[j])) {
-                        log_warn("go2rtc process %d still running, sending SIGKILL", still_pids[j]);
-                        if (kill(still_pids[j], SIGKILL) != 0 && errno != ESRCH) {
-                            log_error("Failed to send SIGKILL to go2rtc process %d: %s",
-                                      still_pids[j], strerror(errno));
-                        }
-                    }
-                }
-                // Wait for SIGKILL to take effect and reap
-                usleep(500000);  // 500ms
-                reap_zombie_children();
-            }
-
-            // Final verification - check one more time
-            {
-                pid_t final_pids[64];
-                int nfinal = scan_proc_for_argv0_basename("go2rtc", final_pids, 64);
-                bool still_running = false;
-                for (int j = 0; j < nfinal; j++) {
-                    pid_t pid = final_pids[j];
-                    if (is_go2rtc_process(pid) && !is_zombie_process(pid)) {
-                        still_running = true;
-                        log_error("go2rtc process %d still running after SIGKILL", pid);
-                        pid_t pgid = getpgid(pid);
-                        if (pgid > 0 && pgid != getpgrp()) {
-                            log_info("Killing process group %d", pgid);
-                            killpg(pgid, SIGKILL);
-                        }
-                    }
-                }
-
-                if (still_running) {
-                    usleep(500000);
-                    reap_zombie_children();
-
-                    pid_t last_pids[64];
-                    int nlast = scan_proc_for_argv0_basename("go2rtc", last_pids, 64);
-                    for (int j = 0; j < nlast; j++) {
-                        if (is_go2rtc_process(last_pids[j]) && !is_zombie_process(last_pids[j])) {
-                            log_error("go2rtc process %d could not be killed", last_pids[j]);
-                            success = false;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Also try to remove any /dev/shm/go2rtc.yaml file that might be used by s6-supervised go2rtc
-    if (access("/dev/shm/go2rtc.yaml", F_OK) == 0) {
-        log_info("Removing /dev/shm/go2rtc.yaml file");
-        if (unlink("/dev/shm/go2rtc.yaml") != 0) {
-            log_warn("Failed to remove /dev/shm/go2rtc.yaml: %s", strerror(errno));
-            success = false;
-        }
-    }
-
-    // Also try to remove any /dev/shm/logs/go2rtc directory (recursive, no shell)
-    if (access("/dev/shm/logs/go2rtc", F_OK) == 0) {
-        log_info("Removing /dev/shm/logs/go2rtc directory");
-        recursive_remove("/dev/shm/logs/go2rtc");
-        if (access("/dev/shm/logs/go2rtc", F_OK) == 0) {
-            log_warn("Failed to fully remove /dev/shm/logs/go2rtc directory");
-            success = false;
-        }
-    }
-
-    // Check whether any go2rtc process is still alive as a proxy for "ports still held"
-    // (correlating /proc/net/tcp inodes to PIDs is expensive; a live-process check suffices)
-    {
-        pid_t leftover[64];
-        int nleft = scan_proc_for_argv0_basename("go2rtc", leftover, 64);
-        bool found_ports = false;
-        for (int i = 0; i < nleft; i++) {
-            if (is_go2rtc_process(leftover[i]) && !is_zombie_process(leftover[i])) {
-                found_ports = true;
-                log_warn("go2rtc process %d still alive after kill sequence", leftover[i]);
-            }
-        }
-        if (found_ports) {
-            log_warn("go2rtc may still have open network connections");
-            success = false;
-        }
-    }
-
-    return success;
+    fclose(fp);
+    return parent;
 }
 
-bool go2rtc_process_is_running(void) {
+static bool go2rtc_process_is_running_locked(void) {
     if (!g_initialized) {
         return false;
     }
 
-    // If we're using an existing service, check if the service is running
-    if (g_binary_path && g_binary_path[0] == '\0') {
+    // If we're using an existing service, check if the service is running.
+    // (We used to rely on an empty g_binary_path as the signal, but we now
+    // cache a fallback binary path even for externally-managed services so
+    // use the explicit flag set during init.)
+    if (g_using_external_service) {
         return is_go2rtc_running_as_service(g_api_port);
     }
 
-    // Check if our tracked process is running
+    // A managed PID is recorded only after that exact process owns the API
+    // LISTEN socket. Never adopt an arbitrary process merely because its name
+    // is go2rtc; that is how a failed second launch displaced the serving PID.
     if (g_process_pid > 0) {
-        // First check if process exists
-        if (kill(g_process_pid, 0) == 0) {
-            // Process exists, now check if it's actually a go2rtc process
-            if (is_go2rtc_process(g_process_pid)) {
-                return true;
-            } else {
-                log_warn("Tracked PID %d exists but is not a go2rtc process", g_process_pid);
-                g_process_pid = -1; // Reset our tracked PID
-            }
+        bool identity_matches = managed_process_identity_matches(g_process_pid);
+        if (identity_matches &&
+            process_owns_tcp_listen_port(g_process_pid, g_api_port)) {
+            return true;
+        }
+        if (!identity_matches || is_zombie_process(g_process_pid)) {
+            pid_t dead_pid = g_process_pid;
+            (void)waitpid(dead_pid, NULL, WNOHANG);
+            log_info("Tracked go2rtc process (PID: %d) exited", dead_pid);
+            g_process_pid = -1;
+            g_process_start_ticks = 0;
         } else {
-            log_info("Tracked go2rtc process (PID: %d) is no longer running", g_process_pid);
-            g_process_pid = -1; // Reset our tracked PID
+            log_warn("Tracked go2rtc PID %d is alive but is not serving API port %d",
+                     g_process_pid, g_api_port);
         }
     }
-
-    // Scan /proc for go2rtc processes (replaces "ps | grep go2rtc | awk '{print $1}'")
-    bool found = false;
-    {
-        pid_t scan_pids[64];
-        int n = scan_proc_for_argv0_basename("go2rtc", scan_pids, 64);
-        for (int i = 0; i < n && !found; i++) {
-            if (is_go2rtc_process(scan_pids[i])) {
-                if (g_process_pid <= 0 || g_process_pid != scan_pids[i]) {
-                    log_warn("Found untracked go2rtc process with PID: %d", scan_pids[i]);
-                    g_process_pid = scan_pids[i];
-                }
-                found = true;
-            }
-        }
-    }
-
-    // If we didn't find any go2rtc processes, also check if the port is in use
-    if (!found) {
-        if (check_tcp_port_open(g_api_port)) {
-            log_warn("Port %d is in use but no go2rtc process found in /proc", g_api_port);
-            // Check if it responds like go2rtc
-            if (is_go2rtc_running_as_service(g_api_port)) {
-                log_info("Port %d is responding like go2rtc, assuming it's running as a service", g_api_port);
-                found = true;
-            }
-        }
-    }
-
-    return found;
+    return false;
 }
 
-bool go2rtc_process_start(int api_port) {
+bool go2rtc_process_is_running(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_CHECK, false, false,
+                                &guard)) {
+        return false;
+    }
+
+    bool result = go2rtc_process_is_running_locked();
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
+static bool go2rtc_process_start_locked(int api_port) {
     if (!g_initialized) {
         log_error("go2rtc process manager not initialized");
         return false;
     }
+
+    /* T4b — before any restart work, look at how the previous instance died.
+     * If we've seen too many fast deaths in a short window AND there is an
+     * override.yaml in use, quarantine it and let go2rtc start on the base
+     * config alone.  Has to run BEFORE the override-refresh below, because
+     * quarantining renames the file and we want the refresh to see the
+     * post-quarantine state. */
+    check_and_handle_crash_loop();
 
     // Always regenerate the go2rtc config file fresh at startup to avoid
     // stale/corrupted configs from prior versions causing stream errors
@@ -1337,9 +2451,35 @@ bool go2rtc_process_start(int api_port) {
         // Continue anyway - the old config may still work
     }
 
+    /* Refresh the user override file from the DB on every start. This is the
+     * defensive sync point that prevents a stale override.yaml from being
+     * passed as a second --config when the operator has cleared the setting
+     * but a prior run wrote a file. A hard error here means we cannot
+     * guarantee what go2rtc will load, so refuse to start. */
+    const char *override_path = go2rtc_process_get_override_path();
+    if (override_path
+        && go2rtc_process_generate_override_file(override_path) != 0) {
+        log_error("Refusing to start go2rtc: failed to refresh override file %s",
+                  override_path);
+        return false;
+    }
+
     // Check if go2rtc is already running as a service
     if (is_go2rtc_running_as_service(api_port)) {
-        log_info("go2rtc is already running as a service on port %d, using existing service", api_port);
+        pid_t serving_pid = -1;
+        (void)find_go2rtc_serving_pid(api_port, &serving_pid);
+        if (serving_pid > 0 && process_parent_pid(serving_pid) == getpid()) {
+            g_using_external_service = false;
+            g_process_pid = serving_pid;
+            g_process_start_ticks = process_start_ticks(serving_pid);
+            log_info("Recovered verified managed go2rtc serving PID %d", serving_pid);
+        } else if (serving_pid > 0 && serving_pid != g_process_pid) {
+            g_using_external_service = true;
+            g_process_pid = -1;
+            g_process_start_ticks = 0;
+            log_info("Using verified external go2rtc serving PID %d on port %d",
+                     serving_pid, api_port);
+        }
 
         // Try to get the RTSP port from the API with multiple retries
         int retries = 5;
@@ -1397,6 +2537,30 @@ bool go2rtc_process_start(int api_port) {
     // If we don't have a binary path (using existing service), but no service was detected,
     // we can't start go2rtc
     if (g_binary_path == NULL || g_binary_path[0] == '\0') {
+        // Structured diagnostic — turns an opaque "no binary" error into an
+        // actionable dump for the operator.  Matches the shape in the PRD:
+        //   configured_path='...' (exists=..., executable=..., version=...)
+        //   path_probe_paths_tried=...
+        //   service_check: port_open=..., http_ok=...
+        log_error("go2rtc binary discovery failed:");
+        if (g_discovery_diag.configured_path_present) {
+            log_error("  configured_path='%s' (exists=%s, executable=%s, version=%s)",
+                      g_discovery_diag.configured_path,
+                      g_discovery_diag.configured_path_exists ? "yes" : "no",
+                      !g_discovery_diag.configured_path_exists ? "n/a"
+                          : (g_discovery_diag.configured_path_executable ? "yes" : "no"),
+                      !g_discovery_diag.configured_path_executable ? "n/a"
+                          : (g_discovery_diag.configured_path_version_ok ? "ok" : "bad"));
+        } else {
+            log_error("  configured_path='' (none supplied)");
+        }
+        log_error("  path_probe_paths_tried=%s",
+                  g_discovery_diag.probe_paths_tried[0]
+                      ? g_discovery_diag.probe_paths_tried
+                      : "<none>");
+        log_error("  service_check: port_open=%s, http_ok=%s",
+                  g_discovery_diag.service_port_open ? "yes" : "no",
+                  g_discovery_diag.service_http_ok ? "yes" : "no");
         log_error("No go2rtc binary available and no running service detected");
         return false;
     }
@@ -1415,16 +2579,131 @@ bool go2rtc_process_start(int api_port) {
     // silently using the hardcoded default.
     g_rtsp_port = (g_config.go2rtc_rtsp_port > 0) ? g_config.go2rtc_rtsp_port : 8554;
 
-    // Create a symbolic link from /dev/shm/go2rtc.yaml to our config file
-    // This ensures that even if something tries to use the /dev/shm path, it will use our config
-    if (access("/dev/shm/go2rtc.yaml", F_OK) == 0) {
-        unlink("/dev/shm/go2rtc.yaml");
+    // The child receives its private configuration via --config. Do not
+    // create or remove a shared /dev/shm alias owned by another instance.
+
+    // Prepare everything the child needs BEFORE forking.
+    //
+    // LightNVR is heavily multi-threaded and fork() clones only the calling
+    // thread. Any lock held by another thread at the instant of the fork stays
+    // locked forever in the child, with no owner left to release it. The child
+    // must therefore restrict itself to async-signal-safe calls between fork()
+    // and execv() -- in particular it must not call log_info(), which takes
+    // logger.mutex and then fprintf()s (a FILE lock of its own).
+    //
+    // A log_info() used to sit immediately before the execv() below and would
+    // deadlock the child before it ever exec'd: go2rtc never started, its API
+    // never came up, and the parent rejected the "candidate" ten seconds later.
+    // The stuck child was still a LightNVR image, so when the parent killed it
+    // the inherited SIGTERM handler wrote LightNVR's own shutdown line into
+    // go2rtc.log -- the only trace the failure left behind. Path resolution,
+    // argv construction and every log call now happen in the parent, where
+    // taking a lock is safe.
+
+    // Build the go2rtc log path from g_config.log_file so go2rtc's output lands
+    // in the same directory as the main log file.
+    char log_path[PATH_MAX]; // Use PATH_MAX to accommodate full filesystem paths
+    if (g_config.log_file[0] != '\0') {
+        char log_dir[PATH_MAX];
+        safe_strcpy(log_dir, g_config.log_file, sizeof(log_dir), 0);
+
+        // Find the last slash to get the directory
+        char *last_slash = strrchr(log_dir, '/');
+        if (last_slash) {
+            // Truncate at the last slash to get just the directory
+            *(last_slash + 1) = '\0';
+            // Create the go2rtc log path in the same directory as the main log file
+            snprintf(log_path, sizeof(log_path), "%sgo2rtc.log", log_dir);
+        } else {
+            // No directory in the path, fall back to g_config_dir
+            snprintf(log_path, sizeof(log_path), "%s/go2rtc.log", g_config_dir);
+        }
+    } else {
+        // If g_config.log_file is empty, fall back to g_config_dir
+        snprintf(log_path, sizeof(log_path), "%s/go2rtc.log", g_config_dir);
     }
-    if (symlink(g_config_path, "/dev/shm/go2rtc.yaml") != 0) {
-        log_warn("Failed to create symlink from /dev/shm/go2rtc.yaml to %s: %s",
-                g_config_path, strerror(errno));
-        // Continue anyway, this is not critical
+
+    // Resolve the binary path to a canonical absolute path to prevent
+    // path traversal or symlink attacks (CWE-426 / CWE-78).
+    char resolved_binary[PATH_MAX];
+    if (realpath(g_binary_path, resolved_binary) == NULL) {
+        log_error("Failed to resolve go2rtc binary path '%s': %s",
+                  g_binary_path, strerror(errno));
+        return false;
     }
+
+    struct stat binary_stat;
+    if (stat(resolved_binary, &binary_stat) != 0) {
+        // This really shouldn't happen except in a race condition or if something else
+        // really nasty is happening, but we'll cover the case anyway.
+        log_error("go2rtc path no longer exists? %s (%s)",
+                  resolved_binary, strerror(errno));
+        return false;
+    }
+    if (!S_ISREG(binary_stat.st_mode)) {
+        log_error("go2rtc path is not a file: %s", resolved_binary);
+        return false;
+    }
+
+    // Build argv with one or two --config files. Always use "go2rtc" as
+    // argv[0] (the process name visible in /proc/<pid>/cmdline and
+    // /proc/<pid>/comm) regardless of the actual binary path, so that
+    // scan_proc_for_argv0_basename("go2rtc") can reliably find the process
+    // even when g_binary_path is a full path or an alternate filename. The
+    // override file is only added if the parent successfully wrote it AND it
+    // exists on disk; go2rtc's internal/app/config.go calls yaml.Unmarshal
+    // once per --config so passing two files lets go2rtc merge with its own
+    // native semantics (issue #394).
+    bool have_override = (override_path
+                          && override_path[0] != '\0'
+                          && access(override_path, R_OK) == 0);
+
+    /* Apply last using go2rtc's own merge semantics. Overrides (including
+     * aliases, environment expansion and builds without libyaml) cannot
+     * reopen direct HTTP/RTSP access around LightNVR authorization. The
+     * WebRTC ICE listener remains externally reachable for negotiated media.
+     * An independently managed service is outside this launch policy. */
+    char listener_policy[sizeof(g_managed_listener_policy)];
+    int managed_api_port = api_port > 0 ? api_port : 1984;
+    int managed_rtsp_port = g_config.go2rtc_rtsp_port > 0 ? g_config.go2rtc_rtsp_port : 8554;
+    if (managed_api_port > 65535 || managed_rtsp_port > 65535) {
+        log_error("Invalid managed go2rtc listener port");
+        return false;
+    }
+    if (go2rtc_direct_browser_access()) {
+        /* Oneberry UI talks to go2rtc on its own port: keep the API on all
+         * interfaces and do not require LightNVR media leases, which a
+         * browser calling go2rtc directly cannot present. */
+        snprintf(listener_policy, sizeof(listener_policy),
+            "{\"api\":{\"listen\":\":%d\",\"tls_listen\":\"\",\"unix_listen\":\"\"},"
+            "\"rtsp\":{\"listen\":\":%d\"}}", managed_api_port, managed_rtsp_port);
+    } else {
+        snprintf(listener_policy, sizeof(listener_policy),
+            "{\"api\":{\"listen\":\"127.0.0.1:%d\",\"tls_listen\":\"\",\"unix_listen\":\"\",\"media_authority_port\":%d},"
+            "\"rtsp\":{\"listen\":\"127.0.0.1:%d\"}}", managed_api_port, g_config.web_port, managed_rtsp_port);
+    }
+    char *argv[8];
+    int ai = 0;
+    argv[ai++] = (char *)"go2rtc";
+    argv[ai++] = (char *)"--config";
+    argv[ai++] = g_config_path;
+    if (have_override) {
+        argv[ai++] = (char *)"--config";
+        argv[ai++] = (char *)override_path;
+    }
+    argv[ai++] = (char *)"--config";
+    argv[ai++] = listener_policy;
+    argv[ai] = NULL;
+
+    if (have_override) {
+        log_info("Executing go2rtc with command: %s --config %s --config %s",
+                 resolved_binary, g_config_path, override_path);
+    } else {
+        log_info("Executing go2rtc with command: %s --config %s",
+                 resolved_binary, g_config_path);
+    }
+    log_info("Managed go2rtc listener policy (applied last): %s", listener_policy);
+    log_info("Using go2rtc log file: %s", log_path);
 
     // Fork a new process
     pid_t pid = fork();
@@ -1434,91 +2713,75 @@ bool go2rtc_process_start(int api_port) {
         log_error("Failed to fork process for go2rtc: %s", strerror(errno));
         return false;
     } else if (pid == 0) {
-        // Child process
+        // Child process -- async-signal-safe calls ONLY until execv().
+        // See the note above the fork: no logging, no stdio, no allocation.
 
-        // Request to receive SIGTERM when parent dies
-        // This ensures go2rtc is terminated even if lightNVR is killed with SIGKILL
-        if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1) {
-            fprintf(stderr, "Warning: Failed to set parent death signal: %s\n", strerror(errno));
-            // Continue anyway, this is not critical but means we might leak go2rtc on SIGKILL
+        // Put go2rtc and any ffmpeg children it creates in their own process
+        // group so a targeted stop never signals LightNVR or another go2rtc.
+        (void)setpgid(0, 0);
+
+        /* Do not use PR_SET_PDEATHSIG here. On Linux it is triggered when the
+         * particular thread that called fork() exits. A short-lived stream
+         * refresh worker would therefore kill an otherwise healthy shared
+         * go2rtc process as soon as that worker returned. Normal shutdown is
+         * handled by go2rtc_process_cleanup() and container teardown. */
+
+        /* Drop LightNVR's inherited signal handlers and unblock every signal,
+         * so a child that dies before execv() dies quietly instead of running
+         * LightNVR's shutdown path inside a half-cloned address space. */
+        for (int sig = 1; sig < NSIG; sig++) {
+            signal(sig, SIG_DFL);
         }
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
 
-        // Double-check parent is still alive after prctl (race condition protection)
-        // If parent died between fork and prctl, we should exit now
-        if (getppid() == 1) {
-            fprintf(stderr, "Parent died before prctl completed, exiting\n");
-            exit(EXIT_FAILURE);
-        }
-
-        // Redirect stdout and stderr to log files
-        char log_path[PATH_MAX]; // Use PATH_MAX to accommodate full filesystem paths
-
-        // Extract directory from g_config->log_file
-        char log_dir[PATH_MAX] = {0};
-        if (g_config.log_file[0] != '\0') {
-            strncpy(log_dir, g_config.log_file, sizeof(log_dir) - 1);
-
-            // Find the last slash to get the directory
-            char *last_slash = strrchr(log_dir, '/');
-            if (last_slash) {
-                // Truncate at the last slash to get just the directory
-                *(last_slash + 1) = '\0';
-                // Create the go2rtc log path in the same directory as the main log file
-                snprintf(log_path, sizeof(log_path), "%sgo2rtc.log", log_dir);
-            } else {
-                // No directory in the path, fall back to g_config_dir
-                snprintf(log_path, sizeof(log_path), "%s/go2rtc.log", g_config_dir);
-            }
-        } else {
-            // If g_config.log_file is empty, fall back to g_config_dir
-            snprintf(log_path, sizeof(log_path), "%s/go2rtc.log", g_config_dir);
-        }
-
-        // Log the path we're using for the log file
-        fprintf(stderr, "Using go2rtc log file: %s\n", log_path);
-
-        int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        // Redirect stdout and stderr to the go2rtc log file
+        int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0600);
         if (log_fd == -1) {
-            fprintf(stderr, "Failed to open log file: %s\n", log_path);
-            exit(EXIT_FAILURE);
+            _exit(EXIT_FAILURE);
+        }
+        struct stat log_stat;
+        if (fstat(log_fd, &log_stat) != 0 || !S_ISREG(log_stat.st_mode) ||
+            log_stat.st_nlink != 1 || fchmod(log_fd, 0600) != 0) {
+            close(log_fd);
+            _exit(EXIT_FAILURE);
+        }
+        if (dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) {
+            close(log_fd);
+            _exit(EXIT_FAILURE);
+        }
+        if (log_fd > STDERR_FILENO) {
+            close(log_fd);
         }
 
-        dup2(log_fd, STDOUT_FILENO);
-        dup2(log_fd, STDERR_FILENO);
-        close(log_fd);
+        execv(resolved_binary, argv);
 
-        // Resolve the binary path to a canonical absolute path to prevent
-        // path traversal or symlink attacks (CWE-426 / CWE-78).
-        char resolved_binary[PATH_MAX];
-        if (realpath(g_binary_path, resolved_binary) == NULL) {
-            fprintf(stderr, "Failed to resolve go2rtc binary path '%s': %s\n",
-                    g_binary_path, strerror(errno));
-            exit(EXIT_FAILURE);
-        }
-
-        // Execute go2rtc with explicit config path (using correct argument format).
-        // Always use "go2rtc" as argv[0] (the process name visible in /proc/<pid>/cmdline
-        // and /proc/<pid>/comm) regardless of the actual binary path, so that
-        // scan_proc_for_argv0_basename("go2rtc") can reliably find the process even when
-        // g_binary_path is a full path or an alternate filename.
-        log_info("Executing go2rtc with command: %s --config %s", resolved_binary, g_config_path);
-        execl(resolved_binary, "go2rtc", "--config", g_config_path, NULL);
-
-        // If execl returns, it failed
-        fprintf(stderr, "Failed to execute go2rtc: %s\n", strerror(errno));
-        exit(EXIT_FAILURE);
+        // If execv returns, it failed. write() is async-signal-safe; the parent
+        // already logged the full command line, so a bare marker is enough to
+        // tell "exec failed" apart from "go2rtc started and then died".
+        static const char exec_fail_msg[] = "Failed to execute go2rtc\n";
+        ssize_t exec_fail_written =
+            write(STDERR_FILENO, exec_fail_msg, sizeof(exec_fail_msg) - 1);
+        (void)exec_fail_written;
+        _exit(EXIT_FAILURE);
     } else {
         // Parent process
-        g_process_pid = pid;
-        log_info("Started go2rtc process with PID: %d", pid);
+        // Close the fork/setpgid race from the parent side too. EACCES means
+        // the child already exec'd after setting its own group, which is fine.
+        if (setpgid(pid, pid) != 0 && errno != EACCES && errno != ESRCH) {
+            log_warn("Failed to set go2rtc child %d process group: %s",
+                     pid, strerror(errno));
+        }
+        log_info("Launched go2rtc candidate process with PID: %d", pid);
 
         // Wait a moment for the process to start
         sleep(1);
 
         // Verify the process is still running
-        if (kill(pid, 0) != 0) {
+        if (child_exited_and_reaped(pid) || kill(pid, 0) != 0) {
             log_error("go2rtc process %d failed to start", pid);
-            g_process_pid = -1;
+            (void)terminate_and_reap_child(pid);
             return false;
         }
 
@@ -1534,6 +2797,12 @@ bool go2rtc_process_start(int api_port) {
             char url[256];
             long http_code = 0;
 
+            if (child_exited_and_reaped(pid) || kill(pid, 0) != 0) {
+                log_error("go2rtc process %d no longer running", pid);
+                (void)terminate_and_reap_child(pid);
+                return false;
+            }
+
             // Initialize curl
             curl = curl_easy_init();
             if (!curl) {
@@ -1544,7 +2813,7 @@ bool go2rtc_process_start(int api_port) {
             }
 
             // Format the URL for the API endpoint
-            snprintf(url, sizeof(url), "http://localhost:%d" GO2RTC_BASE_PATH "/api", api_port);
+            snprintf(url, sizeof(url), "http://localhost:%d%s/api/streams", api_port, go2rtc_api_get_base_path());
 
             // Set curl options
             curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -1583,9 +2852,34 @@ bool go2rtc_process_start(int api_port) {
         }
 
         if (!api_ready) {
-            log_warn("go2rtc API did not become ready within timeout, but process is running");
-            // Continue anyway, as the process might still be starting up
+            log_error("go2rtc API did not become ready; rejecting candidate PID %d", pid);
+            (void)terminate_and_reap_child(pid);
+            return false;
         }
+
+        if (!process_owns_tcp_listen_port(pid, api_port)) {
+            pid_t actual_serving_pid = -1;
+            (void)find_go2rtc_serving_pid(api_port, &actual_serving_pid);
+            log_error("go2rtc candidate PID %d does not own API port %d (serving PID: %d)",
+                      pid, api_port, actual_serving_pid);
+            (void)terminate_and_reap_child(pid);
+            return false;
+        }
+
+        // Publish the PID only after the exact child is verified as the API
+        // listener. Failed bind/exec children are never visible as managed.
+        unsigned long long start_ticks = process_start_ticks(pid);
+        if (start_ticks == 0) {
+            log_error("Could not capture stable identity for go2rtc candidate PID %d", pid);
+            (void)terminate_and_reap_child(pid);
+            return false;
+        }
+        g_process_pid = pid;
+        g_process_start_ticks = start_ticks;
+        g_using_external_service = false;
+        strcpy(g_managed_listener_policy, listener_policy);
+        g_last_start_time = time(NULL);  /* T4b crash-loop bookkeeping */
+        log_info("Verified go2rtc serving PID: %d", pid);
 
         // Try to get the RTSP port from the API with multiple retries
         log_info("Attempting to retrieve RTSP port from go2rtc API...");
@@ -1611,6 +2905,22 @@ bool go2rtc_process_start(int api_port) {
     }
 }
 
+bool go2rtc_process_start(int api_port) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_PROCESS_START, true, false,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for process start");
+        return false;
+    }
+    if (guard.coalesced) {
+        return guard.result;
+    }
+
+    bool result = go2rtc_process_start_locked(api_port);
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
 /**
  * @brief Get the RTSP port used by go2rtc
  *
@@ -1620,26 +2930,48 @@ int go2rtc_process_get_rtsp_port(void) {
     return g_rtsp_port;
 }
 
-bool go2rtc_process_stop(void) {
+static bool go2rtc_process_stop_locked(void) {
     if (!g_initialized) {
         log_error("go2rtc process manager not initialized");
         return false;
     }
 
-    // Only stop go2rtc if we started it (g_binary_path is not empty)
-    if (g_binary_path && g_binary_path[0] != '\0') {
-        log_info("Stopping go2rtc process that we started");
+    // Only stop go2rtc if we started it.  When init detected an external
+    // service, we never launched anything — even if g_binary_path was cached
+    // for fallback purposes.
+    if (!g_using_external_service && g_binary_path && g_binary_path[0] != '\0') {
+        pid_t pid = g_process_pid;
+        if (pid <= 0) {
+            g_process_start_ticks = 0;
+            log_info("No verified managed go2rtc PID to stop");
+            return true;
+        }
 
-        // Kill all go2rtc processes, not just the one we started
-        bool result = kill_all_go2rtc_processes();
-
-        // Reset our tracked PID
+        log_info("Stopping verified managed go2rtc PID %d", pid);
+        bool result = true;
+        if (managed_process_identity_matches(pid)) {
+            /* A zombie is a crashed child we are only reaping; that is not
+             * an intentional stop and must still count toward T4b. */
+            g_last_stop_was_managed = !is_zombie_process(pid);
+            signal_managed_process(pid, SIGTERM);
+            if (!wait_for_process_termination(pid, 3000)) {
+                log_warn("Managed go2rtc PID %d did not stop on SIGTERM; sending SIGKILL",
+                         pid);
+                signal_managed_process(pid, SIGKILL);
+                result = wait_for_process_termination(pid, 1000);
+            }
+        } else {
+            // Reap a dead child, but never signal a reused/unverified PID.
+            g_last_stop_was_managed = false;
+            (void)waitpid(pid, NULL, WNOHANG);
+        }
         g_process_pid = -1;
+        g_process_start_ticks = 0;
 
         if (result) {
-            log_info("Stopped all go2rtc processes");
+            log_info("Stopped and reaped managed go2rtc PID %d", pid);
         } else {
-            log_warn("Some go2rtc processes may still be running");
+            log_warn("Managed go2rtc PID %d may still be running", pid);
         }
 
         return result;
@@ -1649,32 +2981,70 @@ bool go2rtc_process_stop(void) {
     }
 }
 
-void go2rtc_process_cleanup(void) {
+bool go2rtc_process_stop(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_PROCESS_STOP, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for process stop");
+        return false;
+    }
+
+    bool result = go2rtc_process_stop_locked();
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
+}
+
+static void go2rtc_process_cleanup_locked(void) {
     if (!g_initialized) {
         return;
     }
 
-    // Only stop go2rtc if we started it (g_binary_path is not empty)
-    if (g_binary_path && g_binary_path[0] != '\0') {
+    // Only stop go2rtc if we started it (not an externally-managed service)
+    if (!g_using_external_service && g_binary_path && g_binary_path[0] != '\0') {
         log_info("Stopping go2rtc process that we started during cleanup");
-        kill_all_go2rtc_processes();
+        (void)go2rtc_process_stop_locked();
     } else {
         log_info("Not stopping go2rtc during cleanup as we're using an existing service");
     }
+
 
     // Free allocated memory
     free(g_binary_path);
     free(g_config_dir);
     free(g_config_path);
+    free(g_override_path);
+    free(g_override_quarantined_path);
 
     g_binary_path = NULL;
     g_config_dir = NULL;
     g_config_path = NULL;
+    g_override_path = NULL;
+    g_override_quarantined_path = NULL;
     g_process_pid = -1;
+    g_process_start_ticks = 0;
+    g_using_external_service = false;
+    g_managed_listener_policy[0] = '\0';
     g_api_port = 1984;
     g_initialized = false;
+    /* Reset T4b crash-loop bookkeeping so a fresh init starts clean. */
+    g_last_start_time = 0;
+    g_last_stop_was_managed = false;
+    memset(g_fast_death_history, 0, sizeof(g_fast_death_history));
+    g_fast_death_history_idx = 0;
 
     log_info("go2rtc process manager cleaned up");
+}
+
+void go2rtc_process_cleanup(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_CLEANUP, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for process cleanup");
+        return;
+    }
+
+    go2rtc_process_cleanup_locked();
+    go2rtc_lifecycle_end(&guard, true);
 }
 
 /**
@@ -1685,25 +3055,54 @@ void go2rtc_process_cleanup(void) {
  *
  * @return int The process ID, or -1 if not running
  */
-int go2rtc_process_get_pid(void) {
-    // First check if our tracked process is still running
+static int go2rtc_process_get_pid_locked(void) {
+    // Return a PID only when that exact process owns the API listener.
     if (g_process_pid > 0) {
-        if (kill(g_process_pid, 0) == 0) {
+        bool identity_matches = managed_process_identity_matches(g_process_pid);
+        if (identity_matches &&
+            process_owns_tcp_listen_port(g_process_pid, g_api_port)) {
             return g_process_pid;
-        } else {
-            // Process no longer exists
+        }
+        if (!identity_matches || is_zombie_process(g_process_pid)) {
+            (void)child_exited_and_reaped(g_process_pid);
             g_process_pid = -1;
+            g_process_start_ticks = 0;
         }
     }
 
-    // Scan /proc for go2rtc processes (by exact argv[0] basename)
-    pid_t scan_pids[64];
-    int n = scan_proc_for_argv0_basename("go2rtc", scan_pids, 64);
-    for (int i = 0; i < n; i++) {
-        if (is_go2rtc_process(scan_pids[i])) {
-            g_process_pid = scan_pids[i];  // Update our tracked PID
-            return scan_pids[i];
+    if (g_using_external_service) {
+        pid_t serving_pid = -1;
+        if (find_go2rtc_serving_pid(g_api_port, &serving_pid)) {
+            return serving_pid;
         }
     }
     return -1;
+}
+
+int go2rtc_process_get_pid(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_CHECK, false, false,
+                                &guard)) {
+        return -1;
+    }
+
+    int pid = go2rtc_process_get_pid_locked();
+    go2rtc_lifecycle_end(&guard, pid > 0);
+    return pid;
+}
+
+bool go2rtc_process_try_get_pid(int *pid) {
+    if (!pid) {
+        return false;
+    }
+    *pid = -1;
+
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_try_begin(GO2RTC_LIFECYCLE_CHECK, false, &guard)) {
+        return false;
+    }
+
+    *pid = go2rtc_process_get_pid_locked();
+    go2rtc_lifecycle_end(&guard, *pid > 0);
+    return true;
 }

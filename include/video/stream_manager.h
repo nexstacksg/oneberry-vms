@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef LIGHTNVR_STREAM_MANAGER_H
 #define LIGHTNVR_STREAM_MANAGER_H
 
@@ -242,5 +249,11 @@ int get_stream_manager_memory_usage(uint64_t *used_memory, uint64_t *peak_memory
  * @return true if recording should be active now, false if outside the scheduled window
  */
 bool is_recording_scheduled(const stream_config_t *config);
+
+/**
+ * Check whether detection-triggered recording is allowed by its independent
+ * weekly schedule. Returns true when the schedule toggle is disabled.
+ */
+bool is_detection_recording_scheduled(const stream_config_t *config);
 
 #endif // LIGHTNVR_STREAM_MANAGER_H

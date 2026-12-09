@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file go2rtc_integration.h
  * @brief Header for the go2rtc integration with existing recording and HLS systems
@@ -25,6 +32,10 @@ bool go2rtc_integration_init(void);
  * @return 0 if successful, -1 otherwise
  */
 int go2rtc_integration_start_recording(const char *stream_name);
+
+/** Start a recording while preserving the requested capture-method token. */
+int go2rtc_integration_start_recording_with_trigger(const char *stream_name,
+                                                    const char *trigger_type);
 
 /**
  * @brief Stop recording a stream
@@ -113,6 +124,17 @@ bool go2rtc_sync_streams_from_database(void);
  * @return true if go2rtc is fully started and streams are registered, false on failure
  */
 bool go2rtc_integration_full_start(void);
+
+/**
+ * @brief Restart the managed go2rtc process and re-register dynamic streams
+ *
+ * Use this when a setting is loaded only from go2rtc.yaml, such as a
+ * per-stream source override. Dynamic API registration cannot apply those
+ * YAML-backed changes to a running go2rtc process.
+ *
+ * @return true if go2rtc restarted and dynamic streams were re-registered
+ */
+bool go2rtc_integration_restart_process(void);
 
 /**
  * @brief Clean up the go2rtc integration module
@@ -215,6 +237,18 @@ bool go2rtc_integration_register_stream(const char *stream_name);
  * @return true if the monitor is running, false otherwise
  */
 bool go2rtc_integration_monitor_is_running(void);
+
+/**
+ * @brief Report that a consumer failed to open the local go2rtc RTSP URL
+ *
+ * Called by writer/detection threads (any thread) when avformat_open_input on
+ * rtsp://localhost:<port>/<stream> fails, e.g. with "404 Not Found". After
+ * repeated reports the unified health monitor re-registers the stream with
+ * go2rtc; the counter is cleared whenever data flow is observed again.
+ *
+ * @param stream_name Name of the stream
+ */
+void go2rtc_integration_report_proxy_open_failure(const char *stream_name);
 
 /**
  * @brief Get the number of go2rtc process restarts

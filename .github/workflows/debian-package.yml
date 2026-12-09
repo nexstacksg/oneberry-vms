@@ -7,11 +7,21 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: write
   packages: read
 
+# Superseded commits do not need to finish the same workflow.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  release-preflight:
+    uses: ./.github/workflows/release-preflight.yml
+
   build-deb:
+    needs: release-preflight
     name: Build .deb (${{ matrix.debian_suite }}/${{ matrix.deb_arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -47,16 +57,22 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
-      - name: Extract version from tag
+      - name: Determine package version
         id: version
         run: |
-          TAG="${{ github.ref_name }}"
-          VERSION="${TAG#v}"
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            # Manual branch builds validate fixes without moving release tags.
+            VERSION=$(sed -n 's/^project(LightNVR VERSION \([0-9][0-9.]*\) .*/\1/p' CMakeLists.txt)
+          fi
+          test -n "$VERSION"
+          dpkg --validate-version "$VERSION"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         if: matrix.platform == 'linux/arm/v7'
@@ -75,6 +91,8 @@ jobs:
           tags: lightnvr-pkg:local
           build-args: |
             DEBIAN_SUITE=${{ matrix.debian_suite }}
+            DEB_BUILD=true
+            GIT_COMMIT=${{ github.sha }}
 
       - name: Extract files and create .deb package
         run: |
@@ -103,40 +121,39 @@ jobs:
 
           # Binaries
           docker cp "${CID}:/bin/lightnvr" "${PKG_DIR}/usr/bin/lightnvr"
+          docker cp "${CID}:/bin/lightnvr-ffmpeg-guard" "${PKG_DIR}/usr/bin/lightnvr-ffmpeg-guard"
           docker cp "${CID}:/bin/go2rtc"   "${PKG_DIR}/usr/bin/go2rtc"
 
-          # Custom-built libraries (bundle to guarantee ABI compatibility)
+          # Bundle only libsod (not available as a system package).
+          # libuv, libllhttp, and libsqlite3 are declared as package
+          # dependencies and provided by the system at runtime.
           mkdir -p /tmp/lightnvr_libs
-          docker export "${CID}" | tar xf - --wildcards \
-            'usr/lib/libuv.so*' \
-            'usr/lib/libllhttp.so*' \
-            'usr/lib/libsqlite3.so*' \
-            'lib/libsod.so*' \
-            -C /tmp/lightnvr_libs/ 2>/dev/null || true
+          docker cp "${CID}:/usr/lib/." /tmp/lightnvr_libs/
+          echo "=== Bundled library candidates ==="
+          ls -la /tmp/lightnvr_libs/libsod* 2>/dev/null || true
 
-          find /tmp/lightnvr_libs -type f -name '*.so*' ! -type l \
-            -exec install -m 644 {} "${PKG_DIR}/usr/lib/lightnvr/" \;
+          for expected_lib in libsod; do
+            found=0
+            for f in /tmp/lightnvr_libs/${expected_lib}.so*; do
+              # Only install real files, not symlinks (we recreate symlinks below)
+              if [ -f "$f" ] && [ ! -L "$f" ]; then
+                install -m 644 "$f" "${PKG_DIR}/usr/lib/lightnvr/"
+                found=1
+              fi
+            done
+            if [ "$found" -eq 0 ]; then
+              echo "ERROR: ${expected_lib} not found in extracted libraries!"
+              echo "Available .so files in /tmp/lightnvr_libs/:"
+              ls /tmp/lightnvr_libs/*.so* 2>/dev/null | head -30
+              exit 1
+            fi
+          done
+          rm -rf /tmp/lightnvr_libs
 
-          # Recreate symlinks inside the package directory
+          # Recreate soname symlink chains for libsod inside the package directory
+          # (Docker COPY dereferences symlinks, so we must recreate them)
           (cd "${PKG_DIR}/usr/lib/lightnvr" && \
-            for f in libuv.so.1.0.0 libllhttp.so.9.3.1 libsod.so.1.1.9; do \
-              [ -f "$f" ] || continue; \
-              BASE="${f%%.*}"; \
-              SONAME=$(readlink -f /tmp/lightnvr_libs/usr/lib/${f} 2>/dev/null | xargs -I{} basename {} 2>/dev/null || echo ""); \
-              ln -sf "$f" "${BASE}.so" 2>/dev/null || true; \
-            done; \
-            [ -f libsod.so.1.1.9 ] && ln -sf libsod.so.1.1.9 libsod.so.1 && ln -sf libsod.so.1 libsod.so || true; \
-            [ -f libuv.so.1.0.0  ] && ln -sf libuv.so.1.0.0  libuv.so.1  && ln -sf libuv.so.1  libuv.so  || true; \
-            [ -f libllhttp.so.9.3.1 ] && ln -sf libllhttp.so.9.3.1 libllhttp.so.9 && ln -sf libllhttp.so.9 libllhttp.so || true)
-
-          # Find and symlink sqlite3 if extracted
-          SQLITE_FILE=$(find "${PKG_DIR}/usr/lib/lightnvr" -name 'libsqlite3.so.*' ! -type l | head -1)
-          if [ -n "${SQLITE_FILE}" ]; then
-            BASE=$(basename "${SQLITE_FILE}")
-            (cd "${PKG_DIR}/usr/lib/lightnvr" && \
-              ln -sf "${BASE}" libsqlite3.so.0 2>/dev/null || true && \
-              ln -sf libsqlite3.so.0 libsqlite3.so 2>/dev/null || true)
-          fi
+            [ -f libsod.so.1.1.9 ] && ln -sf libsod.so.1.1.9 libsod.so.1 && ln -sf libsod.so.1 libsod.so || true)
 
           # Web assets and migrations from the Docker image
           docker cp "${CID}:/var/lib/lightnvr/www/."          "${PKG_DIR}/var/lib/lightnvr/www/"
@@ -211,14 +228,15 @@ jobs:
           # Un-indent the service file (heredoc indented for readability)
           sed -i 's/^          //' "${PKG_DIR}/lib/systemd/system/lightnvr.service"
 
-          # ── Suite-specific FFmpeg dependency names ─────────────────────────
+          # ── Dependencies on the library versions the binary actually links ─
+          LINKED_DEPS="$(scripts/deb-linked-deps.sh "${PKG_DIR}/usr/bin/lightnvr")"
+          echo "Linked library dependencies: ${LINKED_DEPS}"
+
           case "${DEBIAN_SUITE}" in
             sid)
-              FFMPEG_DEPS="libavcodec62 | libavcodec-extra, libavformat62, libavutil60, libswscale9"
               SUITE_NOTE="Note: This package targets Debian sid (unstable)."
               ;;
             trixie)
-              FFMPEG_DEPS="libavcodec61 | libavcodec-extra, libavformat61, libavutil59, libswscale8"
               SUITE_NOTE="Note: This package targets Debian 13 trixie (stable)."
               ;;
             *)
@@ -235,7 +253,7 @@ jobs:
           Architecture: ${DEB_ARCH}
           Maintainer: OpenSensor <support@opensensor.io>
           Installed-Size: ${INSTALLED_SIZE}
-          Depends: ffmpeg, ${FFMPEG_DEPS}, libcurl4t64 | libcurl4, libmbedtls21, libmosquitto1, libcjson1, procps
+          Depends: ffmpeg, ${LINKED_DEPS}, libuv1t64, libsqlite3-0, libcurl4t64 | libcurl4, libmbedtls21, libmosquitto1, libcjson1, libyaml-0-2, procps, tzdata
           Section: net
           Priority: optional
           Homepage: https://github.com/opensensor/lightNVR
@@ -295,6 +313,7 @@ jobs:
 
           # ── Permissions ─────────────────────────────────────────────────────
           chmod 755 "${PKG_DIR}/usr/bin/lightnvr"
+          chmod 755 "${PKG_DIR}/usr/bin/lightnvr-ffmpeg-guard"
           chmod 755 "${PKG_DIR}/usr/bin/go2rtc"
           find "${PKG_DIR}/usr/lib/lightnvr" -type f -exec chmod 644 {} \;
           find "${PKG_DIR}/usr/lib/lightnvr" -type l | while read link; do
@@ -306,7 +325,7 @@ jobs:
           echo "Built: pkg/${PKG_NAME}.deb ($(du -sh "pkg/${PKG_NAME}.deb" | cut -f1))"
 
       - name: Upload .deb artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: deb-${{ matrix.debian_suite }}-${{ matrix.deb_arch }}
           path: pkg/*.deb
@@ -320,7 +339,7 @@ jobs:
 
     steps:
       - name: Download all .deb artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: deb-*
           merge-multiple: true
@@ -330,7 +349,7 @@ jobs:
         run: ls -lh packages/
 
       - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           files: packages/*.deb

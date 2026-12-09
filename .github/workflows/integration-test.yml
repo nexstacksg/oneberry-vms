@@ -5,6 +5,10 @@ on:
     branches:
       - main
       - 'feature/**'
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    # Keep the same gates on the explicitly stacked hardening PRs.
+    branches: [main, 'codex/hardening-*']
   workflow_dispatch:
 
 permissions:
@@ -12,8 +16,17 @@ permissions:
   checks: write
   pull-requests: write
 
+# A generated Rust follow-up queues behind its source run instead of cancelling
+# work that just passed. Other pushes and PR updates still supersede older runs.
+# Match commit metadata: deploy-key pushes are attributed to the key owner.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: >-
+    ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.author.email == '41898282+github-actions[bot]@users.noreply.github.com' && startsWith(github.event.head_commit.message, 'lightnvr-rs: regenerate from C')) }}
+
 jobs:
   unity-tests:
+    if: github.event.action != 'closed'
     name: Unity C Tests (Layer 1 + Layer 2)
     runs-on: ubuntu-latest
     container: debian:sid-slim
@@ -32,74 +45,64 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
+            libavfilter-dev \
             libsqlite3-dev \
             libuv1-dev \
             libllhttp-dev \
             libcurl4-openssl-dev \
             libcjson-dev \
             libmbedtls-dev \
+            libmosquitto-dev \
             lcov \
             curl \
             gpg
 
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           submodules: false
+
+      - name: Checkout FAAC submodule
+        run: |
+          # Keep optional go2rtc/LiteRT sources out of these builds.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/faac
+
+      - name: Check embedded migration generation
+        run: |
+          python3 tests/unit/test_embedded_migration_generator.py
+          python3 scripts/generate_embedded_migrations.py \
+            --check db/migrations include/database/db_embedded_migrations.h
+
+      - name: Test release orchestration
+        run: python3 tests/unit/test_release.py
+
+      - name: Reject submodule changes in version commits
+        run: python3 scripts/release.py --check-version-commit
 
       - name: Build Unity tests
         run: |
           mkdir -p build
           cd build
+          # Concurrent tests need atomic gcov counters to avoid corrupt coverage.
           cmake .. \
             -DCMAKE_BUILD_TYPE=Debug \
             -DBUILD_TESTS=ON \
             -DENABLE_SOD=OFF \
             -DENABLE_GO2RTC=OFF \
             -DENABLE_MQTT=OFF \
-            -DCMAKE_C_FLAGS="--coverage" \
+            -DENABLE_SSL=ON \
+            -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic" \
             -DCMAKE_EXE_LINKER_FLAGS="--coverage"
-          make -j$(nproc) \
-            test_storage_pressure \
-            test_storage_pressure_extended \
-            test_detection_result_structures \
-            test_storage_retention_sqlite \
-            test_config \
-            test_logger \
-            test_strings \
-            test_memory \
-            test_request_response \
-            test_shutdown_coordinator \
-            test_detection_config \
-            test_detection_model_motion \
-            test_db_streams \
-            test_db_recordings_extended \
-            test_db_detections \
-            test_db_zones \
-            test_db_events \
-            test_db_auth \
-            test_db_transactions \
-            test_db_maintenance \
-            test_db_query_builder \
-            test_logger_json \
-            test_batch_delete_progress \
-            test_db_motion_config \
-            test_db_recordings_sync \
-            test_httpd_utils \
-            test_zone_filter \
-            test_onvif_soap_fault \
-            test_stream_manager \
-            test_stream_state \
-            test_packet_buffer \
-            test_timestamp_manager
+          cmake --build . --parallel "$(nproc)" --target ci-unit-tests
           echo "Unity test binaries built:"
           ls -la bin/test_*
 
       - name: Run Unity tests
         run: |
           cd build
-          ctest --output-on-failure -V \
-            -R "test_storage_pressure$|test_storage_pressure_extended|test_detection_result_structures|test_storage_retention_sqlite|test_config|test_logger|test_strings|test_memory|test_request_response|test_shutdown_coordinator|test_detection_config|test_detection_model_motion|test_db_streams|test_db_recordings_extended|test_db_detections|test_db_zones|test_db_events|test_db_auth|test_db_transactions|test_db_maintenance|test_db_query_builder|test_logger_json|test_batch_delete_progress|test_db_motion_config|test_db_recordings_sync|test_httpd_utils|test_zone_filter|test_onvif_soap_fault|test_stream_manager|test_stream_state|test_packet_buffer|test_timestamp_manager"
+          ctest --output-on-failure --no-tests=error -V -L '^ci-unit$'
 
       - name: Generate coverage report
         if: always()
@@ -133,7 +136,7 @@ jobs:
           echo "Coverage report generated at coverage-report/"
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: c-coverage-report
@@ -141,29 +144,499 @@ jobs:
           retention-days: 30
 
       - name: Upload to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         if: always()
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
+          # Upload only the LCOV report after its source/test exclusions.
+          disable_search: true
+          plugins: noop
           files: build/coverage_filtered.info
           flags: unity-c
           name: lightnvr-c-coverage
           fail_ci_if_error: false
 
       - name: Upload test results on failure
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: unity-test-results
           path: build/Testing/
           retention-days: 7
 
-  playwright-tests:
-    name: Playwright Integration Tests (Layer 3)
+  system-health-tests:
+    if: github.event.action != 'closed'
+    name: System Health Release Gates (P0/P1, P2/P4, optional P3)
     needs: unity-tests
     runs-on: ubuntu-latest
     container: debian:sid-slim
     timeout-minutes: 30
+
+    steps:
+      - name: Install build and broker dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            git \
+            build-essential \
+            cmake \
+            pkg-config \
+            python3 \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libavfilter-dev \
+            libswresample-dev \
+            libsqlite3-dev \
+            libuv1-dev \
+            libllhttp-dev \
+            libcurl4-openssl-dev \
+            libcjson-dev \
+            libmbedtls-dev \
+            libmosquitto-dev \
+            mosquitto \
+            mosquitto-clients \
+            lcov \
+            gpg \
+            jq \
+            shellcheck \
+            ca-certificates \
+            curl \
+            xz-utils
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      - name: Checkout FAAC submodule
+        run: |
+          # Keep optional go2rtc/LiteRT sources out of these builds.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/faac
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+
+      - name: Build MQTT-enabled health binaries
+        run: |
+          cmake -S . -B build/health-ci \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTS=ON \
+            -DENABLE_SOD=OFF \
+            -DENABLE_GO2RTC=OFF \
+            -DENABLE_LITERT=OFF \
+            -DENABLE_MQTT=ON \
+            -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+          cmake --build build/health-ci -- -j2
+
+      - name: Build MQTT-disabled variant
+        run: |
+          cmake -S . -B build/health-no-mqtt-ci \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTS=ON \
+            -DENABLE_SOD=OFF \
+            -DENABLE_GO2RTC=OFF \
+            -DENABLE_LITERT=OFF \
+            -DENABLE_MQTT=OFF
+          cmake --build build/health-no-mqtt-ci \
+            --target lightnvr test_system_health_policy -- -j2
+
+      - name: P0/P1 portable collection and incident gate
+        run: |
+          ctest --test-dir build/health-ci --output-on-failure \
+            -R 'test_system_health_(types|proc|cgroup|filesystem|process|thermal|network|clock|policy|sampler|evaluator|storage)$|test_recording_io_metrics$|test_health_helper_runner$'
+
+      - name: Install browser tooling for UI unit and integration checks
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: P2/P4 event, presence, API, and UI-unit gate
+        run: |
+          ctest --test-dir build/health-ci --output-on-failure \
+            -R 'test_db_system_health_incidents$|test_mqtt_presence$|test_mqtt_destination_client$|test_api_handlers_(system_health|metrics)$|test_system_health_(self_observability|restart)$'
+          npm --prefix web ci
+          TZ=America/New_York npm --prefix web test -- --runInBand
+          npm --prefix web run build
+
+      - name: Optional P3 provider contract gate
+        run: |
+          ctest --test-dir build/health-ci --output-on-failure \
+            -R 'test_system_health_hardware$|test_smartctl_provider$|test_kernel_log_provider$'
+
+      - name: Deterministic replay and resource gates
+        run: |
+          build/health-ci/bin/test_system_health_benchmark \
+            --samples 360 --heap-limit-bytes 524288 --cpu-ratio-limit 0.005
+          SYSTEM_HEALTH_BENCHMARK="$GITHUB_WORKSPACE/build/health-ci/bin/test_system_health_benchmark" \
+            T24_SKIP_DOCKER=1 scripts/run-system-health-replay.sh --all
+
+      - name: Real-broker LWT and stale-heartbeat gate
+        run: |
+          LIGHTNVR_TEST_BIN="$GITHUB_WORKSPACE/build/health-ci/bin/lightnvr" \
+            LIGHTNVR_TEST_CONFIG="$GITHUB_WORKSPACE/config/lightnvr-health-test.ini" \
+            scripts/test-system-health-presence.sh
+
+      - name: Health API, MQTT, and browser integration gate
+        run: |
+          LIGHTNVR_TEST_BIN="$GITHUB_WORKSPACE/build/health-ci/bin/lightnvr" \
+            LIGHTNVR_TEST_CONFIG="$GITHUB_WORKSPACE/config/lightnvr-health-test.ini" \
+            LIGHTNVR_SKIP_GO2RTC=1 \
+            npx playwright test \
+              tests/integration/specs/system-health.api.spec.ts \
+              tests/integration/specs/system-health-mqtt.api.spec.ts \
+              tests/integration/specs/system-health.ui.spec.ts \
+              tests/integration/specs/system-health-settings.ui.spec.ts
+
+      - name: Generate system health coverage report
+        if: always()
+        run: |
+          lcov --capture \
+               --directory build/health-ci \
+               --output-file build/health-ci/coverage.info \
+               --ignore-errors mismatch,inconsistent,negative
+          lcov --remove build/health-ci/coverage.info \
+               '/usr/*' \
+               '*/third_party/*' \
+               '*/external/*' \
+               '*/tests/*' \
+               --output-file build/health-ci/coverage_filtered.info \
+               --ignore-errors unused,inconsistent,negative
+          lcov --list build/health-ci/coverage_filtered.info \
+               --ignore-errors inconsistent,negative
+
+      - name: Upload system health coverage to Codecov
+        uses: codecov/codecov-action@v7
+        if: always()
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Upload only the LCOV report after its source/test exclusions.
+          disable_search: true
+          plugins: noop
+          files: build/health-ci/coverage_filtered.info
+          flags: system-health
+          name: lightnvr-system-health-coverage
+          fail_ci_if_error: false
+
+      - name: Upload health test artifacts
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: system-health-test-results
+          path: |
+            build/health-ci/Testing/
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  contract-tests:
+    if: github.event.action != 'closed'
+    name: Permission-aware API and browser contracts
+    runs-on: ubuntu-latest
+    container: debian:sid-slim
+    timeout-minutes: 30
+    steps:
+      - name: Install native dependencies
+        run: |
+          apt-get update
+          apt-get install -y git build-essential cmake pkg-config python3 ca-certificates ffmpeg lcov curl gnupg \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev \
+            libswresample-dev libsqlite3-dev libuv1-dev libllhttp-dev \
+            libcurl4-openssl-dev libcjson-dev libmbedtls-dev libmosquitto-dev
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - name: Checkout FAAC
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/faac
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install tools and browser
+        run: |
+          npm ci
+          npm ci --prefix web
+          npx playwright install --with-deps chromium
+      - name: Build isolated JSON contract variant
+        run: |
+          cmake -S . -B build/contracts-ci -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON \
+            -DENABLE_SOD=OFF -DENABLE_LITERT=OFF -DENABLE_GO2RTC=OFF \
+            -DENABLE_MQTT=ON -DENABLE_SSL=ON \
+            -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+          cmake --build build/contracts-ci --parallel 2 --target lightnvr \
+            test_authorization_snapshot test_openapi_projection test_api_handlers_openapi \
+            test_recording_camera_scope
+          npm --prefix web run build
+      - name: Validate native projection and independent schemas
+        run: |
+          mkdir -p build/contracts-ci/projections
+          LIGHTNVR_OPENAPI_OUTPUT_DIR="$GITHUB_WORKSPACE/build/contracts-ci/projections" \
+            ctest --test-dir build/contracts-ci --output-on-failure --no-tests=error \
+              -R '^test_(authorization_snapshot|openapi_projection|api_handlers_openapi|recording_camera_scope)$'
+          npm run contracts:lint -- --projections build/contracts-ci/projections
+          npm run contracts:check
+          npm run contracts:typecheck
+      - name: Isolated fixture ownership checks
+        env:
+          LIGHTNVR_CONTRACT_BIN: ${{ github.workspace }}/build/contracts-ci/bin/lightnvr
+        run: |
+          node --test tests/contracts/fixture-server.test.mjs
+          python3 tests/reliability/test_qualification_cleanup.py
+      - name: Real-server API contracts
+        env:
+          LIGHTNVR_CONTRACT_MQTT: "1"
+          LIGHTNVR_CONTRACT_BIN: ${{ github.workspace }}/build/contracts-ci/bin/lightnvr
+          PLAYWRIGHT_JSON_OUTPUT_FILE: build/contracts-ci/api-raw.json
+        run: npx playwright test -c tests/contracts/playwright.config.ts --project=api --workers=1 --retries=0 --forbid-only --reporter=list,json
+      - name: Real-server browser contracts
+        env:
+          LIGHTNVR_CONTRACT_BIN: ${{ github.workspace }}/build/contracts-ci/bin/lightnvr
+          PLAYWRIGHT_JSON_OUTPUT_FILE: build/contracts-ci/ui-raw.json
+        run: npx playwright test -c tests/contracts/playwright.config.ts --project=ui --workers=1 --retries=0 --forbid-only --reporter=list,json
+      - name: Generate real-server contract coverage
+        if: always() && hashFiles('build/contracts-ci/bin/lightnvr') != ''
+        run: |
+          # Fixture teardown waits for graceful SIGTERM exit, which flushes the
+          # actual request-handler counters. Keep the optimized Release variant.
+          lcov --capture \
+               --directory build/contracts-ci \
+               --output-file build/contracts-ci/coverage.info \
+               --ignore-errors mismatch,inconsistent,negative
+          # Allowlist project C sources: no test files, dependencies, traces or
+          # fixture payloads belong in the coverage upload.
+          lcov --extract build/contracts-ci/coverage.info \
+               "$GITHUB_WORKSPACE/src/*" \
+               --output-file build/contracts-ci/coverage_filtered.info \
+               --ignore-errors inconsistent,negative
+          lcov --list build/contracts-ci/coverage_filtered.info \
+               --ignore-errors inconsistent,negative
+      - name: Upload real-server contract coverage to Codecov
+        uses: codecov/codecov-action@v7
+        if: always() && hashFiles('build/contracts-ci/coverage_filtered.info') != ''
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          disable_search: true
+          plugins: noop
+          files: build/contracts-ci/coverage_filtered.info
+          flags: api-contracts
+          name: lightnvr-api-contracts-coverage
+          fail_ci_if_error: false
+      - name: Prepare credential-free contract status artifacts
+        if: always()
+        run: |
+          # Raw reports/traces can contain synthetic credentials. Publish only
+          # declared test titles, statuses and timing, never errors/attachments.
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          root = pathlib.Path('build/contracts-ci')
+          output = root / 'status'
+          output.mkdir(parents=True, exist_ok=True)
+          missing = []
+          for project in ('api', 'ui'):
+              source = root / f'{project}-raw.json'
+              if not source.is_file():
+                  missing.append(project)
+                  continue
+              report = json.loads(source.read_text())
+              rows = []
+              def visit(suite):
+                  for spec in suite.get('specs', []):
+                      for test in spec.get('tests', []):
+                          rows.append({'title': spec['title'], 'status': test['status'],
+                              'results': [{'status': r['status'], 'duration': r['duration']}
+                                          for r in test.get('results', [])]})
+                  for child in suite.get('suites', []):
+                      visit(child)
+              for suite in report.get('suites', []):
+                  visit(suite)
+              if not rows:
+                  raise SystemExit(f'Empty {project} contract report')
+              (output / f'{project}.json').write_text(json.dumps({'tests': rows}, indent=2))
+          binary = root / 'bin/lightnvr'
+          if binary.is_file():
+              (output / 'binary.sha256').write_text(hashlib.sha256(binary.read_bytes()).hexdigest() + '\n')
+          if missing:
+              raise SystemExit('Missing contract reports: ' + ', '.join(missing))
+          PY
+      - name: Upload sanitized contract results
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: permission-aware-contract-status
+          path: build/contracts-ci/status/
+          if-no-files-found: error
+          retention-days: 14
+
+  go2rtc-unit-tests:
+    if: github.event.action != 'closed'
+    name: go2rtc Unity Tests (T12 + T15)
+    needs: unity-tests
+    runs-on: ubuntu-latest
+    container: debian:sid-slim
+    timeout-minutes: 15
+
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y \
+            git \
+            build-essential \
+            cmake \
+            pkg-config \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libavfilter-dev \
+            libsqlite3-dev \
+            libuv1-dev \
+            libllhttp-dev \
+            libcurl4-openssl-dev \
+            libcjson-dev \
+            libmbedtls-dev \
+            libyaml-dev \
+            lcov \
+            golang-go python3 \
+            ffmpeg openssl \
+            curl \
+            ca-certificates \
+            gpg
+
+      - name: Checkout (with go2rtc submodule)
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Build go2rtc from vendored submodule
+        run: |
+          cd go2rtc
+          GOTOOLCHAIN=auto go test -race ./internal/http ./internal/mediaauth ./internal/api/ws ./internal/webrtc ./internal/mp4 ./internal/hls -count=1 -timeout=180s
+          GOTOOLCHAIN=auto CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w" -trimpath -o go2rtc
+          chmod +x go2rtc
+          ./go2rtc --version
+          echo "GO2RTC_TEST_BINARY=$GITHUB_WORKSPACE/go2rtc/go2rtc" >> "$GITHUB_ENV"
+
+      - name: Configure with go2rtc enabled (+coverage)
+        run: |
+          mkdir -p build
+          cd build
+          # --coverage on both CFLAGS and linker so the new yaml/go2rtc
+          # tests contribute to Codecov (previously the tests ran but
+          # their coverage was never uploaded, pinning patch coverage at
+          # ~0% for files only exercised here).
+          # Use atomic gcov counters for code exercised by multiple threads.
+          cmake .. \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_TESTS=ON \
+            -DENABLE_SOD=OFF \
+            -DENABLE_GO2RTC=ON \
+            -DENABLE_LITERT=OFF \
+            -DENABLE_MQTT=OFF \
+            -DENABLE_SSL=ON \
+            -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+
+      - name: Build go2rtc-related tests
+        run: |
+          cd build
+          make -j$(nproc) \
+            test_yaml_validate \
+            test_yaml_redact \
+            test_db_system_settings \
+            test_go2rtc_process_detection \
+            test_go2rtc_proxy_thread \
+            test_media_authority \
+            test_go2rtc_proxy_query \
+            test_go2rtc_websocket \
+            test_go2rtc_proxy_routing \
+            test_libuv_tls \
+            test_go2rtc_process_config_generation \
+            test_go2rtc_process_lifecycle \
+            test_go2rtc_process_ownership \
+            test_go2rtc_substream_registration \
+            test_go2rtc_binary_detection \
+            test_go2rtc_two_config_merge \
+            test_go2rtc_managed_listeners \
+            test_go2rtc_server_info \
+            lightnvr-ffmpeg-guard \
+            test_ffmpeg_guard_probe
+
+      - name: Run go2rtc-related tests
+        run: |
+          cd build
+          ctest --output-on-failure -V \
+            -R "test_go2rtc_proxy_query|test_go2rtc_websocket|test_media_authority|test_yaml_validate|test_yaml_redact|test_db_system_settings|test_go2rtc_process_detection|test_go2rtc_proxy_thread|test_go2rtc_proxy_routing|test_libuv_tls|test_go2rtc_process_config_generation|test_go2rtc_process_lifecycle|test_go2rtc_process_ownership|test_go2rtc_substream_registration|test_go2rtc_live_transcode|test_go2rtc_binary_detection|test_go2rtc_two_config_merge|test_go2rtc_managed_listeners|test_go2rtc_server_info|test_ffmpeg_guard"
+
+      - name: Generate coverage report
+        if: always()
+        run: |
+          cd build
+          lcov --capture \
+               --directory . \
+               --output-file coverage.info \
+               --ignore-errors mismatch
+
+          lcov --remove coverage.info \
+               '/usr/*' \
+               '*/third_party/*' \
+               '*/external/*' \
+               '*/tests/*' \
+               --output-file coverage_filtered.info \
+               --ignore-errors unused
+
+          lcov --list coverage_filtered.info
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        if: always()
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          # Upload only the LCOV report after its source/test exclusions.
+          disable_search: true
+          plugins: noop
+          files: build/coverage_filtered.info
+          flags: go2rtc-unity
+          name: lightnvr-go2rtc-coverage
+          fail_ci_if_error: false
+
+      - name: Upload test artifacts on failure
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: go2rtc-unity-test-results
+          path: build/Testing/
+          retention-days: 7
+
+  playwright-tests:
+    if: github.event.action != 'closed'
+    name: Playwright Integration Tests (Layer 3, shard ${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: unity-tests
+    runs-on: ubuntu-latest
+    container: debian:sid-slim
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep one worker per LightNVR instance, but split the suite across
+        # isolated jobs so shared database state cannot leak between workers.
+        # Shard total is derived from strategy.job-total; just extend this list.
+        shard: [1, 2, 3]
 
     steps:
       - name: Install system dependencies
@@ -178,6 +651,7 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
+            libavfilter-dev \
             libsqlite3-dev \
             libuv1-dev \
             libllhttp-dev \
@@ -188,21 +662,35 @@ jobs:
             curl \
             jq \
             golang-go \
-            nodejs \
-            npm \
             procps
 
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
+
+      - name: Checkout go2rtc and FAAC submodules
+        # LiteRT is disabled for this job and is much larger than go2rtc and FAAC, so
+        # avoid spending several minutes recursively cloning unused sources.
+        run: |
+          # actions/checkout records safe.directory outside the job container;
+          # add it inside the container before invoking Git in a later step.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 go2rtc third_party/faac
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
         with:
-          submodules: recursive
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
 
       - name: Build go2rtc from source
         run: |
           # Build go2rtc from the opensensor fork submodule
           cd go2rtc
           echo "Building go2rtc from source..."
-          CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w" -trimpath -o go2rtc
+          GOTOOLCHAIN=auto CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w" -trimpath -o go2rtc
           chmod +x go2rtc
           ./go2rtc --version || echo "go2rtc built successfully"
           echo "go2rtc binary size: $(stat -c%s go2rtc) bytes"
@@ -215,6 +703,7 @@ jobs:
           cmake .. \
             -DCMAKE_BUILD_TYPE=Release \
             -DENABLE_GO2RTC=ON \
+            -DENABLE_LITERT=OFF \
             -DGO2RTC_BINARY_PATH=$(pwd)/../go2rtc/go2rtc
           make -j$(nproc)
           echo "lightNVR built successfully"
@@ -232,6 +721,10 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
+
+      - name: Component browser regressions
+        if: ${{ matrix.shard == 1 }}
+        run: npm --prefix web run test:e2e -- --testPathPatterns='\.browser\.spec\.js$'
 
       - name: Run Playwright UI tests
         run: |
@@ -254,62 +747,17 @@ jobs:
           ls -la config/lightnvr-test.ini || echo "Config file NOT found"
           echo ""
 
-          # Try to manually start lightNVR to see if it works
-          echo "=== Attempting manual lightNVR start for diagnostics ==="
-          mkdir -p /tmp/lightnvr-test/recordings /tmp/lightnvr-test/go2rtc
-          timeout 10 ./build/bin/lightnvr -c config/lightnvr-test.ini &
-          MANUAL_PID=$!
-          echo "Started lightNVR manually with PID: $MANUAL_PID"
-          sleep 5
-
-          # Check if it's still running
-          if kill -0 $MANUAL_PID 2>/dev/null; then
-            echo "lightNVR is running (PID: $MANUAL_PID)"
-            # Check if it's listening on port 18080
-            if curl -s -u admin:admin http://localhost:18080/api/system > /dev/null 2>&1; then
-              echo "lightNVR is responding on port 18080"
-            else
-              echo "lightNVR is NOT responding on port 18080"
-              netstat -tlpn | grep 18080 || echo "Port 18080 is not listening"
-            fi
-          else
-            echo "lightNVR process exited"
-            wait $MANUAL_PID
-            echo "Exit code: $?"
-          fi
-
-          # Check logs
-          if [ -f /tmp/lightnvr-test/lightnvr.log ]; then
-            echo "=== lightNVR log (last 50 lines) ==="
-            tail -50 /tmp/lightnvr-test/lightnvr.log
-          else
-            echo "No log file at /tmp/lightnvr-test/lightnvr.log"
-          fi
-
-          # Kill the manual instance and ALL child processes it spawned
-          # (lightNVR starts go2rtc as a child; killing only $MANUAL_PID leaves
-          #  go2rtc alive on port 11984, causing playwright's lightNVR to fail
-          #  with "Cannot start go2rtc because port 11984 is already in use")
-          kill $MANUAL_PID 2>/dev/null || true
-          pkill -TERM -f lightnvr 2>/dev/null || true
-          pkill -TERM -f go2rtc  2>/dev/null || true
-          sleep 3
-          pkill -KILL -f lightnvr 2>/dev/null || true
-          pkill -KILL -f go2rtc  2>/dev/null || true
-          sleep 1
-
-          # Clean up for actual test run
-          rm -rf /tmp/lightnvr-test
-
           echo ""
-          echo "=== Running Playwright tests ==="
+          echo "=== Running Playwright shard ${{ matrix.shard }}/${{ strategy.job-total }} ==="
 
-          # Run Playwright tests with output capture.
-          # Avoid ${PIPESTATUS[0]} — it is bash-only and the container
-          # shell is /bin/sh (dash).  Capture the exit code directly.
+          # Stream output into the job log while preserving a copy for the
+          # failure artifact. This also leaves useful progress visible if a
+          # runner is cancelled externally.
           RESULT=0
-          npx playwright test --project=ui > playwright-output.log 2>&1 || RESULT=$?
-          cat playwright-output.log
+          set +e
+          npx playwright test --project=ui --shard=${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | tee playwright-output.log
+          RESULT=${PIPESTATUS[0]}
+          set -e
 
           if [ $RESULT -ne 0 ]; then
             echo ""
@@ -332,30 +780,31 @@ jobs:
             echo ""
             exit $RESULT
           fi
+        shell: bash
         env:
           CI: true
 
       - name: Upload Playwright report
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.shard }}
           path: playwright-report/
           retention-days: 30
 
       - name: Upload test screenshots
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: test-screenshots
+          name: test-screenshots-${{ matrix.shard }}
           path: test-results/
           retention-days: 7
 
       - name: Upload lightNVR logs
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: lightnvr-logs
+          name: lightnvr-logs-${{ matrix.shard }}
           path: |
             /tmp/lightnvr-test/
             playwright-output.log
@@ -370,4 +819,3 @@ jobs:
 
           # Clean up test artifacts
           rm -rf /tmp/lightnvr-test
-

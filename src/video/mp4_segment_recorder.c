@@ -1,3 +1,12 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
 /**
  * MP4 Segment Recorder
  *
@@ -9,6 +18,7 @@
  * - Managing segment rotation
  */
 
+#include "video/recording_file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -20,6 +30,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <libgen.h>
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
@@ -27,12 +39,17 @@
 #include <libavutil/time.h>
 #include <libavutil/mathematics.h>
 
+#include "core/config.h"
 #include "core/logger.h"
+#include "core/url_utils.h"
 #include "core/shutdown_coordinator.h"
+#include "utils/memory.h"
+#include "utils/strings.h"
 #include "video/mp4_writer.h"
 #include "video/mp4_writer_internal.h"
 #include "video/mp4_segment_recorder.h"
 #include "telemetry/stream_metrics.h"
+#include "telemetry/recording_io_metrics.h"
 
 // DTS/PTS limits for MP4 format handling
 // MP4 containers use a signed 32-bit time scale; exceeding this can cause failures.
@@ -70,6 +87,12 @@
 // segment duration; this bound keeps the recorder scheduler from falling behind
 // when a camera does not.
 #define NORMAL_KEYFRAME_WAIT_TIMEOUT_S 2
+
+/* Continuous recordings default to 15-minute segments. With several cameras,
+ * waiting for segment close before releasing clean output pages can charge
+ * gigabytes of page cache to a memory-limited container. Flush and evict in
+ * bounded increments instead. */
+#define RECORDING_CACHE_RELEASE_INTERVAL_BYTES (32LL * 1024LL * 1024LL)
 
 // Small fixed offset used to maintain timestamp continuity between segments.
 // Expressed in stream time_base units; currently set to 1 (minimum positive
@@ -114,6 +137,70 @@ static int64_t calculate_frame_duration_from_stream(const AVStream *stream) {
     }
 
     return 1;
+}
+
+static void maybe_release_recording_file_cache(AVFormatContext *output_ctx,
+                                                int *cache_fd,
+                                                off_t *released_through) {
+    if (!output_ctx || !output_ctx->pb || !cache_fd || *cache_fd < 0 ||
+        !released_through) {
+        return;
+    }
+
+    int64_t position = avio_tell(output_ctx->pb);
+    off_t current_position = (off_t)position;
+    if (position < 0 || (int64_t)current_position != position ||
+        !file_cache_release_due(*released_through, current_position,
+                                (off_t)RECORDING_CACHE_RELEASE_INTERVAL_BYTES)) {
+        return;
+    }
+
+    /* Move FFmpeg's userspace AVIO buffer into the kernel before syncing and
+     * evicting the completed range through the second descriptor. */
+    avio_flush(output_ctx->pb);
+    int release_rc = file_cache_flush_and_release(
+        *cache_fd, *released_through, current_position - *released_through);
+    if (release_rc == 0) {
+        *released_through = current_position;
+        return;
+    }
+
+    log_warn("Disabling recording page-cache release after flush failed: %s",
+             strerror(release_rc));
+    close(*cache_fd);
+    *cache_fd = -1;
+}
+
+static void release_all_recording_file_cache(int *cache_fd,
+                                             const char *output_file) {
+    if (!cache_fd || *cache_fd < 0) {
+        return;
+    }
+
+    /* The MP4 faststart trailer can revisit earlier pages, so release the
+     * entire file after recording_file_close(), not only the last incremental range. */
+    int release_rc = file_cache_flush_and_release(*cache_fd, 0, 0);
+    if (release_rc != 0) {
+        log_warn("Failed to release recording page cache for %s: %s",
+                 output_file ? output_file : "[unknown-file]",
+                 strerror(release_rc));
+    }
+    close(*cache_fd);
+    *cache_fd = -1;
+}
+
+void mp4_segment_rescale_packet_ts(AVPacket *pkt,
+                                   const AVStream *input_stream,
+                                   const AVStream *output_stream) {
+    if (!pkt || !input_stream || !output_stream) {
+        return;
+    }
+
+    av_packet_rescale_ts(pkt, input_stream->time_base, output_stream->time_base);
+}
+
+bool mp4_segment_audio_error_requires_input_refresh(int error) {
+    return error == AVERROR(EINVAL);
 }
 
 /**
@@ -208,6 +295,17 @@ static int interrupt_callback(void *ctx) {
     return 0;
 }
 
+/* Retrying these on the next packet cannot succeed, so end the segment now. */
+static bool is_terminal_storage_write_error(int error) {
+    return error == AVERROR(ENOSPC) || error == AVERROR(EIO) || error == AVERROR(EROFS);
+}
+
+static void notify_recording_activity(record_segment_activity_cb activity_cb, void *cb_ctx) {
+    if (activity_cb) {
+        activity_cb(cb_ctx);
+    }
+}
+
 /**
  * Initialize the MP4 segment recorder
  * This function should be called during program startup
@@ -251,13 +349,20 @@ void mp4_segment_recorder_init(void) {
  * @param has_audio Flag indicating whether to include audio in the recording
  * @param input_ctx_ptr Pointer to the input context for this stream (reused between segments)
  * @param segment_info_ptr Pointer to the segment info for this stream
+ * @param started_cb Optional callback invoked once when the first keyframe is detected
+ * @param activity_cb Optional callback invoked when input packet activity is observed
+ * @param cb_ctx Opaque context pointer passed to started_cb and activity_cb
  * @param shutdown_flag Optional pointer to per-thread atomic shutdown flag (checked by interrupt callback)
  * @return 0 on success, negative value on error
  */
 int record_segment(const char *rtsp_url, const char *output_file, int duration, int has_audio,
                    AVFormatContext **input_ctx_ptr, segment_info_t *segment_info_ptr,
-                   record_segment_started_cb started_cb, void *cb_ctx,
+                   record_segment_started_cb started_cb,
+                   record_segment_activity_cb activity_cb, void *cb_ctx,
                    atomic_int *shutdown_flag) {
+    if (g_config.audio_disabled) {
+        has_audio = 0;
+    }
     int ret = 0;
     AVFormatContext *input_ctx = NULL;
     AVFormatContext *output_ctx = NULL;
@@ -267,6 +372,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     int video_stream_idx = -1;
     int audio_stream_idx = -1;
     bool needs_audio_transcoding = false;
+    bool reuse_input_context = true;
+    bool shutdown_detected = false;
+    int recording_cache_fd = -1;
+    off_t recording_cache_released_through = 0;
     AVStream *out_video_stream = NULL;
     AVStream *out_audio_stream = NULL;
     int64_t first_video_dts = AV_NOPTS_VALUE;
@@ -277,10 +386,16 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     int64_t last_video_pts = AV_NOPTS_VALUE;
     int64_t last_audio_dts = AV_NOPTS_VALUE;
     int64_t last_audio_pts = AV_NOPTS_VALUE;
+    int64_t next_transcoded_audio_pts = AV_NOPTS_VALUE;
     int audio_packet_count = 0;
     int video_packet_count = 0;
     int64_t start_time = 0;  // CRITICAL FIX: Initialize to 0 to prevent using uninitialized value
     int segment_index = 0;
+    // DTS-based segment end threshold (preferred over wall-clock for accuracy).
+    // Set once when the first video DTS is known; compared against un-rebased
+    // camera DTS values in the main packet loop to fire at exactly duration
+    // seconds of media time rather than wall-clock time.
+    int64_t segment_end_dts = AV_NOPTS_VALUE;
     // Invoke-once guard for started callback
     bool started_cb_called = false;
     // Flag to track if trailer has been written (initialized here so cleanup can
@@ -309,12 +424,26 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 		segment_info_ptr->pending_video_keyframe = NULL;
 	}
 
+    if (!*input_ctx_ptr) {
+        segment_info_ptr->fps_measurement = (stream_frame_rate_measurement_t){0};
+        // A new encoder has its own priming delay and timestamp origin, even
+        // when the same reader retries without recreating segment_info.
+        segment_info_ptr->segment_index = 0;
+        segment_info_ptr->last_frame_was_key = false;
+    }
+
     // BUGFIX: Use per-stream segment info instead of global static variable
     segment_index = segment_info_ptr->segment_index + 1;
 
     log_info("Starting new segment with index %d", segment_index);
 
-    log_info("Recording from %s", rtsp_url);
+    char safe_rtsp_url[MAX_URL_LENGTH];
+    if (url_redact_for_logging(rtsp_url, safe_rtsp_url,
+                               sizeof(safe_rtsp_url)) != 0) {
+        safe_strcpy(safe_rtsp_url, "[invalid-url]", sizeof(safe_rtsp_url), 0);
+    }
+
+    log_info("Recording from %s", safe_rtsp_url);
     log_info("Output file: %s", output_file);
     log_info("Duration: %d seconds", duration);
 
@@ -334,6 +463,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         // This allows us to interrupt blocking operations like av_read_frame during shutdown
         input_ctx = avformat_alloc_context();
         if (!input_ctx) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        ENOMEM);
             log_error("Failed to allocate input context");
             ret = -1;
             goto cleanup;
@@ -361,21 +493,21 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         // parameters from go2rtc's RTSP output.  Use the FFmpeg defaults (5s / 5MB)
         // to give go2rtc enough time to connect to the upstream camera and start
         // forwarding frames — the dead-recording timer issue is separately handled
-        // by updating last_packet_time during retries.
+        // by updating the writer activity heartbeat during packet reads/retries.
         av_dict_set(&opts, "analyzeduration", "5000000", 0);  // 5 seconds (FFmpeg default)
         av_dict_set(&opts, "probesize", "5242880", 0);        // 5 MB (5 * 1024 * 1024 bytes, FFmpeg default)
 
         // Open input
-        log_info("Opening RTSP connection to %s (analyzeduration=5s, probesize=5MB)", rtsp_url);
+        log_info("Opening RTSP connection to %s (analyzeduration=5s, probesize=5MB)", safe_rtsp_url);
         ret = avformat_open_input(&input_ctx, rtsp_url, NULL, &opts);
         if (ret < 0) {
             char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
             av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
             if (ret == AVERROR_EXIT) {
                 log_warn("RTSP open interrupted (AVERROR_EXIT) for %s — "
-                         "thread shutdown was requested during connection", rtsp_url);
+                         "thread shutdown was requested during connection", safe_rtsp_url);
             } else {
-                log_error("Failed to open RTSP input %s: %d (%s)", rtsp_url, ret, error_buf);
+                log_error("Failed to open RTSP input %s: %d (%s)", safe_rtsp_url, ret, error_buf);
             }
 
             // Ensure input_ctx is NULL after a failed open
@@ -389,15 +521,15 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         }
 
         // Find stream info
-        log_info("Probing stream info for %s ...", rtsp_url);
+        log_info("Probing stream info for %s ...", safe_rtsp_url);
         ret = avformat_find_stream_info(input_ctx, NULL);
         if (ret < 0) {
             char err_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
             av_strerror(ret, err_buf, sizeof(err_buf));
-            log_error("Failed to find stream info for %s: %d (%s)", rtsp_url, ret, err_buf);
+            log_error("Failed to find stream info for %s: %d (%s)", safe_rtsp_url, ret, err_buf);
             goto cleanup;
         }
-        log_info("Stream info detected for %s: %d streams", rtsp_url, input_ctx->nb_streams);
+        log_info("Stream info detected for %s: %d streams", safe_rtsp_url, input_ctx->nb_streams);
     }
 
     // Log input stream info
@@ -469,6 +601,11 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     if (avcodec_open2(probe_ctx, probe_decoder, NULL) >= 0) {
                         AVPacket *probe_pkt = av_packet_alloc();
                         AVFrame *probe_frame = av_frame_alloc();
+                        if (!probe_pkt || !probe_frame) {
+                            recording_io_report_failure(
+                                RECORDING_IO_RESOURCE_RECORDING,
+                                RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
+                        }
                         if (probe_pkt && probe_frame) {
                             int64_t probe_start = av_gettime();
                             // 60-second ceiling: go2rtc withholds video until it
@@ -525,6 +662,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                                 int probe_ret = av_read_frame(input_ctx, probe_pkt);
                                 if (probe_ret < 0) {
                                     if (probe_ret == AVERROR(EAGAIN)) {
+                                        notify_recording_activity(activity_cb, cb_ctx);
                                         av_usleep(10000);
                                         continue;
                                     }
@@ -534,6 +672,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                                              "probe: %s", err_buf);
                                     break;
                                 }
+                                notify_recording_activity(activity_cb, cb_ctx);
 
                                 if (probe_pkt->stream_index == video_stream_idx) {
                                     probe_packets++;
@@ -597,6 +736,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // Create output context
     ret = avformat_alloc_output_context2(&output_ctx, NULL, "mp4", output_file);
     if (ret < 0 || !output_ctx) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE,
+                                    ret < 0 ? ret : ENOMEM);
         log_error("Failed to create output context: %d", ret);
         goto cleanup;
     }
@@ -604,6 +746,8 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // Add video stream
     out_video_stream = avformat_new_stream(output_ctx, NULL);
     if (!out_video_stream) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to create output video stream");
         ret = -1;
         goto cleanup;
@@ -675,6 +819,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
                     out_audio_stream = avformat_new_stream(output_ctx, NULL);
                     if (!out_audio_stream) {
+                        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                                    RECORDING_IO_OPERATION_ALLOCATE,
+                                                    ENOMEM);
                         log_error("Failed to create output audio stream");
                         avcodec_parameters_free(&transcoded_params);
                         ret = -1;
@@ -690,7 +837,11 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     }
 
                     out_audio_stream->codecpar->codec_tag = 0;
-                    out_audio_stream->time_base = input_ctx->streams[audio_stream_idx]->time_base;
+                    /* AAC packet timestamps and durations use sample ticks,
+                     * independent of the rounded source PCM packet clock. */
+                    out_audio_stream->time_base = out_audio_stream->codecpar->sample_rate > 0
+                        ? (AVRational){1, out_audio_stream->codecpar->sample_rate}
+                        : input_ctx->streams[audio_stream_idx]->time_base;
                 } else {
                     log_error("Failed to transcode %s audio to AAC: %d — disabling audio", codec_name, transcode_ret);
                     has_audio = 0;
@@ -704,6 +855,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             // Compatible codec — copy parameters directly
             out_audio_stream = avformat_new_stream(output_ctx, NULL);
             if (!out_audio_stream) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_ALLOCATE,
+                                            ENOMEM);
                 log_error("Failed to create output audio stream");
                 ret = -1;
                 goto cleanup;
@@ -726,8 +880,12 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
     // Use faststart to move moov atom to beginning for better compatibility
     // This creates standard MP4 files that play in all applications
-    // The + prefix adds to existing flags rather than replacing them
-    av_dict_set(&out_opts, "movflags", "+faststart", 0);
+    // The + prefix adds to existing flags rather than replacing them.
+    // [storage] mp4_faststart = false skips it: the rewrite re-reads and
+    // re-writes the whole segment, which triples the I/O on a NAS.
+    if (config_get_mp4_faststart(&g_config)) {
+        av_dict_set(&out_opts, "movflags", "+faststart", 0);
+    }
 
     // CRITICAL FIX: Validate output_file parameter before attempting to open
     if (!output_file || output_file[0] == '\0') {
@@ -746,19 +904,11 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // Log the output file path for debugging
     log_debug("Attempting to open output file: %s", output_file);
 
-    // Remove any existing output file before opening.
-    // Call unlink() directly without a prior stat() check to avoid a
-    // time-of-check time-of-use (TOCTOU) race condition. ENOENT simply
-    // means the file did not exist, which is fine.
-    if (unlink(output_file) != 0 && errno != ENOENT) {
-        log_warn("Failed to remove existing output file: %s (error: %s)",
-                output_file, strerror(errno));
-        // Continue anyway, avio_open might still succeed (e.g. overwrite)
-    }
-
     // Open output file
-    ret = avio_open(&output_ctx->pb, output_file, AVIO_FLAG_WRITE);
+    ret = recording_file_open(&output_ctx->pb, output_file);
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_OPEN, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to open output file: %d (%s)", ret, error_buf);
@@ -767,17 +917,14 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         // Additional diagnostics
         char *dir_path = strdup(output_file);
         if (dir_path) {
-            char *last_slash = strrchr(dir_path, '/');
-            if (last_slash) {
-                *last_slash = '\0';
-                struct stat dir_st;
-                if (stat(dir_path, &dir_st) != 0) {
-                    log_error("Directory does not exist: %s", dir_path);
-                } else if (!S_ISDIR(dir_st.st_mode)) {
-                    log_error("Path exists but is not a directory: %s", dir_path);
-                } else if (access(dir_path, W_OK) != 0) {
-                    log_error("Directory is not writable: %s", dir_path);
-                }
+            char *dir = dirname(dir_path);
+            struct stat dir_st;
+            if (stat(dir, &dir_st) != 0) {
+                log_error("Directory does not exist: %s", dir_path);
+            } else if (!S_ISDIR(dir_st.st_mode)) {
+                log_error("Path exists but is not a directory: %s", dir_path);
+            } else if (access(dir_path, W_OK) != 0) {
+                log_error("Directory is not writable: %s", dir_path);
             }
             free(dir_path);
         }
@@ -786,6 +933,12 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     }
 
     log_debug("Successfully opened output file: %s", output_file);
+
+    recording_cache_fd = open(output_file, O_RDWR | O_CLOEXEC);
+    if (recording_cache_fd < 0) {
+        log_debug("Recording page-cache control unavailable for %s: %s",
+                  output_file, strerror(errno));
+    }
 
     // Defensive: if we somehow reach here with 0x0 dimensions (should be caught
     // above), fail rather than writing a broken MP4 header.
@@ -798,6 +951,8 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // Write file header
     ret = avformat_write_header(output_ctx, &out_opts);
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_HEADER, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to write header: %d (%s)", ret, error_buf);
@@ -847,9 +1002,24 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         goto cleanup;
     }
 
+    log_debug("Video packet time base: input=%d/%d, muxer=%d/%d",
+              input_ctx->streams[video_stream_idx]->time_base.num,
+              input_ctx->streams[video_stream_idx]->time_base.den,
+              out_video_stream->time_base.num,
+              out_video_stream->time_base.den);
+    if (out_audio_stream && audio_stream_idx >= 0) {
+        log_debug("Audio packet time base: input=%d/%d, muxer=%d/%d",
+                  input_ctx->streams[audio_stream_idx]->time_base.num,
+                  input_ctx->streams[audio_stream_idx]->time_base.den,
+                  out_audio_stream->time_base.num,
+                  out_audio_stream->time_base.den);
+    }
+
     // Initialize packet - ensure it's properly allocated and initialized
     pkt = av_packet_alloc();
     if (!pkt) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate packet");
         ret = AVERROR(ENOMEM);
         goto cleanup;
@@ -871,11 +1041,6 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     bool found_first_keyframe = false;
     // Flag to track if we're waiting for the final key frame
     bool waiting_for_final_keyframe = false;
-    // Flag to track if shutdown was detected
-    bool shutdown_detected = false;
-    // If the RTSP/go2rtc input ends before we intentionally reached the
-    // segment boundary, this is a source failure rather than a valid segment.
-    bool premature_stream_end = false;
 
     // CRITICAL FIX: Ensure input_ctx is valid before entering the main loop
     if (!input_ctx) {
@@ -893,32 +1058,30 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             shutdown_detected = true;
         }
 
-        // Check if we've reached the duration limit
+        // Wall-clock fallback: fire the keyframe-wait when the wall clock
+        // indicates the full configured duration has elapsed.  The primary
+        // mechanism is the DTS-based check inside the video packet block below;
+        // this fallback handles streams where DTS is unavailable (AV_NOPTS_VALUE)
+        // or unreliable.  Using exactly `duration` (not `duration - 1`) avoids
+        // the systematic 1-second short bias that the old early-trigger produced.
         if (duration > 0 && !waiting_for_final_keyframe && !shutdown_detected) {
             int64_t elapsed_seconds = (av_gettime() - start_time) / 1000000;
-
-            // If we've reached the duration limit, wait for the next key frame
             if (elapsed_seconds >= duration) {
-                log_info("Reached duration limit of %d seconds, waiting for next key frame to end recording", duration);
-                waiting_for_final_keyframe = true;
-            }
-            // If we're close to the duration limit (within 1 second), also wait for the next key frame
-            // This helps ensure we don't wait too long for a key frame at the end of a segment
-            // Reduced from 3 to 1 second to prevent segments from being too long
-            else if (elapsed_seconds >= duration - 1) {
-                log_info("Within 1 second of duration limit (%d seconds), waiting for next key frame to end recording", duration);
+                log_info("Wall-clock duration limit of %d seconds reached, waiting for next key frame", duration);
                 waiting_for_final_keyframe = true;
             }
         }
 
+        bool carried_keyframe = segment_info_ptr->pending_video_keyframe &&
+                                segment_info_ptr->pending_video_keyframe->size > 0;
 		// Read packet (or, if available, consume a carried-over boundary keyframe).
 		// This biases toward overlap vs gaps when segments are aligned on keyframes.
-		if (segment_info_ptr->pending_video_keyframe) {
+							if (segment_info_ptr->pending_video_keyframe) {
 			if (segment_info_ptr->pending_video_keyframe->size > 0) {
 				log_debug("Using carried-over keyframe packet to start segment immediately (overlap mode)");
 				av_packet_unref(pkt);
 				av_packet_move_ref(pkt, segment_info_ptr->pending_video_keyframe);
-				segment_info_ptr->pending_video_keyframe = NULL;
+				av_packet_free(&segment_info_ptr->pending_video_keyframe);
 				ret = 0;
 			} else {
 				// Defensive: don't get stuck if we somehow stored an empty packet
@@ -932,45 +1095,53 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
 		if (ret < 0) {
 			if (ret == AVERROR_EOF) {
+				reuse_input_context = false;
 				log_info("End of stream reached for %s", output_file);
-                if (!waiting_for_final_keyframe && !shutdown_detected) {
-                    premature_stream_end = true;
-                    log_warn("Stream ended before segment boundary for %s; treating segment as failed",
-                             output_file);
-                }
 				break;
 			} else if (ret == AVERROR_EXIT) {
 				// AVERROR_EXIT means the interrupt callback returned 1.
 				// This happens when shutdown_requested is set (e.g., during
 				// dead-recording cleanup) or during global shutdown.
+				// Treat this as the final segment too, so delayed AAC is drained
+				// before its MP4 trailer is written.
+				shutdown_detected = true;
+				reuse_input_context = false;
 				log_warn("RTSP read interrupted (AVERROR_EXIT) for %s — "
 				         "recording thread is being stopped", output_file);
-                if (!waiting_for_final_keyframe && !shutdown_detected) {
-                    premature_stream_end = true;
-                }
 				break;
 			} else if (ret != AVERROR(EAGAIN)) {
+				reuse_input_context = false;
 				char err_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
 				av_strerror(ret, err_buf, sizeof(err_buf));
 				log_error("Error reading frame for %s: %d (%s)",
 				          output_file, ret, err_buf);
-                if (!waiting_for_final_keyframe && !shutdown_detected) {
-                    premature_stream_end = true;
-                    log_warn("Read failed before segment boundary for %s; treating segment as failed",
-                             output_file);
-                }
 				break;
 			}
 			// EAGAIN means try again, so we continue
 			av_usleep(10000);  // Sleep 10ms to avoid busy waiting
 			continue;
 		}
+        // A demuxer can flush a partial packet with a successful read after its
+        // underlying I/O is interrupted. Do not append that truncated tail to
+        // the recording when the operator has already requested a stop.
+        if (!carried_keyframe && interrupt_callback(shutdown_flag)) {
+            av_packet_unref(pkt);
+            shutdown_detected = true;
+            reuse_input_context = false;
+            break;
+        }
+        notify_recording_activity(activity_cb, cb_ctx);
 
         // Process video packets
         if (pkt->stream_index == video_stream_idx) {
+            if (!carried_keyframe && pkt->size > 0) {
+                stream_frame_rate_observe(&segment_info_ptr->fps_measurement,
+                                          av_gettime_relative());
+            }
             // Record frame for telemetry metrics
             if (segment_info_ptr->stream_name[0] != '\0') {
-                metrics_record_frame(segment_info_ptr->stream_name, pkt->size, true);
+                metrics_record_frame_from_source(segment_info_ptr->stream_name, pkt->size, true,
+                                                 METRICS_SOURCE_RECORDING);
             }
 
             // Check if this is a key frame
@@ -999,7 +1170,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                                  "camera keyframe/GOP interval should be reduced for fully independent MP4 playback");
                     }
 
-                    // Notify caller that segment has officially started (aligned to keyframe)
+                    // Notify caller that segment has officially started (aligned to keyframe).
+                    // The callback (on_segment_started_cb in mp4_writer_thread.c) creates the
+                    // database recording entry at this point so that start_time is anchored
+                    // to a decodable keyframe rather than the wall-clock time of avformat_open_input.
                     if (!started_cb_called && started_cb) {
                         int64_t keyframe_pts = pkt->pts != AV_NOPTS_VALUE
                             ? pkt->pts
@@ -1023,6 +1197,44 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     av_packet_unref(pkt);
                     continue;
                 }
+            }
+
+            // Initialize first DTS if not set, and compute the DTS-based segment
+            // end threshold.  The threshold uses original (un-rebased) camera DTS
+            // values so that segment length is measured in media time, not wall
+            // clock time.  This is the primary mechanism for "fixed" segment
+            // accuracy; the wall-clock fallback above is a backstop only.
+            if (first_video_dts == AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE) {
+                first_video_dts = pkt->dts;
+                first_video_pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+                log_debug("First video DTS: %lld, PTS: %lld",
+                        (long long)first_video_dts, (long long)first_video_pts);
+
+                if (duration > 0 && video_stream_idx >= 0) {
+                    AVStream *vs = input_ctx->streams[video_stream_idx];
+                    // av_rescale_q(duration [seconds], {1,1} [s/s], time_base)
+                    // gives duration expressed in time_base units.
+                    segment_end_dts = first_video_dts +
+                        av_rescale_q((int64_t)duration, (AVRational){1, 1}, vs->time_base);
+                    log_debug("Segment end DTS threshold: %lld (%ds in timebase {%d/%d})",
+                              (long long)segment_end_dts, duration,
+                              vs->time_base.num, vs->time_base.den);
+                }
+            }
+
+            // Check the boundary before testing this packet as the final
+            // keyframe. Otherwise a keyframe exactly at the duration is missed;
+            // long-GOP cameras then hit the wait timeout and lose video while
+            // the next segment waits for another keyframe. Use original camera
+            // DTS here, before either write path rebases the packet timestamps.
+            if (!waiting_for_final_keyframe && !shutdown_detected &&
+                segment_end_dts != AV_NOPTS_VALUE &&
+                pkt->dts != AV_NOPTS_VALUE &&
+                pkt->dts >= segment_end_dts) {
+                log_info("DTS segment boundary reached (pkt->dts %lld >= threshold %lld), "
+                         "checking current frame for segment close",
+                         (long long)pkt->dts, (long long)segment_end_dts);
+                waiting_for_final_keyframe = true;
             }
 
 			// If we're waiting for the final key frame to end recording
@@ -1072,6 +1284,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                                 log_debug("Stored boundary keyframe for next segment start (overlap mode)");
                             }
                         } else {
+                            recording_io_report_failure(
+                                RECORDING_IO_RESOURCE_RECORDING,
+                                RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
                             log_warn("Failed to allocate pending keyframe packet for overlap mode");
                         }
 
@@ -1191,12 +1406,21 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     // Set output stream index
                     pkt->stream_index = out_video_stream->index;
 
+                    // avformat_write_header() may replace the requested output
+                    // time base (MP4 commonly selects 1/90000). All timestamp
+                    // normalization above is in the input stream time base, so
+                    // convert immediately before handing the packet to the muxer.
+                    mp4_segment_rescale_packet_ts(
+                        pkt, input_ctx->streams[video_stream_idx], out_video_stream);
+
                     // Write packet
                     ret = av_interleaved_write_frame(output_ctx, pkt);
                     if (ret < 0) {
+                        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                                    RECORDING_IO_OPERATION_PACKET, ret);
                         log_error("Error writing final video frame: %d", ret);
-                        if (ret == AVERROR(ENOSPC) || ret == AVERROR(EIO)) {
-                            log_error("Non-recoverable write error on final frame (disk full or I/O error), stopping segment");
+                        if (is_terminal_storage_write_error(ret)) {
+                            log_error("Non-recoverable write error on final frame (disk full, I/O error or read-only storage), stopping segment");
                             av_packet_unref(pkt);
                             goto cleanup;
                         }
@@ -1213,14 +1437,6 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                 segment_info_ptr->last_keyframe_pts = pkt->pts != AV_NOPTS_VALUE
                     ? pkt->pts
                     : (pkt->dts != AV_NOPTS_VALUE ? pkt->dts : INT64_MIN);
-            }
-
-            // Initialize first DTS if not set
-            if (first_video_dts == AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE) {
-                first_video_dts = pkt->dts;
-                first_video_pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
-                log_debug("First video DTS: %lld, PTS: %lld",
-                        (long long)first_video_dts, (long long)first_video_pts);
             }
 
             // Handle timestamps based on segment index
@@ -1302,16 +1518,24 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             // Set output stream index
             pkt->stream_index = out_video_stream->index;
 
+            // The muxer is free to change out_video_stream->time_base in
+            // avformat_write_header(). Preserve the media duration by converting
+            // the normalized input timestamps to that final output time base.
+            mp4_segment_rescale_packet_ts(
+                pkt, input_ctx->streams[video_stream_idx], out_video_stream);
+
             // Write packet
             ret = av_interleaved_write_frame(output_ctx, pkt);
             if (ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_PACKET, ret);
                 char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
                 av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
                 log_error("Error writing video frame: %d (%s)", ret, error_buf);
 
                 // Non-recoverable I/O error — stop the segment immediately
-                if (ret == AVERROR(ENOSPC) || ret == AVERROR(EIO)) {
-                    log_error("Non-recoverable video write error (disk full or I/O error), stopping segment");
+                if (is_terminal_storage_write_error(ret)) {
+                    log_error("Non-recoverable video write error (disk full, I/O error or read-only storage), stopping segment");
                     goto cleanup;
                 }
 
@@ -1354,10 +1578,14 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                 if (video_packet_count % 300 == 0) {
                     log_debug("Processed %d video packets", video_packet_count);
                 }
+                maybe_release_recording_file_cache(
+                    output_ctx, &recording_cache_fd,
+                    &recording_cache_released_through);
             }
         }
         // Process audio packets - only if audio is enabled and we have an audio output stream
-        else if (has_audio && audio_stream_idx >= 0 && pkt->stream_index == audio_stream_idx && out_audio_stream) {
+        else if (has_audio && !g_config.audio_disabled && audio_stream_idx >= 0 &&
+                 pkt->stream_index == audio_stream_idx && out_audio_stream) {
             // Skip audio packets until we've found the first video keyframe
             if (!found_first_keyframe) {
                 av_packet_unref(pkt);
@@ -1500,74 +1728,96 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             if (needs_audio_transcoding) {
                 AVPacket *transcoded_pkt = av_packet_alloc();
                 if (!transcoded_pkt) {
+                    recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                                RECORDING_IO_OPERATION_ALLOCATE,
+                                                ENOMEM);
                     log_error("Failed to allocate packet for transcoded audio");
                     av_packet_unref(pkt);
-                    continue;
+                    ret = AVERROR(ENOMEM);
+                    goto cleanup;
                 }
 
-                int tc_ret = transcode_audio_packet(rtsp_url, pkt, transcoded_pkt,
+                // Key the transcoder pool by stream name (writer-scoped lifetime)
+                // rather than rtsp_url so the slot persists across segment
+                // rotations and matches mp4_writer.c:161 / mp4_writer_core.c:277.
+                // Falls back to rtsp_url if stream_name wasn't propagated.
+                const char *transcoder_key = segment_info_ptr->stream_name[0] != '\0'
+                    ? segment_info_ptr->stream_name : rtsp_url;
+                int tc_ret = transcode_audio_packet(transcoder_key, pkt, transcoded_pkt,
                                                     input_ctx->streams[audio_stream_idx]);
                 if (tc_ret < 0) {
-                    // Transcoding failed — skip this packet silently
+                    recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                                RECORDING_IO_OPERATION_PACKET, tc_ret);
+                    log_error("Failed to transcode audio for %s: %d", transcoder_key, tc_ret);
+                    av_packet_free(&transcoded_pkt);
+                    av_packet_unref(pkt);
+                    ret = tc_ret;
+                    goto cleanup;
+                }
+
+                /* FAAC buffers the encoder delay and timestamps its output
+                 * relative to the PCM packet that releases it. Keep the MP4
+                 * timeline on the AAC sample clock and describe priming with
+                 * a negative first packet PTS for the muxer's edit list. */
+                if (!transcoded_pkt->data || transcoded_pkt->size <= 0) {
                     av_packet_free(&transcoded_pkt);
                     av_packet_unref(pkt);
                     continue;
                 }
 
-                // Carry over timing and stream index from the original packet
-                transcoded_pkt->stream_index = out_audio_stream->index;
-                transcoded_pkt->dts = pkt->dts;
-                transcoded_pkt->pts = pkt->pts;
-                transcoded_pkt->duration = pkt->duration;
+                while (transcoded_pkt->size > 0) {
+                    transcoded_pkt->stream_index = out_audio_stream->index;
+                    if (next_transcoded_audio_pts == AV_NOPTS_VALUE) {
+                        next_transcoded_audio_pts = segment_index <= 1
+                            ? -(int64_t)out_audio_stream->codecpar->initial_padding : 0;
+                    }
+                    transcoded_pkt->pts = next_transcoded_audio_pts;
+                    transcoded_pkt->dts = next_transcoded_audio_pts;
+                    transcoded_pkt->duration = out_audio_stream->codecpar->frame_size > 0
+                        ? out_audio_stream->codecpar->frame_size : 1024;
+                    transcoded_pkt->time_base = out_audio_stream->time_base;
+                    next_transcoded_audio_pts += transcoded_pkt->duration;
 
-                ret = av_interleaved_write_frame(output_ctx, transcoded_pkt);
+                    ret = av_interleaved_write_frame(output_ctx, transcoded_pkt);
+                    if (ret < 0) break;
+                    ret = transcode_audio_packet(transcoder_key, NULL, transcoded_pkt,
+                                                 input_ctx->streams[audio_stream_idx]);
+                    if (ret < 0) break;
+                }
                 av_packet_free(&transcoded_pkt);
             } else {
                 // Write packet directly (compatible codec)
+                mp4_segment_rescale_packet_ts(
+                    pkt, input_ctx->streams[audio_stream_idx], out_audio_stream);
                 ret = av_interleaved_write_frame(output_ctx, pkt);
             }
             if (ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_PACKET, ret);
                 char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
                 av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
                 log_error("Error writing audio frame: %d (%s)", ret, error_buf);
 
                 // Non-recoverable I/O error — stop the segment immediately
-                if (ret == AVERROR(ENOSPC) || ret == AVERROR(EIO)) {
-                    log_error("Non-recoverable audio write error (disk full or I/O error), stopping segment");
+                if (is_terminal_storage_write_error(ret)) {
+                    log_error("Non-recoverable audio write error (disk full, I/O error or read-only storage), stopping segment");
                     goto cleanup;
                 }
 
-                // CRITICAL FIX: Handle timestamp-related errors
-                if (ret == AVERROR(EINVAL) && strstr(error_buf, "monoton")) {
-                    // This is likely a timestamp error, try to fix it for the next packet
-                    log_warn("Detected audio timestamp error, will try to fix for next packet");
-
-                    // Increment the consecutive error counter
-                    consecutive_timestamp_errors++;
-
-                    if (consecutive_timestamp_errors >= max_timestamp_errors) {
-                        // Too many consecutive errors, reset all timestamps
-                        log_warn("Too many consecutive audio timestamp errors (%d), resetting all timestamps",
-                                consecutive_timestamp_errors);
-
-                        // Reset timestamps to an undefined state; they will be reinitialized
-                        // based on the next valid packet's timestamps.
-                        first_video_dts = AV_NOPTS_VALUE;
-                        first_video_pts = AV_NOPTS_VALUE;
-                        last_video_dts = AV_NOPTS_VALUE;
-                        last_video_pts = AV_NOPTS_VALUE;
-                        first_audio_dts = AV_NOPTS_VALUE;
-                        first_audio_pts = AV_NOPTS_VALUE;
-                        last_audio_dts = AV_NOPTS_VALUE;
-                        last_audio_pts = AV_NOPTS_VALUE;
-
-                        // Reset the error counter
-                        consecutive_timestamp_errors = 0;
-                    } else {
-                        // Force a larger increment for the next packet to avoid timestamp issues
-                        last_audio_dts += (int64_t)100 * consecutive_timestamp_errors;
-                        last_audio_pts += (int64_t)100 * consecutive_timestamp_errors;
-                    }
+                if (mp4_segment_audio_error_requires_input_refresh(ret)) {
+                    /* av_strerror(EINVAL) is always "Invalid argument", so the
+                     * old strstr(error_buf, "monoton") guard could never run.
+                     * A muxer EINVAL leaves the current audio track unusable;
+                     * retrying every packet only drops audio and floods logs.
+                     * Keep the valid video portion of this segment, stop feeding
+                     * its audio track, and reopen the long-lived RTSP demuxer for
+                     * the next segment so codec/timestamp state is reprobed. */
+                    log_warn("Audio mux state is invalid; disabling audio for the "
+                             "remainder of this segment and refreshing the RTSP "
+                             "input before the next segment");
+                    has_audio = 0;
+                    reuse_input_context = false;
+                    ret = 0;
                 }
             } else {
                 // Reset consecutive error counter on success
@@ -1577,6 +1827,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                 if (audio_packet_count % 300 == 0) {
                     log_debug("Processed %d audio packets", audio_packet_count);
                 }
+                maybe_release_recording_file_cache(
+                    output_ctx, &recording_cache_fd,
+                    &recording_cache_released_through);
             }
         }
 
@@ -1611,23 +1864,62 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         goto cleanup;
     }
 
-    if (premature_stream_end) {
-        log_warn("Segment ended after only %d video packets before the configured boundary; "
-                 "discarding partial segment so it is not marked complete",
-                 video_packet_count);
-        ret = -1;
-        goto cleanup;
+    /* Preserve the transcoder across ordinary rotations. Drain it at the end
+     * of an input session (shutdown, EOF or input failure), while this
+     * segment's audio stream and MP4 muxer are still open. */
+    int final_audio_error = 0;
+    if ((shutdown_detected || !reuse_input_context) && needs_audio_transcoding &&
+        out_audio_stream && output_ctx) {
+        const char *transcoder_key = segment_info_ptr->stream_name[0] != '\0'
+            ? segment_info_ptr->stream_name : rtsp_url;
+        AVPacket **flush_packets = NULL;
+        int flush_count = 0, discard_padding = 0;
+        int flush_ret = transcode_audio_flush(transcoder_key, &flush_packets,
+                                               &flush_count, &discard_padding);
+        if (flush_ret < 0) {
+            log_error("Failed to flush AAC transcoder for %s: %d", transcoder_key, flush_ret);
+            final_audio_error = flush_ret;
+        } else {
+            if (next_transcoded_audio_pts == AV_NOPTS_VALUE) {
+                next_transcoded_audio_pts = segment_index <= 1
+                    ? -(int64_t)out_audio_stream->codecpar->initial_padding : 0;
+            }
+            for (int i = 0; i < flush_count; i++) {
+                AVPacket *flush_pkt = flush_packets[i];
+                flush_pkt->stream_index = out_audio_stream->index;
+                flush_pkt->pts = flush_pkt->dts = next_transcoded_audio_pts;
+                flush_pkt->duration = out_audio_stream->codecpar->frame_size > 0
+                    ? out_audio_stream->codecpar->frame_size : 1024;
+                if (i == flush_count - 1 && discard_padding > 0 &&
+                    discard_padding < flush_pkt->duration) {
+                    /* Shorten the final MP4 sample duration. This carries the
+                     * padding trim through MOV muxer versions that predate
+                     * AV_PKT_DATA_SKIP_SAMPLES edit-list support. */
+                    flush_pkt->duration -= discard_padding;
+                    out_audio_stream->codecpar->trailing_padding = discard_padding;
+                }
+                flush_pkt->time_base = out_audio_stream->time_base;
+                next_transcoded_audio_pts += flush_pkt->duration;
+                int write_ret = av_interleaved_write_frame(output_ctx, flush_pkt);
+                if (write_ret < 0) { final_audio_error = write_ret; break; }
+            }
+        }
+        for (int i = 0; i < flush_count; i++) av_packet_free(&flush_packets[i]);
+        av_free(flush_packets);
     }
 
     // Write trailer
     if (output_ctx && output_ctx->pb) {
         ret = av_write_trailer(output_ctx);
         if (ret < 0) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_TRAILER, ret);
             log_error("Failed to write trailer: %d", ret);
         } else {
             trailer_written = true;
             log_debug("Successfully wrote trailer to output file");
         }
+        if (ret >= 0 && final_audio_error < 0) ret = final_audio_error;
     }
 
     // BUGFIX: Update per-stream segment info for the next segment
@@ -1638,10 +1930,8 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             segment_index, has_audio && audio_stream_idx >= 0, segment_info_ptr->last_frame_was_key);
 
 cleanup:
-    // Clean up audio transcoder if we set one up
-    if (needs_audio_transcoding) {
-        cleanup_audio_transcoder(rtsp_url);
-    }
+    // Keep audio state across ordinary rotations, but release it below when
+    // this input session ends. A drained FAAC encoder cannot accept more PCM.
 
     // CRITICAL FIX: Aggressive cleanup to prevent memory growth over time
     log_debug("Starting aggressive cleanup of FFmpeg resources");
@@ -1677,14 +1967,26 @@ cleanup:
         // Only write trailer if we successfully wrote the header and it hasn't been written yet
         if (output_ctx->pb && ret >= 0 && !trailer_written) {
             log_debug("Writing trailer during cleanup");
-            av_write_trailer(output_ctx);
+            int trailer_ret = av_write_trailer(output_ctx);
+            if (trailer_ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_TRAILER,
+                                            trailer_ret);
+            }
         }
 
         // Close output file if it was opened
         if (output_ctx->pb) {
             log_debug("Closing output file");
-            avio_closep(&output_ctx->pb);
+            int close_ret = recording_file_close(&output_ctx->pb);
+            if (close_ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_CLOSE,
+                                            close_ret);
+            }
         }
+
+        release_all_recording_file_cache(&recording_cache_fd, output_file);
 
         // Free output context — avformat_free_context() owns all streams and their
         // codecpar; do NOT call avcodec_parameters_free() on them beforehand.
@@ -1693,11 +1995,14 @@ cleanup:
         output_ctx = NULL;
     }
 
+    /* Covers failures before an output context reached the normal close path. */
+    release_all_recording_file_cache(&recording_cache_fd, output_file);
+
     // CRITICAL FIX: Properly handle the input context to prevent memory leaks
     log_debug("Handling input context cleanup");
 
     // BUGFIX: Store the input context in the per-stream variable for reuse if recording was successful
-    if (ret >= 0) {
+    if (ret >= 0 && reuse_input_context && !shutdown_detected) {
         // Store the input context for reuse in the next segment
         // We can't directly access internal FFmpeg structures
         // Just store the context as is and rely on FFmpeg's internal reference counting
@@ -1706,8 +2011,8 @@ cleanup:
         input_ctx = NULL;
         log_debug("Stored input context for reuse in next segment");
     } else {
-        // If there was an error, close the input context
-        log_debug("Closing input context due to error");
+        // On errors or stale mux state, force a fresh RTSP probe next segment.
+        log_debug("Closing input context due to error or refresh request");
 
         // CRITICAL FIX: Check if input_ctx is NULL before trying to access it
         // This prevents segmentation fault when RTSP connection fails
@@ -1725,6 +2030,15 @@ cleanup:
             log_debug("Input context is NULL, nothing to clean up");
         }
         log_debug("Closed input context due to error");
+
+        // A reader restart reuses the writer and its stream name. Leaving a
+        // flushed encoder in that pool slot makes every new segment fail with
+        // AVERROR_EOF (#689). Release decoder, encoder, FIFO and filter state
+        // only after the old session has finished muxing its delayed audio.
+        // The next segment stages the voice-filter preference again from DB.
+        const char *transcoder_key = segment_info_ptr->stream_name[0] != '\0'
+            ? segment_info_ptr->stream_name : rtsp_url;
+        cleanup_audio_transcoder(transcoder_key);
     }
 
     // Return the error code
@@ -1776,6 +2090,8 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
     // Create a copy of the packet to avoid modifying the original
     AVPacket *out_pkt = av_packet_alloc();
     if (!out_pkt) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate packet for stream %s",
                 writer->stream_name ? writer->stream_name : "unknown");
         return -1;
@@ -1784,6 +2100,10 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
     // Make a reference copy of the packet
     int ret = av_packet_ref(out_pkt, pkt);
     if (ret < 0) {
+        if (ret == AVERROR(ENOMEM)) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE, ret);
+        }
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to copy packet for stream %s: %s",
@@ -1819,6 +2139,33 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
         // Ensure PTS >= DTS for video packets
         if (out_pkt->pts != AV_NOPTS_VALUE && out_pkt->dts != AV_NOPTS_VALUE && out_pkt->pts < out_pkt->dts) {
             out_pkt->pts = out_pkt->dts;
+        }
+
+        // Detect implausible forward DTS jumps before the monotonicity fixup
+        // masks them. A jump larger than 3 × pre_buffer_seconds (fallback 60s)
+        // means the writer is about to bake a multi-minute gap into the moov —
+        // exactly the failure mode that produces unplayable detection MP4s.
+        if (out_pkt->dts != AV_NOPTS_VALUE && writer->last_dts != AV_NOPTS_VALUE &&
+            out_pkt->dts > writer->last_dts) {
+            int threshold_sec = (writer->pre_buffer_seconds > 0)
+                                ? (3 * writer->pre_buffer_seconds)
+                                : 60;
+            int64_t threshold_units = av_rescale_q(threshold_sec,
+                                                   (AVRational){1, 1},
+                                                   input_stream->time_base);
+            int64_t gap_units = out_pkt->dts - writer->last_dts;
+            if (gap_units > threshold_units) {
+                double gap_sec = (double)gap_units * av_q2d(input_stream->time_base);
+                log_warn("[%s] DTS gap detector: %.2fs forward jump in %s "
+                         "(last_dts=%lld new_dts=%lld threshold=%ds) — "
+                         "MP4 timeline will be discontinuous",
+                         writer->stream_name,
+                         gap_sec,
+                         writer->output_path,
+                         (long long)writer->last_dts,
+                         (long long)out_pkt->dts,
+                         threshold_sec);
+            }
         }
 
         // Ensure monotonically increasing DTS values
@@ -1859,20 +2206,24 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
         // Set the stream index to the audio stream
         if (writer->audio.stream_idx >= 0) {
             out_pkt->stream_index = writer->audio.stream_idx;
+            AVRational packet_time_base = pkt->time_base.num > 0 && pkt->time_base.den > 0
+                ? pkt->time_base : input_stream->time_base;
+            bool transcoded_pcm = is_pcm_codec(input_stream->codecpar->codec_id) &&
+                pkt->time_base.num > 0 && pkt->time_base.den > 0;
 
             // Track first audio DTS for timestamp remapping
-            if (writer->audio.first_dts == AV_NOPTS_VALUE && out_pkt->dts != AV_NOPTS_VALUE) {
+            if (!transcoded_pcm && writer->audio.first_dts == AV_NOPTS_VALUE && out_pkt->dts != AV_NOPTS_VALUE) {
                 writer->audio.first_dts = out_pkt->dts;
                 log_debug("[%s] First audio DTS: %lld (for timestamp remapping)",
                         writer->stream_name, (long long)writer->audio.first_dts);
             }
 
             // Remap audio timestamps relative to first audio packet
-            if (writer->audio.first_dts != AV_NOPTS_VALUE && out_pkt->dts != AV_NOPTS_VALUE) {
+            if (!transcoded_pcm && writer->audio.first_dts != AV_NOPTS_VALUE && out_pkt->dts != AV_NOPTS_VALUE) {
                 out_pkt->dts -= writer->audio.first_dts;
                 if (out_pkt->dts < 0) out_pkt->dts = 0;
             }
-            if (writer->audio.first_dts != AV_NOPTS_VALUE && out_pkt->pts != AV_NOPTS_VALUE) {
+            if (!transcoded_pcm && writer->audio.first_dts != AV_NOPTS_VALUE && out_pkt->pts != AV_NOPTS_VALUE) {
                 out_pkt->pts -= writer->audio.first_dts;
                 if (out_pkt->pts < 0) out_pkt->pts = 0;
             }
@@ -1894,7 +2245,10 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
             // Set audio packet duration if not set
             if (out_pkt->duration == 0 || out_pkt->duration == AV_NOPTS_VALUE) {
                 // For audio, use frame_size / sample_rate if available
-                if (input_stream->codecpar->frame_size > 0 && input_stream->codecpar->sample_rate > 0) {
+                if (transcoded_pcm && writer->output_ctx->streams[writer->audio.stream_idx]->codecpar->frame_size > 0 &&
+                    writer->output_ctx->streams[writer->audio.stream_idx]->codecpar->sample_rate > 0) {
+                    out_pkt->duration = writer->output_ctx->streams[writer->audio.stream_idx]->codecpar->frame_size;
+                } else if (input_stream->codecpar->frame_size > 0 && input_stream->codecpar->sample_rate > 0) {
                     out_pkt->duration = av_rescale_q(input_stream->codecpar->frame_size,
                                                     (AVRational){1, input_stream->codecpar->sample_rate},
                                                     input_stream->time_base);
@@ -1906,7 +2260,7 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
             // Rescale timestamps from input timebase to output timebase
             AVStream *out_stream = writer->output_ctx->streams[writer->audio.stream_idx];
             if (out_stream) {
-                av_packet_rescale_ts(out_pkt, input_stream->time_base, out_stream->time_base);
+                av_packet_rescale_ts(out_pkt, packet_time_base, out_stream->time_base);
             }
         } else {
             // No audio stream in the output, drop the packet
@@ -1922,6 +2276,8 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
     // Write the packet to the output
     ret = av_interleaved_write_frame(writer->output_ctx, out_pkt);
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_PACKET, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Error writing frame for stream %s: %s",

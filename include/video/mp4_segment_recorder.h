@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * MP4 Segment Recorder Header
  *
@@ -29,6 +36,29 @@
 typedef void (*record_segment_started_cb)(void *user_ctx, time_t keyframe_time, int64_t keyframe_pts);
 
 /**
+ * Callback invoked when recording work makes progress, such as receiving a
+ * packet from the RTSP input. Used by the owner thread to keep watchdog state
+ * fresh during long segments and keyframe waits.
+ */
+typedef void (*record_segment_activity_cb)(void *user_ctx);
+
+/**
+ * Convert packet timestamps from an input stream time base to the time base
+ * selected by the output muxer. MP4 muxers may change AVStream.time_base when
+ * the header is written, so packets must be converted immediately before they
+ * are submitted to the muxer.
+ */
+void mp4_segment_rescale_packet_ts(AVPacket *pkt,
+                                   const AVStream *input_stream,
+                                   const AVStream *output_stream);
+
+/**
+ * Return true when an audio mux failure invalidates the long-lived input
+ * context. A fresh RTSP probe is required before audio recording is retried.
+ */
+bool mp4_segment_audio_error_requires_input_refresh(int error);
+
+/**
  * Record an RTSP stream to an MP4 file for a specified duration
  *
  * This function handles the actual recording of an RTSP stream to an MP4 file.
@@ -58,13 +88,15 @@ typedef void (*record_segment_started_cb)(void *user_ctx, time_t keyframe_time, 
  * @param input_ctx_ptr Pointer to the input context for this stream (reused between segments)
  * @param segment_info_ptr Pointer to the segment info for this stream
  * @param started_cb Optional callback invoked once when the first keyframe is detected
- * @param cb_ctx Opaque context pointer passed to started_cb
+ * @param activity_cb Optional callback invoked when input packet activity is observed
+ * @param cb_ctx Opaque context pointer passed to started_cb and activity_cb
  * @param shutdown_flag Optional pointer to per-thread atomic shutdown flag (checked by interrupt callback)
  * @return 0 on success, negative value on error
  */
 int record_segment(const char *rtsp_url, const char *output_file, int duration, int has_audio,
                    AVFormatContext **input_ctx_ptr, segment_info_t *segment_info_ptr,
-                   record_segment_started_cb started_cb, void *cb_ctx,
+                   record_segment_started_cb started_cb,
+                   record_segment_activity_cb activity_cb, void *cb_ctx,
                    atomic_int *shutdown_flag);
 
 /**

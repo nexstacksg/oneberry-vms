@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * MP4 Recording Module
  * 
@@ -11,6 +18,7 @@
 #define MP4_RECORDING_H
 
 #include <pthread.h>
+#include <stdbool.h>
 #include "core/config.h"
 #include "video/mp4_writer.h"
 
@@ -24,11 +32,20 @@
 typedef struct {
     stream_config_t config;    // Stream configuration
     int running;               // Flag indicating if the thread is running
+    int reaping;               // A starter is joining this stopped thread
     pthread_t thread;          // Recording thread
     char output_path[MAX_PATH_LENGTH]; // Path to the output MP4 file
+    storage_placement_t placement; // Initial target identity and policy audit
     mp4_writer_t *mp4_writer;  // MP4 writer instance
-    char trigger_type[16];     // Type of trigger ('scheduled', 'detection', 'motion', 'manual')
+    char trigger_type[16];     // Type of trigger ('continuous', 'scheduled', 'detection', 'motion', 'manual')
 } mp4_recording_ctx_t;
+
+typedef struct {
+    bool active;
+    bool initializing;
+    char trigger_type[16];
+    uint64_t recording_id;
+} recording_runtime_info_t;
 
 /**
  * Initialize MP4 recording backend
@@ -75,7 +92,7 @@ int start_mp4_recording_with_url(const char *stream_name, const char *url);
  * and marks the recording with the specified trigger type.
  *
  * @param stream_name Name of the stream to record
- * @param trigger_type Type of trigger ('scheduled', 'detection', 'motion', 'manual')
+ * @param trigger_type Type of trigger ('continuous', 'scheduled', 'detection', 'motion', 'manual')
  * @return 0 on success, non-zero on failure
  */
 int start_mp4_recording_with_trigger(const char *stream_name, const char *trigger_type);
@@ -88,7 +105,7 @@ int start_mp4_recording_with_trigger(const char *stream_name, const char *trigge
  *
  * @param stream_name Name of the stream to record
  * @param url URL to use for recording
- * @param trigger_type Type of trigger ('scheduled', 'detection', 'motion', 'manual')
+ * @param trigger_type Type of trigger ('continuous', 'scheduled', 'detection', 'motion', 'manual')
  * @return 0 on success, non-zero on failure
  */
 int start_mp4_recording_with_url_and_trigger(const char *stream_name, const char *url, const char *trigger_type);
@@ -121,6 +138,35 @@ mp4_writer_t *get_mp4_writer_for_stream(const char *stream_name);
  * @return Recording ID (>0) if a continuous recording is active, 0 if not recording
  */
 uint64_t get_current_recording_id_for_stream(const char *stream_name);
+
+/**
+ * Check whether a continuous recording writer is registered for a stream.
+ *
+ * Unlike get_current_recording_id_for_stream(), this does not depend on a
+ * segment being open at this instant. The writer stays registered for the
+ * whole life of the continuous recording thread, across segment rotations and
+ * RTSP reconnects, and is unregistered only when that thread stops. Annotation
+ * mode uses it to decide whether a stream has continuous recording to annotate.
+ *
+ * @param stream_name Name of the stream
+ * @return true if a continuous MP4 writer is registered for the stream
+ */
+bool stream_has_continuous_writer(const char *stream_name);
+
+/**
+ * Copy the current recording state without exposing a mutable writer pointer.
+ *
+ * @return 0 when a recording context exists, 1 when idle, -1 on bad input
+ */
+/**
+ * True while a recording thread for the stream is alive: healthy, still
+ * connecting, or restarting its RTSP reader. Such a thread owns its writer
+ * and heals itself; callers must not start a second one.
+ */
+bool mp4_recording_thread_alive(const char *stream_name);
+
+int get_mp4_recording_runtime_info(const char *stream_name,
+                                   recording_runtime_info_t *info);
 
 /**
  * Register an MP4 writer for a stream

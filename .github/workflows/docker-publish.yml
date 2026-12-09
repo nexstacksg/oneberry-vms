@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   packages: write
 
@@ -16,20 +17,35 @@ env:
   REGISTRY_IMAGE: ghcr.io/opensensor/lightnvr
 
 
+# Superseded commits do not need to finish the same workflow.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  release-preflight:
+    uses: ./.github/workflows/release-preflight.yml
+
   build:
-    runs-on: ubuntu-latest
+    needs: release-preflight
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - linux/amd64
-          - linux/arm64
-          - linux/arm/v7
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            emulated: false
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            emulated: false
+          - platform: linux/arm/v7
+            runner: ubuntu-latest
+            emulated: true
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -61,6 +77,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up QEMU
+        if: matrix.emulated
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Buildx
@@ -75,6 +92,10 @@ jobs:
           platforms: ${{ matrix.platform }}
           pull: true
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.REGISTRY_IMAGE }}:buildcache-${{ env.PLATFORM_PAIR }}
+          cache-to: type=registry,ref=${{ env.REGISTRY_IMAGE }}:buildcache-${{ env.PLATFORM_PAIR }},mode=max
           outputs: type=image,push-by-digest=true,name=${{ env.REGISTRY_IMAGE }},name-canonical=true,push=true
 
       - name: Save digest
@@ -86,7 +107,7 @@ jobs:
           echo "Saved digest for $platform: $digest"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ghcr-digests-${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*.digest
@@ -99,7 +120,7 @@ jobs:
 
     steps:
       - name: Download all digests
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests
           pattern: ghcr-digests-*
@@ -162,3 +183,18 @@ jobs:
         run: |
           docker buildx imagetools inspect ${{ env.REGISTRY_IMAGE }}:${{ steps.meta.outputs.version }}
 
+      # Tell the Home Assistant add-on repo a new image is live so it bumps its
+      # pin right away instead of waiting for its hourly fallback sync. The sync
+      # auto-detects the newest published tag, so re-running an older tag can't
+      # downgrade the add-on.
+      - name: Trigger Home Assistant add-on sync
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.HASSIO_ADDONS_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::notice::HASSIO_ADDONS_DISPATCH_TOKEN not set; the add-on repo will pick up ${GITHUB_REF_NAME} on its hourly sync"
+            exit 0
+          fi
+          gh workflow run sync-upstream-version.yml \
+            --repo opensensor/lightnvr-hassio-addons --ref main

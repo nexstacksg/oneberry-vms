@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
@@ -12,25 +19,27 @@
 #include <time.h>
 #include <fcntl.h>  // For O_NONBLOCK
 #include <errno.h>  // For error codes
-#include <signal.h> // For alarm
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/time.h>
 
 #include "core/logger.h"
+#include "core/path_utils.h"
+#include "utils/strings.h"
+#include "video/hls/hls_directory.h"
 #include "video/hls_writer.h"
 #include "video/detection_integration.h"
 #include "video/detection_frame_processing.h"
 #include "video/streams.h"
 #include "video/stream_manager.h"
+#include "telemetry/recording_io_metrics.h"
 
 // Forward declarations from detection_stream.c
 extern int is_detection_stream_reader_running(const char *stream_name);
 extern int get_detection_interval(const char *stream_name);
 
 // Forward declarations for internal functions
-static int ensure_output_directory(hls_writer_t *writer);
 static void register_hls_writer(hls_writer_t *writer);
 static void unregister_hls_writer(hls_writer_t *writer);
 
@@ -80,6 +89,8 @@ static void cleanup_old_segments(const char *output_dir, int max_segments) {
     // Use calloc instead of malloc to ensure memory is initialized to zero
     segments = (segment_info_t *)calloc((size_t)segment_count, sizeof(segment_info_t));
     if (!segments) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate memory for segment cleanup");
         closedir(dir);
         return;
@@ -99,8 +110,7 @@ static void cleanup_old_segments(const char *output_dir, int max_segments) {
         // Get file stats
         snprintf(filepath, sizeof(filepath), "%s/%s", output_dir, entry->d_name);
         if (stat(filepath, &st) == 0) {
-            strncpy(segments[i].filename, entry->d_name, 255);
-            segments[i].filename[255] = '\0';
+            safe_strcpy(segments[i].filename, entry->d_name, 256, 0);
             segments[i].mtime = st.st_mtime;
             i++;
         }
@@ -133,8 +143,12 @@ static void cleanup_old_segments(const char *output_dir, int max_segments) {
                 if (unlink(filepath) == 0) {
                     log_debug("Deleted old HLS segment: %s", segments[j].filename);
                 } else {
+                    int unlink_error = errno;
+                    recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                                RECORDING_IO_OPERATION_FILESYSTEM,
+                                                unlink_error);
                     log_warn("Failed to delete old HLS segment: %s (error: %s)",
-                            segments[j].filename, strerror(errno));
+                            segments[j].filename, strerror(unlink_error));
                 }
             }
         }
@@ -159,13 +173,17 @@ hls_writer_t *hls_writer_create(const char *output_dir, const char *stream_name,
     // Allocate writer structure
     hls_writer_t *writer = (hls_writer_t *)calloc(1, sizeof(hls_writer_t));
     if (!writer) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate HLS writer");
         return NULL;
     }
 
     // Copy output directory and stream name
-    strncpy(writer->output_dir, output_dir, MAX_PATH_LENGTH - 1);
-    strncpy(writer->stream_name, stream_name, MAX_STREAM_NAME - 1);
+    safe_strcpy(writer->output_dir, output_dir, MAX_PATH_LENGTH, 0);
+    safe_strcpy(writer->stream_name, stream_name, MAX_STREAM_NAME, 0);
+    writer->video_out_index = -1;
+    writer->audio_out_index = -1;
 
     //  Ensure segment duration is reasonable but allow lower values for lower latency
     if (segment_duration < 1) {
@@ -186,7 +204,11 @@ hls_writer_t *hls_writer_create(const char *output_dir, const char *stream_name,
 
     // Ensure the output directory exists and is writable
     // This will also update the writer's output_dir field with the safe path if needed
-    if (ensure_output_directory(writer) != 0) {
+    if (ensure_hls_directory(writer->output_dir, MAX_PATH_LENGTH, writer->stream_name)) {
+        int directory_error = errno;
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_FILESYSTEM,
+                                    directory_error);
         log_error("Failed to ensure HLS output directory exists: %s", writer->output_dir);
         pthread_mutex_destroy(&writer->mutex);
         free(writer);
@@ -202,6 +224,8 @@ hls_writer_t *hls_writer_create(const char *output_dir, const char *stream_name,
         &writer->output_ctx, NULL, "hls", output_path);
 
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to allocate output context for HLS: %s", error_buf);
@@ -268,6 +292,8 @@ hls_writer_t *hls_writer_create(const char *output_dir, const char *stream_name,
                     AVIO_FLAG_WRITE, NULL, &options);
 
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_OPEN, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to open HLS output file: %s", error_buf);
@@ -289,7 +315,20 @@ hls_writer_t *hls_writer_create(const char *output_dir, const char *stream_name,
     return writer;
 }
 
+int hls_writer_audio_supported(const AVCodecParameters *par) {
+    // Raw AAC from RTSP needs its AudioSpecificConfig so the MPEG-TS muxer can
+    // emit ADTS headers; without it avformat_write_header() would fail and
+    // take the video output down with it.
+    return par && par->codec_type == AVMEDIA_TYPE_AUDIO &&
+           par->codec_id == AV_CODEC_ID_AAC && par->extradata_size > 0;
+}
+
 int hls_writer_initialize(hls_writer_t *writer, const AVStream *input_stream) {
+    return hls_writer_initialize_av(writer, input_stream, NULL);
+}
+
+int hls_writer_initialize_av(hls_writer_t *writer, const AVStream *input_stream,
+                             const AVStream *audio_stream) {
     if (!writer || !input_stream) {
         log_error("Invalid parameters for hls_writer_initialize");
         return -1;
@@ -300,9 +339,16 @@ int hls_writer_initialize(hls_writer_t *writer, const AVStream *input_stream) {
         return -1;
     }
 
+    // The header is already written; streams cannot be added any more
+    if (writer->initialized) {
+        return 0;
+    }
+
     // Create output stream
     AVStream *out_stream = avformat_new_stream(writer->output_ctx, NULL);
     if (!out_stream) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to create output stream for HLS");
         return -1;
     }
@@ -318,6 +364,7 @@ int hls_writer_initialize(hls_writer_t *writer, const AVStream *input_stream) {
 
     // Set stream time base
     out_stream->time_base = input_stream->time_base;
+    writer->video_out_index = out_stream->index;
 
     //  For HLS streaming, we need to set the correct codec parameters
     // The issue is not with the bitstream filter but with how we're configuring the output
@@ -342,10 +389,41 @@ int hls_writer_initialize(hls_writer_t *writer, const AVStream *input_stream) {
         log_info("Stream %s is not H.264, using default codec parameters", writer->stream_name);
     }
 
+    // Optional audio output: AAC is stream-copied, anything else is skipped
+    writer->audio_out_index = -1;
+    if (audio_stream && hls_writer_audio_supported(audio_stream->codecpar)) {
+        AVStream *audio_out = avformat_new_stream(writer->output_ctx, NULL);
+        if (!audio_out) {
+            log_error("Failed to create HLS audio output stream for %s", writer->stream_name);
+            return -1;
+        }
+        ret = avcodec_parameters_copy(audio_out->codecpar, audio_stream->codecpar);
+        if (ret < 0) {
+            log_error("Failed to copy audio codec parameters for HLS stream %s", writer->stream_name);
+            return ret;
+        }
+        audio_out->codecpar->codec_tag = 0;
+        audio_out->time_base = audio_stream->time_base;
+        writer->audio_out_index = audio_out->index;
+
+        // Audio and video arrive interleaved from RTSP; don't let the muxer
+        // hold back live video for long if the audio track stalls.
+        writer->output_ctx->max_interleave_delta = AV_TIME_BASE;
+
+        log_info("HLS stream %s: muxing AAC audio (%d Hz, %d ch) as output stream %d",
+                 writer->stream_name, audio_stream->codecpar->sample_rate,
+                 audio_stream->codecpar->ch_layout.nb_channels, writer->audio_out_index);
+    } else if (audio_stream) {
+        log_info("HLS stream %s: skipping unsupported audio codec %s (only AAC with codec config is passed through)",
+                 writer->stream_name, avcodec_get_name(audio_stream->codecpar->codec_id));
+    }
+
     // Write the header
     AVDictionary *options = NULL;
     ret = avformat_write_header(writer->output_ctx, &options);
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_HEADER, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to write HLS header: %s", error_buf);
@@ -360,131 +438,18 @@ int hls_writer_initialize(hls_writer_t *writer, const AVStream *input_stream) {
     writer->dts_tracker.first_dts = 0;
     writer->dts_tracker.last_dts = 0;
     writer->dts_tracker.time_base = out_stream->time_base;
+    writer->audio_dts_tracker.initialized = 0;
+    writer->audio_dts_tracker.first_dts = 0;
+    writer->audio_dts_tracker.last_dts = 0;
+    if (writer->audio_out_index >= 0) {
+        writer->audio_dts_tracker.time_base =
+            writer->output_ctx->streams[writer->audio_out_index]->time_base;
+    }
     writer->dts_jump_count = 0;
 
     // Let FFmpeg handle manifest file creation
     log_info("Initialized HLS writer for stream %s with DTS tracking", writer->stream_name);
     writer->initialized = 1;
-    return 0;
-}
-
-/**
- * Ensure the output directory exists and is writable
- * Updates the writer's output_dir field with the safe path
- */
-static int ensure_output_directory(hls_writer_t *writer) {
-    struct stat st;
-    const config_t *global_config = get_streaming_config();
-
-    // Check if writer or global_config is NULL to prevent null pointer dereference
-    if (!writer || !global_config) {
-        log_error("Failed to get streaming config for HLS directory or writer is NULL");
-        return -1;
-    }
-
-    char safe_dir_path[MAX_PATH_LENGTH];
-    const char *dir_path = writer->output_dir;
-
-    //  Always use the consistent path structure for HLS
-    // Extract stream name from the path (last component). Note that this path is
-    // already sanitized for use as a directory path.
-    const char *last_slash = strrchr(dir_path, '/');
-    const char *stream_name = last_slash ? last_slash + 1 : dir_path;
-
-    // Use storage_path_hls if specified, otherwise fall back to storage_path
-    const char *base_storage_path = global_config->storage_path;
-    if (global_config->storage_path_hls[0] != '\0') {
-        base_storage_path = global_config->storage_path_hls;
-        log_info("Using dedicated HLS storage path in writer: %s", base_storage_path);
-    }
-
-    // Create a path within our storage directory
-    snprintf(safe_dir_path, sizeof(safe_dir_path), "%s/hls/%s",
-            base_storage_path, stream_name);
-
-    // Log if we're redirecting from a different path
-    if (strcmp(dir_path, safe_dir_path) != 0) {
-        log_warn("Redirecting HLS directory from %s to %s to ensure consistent path structure",
-                dir_path, safe_dir_path);
-
-        // Update the writer's output_dir field with the safe path
-        strncpy(writer->output_dir, safe_dir_path, MAX_PATH_LENGTH - 1);
-        writer->output_dir[MAX_PATH_LENGTH - 1] = '\0';
-    }
-
-    // Always use the safe path
-    dir_path = safe_dir_path;
-
-    // Check if directory exists
-    if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        log_warn("HLS output directory does not exist or is not a directory: %s", dir_path);
-
-        // Create directory using direct C functions to handle paths with spaces
-        char temp_path[MAX_PATH_LENGTH];
-        strncpy(temp_path, dir_path, MAX_PATH_LENGTH - 1);
-        temp_path[MAX_PATH_LENGTH - 1] = '\0';
-
-        // Create parent directories one by one
-        for (char *p = temp_path + 1; *p; p++) {
-            if (*p == '/') {
-                *p = '\0';
-                if (mkdir(temp_path, 0755) != 0 && errno != EEXIST) {
-                    log_warn("Failed to create parent directory: %s (error: %s)",
-                            temp_path, strerror(errno));
-                }
-                *p = '/';
-            }
-        }
-
-        // Create the final directory
-        if (mkdir(temp_path, 0755) != 0 && errno != EEXIST) {
-            log_error("Failed to create output directory: %s (error: %s)",
-                    temp_path, strerror(errno));
-            return -1;
-        }
-
-        log_info("Created HLS output directory: %s", dir_path);
-
-        // Set permissions via fd to avoid TOCTOU between mkdir and chmod
-        {
-            int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-            if (dir_fd >= 0) {
-                if (fchmod(dir_fd, 0755) != 0) {
-                    log_warn("Failed to set permissions on directory: %s (error: %s)",
-                            dir_path, strerror(errno));
-                }
-                close(dir_fd);
-            }
-        }
-    }
-
-    // Ensure the directory is writable. Use open()+fstatat()+fchmod() to avoid
-    // TOCTOU race between access() check and subsequent open() (#34).
-    {
-        int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-        if (dir_fd < 0) {
-            log_error("Failed to open HLS output directory: %s (error: %s)", dir_path, strerror(errno));
-            return -1;
-        }
-
-        struct stat dir_st;
-        if (fstat(dir_fd, &dir_st) != 0) {
-            log_error("Failed to stat HLS output directory fd: %s (error: %s)", dir_path, strerror(errno));
-            close(dir_fd);
-            return -1;
-        }
-
-        if (!(dir_st.st_mode & S_IWUSR)) {
-            log_warn("HLS output directory may not be writable: %s, attempting permission fix", dir_path);
-            if (fchmod(dir_fd, 0755) != 0) {
-                log_warn("Failed to set permissions on directory: %s (error: %s)",
-                        dir_path, strerror(errno));
-            }
-        }
-
-        close(dir_fd);
-    }
-
     return 0;
 }
 
@@ -518,7 +483,11 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
     // Use thread-safe approach with per-writer timestamp instead of static variable
     time_t now = time(NULL);
     if (now - writer->last_cleanup_time >= 10) {
-        if (ensure_output_directory(writer) != 0) {
+        if (ensure_hls_directory(writer->output_dir, MAX_PATH_LENGTH, writer->stream_name)) {
+            int directory_error = errno;
+            recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                        RECORDING_IO_OPERATION_FILESYSTEM,
+                                        directory_error);
             log_error("Failed to ensure HLS output directory exists: %s", writer->output_dir);
             return -1;
         }
@@ -526,12 +495,25 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
         writer->last_cleanup_time = now;
     }
 
-    // Lazy initialization of output stream with additional safety checks
+    const int is_audio = input_stream->codecpar &&
+                         input_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+
+    // Lazy initialization of output stream with additional safety checks.
+    // Only a video stream can initialize the writer; callers that want audio
+    // must use hls_writer_initialize_av() before the first packet.
     if (!writer->initialized) {
+        if (is_audio) {
+            return 0;
+        }
         int ret = hls_writer_initialize(writer, input_stream);
         if (ret < 0) {
             return ret;
         }
+    }
+
+    // No audio output (audio disabled, absent or unsupported): drop the packet
+    if (is_audio && writer->audio_out_index < 0) {
+        return 0;
     }
 
     // Double-check if writer has been closed after initialization
@@ -544,6 +526,8 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
     // Use av_packet_alloc instead of stack allocation to ensure proper alignment
     AVPacket *out_pkt_ptr = av_packet_alloc();
     if (!out_pkt_ptr) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate packet for stream %s", writer->stream_name);
         return -1;
     }
@@ -557,7 +541,13 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
         return -1;
     }
 
-    if (av_packet_ref(out_pkt_ptr, pkt) < 0) {
+    int packet_ref_ret = av_packet_ref(out_pkt_ptr, pkt);
+    if (packet_ref_ret < 0) {
+        if (packet_ref_ret == AVERROR(ENOMEM)) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        packet_ref_ret);
+        }
         log_error("Failed to reference packet for stream %s", writer->stream_name);
         av_packet_free(&out_pkt_ptr);
         return -1;
@@ -586,6 +576,8 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
     // Create a new packet with space for the start code
     AVPacket *new_pkt_ptr = av_packet_alloc();
     if (!new_pkt_ptr) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate new packet for H.264 conversion for stream %s",
                  writer->stream_name);
         av_packet_free(&out_pkt_ptr);
@@ -593,7 +585,13 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
     }
 
     // Allocate a new buffer with space for the start code
-    if (av_new_packet(new_pkt_ptr, out_pkt_ptr->size + 4) < 0) {
+    int packet_alloc_ret = av_new_packet(new_pkt_ptr, out_pkt_ptr->size + 4);
+    if (packet_alloc_ret < 0) {
+        if (packet_alloc_ret == AVERROR(ENOMEM)) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        packet_alloc_ret);
+        }
         log_error("Failed to allocate new packet for H.264 conversion for stream %s",
                  writer->stream_name);
         av_packet_free(&new_pkt_ptr);
@@ -654,16 +652,24 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
         out_pkt_ptr->pts = out_pkt_ptr->dts;
     }
 
+    /* RTSP may advertise audio before video, so input indices need not
+     * match the output: route by media type instead. */
+    int out_index = is_audio ? writer->audio_out_index : writer->video_out_index;
+    stream_dts_info_t *dts_tracker = is_audio ? &writer->audio_dts_tracker : &writer->dts_tracker;
+
     // Validate writer context before rescaling
-    if (!writer->output_ctx || !writer->output_ctx->streams || !writer->output_ctx->streams[0]) {
+    if (!writer->output_ctx || !writer->output_ctx->streams || out_index < 0 ||
+        out_index >= (int)writer->output_ctx->nb_streams || !writer->output_ctx->streams[out_index]) {
         log_warn("hls_writer_write_packet: Writer context invalid for stream %s", writer->stream_name);
         av_packet_free(&out_pkt_ptr);
         return -1;
     }
 
-    // Rescale timestamps to output timebase
-    av_packet_rescale_ts(out_pkt_ptr, input_stream->time_base,
-                        writer->output_ctx->streams[0]->time_base);
+    AVStream *out_stream = writer->output_ctx->streams[out_index];
+    out_pkt_ptr->stream_index = out_stream->index;
+
+    // Rescale timestamps from this packet's own input timebase to the output timebase
+    av_packet_rescale_ts(out_pkt_ptr, input_stream->time_base, out_stream->time_base);
 
     // CRITICAL FIX: Ensure PTS >= DTS after rescaling
     if (out_pkt_ptr->pts < out_pkt_ptr->dts) {
@@ -680,22 +686,22 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
         }
     }
 
-    // CRITICAL FIX: Enforce monotonically increasing DTS
+    // CRITICAL FIX: Enforce monotonically increasing DTS (per output stream)
     // The HLS muxer requires DTS to be strictly increasing
-    if (!writer->dts_tracker.initialized) {
+    if (!dts_tracker->initialized) {
         // First packet - initialize the tracker
-        writer->dts_tracker.first_dts = out_pkt_ptr->dts;
-        writer->dts_tracker.last_dts = out_pkt_ptr->dts;
-        writer->dts_tracker.time_base = writer->output_ctx->streams[0]->time_base;
-        writer->dts_tracker.initialized = 1;
+        dts_tracker->first_dts = out_pkt_ptr->dts;
+        dts_tracker->last_dts = out_pkt_ptr->dts;
+        dts_tracker->time_base = out_stream->time_base;
+        dts_tracker->initialized = 1;
         log_debug("Initialized DTS tracker for stream %s: first_dts=%lld",
                  writer->stream_name, (long long)out_pkt_ptr->dts);
     } else {
         // Check if DTS is monotonically increasing
-        if (out_pkt_ptr->dts <= writer->dts_tracker.last_dts) {
+        if (out_pkt_ptr->dts <= dts_tracker->last_dts) {
             // DTS is not increasing - fix it
             int64_t old_dts = out_pkt_ptr->dts;
-            out_pkt_ptr->dts = writer->dts_tracker.last_dts + 1;
+            out_pkt_ptr->dts = dts_tracker->last_dts + 1;
 
             // Also adjust PTS to maintain the relationship
             if (out_pkt_ptr->pts < out_pkt_ptr->dts) {
@@ -704,7 +710,7 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
 
             log_debug("Fixed non-monotonic DTS for stream %s: old_dts=%lld, new_dts=%lld, last_dts=%lld",
                      writer->stream_name, (long long)old_dts, (long long)out_pkt_ptr->dts,
-                     (long long)writer->dts_tracker.last_dts);
+                     (long long)dts_tracker->last_dts);
 
             writer->dts_jump_count++;
             if (writer->dts_jump_count % 10 == 0) {
@@ -714,11 +720,11 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
         }
 
         // Update last DTS
-        writer->dts_tracker.last_dts = out_pkt_ptr->dts;
+        dts_tracker->last_dts = out_pkt_ptr->dts;
     }
 
     // Log key frames for diagnostics
-    bool is_key_frame = (out_pkt_ptr->flags & AV_PKT_FLAG_KEY) != 0;
+    bool is_key_frame = !is_audio && (out_pkt_ptr->flags & AV_PKT_FLAG_KEY) != 0;
     if (is_key_frame) {
         log_debug("Writing key frame to HLS for stream %s: pts=%lld, dts=%lld, size=%d",
                  writer->stream_name, (long long)out_pkt_ptr->pts, (long long)out_pkt_ptr->dts, out_pkt_ptr->size);
@@ -731,13 +737,15 @@ int hls_writer_write_packet(hls_writer_t *writer, const AVPacket *pkt, const AVS
 
     // Handle write errors
     if (result < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                    RECORDING_IO_OPERATION_PACKET, result);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(result, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Error writing HLS packet for stream %s: %s", writer->stream_name, error_buf);
 
         // Try to fix directory issues
         if (strstr(error_buf, "No such file or directory") != NULL) {
-            ensure_output_directory(writer);
+            ensure_hls_directory(writer->output_dir, MAX_PATH_LENGTH, writer->stream_name);
         } else if (strstr(error_buf, "Invalid data found when processing input") != NULL) {
             // For invalid data errors, return 0 to continue processing
             // go2rtc handles stream normalization, so occasional bad packets can be skipped
@@ -936,12 +944,11 @@ void hls_writer_close(hls_writer_t *writer) {
     __sync_synchronize();
 
     // Store stream name for logging - use a local copy to avoid potential race conditions
-    char stream_name[MAX_STREAM_NAME] = {0};
+    char stream_name[MAX_STREAM_NAME];
 
     // Copy stream name for logging; fall back to "unknown" if not yet set
     if (writer->stream_name[0] != '\0') {
-        strncpy(stream_name, writer->stream_name, MAX_STREAM_NAME - 1);
-        stream_name[MAX_STREAM_NAME - 1] = '\0';
+        safe_strcpy(stream_name, writer->stream_name, MAX_STREAM_NAME, 0);
     } else {
         strcpy(stream_name, "unknown");
     }
@@ -1038,25 +1045,13 @@ void hls_writer_close(hls_writer_t *writer) {
 
         // Only proceed with trailer write if context is fully validated
         if (context_valid) {
-            // Set up a timeout for the trailer write operation
-            // Use sigaction for more reliable signal handling
-            struct sigaction sa_old, sa_new;
-            sigaction(SIGALRM, NULL, &sa_old);
-            sa_new = sa_old;
-            sa_new.sa_handler = SIG_IGN; // Ignore alarm signal
-            sigaction(SIGALRM, &sa_new, NULL);
-
-            // Set alarm
-            alarm(5); // 5 second timeout for trailer write
-
             // Use a safer approach to write the trailer
             int ret = av_write_trailer(local_output_ctx);
 
-            // Cancel the alarm and restore signal handler
-            alarm(0);
-            sigaction(SIGALRM, &sa_old, NULL);
-
             if (ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                            RECORDING_IO_OPERATION_TRAILER,
+                                            ret);
                 char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
                 av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
                 log_warn("Error writing trailer for HLS writer for stream %s: %s", stream_name, error_buf);
@@ -1075,22 +1070,13 @@ void hls_writer_close(hls_writer_t *writer) {
             AVIOContext *pb_to_close = local_output_ctx->pb;
             local_output_ctx->pb = NULL;
 
-            // Set up a timeout for the AVIO close operation with proper signal handling
-            struct sigaction sa_old, sa_new;
-            sigaction(SIGALRM, NULL, &sa_old);
-            sa_new = sa_old;
-            sa_new.sa_handler = SIG_IGN; // Ignore alarm signal
-            sigaction(SIGALRM, &sa_new, NULL);
-
-            // Set alarm
-            alarm(5); // 5 second timeout for AVIO close
-
             // Close the AVIO context
-            avio_closep(&pb_to_close); // Use safer avio_closep and pass the correct pointer
-
-            // Cancel the alarm and restore signal handler
-            alarm(0);
-            sigaction(SIGALRM, &sa_old, NULL);
+            int close_ret = avio_closep(&pb_to_close); // Use safer avio_closep and pass the correct pointer
+            if (close_ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                            RECORDING_IO_OPERATION_CLOSE,
+                                            close_ret);
+            }
 
             log_info("Successfully closed AVIO context for HLS writer for stream %s", stream_name);
         }
@@ -1133,14 +1119,24 @@ void hls_writer_close(hls_writer_t *writer) {
         // Write trailer if not already written
         if (writer->initialized) {
             log_info("Writing trailer for stream %s during cleanup", stream_name);
-            av_write_trailer(writer->output_ctx);
+            int trailer_ret = av_write_trailer(writer->output_ctx);
+            if (trailer_ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                            RECORDING_IO_OPERATION_TRAILER,
+                                            trailer_ret);
+            }
             writer->initialized = 0;
         }
 
         // Close AVIO context if it exists
         if (writer->output_ctx->pb) {
             log_info("Closing AVIO context during final cleanup for stream %s", stream_name);
-            avio_closep(&writer->output_ctx->pb);
+            int close_ret = avio_closep(&writer->output_ctx->pb);
+            if (close_ret < 0) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_HLS,
+                                            RECORDING_IO_OPERATION_CLOSE,
+                                            close_ret);
+            }
         }
 
         // Free all streams in the output context
@@ -1170,10 +1166,11 @@ void hls_writer_close(hls_writer_t *writer) {
         writer->bsf_ctx = NULL;
     }
 
-    // Reset DTS tracker
+    // Reset DTS trackers
     writer->dts_tracker.first_dts = 0;
     writer->dts_tracker.last_dts = 0;
     writer->dts_tracker.initialized = 0;
+    writer->audio_dts_tracker.initialized = 0;
 
     // Unregister the writer from global tracking
     unregister_hls_writer(writer);

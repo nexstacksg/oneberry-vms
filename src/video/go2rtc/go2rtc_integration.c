@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file go2rtc_integration.c
  * @brief Implementation of the go2rtc integration with existing recording and HLS systems
@@ -7,15 +14,28 @@
  * - Process-level health (restarting go2rtc when it becomes unresponsive)
  */
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <limits.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <cjson/cJSON.h>
+#include <curl/curl.h>
+
 #include "video/go2rtc/go2rtc_integration.h"
 #include "video/go2rtc/go2rtc_consumer.h"
 #include "video/go2rtc/go2rtc_stream.h"
 #include "video/go2rtc/go2rtc_process.h"
+#include "video/go2rtc/go2rtc_lifecycle.h"
 #include "video/go2rtc/go2rtc_api.h"
 #include "core/logger.h"
 #include "core/config.h"
 #include "core/url_utils.h"
 #include "core/shutdown_coordinator.h"  // For is_shutdown_initiated
+#include "utils/strings.h"
 #include "video/stream_manager.h"
 #include "video/mp4_recording.h"
 #include "video/hls/hls_api.h"
@@ -23,15 +43,6 @@
 #include "database/db_streams.h"
 #include "video/stream_state.h"
 #include "video/unified_detection_thread.h"
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <pthread.h>
-#include <stdatomic.h>
-#include <cjson/cJSON.h>
-#include <curl/curl.h>
 
 // Tracking for streams using go2rtc
 #define MAX_TRACKED_STREAMS MAX_STREAMS
@@ -86,6 +97,11 @@ static bool g_initialized = false;
 
 // Stuck stream detection: consecutive checks with no byte count increase
 #define STUCK_STREAM_MAX_STALLED_CHECKS 3
+// How long after a connect/reconnect to suppress stuck detection.
+// Must cover the go2rtc replay warmup (2 * pre_buffer_seconds, typically
+// 20-40s) plus at least one full health-check interval as margin.
+// 30 * (3+1) = 120s — safely beyond the ~90s false-positive window.
+#define STUCK_STREAM_WARMUP_SEC  (HEALTH_CHECK_INTERVAL_SEC * (STUCK_STREAM_MAX_STALLED_CHECKS + 1))
 
 // Stuck stream tracking per stream
 typedef struct {
@@ -94,11 +110,292 @@ typedef struct {
     int64_t last_bytes_send;      // Last known bytes sent by preload consumer
     int stalled_checks;           // Consecutive checks with no increase
     time_t last_check_time;       // Time of last check
+    time_t tracking_start_time;   // Wall time when tracker was created or last reset
     bool tracking_active;         // Whether we're actively tracking this stream
 } stuck_stream_tracker_t;
 
 static stuck_stream_tracker_t g_stuck_trackers[MAX_TRACKED_STREAMS] = {0};
 static pthread_mutex_t g_stuck_tracker_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Result of one data-flow probe against go2rtc's /api/streams byte counters.
+typedef enum {
+    STREAM_FLOW_UNKNOWN = 0,  // could not tell (warmup, API error, first sample)
+    STREAM_FLOW_MISSING,      // go2rtc does not list the stream at all
+    STREAM_FLOW_FLOWING,      // byte counters advanced since the last probe
+    STREAM_FLOW_STALLED,      // no advance, below the stuck threshold
+    STREAM_FLOW_STUCK,        // no advance for STUCK_STREAM_MAX_STALLED_CHECKS probes
+} stream_flow_t;
+
+// ============================================================================
+// Per-stream recovery bookkeeping (#620)
+// ============================================================================
+//
+// A scoped recovery (DELETE + PUT of one stream through the go2rtc API) is
+// cheap but not free. In the bundled go2rtc a DELETE stops the old Stream
+// object, but a PUT that replaces an existing entry does not, and the preload
+// registry keeps pointing at whichever object it was attached to; a producer
+// blocked on a stalled camera connection can also outlive its Stream. Each
+// reload that is not followed by data flow therefore risks leaving another
+// producer behind holding an RTSP session on the camera, and in the field only
+// a go2rtc restart cleared the resulting persistent 404s (#620). Without
+// bookkeeping the monitor re-ran the same reload every 60-90 s for hours.
+// These helpers make the loop progress-aware:
+//   * the cooldown before the next scoped recovery doubles after every
+//     recovery that is not followed by observed data flow (capped);
+//   * after STREAM_RECOVERY_ESCALATE_AFTER fruitless recoveries on a stream
+//     that was healthy in this go2rtc process lifetime and whose camera is
+//     still TCP-reachable from LightNVR, the monitor escalates to a
+//     rate-limited go2rtc process restart, the only action that clears
+//     orphaned producers inside go2rtc.
+// Access to g_recovery_states is serialized by g_recovery_mutex because the
+// writer/detection threads feed it through
+// go2rtc_integration_report_proxy_open_failure().
+
+#define STREAM_RECOVERY_BACKOFF_MAX_SEC         (15 * 60)
+#define STREAM_RECOVERY_ESCALATE_AFTER          3
+#define STREAM_RECOVERY_ESCALATION_COOLDOWN_SEC (30 * 60)
+#define STREAM_PROXY_OPEN_FAILURE_THRESHOLD     3
+#define STREAM_CAMERA_PROBE_TIMEOUT_MS          3000
+
+typedef struct {
+    char stream_name[MAX_STREAM_NAME];
+    bool active;
+    int attempts_since_progress;          // scoped recoveries since data last flowed
+    time_t last_attempt_time;             // wall time of the last scoped recovery (any outcome)
+    time_t last_escalation_time;          // wall time of the last process-restart escalation
+    bool healthy_seen;                    // data flow observed at least once
+    uint64_t healthy_restart_generation;  // lifecycle restart generation when data last flowed
+    int proxy_open_failures;              // consecutive local-RTSP open failures reported by consumers
+} stream_recovery_state_t;
+
+static stream_recovery_state_t g_recovery_states[MAX_TRACKED_STREAMS] = {0};
+static pthread_mutex_t g_recovery_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Caller must hold g_recovery_mutex. */
+static stream_recovery_state_t *recovery_state_locked(const char *stream_name, bool create) {
+    for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
+        if (g_recovery_states[i].active &&
+            strcmp(g_recovery_states[i].stream_name, stream_name) == 0) {
+            return &g_recovery_states[i];
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
+        if (!g_recovery_states[i].active) {
+            memset(&g_recovery_states[i], 0, sizeof(g_recovery_states[i]));
+            safe_strcpy(g_recovery_states[i].stream_name, stream_name, MAX_STREAM_NAME, 0);
+            g_recovery_states[i].active = true;
+            return &g_recovery_states[i];
+        }
+    }
+    return NULL;
+}
+
+static time_t recovery_cooldown_sec(int attempts_since_progress) {
+    if (attempts_since_progress < 0) attempts_since_progress = 0;
+    if (attempts_since_progress > 8) attempts_since_progress = 8;
+    time_t cooldown = (time_t)STREAM_REREGISTRATION_COOLDOWN_SEC << attempts_since_progress;
+    if (cooldown > STREAM_RECOVERY_BACKOFF_MAX_SEC) {
+        cooldown = STREAM_RECOVERY_BACKOFF_MAX_SEC;
+    }
+    return cooldown;
+}
+
+static bool recovery_cooldown_elapsed(const char *stream_name, time_t now) {
+    bool elapsed = true;
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, false);
+    if (st && st->last_attempt_time > 0) {
+        elapsed = (now - st->last_attempt_time) >= recovery_cooldown_sec(st->attempts_since_progress);
+    }
+    pthread_mutex_unlock(&g_recovery_mutex);
+    return elapsed;
+}
+
+static void note_recovery_attempt(const char *stream_name) {
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, true);
+    if (st) {
+        if (st->attempts_since_progress < INT_MAX) st->attempts_since_progress++;
+        st->last_attempt_time = time(NULL);
+        st->proxy_open_failures = 0;
+        log_info("Stream %s: scoped recovery #%d since last data flow; next one no sooner than %lds",
+                 stream_name, st->attempts_since_progress,
+                 (long)recovery_cooldown_sec(st->attempts_since_progress));
+    }
+    pthread_mutex_unlock(&g_recovery_mutex);
+}
+
+static void note_stream_progress(const char *stream_name) {
+    // Read the lifecycle generation before taking g_recovery_mutex so the two
+    // locks are never nested.
+    uint64_t restart_generation = go2rtc_lifecycle_restart_generation();
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, true);
+    if (st) {
+        if (st->attempts_since_progress > 0) {
+            log_info("Stream %s: data flow restored after %d scoped recover%s",
+                     stream_name, st->attempts_since_progress,
+                     st->attempts_since_progress == 1 ? "y" : "ies");
+        }
+        st->attempts_since_progress = 0;
+        st->proxy_open_failures = 0;
+        st->healthy_seen = true;
+        st->healthy_restart_generation = restart_generation;
+    }
+    pthread_mutex_unlock(&g_recovery_mutex);
+}
+
+static void note_escalation(const char *stream_name) {
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, true);
+    if (st) {
+        st->last_escalation_time = time(NULL);
+        st->attempts_since_progress = 0;
+        st->proxy_open_failures = 0;
+    }
+    pthread_mutex_unlock(&g_recovery_mutex);
+}
+
+static int recovery_proxy_open_failures(const char *stream_name) {
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, false);
+    int failures = st ? st->proxy_open_failures : 0;
+    pthread_mutex_unlock(&g_recovery_mutex);
+    return failures;
+}
+
+/**
+ * @brief Extract host and port from a camera URL
+ *
+ * Accepts scheme://[user[:pass]@]host[:port][/...] (IPv6 hosts in brackets).
+ * The default port follows the scheme (rtsp 554, rtsps 322, http 80, https 443).
+ */
+static bool parse_url_host_port(const char *url, char *host, size_t host_size, int *port) {
+    if (!url || !host || host_size == 0 || !port) {
+        return false;
+    }
+
+    int default_port = 554;
+    const char *p = strstr(url, "://");
+    if (p) {
+        size_t scheme_len = (size_t)(p - url);
+        if (scheme_len == 4 && strncasecmp(url, "http", 4) == 0) {
+            default_port = 80;
+        } else if (scheme_len == 5 && strncasecmp(url, "https", 5) == 0) {
+            default_port = 443;
+        } else if (scheme_len == 5 && strncasecmp(url, "rtsps", 5) == 0) {
+            default_port = 322;
+        }
+        p += 3;
+    } else {
+        p = url;
+    }
+
+    const char *end = p + strcspn(p, "/?#");
+    const char *at = NULL;
+    for (const char *q = p; q < end; q++) {
+        if (*q == '@') at = q;
+    }
+    const char *hstart = at ? at + 1 : p;
+    const char *hend = end;
+    const char *pstart = NULL;
+
+    if (hstart < end && *hstart == '[') {
+        const char *rb = memchr(hstart, ']', (size_t)(end - hstart));
+        if (!rb) {
+            return false;
+        }
+        hstart++;
+        hend = rb;
+        if (rb + 1 < end && rb[1] == ':') {
+            pstart = rb + 2;
+        }
+    } else {
+        const char *colon = NULL;
+        for (const char *q = hstart; q < end; q++) {
+            if (*q == ':') colon = q;
+        }
+        if (colon) {
+            hend = colon;
+            pstart = colon + 1;
+        }
+    }
+
+    size_t hlen = (size_t)(hend - hstart);
+    if (hlen == 0 || hlen >= host_size) {
+        return false;
+    }
+    memcpy(host, hstart, hlen);
+    host[hlen] = '\0';
+
+    *port = default_port;
+    if (pstart && pstart < end) {
+        int v = atoi(pstart);
+        if (v > 0 && v <= 65535) {
+            *port = v;
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Decide whether scoped recoveries have stopped making progress and a
+ *        go2rtc process restart is warranted for this stream.
+ *
+ * Deliberately conservative: a camera that is offline, or one that never
+ * produced data in this go2rtc lifetime (misconfigured), must not restart the
+ * shared go2rtc process. Only a stream that *was* healthy, whose camera still
+ * accepts TCP connections, and that go2rtc still cannot pull media from after
+ * repeated reloads qualifies -- that combination points at state inside go2rtc.
+ */
+static bool should_escalate_to_process_restart(const stream_config_t *config) {
+    if (!config || config->name[0] == '\0') {
+        return false;
+    }
+
+    time_t now = time(NULL);
+    uint64_t current_generation = go2rtc_lifecycle_restart_generation();
+    int attempts = 0;
+    bool eligible = false;
+
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(config->name, false);
+    if (st) {
+        attempts = st->attempts_since_progress;
+        eligible = st->healthy_seen &&
+                   st->healthy_restart_generation == current_generation &&
+                   st->attempts_since_progress >= STREAM_RECOVERY_ESCALATE_AFTER &&
+                   (st->last_escalation_time == 0 ||
+                    now - st->last_escalation_time >= STREAM_RECOVERY_ESCALATION_COOLDOWN_SEC);
+    }
+    pthread_mutex_unlock(&g_recovery_mutex);
+
+    if (!eligible) {
+        return false;
+    }
+
+    char host[256];
+    int port = 0;
+    if (!parse_url_host_port(config->url, host, sizeof(host), &port)) {
+        log_debug("Stream %s: cannot parse camera host from URL; not escalating", config->name);
+        return false;
+    }
+
+    if (!go2rtc_stream_tcp_port_open(host, port, STREAM_CAMERA_PROBE_TIMEOUT_MS)) {
+        log_warn("Stream %s: %d scoped recoveries without data flow, but camera %s:%d is not "
+                 "reachable from LightNVR; not restarting go2rtc",
+                 config->name, attempts, host, port);
+        return false;
+    }
+
+    log_error("Stream %s: %d scoped recoveries without data flow while camera %s:%d is reachable; "
+              "escalating to a go2rtc process restart",
+              config->name, attempts, host, port);
+    return true;
+}
 
 // Unified monitor state
 static pthread_t g_monitor_thread;
@@ -111,6 +408,8 @@ static time_t g_last_restart_time = 0;
 static int g_consecutive_api_failures = 0;
 static time_t g_restart_history[PROCESS_MAX_RESTARTS_PER_WINDOW];
 static int g_restart_history_index = 0;
+
+static bool go2rtc_integration_full_start_locked(void);
 
 // ============================================================================
 // Stuck Stream Detection Functions
@@ -156,10 +455,11 @@ static stuck_stream_tracker_t *get_or_create_stuck_tracker(const char *stream_na
     for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
         if (!g_stuck_trackers[i].tracking_active) {
             memset(&g_stuck_trackers[i], 0, sizeof(stuck_stream_tracker_t));
-            strncpy(g_stuck_trackers[i].stream_name, stream_name, MAX_STREAM_NAME - 1);
+            safe_strcpy(g_stuck_trackers[i].stream_name, stream_name, MAX_STREAM_NAME, 0);
             g_stuck_trackers[i].tracking_active = true;
             g_stuck_trackers[i].last_bytes_recv = -1;  // -1 = not yet initialized
             g_stuck_trackers[i].last_bytes_send = -1;
+            g_stuck_trackers[i].tracking_start_time = time(NULL);
             pthread_mutex_unlock(&g_stuck_tracker_mutex);
             return &g_stuck_trackers[i];
         }
@@ -181,6 +481,7 @@ static void reset_stuck_tracker(const char *stream_name) {
             g_stuck_trackers[i].last_bytes_send = -1;
             g_stuck_trackers[i].stalled_checks = 0;
             g_stuck_trackers[i].last_check_time = 0;
+            g_stuck_trackers[i].tracking_start_time = time(NULL);
             break;
         }
     }
@@ -192,23 +493,47 @@ static void reset_stuck_tracker(const char *stream_name) {
  *
  * Returns true if the stream appears to be stuck (no data flow)
  */
-static bool check_stream_data_flow(const char *stream_name) {
+static stream_flow_t check_stream_data_flow(const char *stream_name) {
+    // Warmup guard: skip stuck detection for STUCK_STREAM_WARMUP_SEC after
+    // connect or reconnect.  During this window go2rtc is still draining its
+    // replay buffer and byte counters are legitimately stagnant — triggering
+    // a reload here causes the ~80-90s false-positive reconnect cycle.
+    // The tracker's tracking_start_time is renewed by reset_stuck_tracker()
+    // after every successful reload, so this guard also fires correctly after
+    // camera reboots and subsequent reconnects.
+    {
+        stuck_stream_tracker_t *t = get_or_create_stuck_tracker(stream_name);
+        if (t) {
+            pthread_mutex_lock(&g_stuck_tracker_mutex);
+            time_t start = t->tracking_start_time;
+            pthread_mutex_unlock(&g_stuck_tracker_mutex);
+            time_t now_guard = time(NULL);
+            if (now_guard - start < (time_t)STUCK_STREAM_WARMUP_SEC) {
+                log_debug("Stream %s: skipping stuck check (post-connect warmup, %lds remaining)",
+                          stream_name,
+                          (long)(STUCK_STREAM_WARMUP_SEC - (now_guard - start)));
+                return STREAM_FLOW_UNKNOWN;
+            }
+        }
+    }
+
     // Fetch stream info from go2rtc API
     CURL *curl = curl_easy_init();
     if (!curl) {
         log_error("Failed to init CURL for stuck stream check");
-        return false;
+        return STREAM_FLOW_UNKNOWN;
     }
 
     char url[512];
     int api_port_val = go2rtc_stream_get_api_port();
     if (api_port_val == 0) api_port_val = 1984;
 
-    // Sanitize the stream name so that names with spaces work correctly.
-    char encoded_name[MAX_STREAM_NAME * 3];
-    simple_url_escape(stream_name, encoded_name, MAX_STREAM_NAME * 3);
-
-    snprintf(url, sizeof(url), "http://localhost:%d" GO2RTC_BASE_PATH "/api/streams?src=%s", api_port_val, encoded_name);
+    // Fetch the complete map. go2rtc's filtered ?src response is a single
+    // stream object on some releases and a keyed map on others; treating it as
+    // a map caused healthy streams to be logged as missing and repeatedly
+    // reloaded (#457).
+    snprintf(url, sizeof(url), "http://localhost:%d%s/api/streams",
+             api_port_val, go2rtc_api_get_base_path());
 
     char *response = NULL;
     curl_easy_setopt(curl, CURLOPT_URL, url);
@@ -224,7 +549,7 @@ static bool check_stream_data_flow(const char *stream_name) {
         if (response) free(response);
         log_debug("Failed to fetch stream info for %s: %s", stream_name,
                   curl_easy_strerror(res));
-        return false;
+        return STREAM_FLOW_UNKNOWN;
     }
 
     // Parse the JSON response
@@ -233,23 +558,29 @@ static bool check_stream_data_flow(const char *stream_name) {
 
     if (!root) {
         log_debug("Failed to parse stream info JSON for %s", stream_name);
-        return false;
+        return STREAM_FLOW_UNKNOWN;
     }
 
     // Get or create tracker
     stuck_stream_tracker_t *tracker = get_or_create_stuck_tracker(stream_name);
     if (!tracker) {
         cJSON_Delete(root);
-        return false;
+        return STREAM_FLOW_UNKNOWN;
     }
 
     // Find the stream in the response
     // go2rtc returns: { "stream_name": { "producers": [...], "consumers": [...] } }
-    cJSON *stream_obj = cJSON_GetObjectItem(root, stream_name);
+    cJSON *stream_obj = cJSON_GetObjectItemCaseSensitive(root, stream_name);
+    // Tolerate a single-stream object too, for compatibility with proxies that
+    // still rewrite the endpoint into a filtered request.
+    if (!stream_obj && (cJSON_HasObjectItem(root, "producers") ||
+                        cJSON_HasObjectItem(root, "consumers"))) {
+        stream_obj = root;
+    }
     if (!stream_obj) {
         cJSON_Delete(root);
         log_debug("Stream %s not found in go2rtc response", stream_name);
-        return false;
+        return STREAM_FLOW_MISSING;
     }
 
     // Get total bytes from producers and consumers
@@ -281,7 +612,7 @@ static bool check_stream_data_flow(const char *stream_name) {
     cJSON_Delete(root);
 
     // Check if bytes have increased since last check
-    bool is_stuck = false;
+    stream_flow_t flow = STREAM_FLOW_UNKNOWN;
     time_t now = time(NULL);
 
     pthread_mutex_lock(&g_stuck_tracker_mutex);
@@ -306,9 +637,11 @@ static bool check_stream_data_flow(const char *stream_name) {
                           stream_name, (long long)total_bytes_recv, (long long)total_bytes_send);
             }
             tracker->stalled_checks = 0;
+            flow = STREAM_FLOW_FLOWING;
         } else {
             // No data flow - increment stalled counter
             tracker->stalled_checks++;
+            flow = STREAM_FLOW_STALLED;
             log_warn("Stream %s: no data flow detected for %d consecutive checks "
                      "(recv=%lld unchanged, send=%lld unchanged)",
                      stream_name, tracker->stalled_checks,
@@ -317,7 +650,7 @@ static bool check_stream_data_flow(const char *stream_name) {
             if (tracker->stalled_checks >= STUCK_STREAM_MAX_STALLED_CHECKS) {
                 log_error("Stream %s: appears STUCK - no data flow for %d checks",
                           stream_name, tracker->stalled_checks);
-                is_stuck = true;
+                flow = STREAM_FLOW_STUCK;
             }
         }
 
@@ -329,7 +662,7 @@ static bool check_stream_data_flow(const char *stream_name) {
 
     pthread_mutex_unlock(&g_stuck_tracker_mutex);
 
-    return is_stuck;
+    return flow;
 }
 
 /**
@@ -344,17 +677,10 @@ static void save_original_config(const char *stream_name, const char *url,
                                 const char *username, const char *password) {
     for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
         if (g_original_configs[i].stream_name[0] == '\0') {
-            strncpy(g_original_configs[i].stream_name, stream_name, MAX_STREAM_NAME - 1);
-            g_original_configs[i].stream_name[MAX_STREAM_NAME - 1] = '\0';
-
-            strncpy(g_original_configs[i].original_url, url, MAX_PATH_LENGTH - 1);
-            g_original_configs[i].original_url[MAX_PATH_LENGTH - 1] = '\0';
-
-            strncpy(g_original_configs[i].original_username, username, MAX_STREAM_NAME - 1);
-            g_original_configs[i].original_username[MAX_STREAM_NAME - 1] = '\0';
-
-            strncpy(g_original_configs[i].original_password, password, MAX_STREAM_NAME - 1);
-            g_original_configs[i].original_password[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(g_original_configs[i].stream_name, stream_name, MAX_STREAM_NAME, 0);
+            safe_strcpy(g_original_configs[i].original_url, url, MAX_PATH_LENGTH, 0);
+            safe_strcpy(g_original_configs[i].original_username, username, MAX_STREAM_NAME, 0);
+            safe_strcpy(g_original_configs[i].original_password, password, MAX_STREAM_NAME, 0);
 
             return;
         }
@@ -380,14 +706,9 @@ static bool get_original_config(const char *stream_name, char *url, size_t url_s
         if (g_original_configs[i].stream_name[0] != '\0' &&
             strcmp(g_original_configs[i].stream_name, stream_name) == 0) {
 
-            strncpy(url, g_original_configs[i].original_url, url_size - 1);
-            url[url_size - 1] = '\0';
-
-            strncpy(username, g_original_configs[i].original_username, username_size - 1);
-            username[username_size - 1] = '\0';
-
-            strncpy(password, g_original_configs[i].original_password, password_size - 1);
-            password[password_size - 1] = '\0';
+            safe_strcpy(url, g_original_configs[i].original_url, url_size, 0);
+            safe_strcpy(username, g_original_configs[i].original_username, username_size, 0);
+            safe_strcpy(password, g_original_configs[i].original_password, password_size, 0);
 
             // Clear the entry
             g_original_configs[i].stream_name[0] = '\0';
@@ -431,8 +752,7 @@ static go2rtc_stream_tracking_t *add_tracked_stream(const char *stream_name) {
     // Find an empty slot
     for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
         if (g_tracked_streams[i].stream_name[0] == '\0') {
-            strncpy(g_tracked_streams[i].stream_name, stream_name, MAX_STREAM_NAME - 1);
-            g_tracked_streams[i].stream_name[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(g_tracked_streams[i].stream_name, stream_name, MAX_STREAM_NAME, 0);
             g_tracked_streams[i].using_go2rtc_for_recording = false;
             g_tracked_streams[i].using_go2rtc_for_hls = false;
             return &g_tracked_streams[i];
@@ -564,11 +884,6 @@ static bool ensure_stream_registered_with_go2rtc(const char *stream_name) {
         }
     }
 
-    // Check if already registered
-    if (is_stream_registered_with_go2rtc(stream_name)) {
-        return true;
-    }
-
     // Get the stream configuration
     stream_handle_t stream = get_stream_by_name(stream_name);
     if (!stream) {
@@ -582,12 +897,24 @@ static bool ensure_stream_registered_with_go2rtc(const char *stream_name) {
         return false;
     }
 
+    if (!g_config.audio_disabled && config.go2rtc_source_override[0] != '\0') {
+        log_info("Stream %s is YAML-defined by go2rtc source override; restarting go2rtc to load config",
+                 stream_name);
+        return go2rtc_integration_restart_process();
+    }
+
+    // Check if already registered after handling YAML-backed streams. A stale
+    // dynamic API entry with the same name must not mask a source override.
+    if (is_stream_registered_with_go2rtc(stream_name)) {
+        return true;
+    }
+
     // Register the stream with go2rtc
     if (!go2rtc_stream_register(stream_name, config.url, config.secondary_url,
                                config.onvif_username[0] != '\0' ? config.onvif_username : NULL,
                                config.onvif_password[0] != '\0' ? config.onvif_password : NULL,
                                config.backchannel_enabled, config.protocol,
-                               config.record_audio)) {
+                               config.record_audio, config.codec)) {
         log_error("Failed to register stream %s with go2rtc", stream_name);
         return false;
     }
@@ -630,8 +957,9 @@ static bool stream_needs_reregistration(const char *stream_name) {
     }
 
     time_t now = time(NULL);
-    time_t last_reregister = atomic_load(&state->protocol_state.last_reconnect_time);
-    bool cooldown_elapsed = (now - last_reregister >= STREAM_REREGISTRATION_COOLDOWN_SEC);
+    // Progress-aware cooldown: 60 s after the first scoped recovery, doubling
+    // for every further recovery that is not followed by data flow (#620).
+    bool cooldown_elapsed = recovery_cooldown_elapsed(stream_name, now);
 
     /* --- Path 1: state-manager driven (non-go2rtc / explicitly tracked streams) --- */
     if (state->state == STREAM_STATE_ERROR || state->state == STREAM_STATE_RECONNECTING) {
@@ -660,7 +988,53 @@ static bool stream_needs_reregistration(const char *stream_name) {
         }
     }
 
+    /* --- Path 3: consumers (MP4 writer / detection) reported repeated failures
+     *     opening rtsp://localhost:<port>/<stream> (e.g. "404 Not Found").
+     *     This is the only signal for recording-only streams without a UDT. --- */
+    {
+        int proxy_failures = recovery_proxy_open_failures(stream_name);
+        if (proxy_failures >= STREAM_PROXY_OPEN_FAILURE_THRESHOLD && cooldown_elapsed) {
+            log_info("Stream %s has %d consecutive local RTSP open failures, needs go2rtc re-registration",
+                     stream_name, proxy_failures);
+            return true;
+        }
+    }
+
     return false;
+}
+
+/**
+ * @brief Recover one unhealthy stream without disrupting healthy streams
+ *
+ * Normal streams are registered through go2rtc's runtime API, so deleting and
+ * re-adding just that stream is safe. Source overrides are generated into
+ * go2rtc.yaml and cannot be reloaded through the runtime API. Restarting the
+ * shared go2rtc process for an unchanged, unhealthy override would disconnect
+ * every healthy stream, so leave the YAML registration in place and let the
+ * caller reconnect this stream's consumers instead.
+ *
+ * Actual source-override configuration changes still use the explicit process
+ * restart path in the stream update handler.
+ */
+static bool recover_stream_scoped(const stream_config_t *config) {
+    if (!config || config->name[0] == '\0') {
+        return false;
+    }
+
+    if (g_config.audio_disabled || config->go2rtc_source_override[0] == '\0') {
+        return go2rtc_integration_reload_stream(config->name);
+    }
+
+    if (!go2rtc_stream_is_ready()) {
+        log_warn("Cannot recover YAML-backed stream %s while go2rtc is unavailable",
+                 config->name);
+        return false;
+    }
+
+    log_warn("Stream %s uses a go2rtc source override; preserving the shared "
+             "go2rtc process and reconnecting only this stream's consumers",
+             config->name);
+    return true;
 }
 
 /**
@@ -763,8 +1137,8 @@ static bool can_restart_go2rtc(void) {
 /**
  * @brief Restart the go2rtc process
  */
-static bool restart_go2rtc_process(void) {
-    log_warn("Attempting to restart go2rtc process due to health check failure");
+static bool restart_go2rtc_process_locked(void) {
+    log_warn("Attempting to restart managed go2rtc process");
 
     log_info("Stopping go2rtc process...");
     if (!go2rtc_process_stop()) {
@@ -838,6 +1212,35 @@ static bool restart_go2rtc_process(void) {
     return true;
 }
 
+static bool restart_go2rtc_process(bool intentional) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RESTART, true,
+                                intentional, &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for restart");
+        return false;
+    }
+    if (guard.coalesced) {
+        log_info("Coalesced go2rtc restart with lifecycle generation %llu",
+                 (unsigned long long)guard.generation);
+        return guard.result;
+    }
+
+    bool restarted;
+    if (!go2rtc_stream_is_initialized() || !g_initialized) {
+        log_info("go2rtc modules are not fully initialized, performing full start");
+        restarted = go2rtc_integration_full_start_locked();
+    } else {
+        restarted = restart_go2rtc_process_locked();
+    }
+
+    go2rtc_lifecycle_end(&guard, restarted);
+    return restarted;
+}
+
+bool go2rtc_integration_restart_process(void) {
+    return restart_go2rtc_process(true);
+}
+
 /**
  * @brief Unified health monitor thread - handles both stream and process health
  */
@@ -857,6 +1260,15 @@ static void *unified_health_monitor_thread(void *arg) {
 
         if (!g_monitor_running || is_shutdown_initiated()) {
             break;
+        }
+
+        /* An intentional stop/start makes the API unavailable by design. Do
+         * not count that window as a health failure or queue another restart;
+         * lifecycle callers arriving during it coalesce with the owner. */
+        if (go2rtc_lifecycle_intentional_restart_active()) {
+            g_consecutive_api_failures = 0;
+            log_debug("Skipping go2rtc health check during intentional lifecycle restart");
+            continue;
         }
 
         // =====================================================================
@@ -899,7 +1311,7 @@ static void *unified_health_monitor_thread(void *arg) {
                                  total_stream_count);
                     }
                     if (can_restart_go2rtc()) {
-                        if (restart_go2rtc_process()) {
+                        if (restart_go2rtc_process(false)) {
                             log_info("go2rtc process successfully restarted");
                             process_restarted = true;
                         } else {
@@ -945,45 +1357,107 @@ static void *unified_health_monitor_thread(void *arg) {
             stream_config_t config;
             if (get_stream_config(stream, &config) != 0) continue;
 
-            // Check 1: Stream state-based re-registration (ERROR/RECONNECTING states)
-            if (stream_needs_reregistration(config.name)) {
-                log_info("Stream %s needs re-registration (state-based), attempting to fix", config.name);
+            bool yaml_backed = !g_config.audio_disabled &&
+                               config.go2rtc_source_override[0] != '\0';
 
-                if (go2rtc_integration_reload_stream(config.name)) {
-                    log_info("Successfully re-registered stream %s", config.name);
-                    reset_stuck_tracker(config.name);  // Reset stuck tracking after reload
-
-                    // Update reconnect state
-                    stream_state_manager_t *state = get_stream_state_by_name(config.name);
-                    if (state) {
-                        atomic_store(&state->protocol_state.last_reconnect_time, time(NULL));
-                        atomic_store(&state->protocol_state.reconnect_attempts, 0);
-                    }
-
-                    // Signal the recording thread to reconnect cleanly rather than
-                    // discovering the stale RTSP connection through av_read_frame errors.
-                    signal_mp4_recording_reconnect(config.name);
-                } else {
-                    log_error("Failed to re-register stream %s", config.name);
-                }
-                continue;  // Skip stuck check for this stream, we just reloaded it
+            // Progress signal: a running detection thread proves the local
+            // proxy is delivering media for this stream.
+            if (get_unified_detection_effective_status(config.name) == STREAM_STATUS_RUNNING) {
+                note_stream_progress(config.name);
             }
 
-            // Check 2: Stuck stream detection (no data flow even though state looks OK)
-            // This catches cases where go2rtc thinks the stream is fine but no data is flowing
-            // (e.g., video doorbells that stop sending frames without disconnecting)
-            if (check_stream_data_flow(config.name)) {
-                log_warn("Stream %s detected as STUCK (no data flow), attempting reload", config.name);
+            // Check 1: state-based re-registration (ERROR/RECONNECTING state,
+            // UDT reconnect attempts, or consumer-reported local RTSP open failures).
+            bool recovery_needed = stream_needs_reregistration(config.name);
+            const char *reason = "state-based";
 
-                if (go2rtc_integration_reload_stream(config.name)) {
-                    log_info("Successfully reloaded stuck stream %s", config.name);
-                    reset_stuck_tracker(config.name);  // Reset tracking after reload
+            if (!recovery_needed) {
+                // Check 2: data-flow probe against go2rtc's byte counters. This
+                // catches streams go2rtc believes are fine but that deliver no
+                // data (e.g. doorbells that stop sending without disconnecting),
+                // and streams that vanished from go2rtc altogether.
+                stream_flow_t flow = check_stream_data_flow(config.name);
 
-                    // Signal the recording thread to reconnect cleanly after the reload.
-                    signal_mp4_recording_reconnect(config.name);
-                } else {
-                    log_error("Failed to reload stuck stream %s", config.name);
+                if (flow == STREAM_FLOW_FLOWING) {
+                    note_stream_progress(config.name);
+                    continue;
                 }
+
+                if (flow == STREAM_FLOW_MISSING) {
+                    // Nothing else re-adds a stream that go2rtc dropped (a DELETE
+                    // whose response timed out was still applied, a go2rtc-side
+                    // drop, ...): writers and detection only ever see 404 from
+                    // the local proxy. Re-add it directly, no DELETE needed.
+                    if (!config.enabled || config.privacy_mode || yaml_backed ||
+                        !recovery_cooldown_elapsed(config.name, time(NULL))) {
+                        continue;
+                    }
+                    log_warn("Stream %s is missing from go2rtc; re-registering it", config.name);
+                    note_recovery_attempt(config.name);
+                    if (go2rtc_stream_register(config.name, config.url, config.secondary_url,
+                                               config.onvif_username[0] != '\0' ? config.onvif_username : NULL,
+                                               config.onvif_password[0] != '\0' ? config.onvif_password : NULL,
+                                               config.backchannel_enabled, config.protocol,
+                                               config.record_audio, config.codec)) {
+                        log_info("Re-registered missing stream %s with go2rtc", config.name);
+                        reset_stuck_tracker(config.name);
+                        signal_mp4_recording_reconnect(config.name);
+                    } else {
+                        log_error("Failed to re-register missing stream %s with go2rtc", config.name);
+                    }
+                    continue;
+                }
+
+                if (flow != STREAM_FLOW_STUCK) {
+                    continue;
+                }
+                if (!recovery_cooldown_elapsed(config.name, time(NULL))) {
+                    log_info("Stream %s is stuck but its recovery cooldown has not elapsed; waiting",
+                             config.name);
+                    continue;
+                }
+                recovery_needed = true;
+                reason = "stuck";
+            }
+
+            if (!config.enabled) {
+                continue;
+            }
+
+            log_info("Stream %s needs recovery (%s)", config.name, reason);
+
+            // Escalation: repeated scoped recoveries without progress on a
+            // camera that is still reachable means the fault is inside go2rtc
+            // (orphaned producers holding the camera's RTSP sessions); only a
+            // process restart clears that. Rate-limited like every other restart.
+            if (should_escalate_to_process_restart(&config)) {
+                if (can_restart_go2rtc() && restart_go2rtc_process(false)) {
+                    log_info("go2rtc process restarted to recover stream %s", config.name);
+                    note_escalation(config.name);
+                    process_restarted = true;
+                    break;  // give every stream time to reconnect before the next pass
+                }
+                log_warn("go2rtc restart for stream %s was rate-limited or failed; "
+                         "falling back to a scoped recovery", config.name);
+            }
+
+            note_recovery_attempt(config.name);
+            if (recover_stream_scoped(&config)) {
+                log_info("Completed stream-scoped recovery for %s (%s)", config.name, reason);
+                reset_stuck_tracker(config.name);  // Reset tracking after recovery
+
+                // Update reconnect state
+                stream_state_manager_t *state = get_stream_state_by_name(config.name);
+                if (state) {
+                    atomic_store(&state->protocol_state.last_reconnect_time, time(NULL));
+                    atomic_store(&state->protocol_state.reconnect_attempts, 0);
+                }
+
+                // Signal the recording thread to reconnect cleanly rather than
+                // discovering the stale RTSP connection through av_read_frame errors.
+                signal_mp4_recording_reconnect(config.name);
+            } else {
+                log_error("Failed stream-scoped recovery for %s (%s)", config.name, reason);
             }
         }
     }
@@ -1060,8 +1534,10 @@ bool go2rtc_integration_init(void) {
         return false;
     }
 
-    // Initialize tracking array
-    memset(g_tracked_streams, 0, sizeof(g_tracked_streams));
+    // Initialize tracking array, bounded to the configured slot count so the
+    // clear does not fault in the whole compile-time ceiling.
+    memset(g_tracked_streams, 0,
+           (size_t)configured_stream_slots() * sizeof(g_tracked_streams[0]));
 
     // Start the unified health monitor (replaces separate stream and process monitors)
     if (!start_unified_health_monitor()) {
@@ -1075,7 +1551,7 @@ bool go2rtc_integration_init(void) {
     return true;
 }
 
-bool go2rtc_integration_full_start(void) {
+static bool go2rtc_integration_full_start_locked(void) {
     // Resolve config values with defaults
     const char *binary_path = g_config.go2rtc_binary_path[0] != '\0'
                               ? g_config.go2rtc_binary_path : NULL;
@@ -1129,6 +1605,24 @@ bool go2rtc_integration_full_start(void) {
 
     log_info("go2rtc full start complete");
     return true;
+}
+
+bool go2rtc_integration_full_start(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_FULL_START, true, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle for full start");
+        return false;
+    }
+    if (guard.coalesced) {
+        log_info("Coalesced go2rtc full start with lifecycle generation %llu",
+                 (unsigned long long)guard.generation);
+        return guard.result;
+    }
+
+    bool result = go2rtc_integration_full_start_locked();
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
 }
 
 /**
@@ -1187,9 +1681,16 @@ static bool ensure_go2rtc_ready_for_stream(const char *stream_name) {
 }
 
 int go2rtc_integration_start_recording(const char *stream_name) {
+    /* A NULL trigger lets the recording core derive continuous vs scheduled
+     * from the current stream configuration. */
+    return go2rtc_integration_start_recording_with_trigger(stream_name, NULL);
+}
+
+int go2rtc_integration_start_recording_with_trigger(const char *stream_name,
+                                                    const char *trigger_type) {
     if (!g_initialized) {
         log_info("go2rtc integration not initialized, using direct MP4 recording for %s", stream_name);
-        return start_mp4_recording(stream_name);
+        return start_mp4_recording_with_trigger(stream_name, trigger_type);
     }
 
     if (!stream_name) {
@@ -1230,7 +1731,7 @@ int go2rtc_integration_start_recording(const char *stream_name) {
         // runtime.  If go2rtc fails, the thread falls back to the original
         // camera URL — critical for legacy cameras that work with direct
         // connections but not through go2rtc's proxy.
-        int result = start_mp4_recording(stream_name);
+        int result = start_mp4_recording_with_trigger(stream_name, trigger_type);
         if (result == 0) {
             log_info("Started MP4 recording for stream %s using go2rtc's RTSP output", stream_name);
         }
@@ -1239,7 +1740,7 @@ int go2rtc_integration_start_recording(const char *stream_name) {
     } else {
         // Fall back to default recording
         log_info("Using default recording for stream %s", stream_name);
-        return start_mp4_recording(stream_name);
+        return start_mp4_recording_with_trigger(stream_name, trigger_type);
     }
 }
 
@@ -1426,7 +1927,7 @@ bool go2rtc_integration_register_all_streams(void) {
     }
 
     // Get all stream configurations (heap-allocated)
-    int ms = g_config.max_streams > 0 ? g_config.max_streams : 32;
+    int ms = configured_stream_slots();
     stream_config_t *streams = calloc(ms, sizeof(stream_config_t));
     if (!streams) return false;
     int count = get_all_stream_configs(streams, ms);
@@ -1443,20 +1944,41 @@ bool go2rtc_integration_register_all_streams(void) {
     bool all_success = true;
     for (int i = 0; i < count; i++) {
         if (streams[i].enabled) {
-            log_info("Registering stream %s with go2rtc", streams[i].name);
-
-            // Register the stream with go2rtc
-            if (!go2rtc_stream_register(streams[i].name, streams[i].url, streams[i].secondary_url,
-                                       streams[i].onvif_username[0] != '\0' ? streams[i].onvif_username : NULL,
-                                       streams[i].onvif_password[0] != '\0' ? streams[i].onvif_password : NULL,
-                                       streams[i].backchannel_enabled, streams[i].protocol,
-                                       streams[i].record_audio)) {
-                log_error("Failed to register stream %s with go2rtc", streams[i].name);
-                all_success = false;
-                // Continue with other streams
+            // Skip main stream API registration when go2rtc source override is set —
+            // the main stream is already defined in go2rtc.yaml.
+            // Sub-stream registration still proceeds via API regardless.
+            if (!g_config.audio_disabled && streams[i].go2rtc_source_override[0] != '\0') {
+                log_info("Skipping main stream API registration for %s (has go2rtc source override)", streams[i].name);
             } else {
-                log_info("Successfully registered stream %s with go2rtc", streams[i].name);
-                queue_live_view_preload_if_needed(&streams[i]);
+                log_info("Registering stream %s with go2rtc", streams[i].name);
+
+                if (!go2rtc_stream_register(streams[i].name, streams[i].url, streams[i].secondary_url,
+                                           streams[i].onvif_username[0] != '\0' ? streams[i].onvif_username : NULL,
+                                           streams[i].onvif_password[0] != '\0' ? streams[i].onvif_password : NULL,
+                                           streams[i].backchannel_enabled, streams[i].protocol,
+                                           streams[i].record_audio, streams[i].codec)) {
+                    log_error("Failed to register stream %s with go2rtc", streams[i].name);
+                    all_success = false;
+                } else {
+                    log_info("Successfully registered stream %s with go2rtc", streams[i].name);
+                    queue_live_view_preload_if_needed(&streams[i]);
+                }
+            }
+
+            // Register sub-stream if configured (low-res for grid view) —
+            // always via API, even when main stream uses config override.
+            // Do not attach audio transcoders here or each camera can add
+            // another persistent ffmpeg AAC/OPUS worker during preload (#437).
+            if (streams[i].sub_stream_url[0] != '\0') {
+                char sub_name[MAX_STREAM_NAME + 8];
+                snprintf(sub_name, sizeof(sub_name), "%s_sub", streams[i].name);
+                log_info("Registering sub-stream %s with go2rtc", sub_name);
+                if (!go2rtc_stream_register_substream(sub_name, streams[i].sub_stream_url,
+                                           streams[i].onvif_username[0] != '\0' ? streams[i].onvif_username : NULL,
+                                           streams[i].onvif_password[0] != '\0' ? streams[i].onvif_password : NULL,
+                                           streams[i].protocol)) {
+                    log_warn("Failed to register sub-stream %s with go2rtc", sub_name);
+                }
             }
         }
     }
@@ -1489,18 +2011,20 @@ bool go2rtc_sync_streams_from_database(void) {
     }
 
     // Get all stream configurations from database (heap-allocated)
-    int ms2 = g_config.max_streams > 0 ? g_config.max_streams : 32;
+    int ms2 = configured_stream_slots();
     stream_config_t *db_streams = calloc(ms2, sizeof(stream_config_t));
     if (!db_streams) return false;
     int count = get_all_stream_configs(db_streams, ms2);
 
     if (count < 0) {
         log_error("Failed to get stream configurations from database");
+        free(db_streams);
         return false;
     }
 
     if (count == 0) {
         log_info("No streams found in database to sync with go2rtc");
+        free(db_streams);
         return true; // Not an error, just no streams
     }
 
@@ -1523,19 +2047,7 @@ bool go2rtc_sync_streams_from_database(void) {
             skipped++;
             continue;
         }
-
-        // Check if stream already exists in go2rtc
-        if (go2rtc_api_stream_exists(db_streams[i].name)) {
-            log_debug("Stream %s already exists in go2rtc, skipping", db_streams[i].name);
-            queue_live_view_preload_if_needed(&db_streams[i]);
-            skipped++;
-            continue;
-        }
-
-        // Stream needs to be registered
-        log_info("Registering missing stream %s with go2rtc", db_streams[i].name);
-
-        // Determine username and password
+        // Determine username and password (needed for both main and sub-stream)
         const char *username = NULL;
         const char *password = NULL;
 
@@ -1546,18 +2058,52 @@ bool go2rtc_sync_streams_from_database(void) {
             password = db_streams[i].onvif_password;
         }
 
-        // Register the stream
-        if (!go2rtc_stream_register(db_streams[i].name, db_streams[i].url, db_streams[i].secondary_url,
-                                    username, password,
-                                    db_streams[i].backchannel_enabled, db_streams[i].protocol,
-                                    db_streams[i].record_audio)) {
-            log_error("Failed to register stream %s with go2rtc", db_streams[i].name);
-            all_success = false;
-            failed++;
-        } else {
-            log_info("Successfully synced stream %s to go2rtc", db_streams[i].name);
+        // Skip main stream API sync when override is set (defined in go2rtc.yaml),
+        // but still fall through to sub-stream registration below.
+        if (!g_config.audio_disabled && db_streams[i].go2rtc_source_override[0] != '\0') {
+            log_debug("Skipping main stream API sync for %s (has go2rtc source override)", db_streams[i].name);
+            skipped++;
+        } else if (go2rtc_api_stream_exists(db_streams[i].name)) {
+            log_debug("Stream %s already exists in go2rtc, skipping", db_streams[i].name);
             queue_live_view_preload_if_needed(&db_streams[i]);
-            synced++;
+            skipped++;
+        } else {
+            // Stream needs to be registered
+            log_info("Registering missing stream %s with go2rtc", db_streams[i].name);
+
+            if (!go2rtc_stream_register(db_streams[i].name, db_streams[i].url, db_streams[i].secondary_url,
+                                        username, password,
+                                        db_streams[i].backchannel_enabled, db_streams[i].protocol,
+                                        db_streams[i].record_audio, db_streams[i].codec)) {
+                log_error("Failed to register stream %s with go2rtc", db_streams[i].name);
+                all_success = false;
+                failed++;
+            } else {
+                log_info("Successfully synced stream %s to go2rtc", db_streams[i].name);
+                queue_live_view_preload_if_needed(&db_streams[i]);
+                synced++;
+            }
+        }
+
+        // Register sub-stream if configured — always via API,
+        // even when main stream uses config override. Avoid extra audio
+        // transcoders for grid previews (#437).
+        if (db_streams[i].sub_stream_url[0] != '\0') {
+            char sub_name[MAX_STREAM_NAME + 8];
+            snprintf(sub_name, sizeof(sub_name), "%s_sub", db_streams[i].name);
+            if (!go2rtc_api_stream_exists(sub_name)) {
+                log_info("Registering missing sub-stream %s with go2rtc", sub_name);
+                if (!go2rtc_stream_register_substream(sub_name, db_streams[i].sub_stream_url,
+                                            username, password,
+                                            db_streams[i].protocol)) {
+                    log_error("Failed to register sub-stream %s with go2rtc", sub_name);
+                    all_success = false;
+                    failed++;
+                } else {
+                    log_info("Successfully synced sub-stream %s to go2rtc", sub_name);
+                    synced++;
+                }
+            }
         }
     }
 
@@ -1712,32 +2258,29 @@ bool go2rtc_integration_get_hls_url(const char *stream_name, char *buffer, size_
     if (api_port == 0) {
         api_port = 1984; // Fallback to default port
     }
-    snprintf(buffer, buffer_size, "http://localhost:%d" GO2RTC_BASE_PATH "/api/stream.m3u8?src=%s", api_port, encoded_name);
+    snprintf(buffer, buffer_size,
+             "http://localhost:%d%s/api/stream.m3u8?src=%s%s",
+             api_port, go2rtc_api_get_base_path(), encoded_name, g_config.audio_disabled ? "&video" : "");
 
     log_info("Generated go2rtc HLS URL for stream %s: %s", stream_name, buffer);
     return true;
 }
 
-bool go2rtc_integration_reload_stream_config(const char *stream_name,
-                                             const char *new_url,
-                                             const char *new_secondary_url,
-                                             const char *new_username,
-                                             const char *new_password,
-                                             int new_backchannel_enabled,
-                                             int new_protocol,
-                                             int new_record_audio) {
+static bool go2rtc_integration_reload_stream_config_locked(
+    const char *stream_name,
+    const char *new_url,
+    const char *new_secondary_url,
+    const char *new_username,
+    const char *new_password,
+    int new_backchannel_enabled,
+    int new_protocol,
+    int new_record_audio) {
     if (!stream_name) {
         log_error("go2rtc_integration_reload_stream_config: stream_name is NULL");
         return false;
     }
 
     log_info("Reloading stream configuration for %s in go2rtc", stream_name);
-
-    // Check if go2rtc is ready
-    if (!go2rtc_stream_is_ready()) {
-        log_warn("go2rtc service is not ready, cannot reload stream config");
-        return false;
-    }
 
     // Get current stream configuration if new values not provided
     stream_handle_t stream = get_stream_by_name(stream_name);
@@ -1746,6 +2289,18 @@ bool go2rtc_integration_reload_stream_config(const char *stream_name,
 
     if (stream && get_stream_config(stream, &config) == 0) {
         have_config = true;
+    }
+
+    if (have_config && !g_config.audio_disabled && config.go2rtc_source_override[0] != '\0') {
+        log_info("Stream %s uses a go2rtc source override; restarting go2rtc to reload YAML config",
+                 stream_name);
+        return go2rtc_integration_restart_process();
+    }
+
+    // Check if go2rtc is ready
+    if (!go2rtc_stream_is_ready()) {
+        log_warn("go2rtc service is not ready, cannot reload stream config");
+        return false;
     }
 
     // Determine the values to use
@@ -1782,8 +2337,11 @@ bool go2rtc_integration_reload_stream_config(const char *stream_name,
         return false;
     }
 
-    // Unregister the old stream first (don't fail if it wasn't registered)
-    if (go2rtc_stream_unregister(stream_name)) {
+    // Unregister the old stream first (don't fail if it wasn't registered).
+    // go2rtc_stream_unregister() also detaches the preload consumer and, when
+    // the DELETE response times out, verifies against /api/streams (#620).
+    bool unregistered = go2rtc_stream_unregister(stream_name);
+    if (unregistered) {
         log_info("Unregistered old stream %s from go2rtc", stream_name);
     } else {
         log_info("Stream %s was not registered with go2rtc (or unregister failed)", stream_name);
@@ -1792,20 +2350,99 @@ bool go2rtc_integration_reload_stream_config(const char *stream_name,
     // Wait a moment for go2rtc to clean up
     usleep(500000); // 500ms
 
-    // Re-register with new configuration
-    if (!go2rtc_stream_register(stream_name, url, secondary_url, username, password, backchannel, protocol, record_audio)) {
-        log_error("Failed to re-register stream %s with go2rtc", stream_name);
+    // Re-register with new configuration (passing the known codec so the
+    // H.264 transcoding fallback is added/omitted appropriately — #374/WebRTC)
+    const char *codec = have_config ? config.codec : NULL;
+    if (!go2rtc_stream_register(stream_name, url, secondary_url, username, password, backchannel, protocol, record_audio, codec)) {
+        // A PUT whose response timed out may still have been applied. Only
+        // trust a listed entry when we know the old one was removed first;
+        // otherwise it could be the stale registration.
+        if (unregistered && go2rtc_api_stream_exists(stream_name)) {
+            log_warn("Re-registration of %s reported failure but go2rtc lists the stream; continuing",
+                     stream_name);
+        } else {
+            log_error("Failed to re-register stream %s with go2rtc", stream_name);
+            return false;
+        }
+    }
+
+    // Verify the registration is visible before declaring success and retry
+    // once if it is not. PUT returning 200 is necessary, not sufficient.
+    if (!go2rtc_api_stream_exists(stream_name)) {
+        log_warn("Stream %s not visible in go2rtc after re-registration; retrying once", stream_name);
+        usleep(500000); // 500ms
+        if (!go2rtc_api_stream_exists(stream_name) &&
+            !go2rtc_stream_register(stream_name, url, secondary_url, username, password, backchannel, protocol,
+                                    record_audio, codec)) {
+            log_error("Failed to re-register stream %s with go2rtc on retry", stream_name);
+            return false;
+        }
+    }
+
+    // Re-attach the HLS/detection preload to the *new* go2rtc Stream object.
+    // go2rtc keys preloads by Stream pointer, so the preload that lived on the
+    // replaced object does not carry over (it was detached in unregister);
+    // without this the reloaded stream keeps no producer warm for snapshots.
+    // The preload is queued in the background so an unreachable camera cannot
+    // block the caller, and the low-quality "__low" stream is warmed again too
+    // (subject to [go2rtc] warm_low_streams).
+    go2rtc_stream_tracking_t *tracking = find_tracked_stream(stream_name);
+    bool was_preloaded = tracking && tracking->using_go2rtc_for_hls;
+    if (was_preloaded) {
+        // Detached by the unregister above: let the warm-up below queue it again
+        tracking->using_go2rtc_for_hls = false;
+    }
+    if (have_config) {
+        // Warm what was just registered, not what the stream manager still holds
+        if (secondary_url != config.secondary_url) {
+            safe_strcpy(config.secondary_url, secondary_url ? secondary_url : "",
+                        sizeof(config.secondary_url), 0);
+        }
+        queue_live_view_preload_if_needed(&config);
+    }
+    if (was_preloaded && !tracking->using_go2rtc_for_hls) {
+        // Not shown in live view (e.g. streaming disabled) but HLS/detection
+        // relied on the preload: put it back.
+        tracking->using_go2rtc_for_hls = true;
+        if (go2rtc_api_preload_stream_async(stream_name)) {
+            log_info("Re-attached go2rtc preload for stream %s after reload", stream_name);
+        } else {
+            log_warn("Failed to re-preload stream %s after reload; HLS/detection snapshots may be "
+                     "intermittent until go2rtc can reach the camera", stream_name);
+        }
+    }
+
+    char safe_url[MAX_URL_LENGTH];
+    if (url_redact_for_logging(url, safe_url, sizeof(safe_url)) != 0) {
+        safe_strcpy(safe_url, "[invalid-url]", sizeof(safe_url), 0);
+    }
+    log_info("Successfully reloaded stream %s in go2rtc with URL: %s, secondary=%s (protocol=%s)",
+             stream_name, safe_url, secondary_url && secondary_url[0] ? "present" : "none",
+             protocol == STREAM_PROTOCOL_UDP ? "UDP" : "TCP");
+    return true;
+}
+
+bool go2rtc_integration_reload_stream_config(const char *stream_name,
+                                             const char *new_url,
+                                             const char *new_secondary_url,
+                                             const char *new_username,
+                                             const char *new_password,
+                                             int new_backchannel_enabled,
+                                             int new_protocol,
+                                             int new_record_audio) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true,
+                                &guard)) {
+        log_error("Failed to enter go2rtc lifecycle to reload %s",
+                  stream_name ? stream_name : "<null>");
         return false;
     }
 
-    if (have_config) {
-        queue_live_view_preload_if_needed(&config);
-    }
-
-    log_info("Successfully reloaded stream %s in go2rtc with URL: %s, secondary=%s (protocol=%s)",
-             stream_name, url, secondary_url && secondary_url[0] ? "present" : "none",
-             protocol == STREAM_PROTOCOL_UDP ? "UDP" : "TCP");
-    return true;
+    bool result = go2rtc_integration_reload_stream_config_locked(
+        stream_name, new_url, new_secondary_url, new_username, new_password,
+        new_backchannel_enabled, new_protocol, new_record_audio);
+    go2rtc_lifecycle_end(&guard, result);
+    return result;
 }
 
 bool go2rtc_integration_reload_stream(const char *stream_name) {
@@ -1858,20 +2495,6 @@ bool go2rtc_integration_register_stream(const char *stream_name) {
         return false;
     }
 
-    // Check if stream is already registered with go2rtc
-    // This prevents re-registering streams that were pre-registered (e.g., in tests)
-    if (is_stream_registered_with_go2rtc(stream_name)) {
-        log_debug("Stream %s is already registered with go2rtc, skipping re-registration", stream_name);
-        stream_handle_t existing_stream = get_stream_by_name(stream_name);
-        if (existing_stream) {
-            stream_config_t existing_config;
-            if (get_stream_config(existing_stream, &existing_config) == 0) {
-                queue_live_view_preload_if_needed(&existing_config);
-            }
-        }
-        return true;
-    }
-
     // Look up the stream config
     stream_handle_t stream = get_stream_by_name(stream_name);
     if (!stream) {
@@ -1885,16 +2508,36 @@ bool go2rtc_integration_register_stream(const char *stream_name) {
         return false;
     }
 
+    if (!g_config.audio_disabled && config.go2rtc_source_override[0] != '\0') {
+        log_info("Stream %s has go2rtc source override; restarting go2rtc so YAML source is loaded",
+                 stream_name);
+        return go2rtc_integration_restart_process();
+    }
+
+    // Check if stream is already registered with go2rtc.
+    // This prevents re-registering streams that were pre-registered (e.g., in tests).
+    // YAML-backed override streams are handled above because a stale dynamic API
+    // entry with the same name must not mask the generated go2rtc.yaml source.
+    if (is_stream_registered_with_go2rtc(stream_name)) {
+        log_debug("Stream %s is already registered with go2rtc, skipping re-registration", stream_name);
+        queue_live_view_preload_if_needed(&config);
+        return true;
+    }
+
+    // Check for go2rtc source override — main stream is defined in go2rtc.yaml
+    // and doesn't need API registration, but sub-stream still needs it.
+    bool skip_main = (!g_config.audio_disabled && config.go2rtc_source_override[0] != '\0');
+
     // Determine username and password
     // Priority: 1) onvif fields, 2) extracted from URL
     char username[64] = {0};
     char password[64] = {0};
 
     if (config.onvif_username[0] != '\0') {
-        strncpy(username, config.onvif_username, sizeof(username) - 1);
+        safe_strcpy(username, config.onvif_username, sizeof(username), 0);
     }
     if (config.onvif_password[0] != '\0') {
-        strncpy(password, config.onvif_password, sizeof(password) - 1);
+        safe_strcpy(password, config.onvif_password, sizeof(password), 0);
     }
 
     // If credentials not in onvif fields, take them from the URL. They are
@@ -1914,24 +2557,55 @@ bool go2rtc_integration_register_stream(const char *stream_name) {
         }
     }
 
-    // Register with go2rtc
-    if (go2rtc_stream_register(stream_name, config.url, config.secondary_url,
-                               username[0] != '\0' ? username : NULL,
-                               password[0] != '\0' ? password : NULL,
-                               config.backchannel_enabled, config.protocol,
-                               config.record_audio)) {
-        log_info("Successfully registered stream %s with go2rtc", stream_name);
-        queue_live_view_preload_if_needed(&config);
-        return true;
+    // Register main stream with go2rtc (skip if override is set — defined in YAML)
+    bool main_ok = true;
+    if (skip_main) {
+        log_info("Stream %s has go2rtc source override, skipping main API registration", stream_name);
+    } else {
+        if (go2rtc_stream_register(stream_name, config.url, config.secondary_url,
+                                   username[0] != '\0' ? username : NULL,
+                                   password[0] != '\0' ? password : NULL,
+                                   config.backchannel_enabled, config.protocol,
+                                   config.record_audio, config.codec)) {
+            log_info("Successfully registered stream %s with go2rtc", stream_name);
+            queue_live_view_preload_if_needed(&config);
+        } else {
+            log_warn("Failed to register stream %s with go2rtc", stream_name);
+            main_ok = false;
+        }
     }
 
-    log_warn("Failed to register stream %s with go2rtc", stream_name);
-    return false;
+    // Register sub-stream if configured — always via API,
+    // even when main stream uses config override. Avoid duplicate always-on
+    // audio transcoders for grid previews (#437).
+    if (config.sub_stream_url[0] != '\0') {
+        char sub_name[MAX_STREAM_NAME + 8];
+        snprintf(sub_name, sizeof(sub_name), "%s_sub", stream_name);
+        log_info("Registering sub-stream %s with go2rtc", sub_name);
+        go2rtc_stream_register_substream(sub_name, config.sub_stream_url,
+                               username[0] != '\0' ? username : NULL,
+                               password[0] != '\0' ? password : NULL,
+                               config.protocol);
+    }
+
+    return main_ok || skip_main;
 }
 
 // ============================================================================
 // Public Health Monitor API
 // ============================================================================
+
+void go2rtc_integration_report_proxy_open_failure(const char *stream_name) {
+    if (!stream_name || stream_name[0] == '\0') {
+        return;
+    }
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, true);
+    if (st && st->proxy_open_failures < INT_MAX) {
+        st->proxy_open_failures++;
+    }
+    pthread_mutex_unlock(&g_recovery_mutex);
+}
 
 bool go2rtc_integration_monitor_is_running(void) {
     return g_monitor_initialized && g_monitor_running;

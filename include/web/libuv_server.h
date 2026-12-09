@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file libuv_server.h
  * @brief HTTP server implementation using libuv + llhttp
@@ -13,6 +20,7 @@
 
 #include <llhttp.h>
 #include <uv.h>
+#include <stdatomic.h>
 #include "web/http_server.h"
 #include "web/request_response.h"
 
@@ -24,9 +32,9 @@ typedef struct libuv_server {
     uv_tcp_t listener;                  // TCP listener handle
     uv_async_t stop_async;              // Async handle to wake up event loop for stop
     http_server_config_t config;        // Server configuration (copied)
-    volatile bool running;              // Server running flag (volatile for cross-thread visibility)
+    atomic_bool running;                // Server running flag (atomic for cross-thread synchronization)
     bool owns_loop;                     // Whether we own the event loop
-    volatile bool shutting_down;        // Server is shutting down (volatile for cross-thread visibility)
+    atomic_bool shutting_down;          // Server is shutting down (atomic for cross-thread synchronization)
 
     // Handler registry (same structure as http_server_t)
     struct {
@@ -42,7 +50,11 @@ typedef struct libuv_server {
 
     // Server thread (for blocking start)
     uv_thread_t thread;
-    bool thread_running;
+    atomic_bool thread_running;        // Cross-thread liveness state
+    atomic_bool thread_joinable;       // True after successful create, false after join
+    unsigned init_close_pending;       // Failed-init handles awaiting close callbacks
+    struct libuv_connection *connections; // Connections owned by this server
+    bool destroy_pending;               // Shared-loop destruction awaits close callbacks
 } libuv_server_t;
 
 /**
@@ -66,11 +78,18 @@ typedef struct libuv_connection {
     
     llhttp_t parser;                    // HTTP parser instance
     llhttp_settings_t settings;         // Parser callbacks
-    
+
     http_request_t request;             // Parsed request
     http_response_t response;           // Response being built
+    size_t body_capacity;               // Capacity of owned request.body, including terminator
+
+    // Bytes after a paused message in the most recent read. Replay them
+    // after its response completes so pipelined requests are not lost.
+    size_t unread_bytes;
     
     libuv_server_t *server;             // Back-pointer to server
+    struct libuv_connection *server_next; // Intrusive server ownership list
+    struct libuv_connection *server_prev;
     
     // TLS session (optional, NULL if TLS disabled)
     void *tls_session;
@@ -87,11 +106,15 @@ typedef struct libuv_connection {
 
     // Async response handling
     bool async_response_pending;        // Async file serving or streaming in progress
+    unsigned file_serve_refs;            // File callbacks retaining connection after TCP close
 
     // Thread pool offloading (uv_queue_work)
     bool handler_on_worker;             // Handler is running on a thread pool worker
+    bool close_completed;              // Loop-owned: TCP closed, worker may still own request/response
+    void *go2rtc_websocket;            // Owned by go2rtc_websocket.c
+    void *archive_stream;              // Owned by recording_archive.c
     bool deferred_file_serve;           // File serving deferred until back on loop thread
-    char deferred_file_path[1024];      // Deferred file path to serve
+    char deferred_file_path[MAX_PATH_LENGTH]; // Deferred file path to serve
     char deferred_content_type[128];    // Deferred content type (empty = auto-detect)
     char deferred_extra_headers[512];   // Deferred extra headers (empty = none)
     write_complete_action_t deferred_action; // Action to take after async response completes
@@ -120,6 +143,9 @@ http_server_handle_t libuv_server_init(const http_server_config_t *config);
  * 
  * Use this when you want to share the event loop with other subsystems
  * (e.g., RTSP handling, file I/O, timers).
+ * Stop and destroy this server on the shared loop's owner thread, while no
+ * other thread is running uv_run() on that loop. The owner must continue
+ * running the loop after stop/destroy so close callbacks can finish.
  * 
  * @param config Server configuration
  * @param loop Existing uv_loop_t to use (not owned, not freed on destroy)

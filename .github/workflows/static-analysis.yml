@@ -3,13 +3,58 @@ name: Static Analysis
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    # Keep the same gates on the explicitly stacked hardening PRs.
+    branches: [main, 'codex/hardening-*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A generated Rust follow-up queues behind its source run instead of cancelling
+# work that just passed. Other pushes and PR updates still supersede older runs.
+# Match commit metadata: deploy-key pushes are attributed to the key owner.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: >-
+    ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.author.email == '41898282+github-actions[bot]@users.noreply.github.com' && startsWith(github.event.head_commit.message, 'lightnvr-rs: regenerate from C')) }}
+
 jobs:
+  web-jsx-a11y:
+    if: github.event.action != 'closed'
+    name: Web JSX accessibility lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install web dependencies
+        run: npm ci --prefix web
+      - name: Install root contract and browser test types
+        run: npm ci
+      - name: Validate deterministic API contracts
+        run: |
+          npm run contracts:lint
+          npm run contracts:check
+          npm run contracts:test-tools
+          npm run contracts:typecheck
+          node --test tests/contracts/fixtures/schema/validate.mjs
+      - name: Type-check root integration and load tooling
+        run: npm run test:typecheck
+      - name: Type-check web UI
+        run: npm run typecheck --prefix web
+      - name: Lint web UI
+        run: npm run lint --prefix web
+
   clang-tidy:
+    if: github.event.action != 'closed'
     name: clang-tidy
     runs-on: ubuntu-latest
     container: debian:sid-slim
@@ -21,14 +66,20 @@ jobs:
           apt-get update
           apt-get install -y \
             git build-essential cmake pkg-config clang-tidy \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev \
             libsqlite3-dev libuv1-dev libllhttp-dev libcurl4-openssl-dev \
             libcjson-dev libmbedtls-dev libmosquitto-dev
 
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: false
+
+      - name: Checkout FAAC submodule
+        run: |
+          # Keep optional go2rtc/LiteRT sources out of these builds.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 third_party/faac
 
       - name: Generate compile_commands.json
         run: |
@@ -69,7 +120,7 @@ jobs:
           echo "- **Errors**: ${ERRORS}" >> $GITHUB_STEP_SUMMARY
 
       - name: Upload clang-tidy report
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: clang-tidy-report
@@ -77,13 +128,14 @@ jobs:
           retention-days: 30
 
   cppcheck:
+    if: github.event.action != 'closed'
     name: cppcheck
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           submodules: false
 
@@ -135,7 +187,7 @@ jobs:
           echo "- **Performance**: ${PERF}" >> $GITHUB_STEP_SUMMARY
 
       - name: Upload cppcheck reports
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         if: always()
         with:
           name: cppcheck-reports

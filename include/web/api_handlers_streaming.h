@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef API_HANDLERS_STREAMING_H
 #define API_HANDLERS_STREAMING_H
 
@@ -17,16 +24,6 @@ void handle_hls_manifest(const http_request_t *request, http_response_t *respons
  * Handle HLS segment request
  */
 void handle_hls_segment(const http_request_t *request, http_response_t *response);
-
-/**
- * Handle WebRTC offer request
- */
-void handle_webrtc_offer(const http_request_t *request, http_response_t *response);
-
-/**
- * Handle WebRTC ICE request
- */
-void handle_webrtc_ice(const http_request_t *request, http_response_t *response);
 
 /**
  * Handle stream toggle request

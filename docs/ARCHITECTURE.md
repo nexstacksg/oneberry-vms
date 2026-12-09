@@ -88,7 +88,7 @@ Key files:
 - Direct camera connections (RTSP, ONVIF, HTTP, etc.)
 - WebRTC streaming for ultra-low-latency live viewing
 - RTSP server for local re-streaming (used by MP4/HLS recorders)
-- HLS segment generation
+- RTSP output consumed by LightNVR writers (including the HLS Writer that generates `.ts` segments)
 - Frame extraction via `frame.jpeg` endpoint (used for detection)
 - Two-way audio (backchannel) support
 
@@ -156,7 +156,7 @@ LightNVR supports four recording modes based on the `record` and `detection_base
 In **annotation mode**, the unified detection thread runs but does NOT create separate MP4 files. Instead, detections are stored in the database with a `recording_id` foreign key linking to the ongoing continuous recording.
 
 Key files:
-- `src/video/unified_detection_thread.c`: Unified per-stream detection thread with buffering and annotation mode
+- `src/video/unified_detection_thread.c`: Unified per-stream detection thread with buffering and annotation mode; reads the camera, buffers, runs detection, and records (detection- and ONVIF-triggered recording both run here)
 - `src/video/detection.c`: Core detection logic
 - `src/video/detection_config.c`: Detection configuration management
 - `src/video/detection_embedded.c`: Embedded detection (SOD/TFLite)
@@ -168,19 +168,13 @@ Key files:
 - `src/video/sod_integration.c`: SOD library integration
 - `src/video/sod_realnet.c`: SOD RealNet face detection
 - `src/video/onvif_detection.c`: ONVIF event-based detection
-- `src/video/onvif_detection_integration.c`: ONVIF detection integration layer
-- `src/video/onvif_motion_recording.c`: ONVIF motion-triggered recording
+- `src/video/onvif_event.c`: Parsing ONVIF event notifications, including licence-plate reads
 - `src/video/motion_detection.c`: Motion detection processing
-- `src/video/motion_storage_manager.c`: Motion recording storage management
-- `src/video/pre_detection_buffer.c`: Pre-detection circular buffer for capture before events
-- `src/video/packet_buffer.c`: Packet-level ring buffer
-- `src/video/buffer_strategy_go2rtc.c`: go2rtc-based buffer strategy
-- `src/video/buffer_strategy_hls_segment.c`: HLS segment buffer strategy
-- `src/video/buffer_strategy_memory_packet.c`: In-memory packet buffer strategy
-- `src/video/buffer_strategy_mmap.c`: Memory-mapped buffer strategy
+- `src/video/cross_stream_motion_trigger.c`: Lets motion on one stream trigger recording on others
+- `src/video/packet_buffer.c`: Pre-detection packet ring buffer, flushed into the recording when a detection starts
 - `src/database/db_detections.c`: Detection storage with optional recording_id linkage
 
-See [SOD_INTEGRATION.md](SOD_INTEGRATION.md) and [ONVIF_MOTION_RECORDING.md](ONVIF_MOTION_RECORDING.md) for details.
+See [SOD_INTEGRATION.md](SOD_INTEGRATION.md) and [ONVIF_DETECTION.md](ONVIF_DETECTION.md) for details.
 
 ### Storage Subsystem
 
@@ -328,15 +322,15 @@ Camera (RTSP/ONVIF)
                                        ▼                     ▼
                                HLS Segments (.ts)      MP4 Files
                                        │                     │
-                               (Detection Thread          Database
-                                analyzes segments)        Metadata
+                               (Detection uses             Database
+                                go2rtc frame.jpeg)       Metadata
 ```
 
 1. **Camera → go2rtc**: go2rtc connects to cameras via RTSP/ONVIF/HTTP
 2. **go2rtc → Browser**: WebRTC for low-latency live viewing
 3. **go2rtc → HLS Writer**: Consumes go2rtc's RTSP output, writes .ts segments
 4. **go2rtc → MP4 Recorder**: Consumes go2rtc's RTSP output, writes MP4 files
-5. **HLS Segments → Detection**: Detection thread analyzes newest segments
+5. **go2rtc frame.jpeg → Detection**: Detection thread analyzes JPEG frames from go2rtc snapshots
 6. **Detection → Recording Trigger**: Detections can start/stop MP4 recordings
 
 ### Web Interface Flow
@@ -345,12 +339,12 @@ Camera (RTSP/ONVIF)
 2. Web server authenticates the user (session token or Basic Auth)
 3. Web server serves the SPA (Single Page Application)
 4. Client-side Preact app makes API requests
-5. **Live viewing**: Browser connects directly to go2rtc for WebRTC/HLS
+5. **Live viewing**: Browser connects to LightNVR's authenticated media endpoints, which proxy WebRTC/MSE/HLS/snapshot requests to loopback-bound go2rtc
 6. **Recording playback**: Browser requests MP4/HLS from LightNVR API
 
 ## Database Schema
 
-LightNVR uses SQLite for data storage. The schema is managed via numbered migration files in `db/migrations/` (0001 through 0022). Below is the cumulative schema after all migrations.
+LightNVR uses SQLite for data storage. The schema is managed via numbered migration files in `db/migrations/` (currently 0001 through 0094). The migration files are the source of truth for the exact current schema; the SQL excerpts below are representative for architectural context.
 
 ### Streams Table
 
@@ -395,7 +389,7 @@ CREATE TABLE streams (
     ptz_max_y INTEGER DEFAULT 0,
     ptz_max_z INTEGER DEFAULT 0,
     ptz_has_home INTEGER DEFAULT 0,
-    -- Buffer strategy (migration 0015)
+    -- Buffer strategy (migration 0015; unused)
     buffer_strategy TEXT DEFAULT 'auto',
     -- ONVIF credentials (migration 0016)
     onvif_username TEXT DEFAULT '',
@@ -484,6 +478,8 @@ CREATE TABLE users (
     api_key TEXT,
     -- Password lock (migration 0019)
     password_change_locked INTEGER DEFAULT 0,
+    -- Fresh fallback-administrator gate (migration 0063)
+    must_change_password INTEGER NOT NULL DEFAULT 0,
     -- TOTP/MFA (migration 0021)
     totp_secret TEXT,
     totp_enabled INTEGER DEFAULT 0
@@ -563,7 +559,7 @@ See [API.md](API.md) for detailed API documentation.
 
 ## Frontend Architecture
 
-The frontend is a multi-page application with Preact components, built with Vite:
+The frontend is a single-page application (SPA) with Preact components, built with Vite, where the files under `web/js/pages/` represent route views/feature entry modules rather than separate HTML documents:
 
 - **Preact** for component-based UI development
 - **Tailwind CSS** for styling and responsive design with theme customization
@@ -573,44 +569,44 @@ The frontend is a multi-page application with Preact components, built with Vite
 - **@tanstack/query** for data fetching and caching
 
 Key pages (`web/js/pages/`):
-- `index-page.jsx`: Live view entry point
-- `recordings-page.jsx`: Recording browser
-- `streams-page.jsx`: Stream management
-- `settings-page.jsx`: System settings
-- `system-page.jsx`: System information and logs
-- `users-page.jsx`: User management
-- `timeline-page.jsx`: Timeline playback
-- `hls-page.jsx`: Direct HLS viewer
-- `login-page.jsx`: Authentication
+- `index-page.tsx`: Live view entry point
+- `recordings-page.tsx`: Recording browser
+- `streams-page.tsx`: Stream management
+- `settings-page.tsx`: System settings
+- `system-page.tsx`: System information and logs
+- `users-page.tsx`: User management
+- `timeline-page.tsx`: Timeline playback
+- `hls-page.tsx`: Direct HLS viewer
+- `login-page.tsx`: Authentication
 
 Key components (`web/js/components/preact/`):
-- `LiveView.jsx`: Live camera grid with WebRTC/HLS/MSE
-- `WebRTCVideoCell.jsx`, `HLSVideoCell.jsx`, `MSEVideoCell.jsx`: Video player cells
-- `RecordingsView.jsx`: Recording browser and playback
+- `LiveView.tsx`: Live camera grid with WebRTC/HLS/MSE
+- `WebRTCVideoCell.tsx`, `HLSVideoCell.tsx`, `MSEVideoCell.tsx`: Video player cells
+- `RecordingsView.tsx`: Recording browser and playback
 - `recordings/`: Modular recordings sub-components (filters, table, pagination)
-- `StreamConfigModal.jsx`: Stream configuration with detection zones
-- `StreamsView.jsx`: Stream list and management
-- `SettingsView.jsx`: System settings
-- `SystemView.jsx`: System information dashboard
+- `StreamConfigModal.tsx`: Stream configuration with detection zones
+- `StreamsView.tsx`: Stream list and management
+- `SettingsView.tsx`: System settings
+- `SystemView.tsx`: System information dashboard
 - `system/`: System sub-components (logs, memory, streams info, controls)
 - `timeline/`: Timeline player components (segments, ruler, cursor, controls)
-- `UsersView.jsx`: User management
+- `UsersView.tsx`: User management
 - `users/`: User sub-components (add/edit/delete modals, TOTP setup, API keys)
-- `ZoneEditor.jsx`: Detection zone polygon editor
-- `DetectionOverlay.jsx`: Detection result overlay on video
-- `PTZControls.jsx`: Pan-Tilt-Zoom camera controls
-- `ThemeCustomizer.jsx`: Theme selection and dark mode
-- `Toast.jsx`, `ToastContainer.jsx`: Notification system
-- `SnapshotManager.jsx`: Camera snapshot capture
-- `FullscreenManager.jsx`: Fullscreen video management
-- `UI.jsx`: Shared UI primitives
+- `ZoneEditor.tsx`: Detection zone polygon editor
+- `DetectionOverlay.tsx`: Detection result overlay on video
+- `PTZControls.tsx`: Pan-Tilt-Zoom camera controls
+- `ThemeCustomizer.tsx`: Theme selection and dark mode
+- `Toast.tsx`, `ToastContainer.tsx`: Notification system
+- `SnapshotManager.tsx`: Camera snapshot capture
+- `FullscreenManager.tsx`: Fullscreen video management
+- `UI.tsx`: Shared UI primitives
 
 Utilities (`web/js/utils/`):
-- `auth-utils.js`: Authentication helpers
-- `dom-utils.js`: DOM manipulation utilities
-- `settings-utils.js`: Settings management
+- `auth-utils.ts`: Authentication helpers
+- `dom-utils.ts`: DOM manipulation utilities
+- `settings-utils.ts`: Settings management
 - `theme-init.js`: Theme initialization
-- `url-utils.js`: URL parameter handling
+- `url-utils.ts`: URL parameter handling
 
 ## Configuration System
 
@@ -649,9 +645,9 @@ LightNVR implements a robust shutdown coordination system to ensure clean and or
 
 The shutdown coordination system follows a priority-based approach to ensure components shut down in the correct dependency order:
 
-1. **Detection Threads** (highest priority - 100): Shut down first since they depend on both MP4 writers and HLS streaming
-2. **MP4 Writers** (medium priority - 80): Shut down second since they depend on HLS streaming
-3. **HLS Streaming Threads** (lowest priority - 60): Shut down last as they are the foundation
+1. **Detection Threads** (highest priority - 100): Shut down first to stop generating new recording/event triggers during teardown
+2. **MP4 Writers** (medium priority - 80): Shut down next so active recordings can finalize after detection has stopped creating new work
+3. **HLS Streaming Threads** (lowest priority - 60): Shut down after other consumers; they are an independent consumer of go2rtc output
 4. **go2rtc Process** (final): Terminated after all consumers are stopped
 
 ### Key Components

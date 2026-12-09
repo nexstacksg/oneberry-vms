@@ -5,9 +5,10 @@
  * @tags @ui @streams
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { StreamsPage } from '../pages/StreamsPage';
 import { CONFIG, USERS, login, sleep, getAuthHeader } from '../fixtures/test-fixtures';
+import { streamSummary, streamSummaryPage } from '../fixtures/stream-summary';
 
 /**
  * Check if the lightNVR server is responsive
@@ -44,6 +45,22 @@ test.describe('Streams Page @ui @streams', () => {
       }
       throw new Error(`lightNVR server is not responding: ${health.error}`);
     }
+
+    // T5 (#399) — each <StreamCard> fires a go2rtc snapshot request.
+    // In CI those can dribble in slowly enough that `networkidle`
+    // never settles inside the navigation timeout. Short-circuit them
+    // so the grid can render and tests waiting on networkidle can
+    // proceed deterministically.
+    await page.route('**/go2rtc/api/frame.jpeg*', route => {
+      route.fulfill({ status: 204, body: '' }).catch(() => {});
+    });
+
+    // Global setup uses synthetic go2rtc sources that are configured but do
+    // not update LightNVR recorder metrics. Show all availability states so
+    // configuration tests can see both those sources and disabled additions.
+    await page.addInitScript(() => {
+      localStorage.setItem('lightnvr-stream-availability', 'all');
+    });
 
     await login(page, USERS.admin);
   });
@@ -201,9 +218,9 @@ test.describe('Streams Page @ui @streams', () => {
     const MOCK_STREAM_NAME = 'test_pattern';
 
     // Minimal stream list + full-detail stubs for route-based clone tests
-    async function setupCloneMocks(page: any) {
-      await page.route('**/api/streams', route => route.fulfill({
-        json: [{
+    async function setupCloneMocks(page: Page) {
+      await page.route(/\/api\/streams(?:\?.*)?$/, route => route.fulfill({
+        json: { streams: [{
           name: MOCK_STREAM_NAME,
           url: 'rtsp://192.168.1.100/stream1',
           enabled: true,
@@ -218,7 +235,7 @@ test.describe('Streams Page @ui @streams', () => {
           segment_duration: 30,
           record: true,
           record_audio: true,
-        }]
+        }], total_pages: 1 }
       }));
 
       await page.route(`**/api/streams/${MOCK_STREAM_NAME}/full`, route => route.fulfill({
@@ -271,9 +288,9 @@ test.describe('Streams Page @ui @streams', () => {
         return;
       }
 
-      // The Clone button should be present in the first stream row
-      const firstRow = streamsPage.streamCards.filter({ has: page.locator('td') }).first();
-      const cloneBtn = firstRow.locator('button[title="Clone Stream"]');
+      // The Clone button should be present on the first stream card
+      const firstCard = streamsPage.streamCards.first();
+      const cloneBtn = firstCard.locator('button[title="Clone Stream"]');
       await expect(cloneBtn).toBeVisible();
 
       await page.screenshot({ path: 'test-results/streams-clone-button.png' });
@@ -291,9 +308,9 @@ test.describe('Streams Page @ui @streams', () => {
         return;
       }
 
-      // Click clone on the first stream row
-      const firstRow = streamsPage.streamCards.filter({ has: page.locator('td') }).first();
-      const cloneBtn = firstRow.locator('button[title="Clone Stream"]');
+      // Click clone on the first stream card
+      const firstCard = streamsPage.streamCards.first();
+      const cloneBtn = firstCard.locator('button[title="Clone Stream"]');
       await cloneBtn.click();
 
       // Modal must open
@@ -325,8 +342,8 @@ test.describe('Streams Page @ui @streams', () => {
         return;
       }
 
-      const firstRow = streamsPage.streamCards.filter({ has: page.locator('td') }).first();
-      await firstRow.locator('button[title="Clone Stream"]').click();
+      const firstCard = streamsPage.streamCards.first();
+      await firstCard.locator('button[title="Clone Stream"]').click();
       await expect(streamsPage.addStreamModal).toBeVisible();
 
       // Clear the pre-filled name and type a new one
@@ -345,6 +362,29 @@ test.describe('Streams Page @ui @streams', () => {
   });
 
   test.describe('Stream Details', () => {
+    test('should link to the configured camera admin page', async ({ page }) => {
+      const adminUrl = 'https://camera.example/admin';
+      await page.route(/\/api\/streams(?:\?.*)?$/, route => route.fulfill({
+        json: streamSummaryPage([streamSummary('admin_link_camera', {
+          admin_url: adminUrl,
+          width: 1920,
+          height: 1080,
+          fps: 25,
+          record: true,
+        })]),
+      }));
+
+      const streamsPage = new StreamsPage(page);
+      await streamsPage.goto({ waitForNetworkIdle: true });
+
+      const card = streamsPage.getStreamByName('admin_link_camera');
+      const adminLink = card.locator('a[title="Open Camera Admin Page"]');
+      await expect(adminLink).toBeVisible();
+      await expect(adminLink).toHaveAttribute('href', adminUrl);
+      await expect(adminLink).toHaveAttribute('target', '_blank');
+      await expect(adminLink).toHaveAttribute('rel', 'noopener noreferrer');
+    });
+
     test('should show stream card with name and URL', async ({ page }) => {
       const streamsPage = new StreamsPage(page);
       await streamsPage.goto({ waitForNetworkIdle: true });
@@ -366,24 +406,18 @@ test.describe('Streams Page @ui @streams', () => {
     test('should have edit and delete buttons on stream cards', async ({ page }) => {
       const streamsPage = new StreamsPage(page);
       await streamsPage.goto({ waitForNetworkIdle: true });
-      
+
       await sleep(2000);
-      
+
       const streamCount = await streamsPage.getStreamCount();
       if (streamCount > 0) {
         const firstCard = streamsPage.streamCards.first();
-        
-        // Check for edit button
-        const editButton = firstCard.locator('button').filter({ hasText: /edit/i });
-        const hasEdit = await editButton.count() > 0;
-        console.log(`Has edit button: ${hasEdit}`);
-        
-        // Check for delete button
-        const deleteButton = firstCard.locator('button').filter({ hasText: /delete|remove/i });
-        const hasDelete = await deleteButton.count() > 0;
-        console.log(`Has delete button: ${hasDelete}`);
+
+        // Icon-only buttons on StreamCard expose intent via `title`.
+        await expect(firstCard.locator('button[title="Edit"]').first()).toBeVisible();
+        await expect(firstCard.locator('button[title="Delete"]').first()).toBeVisible();
       }
-      
+
       await page.screenshot({ path: 'test-results/streams-buttons.png' });
     });
   });

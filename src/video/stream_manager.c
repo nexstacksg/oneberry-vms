@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +16,7 @@
 #include "video/stream_manager.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "utils/strings.h"
 #include "video/streams.h"
 #include "video/detection.h"
 #include "video/stream_reader.h"
@@ -121,6 +129,21 @@ bool is_recording_scheduled(const stream_config_t *config) {
     return config->recording_schedule[index] != 0;
 }
 
+bool is_detection_recording_scheduled(const stream_config_t *config) {
+    if (!config || !config->detection_record_on_schedule) {
+        return true;
+    }
+
+    time_t now = time(NULL);
+    struct tm tm_info;
+    localtime_r(&now, &tm_info);
+    int index = tm_info.tm_wday * 24 + tm_info.tm_hour;
+    if (index < 0 || index >= 168) {
+        return true;
+    }
+    return config->detection_recording_schedule[index] != 0;
+}
+
 /**
  * Background thread that enforces recording schedules.
  * Wakes every 60 seconds, iterates running streams with record_on_schedule=true,
@@ -156,11 +179,9 @@ static void *schedule_monitor_func(void *arg) {
         int count = get_all_stream_configs(db_streams, streams_capacity > 0 ? streams_capacity : 32);
 
         for (int i = 0; i < count; i++) {
-            /* Skip streams that don't need schedule management */
+            /* Skip streams that cannot need schedule management. */
             if (db_streams[i].name[0] == '\0' ||
-                !db_streams[i].enabled ||
-                !db_streams[i].record ||
-                !db_streams[i].record_on_schedule) {
+                !db_streams[i].enabled) {
                 continue;
             }
 
@@ -172,24 +193,54 @@ static void *schedule_monitor_func(void *arg) {
              * attempt the start/stop and let the underlying functions
              * fail gracefully when the stream isn't actually up. */
 
-            bool should_record = is_recording_scheduled(&db_streams[i]);
-            bool is_recording  = (get_mp4_writer_for_stream(db_streams[i].name) != NULL);
+            if (db_streams[i].record && db_streams[i].record_on_schedule) {
+                bool should_record = is_recording_scheduled(&db_streams[i]);
+                recording_runtime_info_t runtime_info = {0};
+                bool is_recording =
+                    get_mp4_recording_runtime_info(db_streams[i].name,
+                                                   &runtime_info) == 0;
 
-            if (should_record && !is_recording) {
-                log_info("Schedule: starting recording for stream '%s'", db_streams[i].name);
-                #ifdef USE_GO2RTC
-                go2rtc_integration_start_recording(db_streams[i].name);
-                #else
-                start_mp4_recording_with_trigger(db_streams[i].name, "scheduled");
-                #endif
-            } else if (!should_record && is_recording) {
-                log_info("Schedule: stopping recording for stream '%s'", db_streams[i].name);
-                #ifdef USE_GO2RTC
-                go2rtc_integration_stop_recording(db_streams[i].name);
-                #else
-                stop_mp4_recording(db_streams[i].name);
-                #endif
-                stop_recording(db_streams[i].name);
+                if (should_record && !is_recording) {
+                    log_info("Schedule: starting recording for stream '%s'", db_streams[i].name);
+                    #ifdef USE_GO2RTC
+                    go2rtc_integration_start_recording(db_streams[i].name);
+                    #else
+                    start_mp4_recording_with_trigger(db_streams[i].name, "scheduled");
+                    #endif
+                } else if (!should_record && is_recording &&
+                           strcmp(runtime_info.trigger_type, "scheduled") == 0) {
+                    log_info("Schedule: stopping recording for stream '%s'", db_streams[i].name);
+                    #ifdef USE_GO2RTC
+                    go2rtc_integration_stop_recording(db_streams[i].name);
+                    #else
+                    stop_mp4_recording(db_streams[i].name);
+                    #endif
+                    stop_recording(db_streams[i].name);
+                }
+            }
+
+            if (db_streams[i].detection_based_recording &&
+                db_streams[i].detection_record_on_schedule) {
+                bool should_detect =
+                    is_detection_recording_scheduled(&db_streams[i]);
+                bool is_detecting =
+                    is_unified_detection_running(db_streams[i].name);
+                if (should_detect && !is_detecting) {
+                    bool annotation_only = db_streams[i].record;
+                    log_info("Detection schedule: starting detection for stream '%s'",
+                             db_streams[i].name);
+                    start_unified_detection_thread(
+                        db_streams[i].name,
+                        db_streams[i].detection_model,
+                        db_streams[i].detection_threshold,
+                        db_streams[i].pre_detection_buffer,
+                        db_streams[i].post_detection_buffer,
+                        annotation_only);
+                } else if (!should_detect && is_detecting) {
+                    log_info("Detection schedule: stopping detection for stream '%s'",
+                             db_streams[i].name);
+                    stop_unified_detection_thread(db_streams[i].name);
+                }
             }
         }
         free(db_streams);
@@ -305,8 +356,7 @@ void shutdown_stream_manager(void) {
     for (int i = 0; i < streams_capacity; i++) {
         if (streams[i].config.name[0] != '\0' && streams[i].status == STREAM_STATUS_RUNNING) {
             char stream_name[MAX_STREAM_NAME];
-            strncpy(stream_name, streams[i].config.name, MAX_STREAM_NAME - 1);
-            stream_name[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(stream_name, streams[i].config.name, MAX_STREAM_NAME, 0);
 
             bool streaming_enabled = streams[i].config.streaming_enabled;
             bool recording_enabled = streams[i].config.record;
@@ -475,15 +525,13 @@ int set_stream_detection_recording(stream_handle_t stream, bool enabled, const c
 
     // Get stream name for potential thread stopping/starting
     char stream_name[MAX_STREAM_NAME];
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
 
     // Update configuration
     s->config.detection_based_recording = enabled;
 
     if (model_path) {
-        strncpy(s->config.detection_model, model_path, MAX_PATH_LENGTH - 1);
-        s->config.detection_model[MAX_PATH_LENGTH - 1] = '\0';
+        safe_strcpy(s->config.detection_model, model_path, MAX_PATH_LENGTH, 0);
     }
 
     // Get a copy of the config for database update
@@ -517,7 +565,7 @@ int set_stream_detection_recording(stream_handle_t stream, bool enabled, const c
         }
     }
     // If detection was disabled and is now being enabled, start the detection thread
-    else if (now_enabled && config_copy.detection_model[0] != '\0') {
+    else if (now_enabled && is_detection_recording_scheduled(&config_copy)) {
         // If continuous recording is also enabled, run detection in annotation-only mode
         bool annotation_only = config_copy.record;
         log_info("Detection enabled for stream %s, starting unified detection thread with model %s (annotation_only=%s)",
@@ -692,20 +740,18 @@ int remove_stream(stream_handle_t handle) {
 
     // Save stream name for logging
     char stream_name[MAX_STREAM_NAME];
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
 
     // Note: Database deletion and go2rtc unregistration are handled by the caller
-    // (handle_delete_stream) which calls delete_stream_config_internal() and
-    // go2rtc_integration_unregister_stream() after remove_stream() returns.
+    // (handle_delete_stream), which persists deletion before clearing this slot
+    // and calls go2rtc_integration_unregister_stream() afterwards.
 
     // Clear the stream slot
     pthread_mutex_lock(&s->mutex);
 
     // Save stream name for timestamp tracker cleanup
     char stream_name_for_cleanup[MAX_STREAM_NAME];
-    strncpy(stream_name_for_cleanup, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name_for_cleanup[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name_for_cleanup, s->config.name, MAX_STREAM_NAME, 0);
 
     memset(&s->config, 0, sizeof(stream_config_t));
     s->status = STREAM_STATUS_STOPPED;
@@ -732,8 +778,7 @@ int start_stream(stream_handle_t handle) {
     // Get stream name for logging
     char stream_name[MAX_STREAM_NAME];
     pthread_mutex_lock(&s->mutex);
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
     pthread_mutex_unlock(&s->mutex);
 
     // First try to use the new state management system
@@ -856,8 +901,7 @@ int stop_stream(stream_handle_t handle) {
     // Get stream name for logging
     char stream_name[MAX_STREAM_NAME];
     pthread_mutex_lock(&s->mutex);
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
     pthread_mutex_unlock(&s->mutex);
 
     // First try to use the new state management system
@@ -1069,8 +1113,7 @@ int set_stream_recording(stream_handle_t handle, bool enable) {
     // Get stream name for logging
     char stream_name[MAX_STREAM_NAME];
     pthread_mutex_lock(&s->mutex);
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
     pthread_mutex_unlock(&s->mutex);
 
     // First try to use the new state management system
@@ -1158,8 +1201,7 @@ int set_stream_streaming_enabled(stream_handle_t handle, bool enabled) {
     // Get stream name for logging
     char stream_name[MAX_STREAM_NAME];
     pthread_mutex_lock(&s->mutex);
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
     pthread_mutex_unlock(&s->mutex);
 
     // First try to use the new state management system
@@ -1225,8 +1267,7 @@ int set_stream_onvif_flag(stream_handle_t handle, bool is_onvif) {
     // Get stream name for logging
     char stream_name[MAX_STREAM_NAME];
     pthread_mutex_lock(&s->mutex);
-    strncpy(stream_name, s->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, s->config.name, MAX_STREAM_NAME, 0);
     pthread_mutex_unlock(&s->mutex);
 
     log_info("Setting ONVIF flag for stream '%s' to %s", stream_name, is_onvif ? "true" : "false");

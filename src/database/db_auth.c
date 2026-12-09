@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
@@ -16,10 +23,13 @@
 #include <arpa/inet.h>
 
 #include "database/db_auth.h"
+#include "core/totp.h"
+#include "database/db_authorization.h"
 #include "database/db_core.h"
 #include "database/db_schema_cache.h"  // For cached_column_exists
 #include "core/logger.h"
 #include "core/config.h"
+#include "utils/strings.h"
 
 // For password hashing
 #include <mbedtls/sha256.h>
@@ -104,33 +114,16 @@ static bool tracking_value_differs(const char *stored_value, const char *current
     return strcmp(normalized_stored, current_value) != 0;
 }
 
-static char *trim_ascii_whitespace(char *value) {
-    if (!value) {
-        return NULL;
-    }
-
-    while (*value && isspace((unsigned char)*value)) {
-        value++;
-    }
-
-    size_t len = strlen(value);
-    while (len > 0 && isspace((unsigned char)value[len - 1])) {
-        value[--len] = '\0';
-    }
-
-    return value;
-}
-
 static int parse_cidr_entry(const char *cidr, int *family, unsigned char *network, int *prefix_len) {
     if (!cidr || !family || !network || !prefix_len) {
         return -1;
     }
 
-    char entry[INET6_ADDRSTRLEN + 5] = {0};
+    char entry[INET6_ADDRSTRLEN + 5];
     if (strlen(cidr) >= sizeof(entry)) {
         return -1;
     }
-    strncpy(entry, cidr, sizeof(entry) - 1);
+    safe_strcpy(entry, cidr, sizeof(entry), 0);
 
     char *trimmed = trim_ascii_whitespace(entry);
     if (!trimmed || trimmed[0] == '\0') {
@@ -209,8 +202,8 @@ static int normalize_allowed_login_cidrs(const char *allowed_login_cidrs,
         return -1;
     }
 
-    char input[USER_ALLOWED_LOGIN_CIDRS_MAX] = {0};
-    strncpy(input, allowed_login_cidrs, sizeof(input) - 1);
+    char input[USER_ALLOWED_LOGIN_CIDRS_MAX];
+    safe_strcpy(input, allowed_login_cidrs, sizeof(input), 0);
 
     char *saveptr = NULL;
     for (char *token = strtok_r(input, ",\n", &saveptr);
@@ -302,17 +295,19 @@ static int prepare_user_lookup_stmt(sqlite3 *db, const char *where_clause, sqlit
     }
 
     bool has_totp = cached_column_exists("users", "totp_enabled");
-    bool has_allowed_tags = cached_column_exists("users", "allowed_tags");
     bool has_allowed_login_cidrs = cached_column_exists("users", "allowed_login_cidrs");
+    bool has_authorization_mode = cached_column_exists("users", "authorization_mode");
+    bool has_must_change_password = cached_column_exists("users", "must_change_password");
 
-    char sql[768] = {0};
+    char sql[768];
     int written = snprintf(sql, sizeof(sql),
                            "SELECT id, username, email, role, api_key, created_at, "
-                           "updated_at, last_login, is_active, password_change_locked, %s, %s, %s "
+                           "updated_at, last_login, is_active, password_change_locked, %s, %s, %s, %s "
                            "FROM users %s;",
+                           has_must_change_password ? "must_change_password" : "0",
                            has_totp ? "totp_enabled" : "0",
-                           has_allowed_tags ? "allowed_tags" : "NULL",
                            has_allowed_login_cidrs ? "allowed_login_cidrs" : "NULL",
+                           has_authorization_mode ? "authorization_mode" : "'legacy'",
                            where_clause);
     if (written < 0 || (size_t)written >= sizeof(sql)) {
         return SQLITE_TOOBIG;
@@ -325,21 +320,18 @@ static void populate_user_from_stmt(sqlite3_stmt *stmt, user_t *user) {
     memset(user, 0, sizeof(*user));
 
     user->id = sqlite3_column_int64(stmt, 0);
-    strncpy(user->username, (const char *)sqlite3_column_text(stmt, 1), sizeof(user->username) - 1);
-    user->username[sizeof(user->username) - 1] = '\0';
+    safe_strcpy(user->username, (const char *)sqlite3_column_text(stmt, 1), sizeof(user->username), 0);
 
     const char *email = (const char *)sqlite3_column_text(stmt, 2);
     if (email) {
-        strncpy(user->email, email, sizeof(user->email) - 1);
-        user->email[sizeof(user->email) - 1] = '\0';
+        safe_strcpy(user->email, email, sizeof(user->email), 0);
     }
 
     user->role = (user_role_t)sqlite3_column_int(stmt, 3);
 
     const char *api_key = (const char *)sqlite3_column_text(stmt, 4);
     if (api_key) {
-        strncpy(user->api_key, api_key, sizeof(user->api_key) - 1);
-        user->api_key[sizeof(user->api_key) - 1] = '\0';
+        safe_strcpy(user->api_key, api_key, sizeof(user->api_key), 0);
     }
 
     user->created_at = sqlite3_column_int64(stmt, 5);
@@ -347,23 +339,19 @@ static void populate_user_from_stmt(sqlite3_stmt *stmt, user_t *user) {
     user->last_login = sqlite3_column_int64(stmt, 7);
     user->is_active = sqlite3_column_int(stmt, 8) != 0;
     user->password_change_locked = sqlite3_column_int(stmt, 9) != 0;
-    user->totp_enabled = sqlite3_column_int(stmt, 10) != 0;
-
-    if (sqlite3_column_type(stmt, 11) != SQLITE_NULL) {
-        const char *allowed_tags = (const char *)sqlite3_column_text(stmt, 11);
-        if (allowed_tags) {
-            strncpy(user->allowed_tags, allowed_tags, sizeof(user->allowed_tags) - 1);
-            user->allowed_tags[sizeof(user->allowed_tags) - 1] = '\0';
-        }
-        user->has_tag_restriction = true;
-    }
+    user->must_change_password = sqlite3_column_int(stmt, 10) != 0;
+    user->totp_enabled = sqlite3_column_int(stmt, 11) != 0;
 
     const char *allowed_login_cidrs = (const char *)sqlite3_column_text(stmt, 12);
     if (allowed_login_cidrs && allowed_login_cidrs[0] != '\0') {
-        strncpy(user->allowed_login_cidrs, allowed_login_cidrs, sizeof(user->allowed_login_cidrs) - 1);
-        user->allowed_login_cidrs[sizeof(user->allowed_login_cidrs) - 1] = '\0';
+        safe_strcpy(user->allowed_login_cidrs, allowed_login_cidrs, sizeof(user->allowed_login_cidrs), 0);
         user->has_login_cidr_restriction = true;
     }
+
+    const char *authorization_mode = (const char *)sqlite3_column_text(stmt, 13);
+    safe_strcpy(user->authorization_mode,
+                authorization_mode ? authorization_mode : "legacy",
+                sizeof(user->authorization_mode), 0);
 }
 
 /**
@@ -525,7 +513,7 @@ static int hex_to_bin(const char *hex, unsigned char *data, size_t data_length) 
 /**
  * Initialize the authentication system
  */
-int db_auth_init(void) {
+static int bootstrap_admin_locked(void) {
     log_info("Initializing authentication system");
 
     // Check if the default admin user exists
@@ -540,8 +528,9 @@ int db_auth_init(void) {
     // Create the default admin user
     // If a password is set in the config file, use it; otherwise use "admin"
     const char *initial_password = NULL;
+    bool used_config_password = (g_config.web_password[0] != '\0');
 
-    if (g_config.web_password[0] != '\0') {
+    if (used_config_password) {
         initial_password = g_config.web_password;
         log_info("Creating default admin user with password from config file");
     } else {
@@ -549,20 +538,78 @@ int db_auth_init(void) {
         log_info("Creating default admin user with default password");
     }
 
-    rc = db_auth_create_user("admin", initial_password, NULL, USER_ROLE_ADMIN, true, NULL);
+    sqlite3 *db = get_db_handle();
+    if (!db || sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+        log_error("Failed to begin default administrator creation transaction");
+        return -1;
+    }
+
+    int64_t admin_user_id = 0;
+    rc = db_auth_create_user("admin", initial_password, NULL, USER_ROLE_ADMIN,
+                             true, &admin_user_id);
     if (rc != 0) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         log_error("Failed to create default admin user");
         return -1;
     }
 
+    if (!used_config_password) {
+        sqlite3_stmt *stmt = NULL;
+        rc = sqlite3_prepare_v2(
+            db,
+            "UPDATE users SET must_change_password = 1, updated_at = ? WHERE id = ?;",
+            -1, &stmt, NULL);
+        if (rc != SQLITE_OK) {
+            log_error("Failed to prepare default password-change requirement: %s",
+                      sqlite3_errmsg(db));
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return -1;
+        }
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64)time(NULL));
+        sqlite3_bind_int64(stmt, 2, admin_user_id);
+        rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) {
+            log_error("Failed to require a default administrator password change: %s",
+                      sqlite3_errmsg(db));
+            sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+            return -1;
+        }
+    }
+
+    if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+        log_error("Failed to commit default administrator creation: %s",
+                  sqlite3_errmsg(db));
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return -1;
+    }
+
+    // Report the credential that is actually valid.  Announcing "admin" when the
+    // operator supplied their own password sends them chasing a login that does
+    // not work, and prints a password they never chose into the log.
     log_info("********************************************************");
     log_info("***    Default admin user created successfully       ***");
     log_info("***    Username: admin                               ***");
-    log_info("***    Password: admin                               ***");
-    log_info("***    PLEASE CHANGE THIS PASSWORD IMMEDIATELY!      ***");
+    if (used_config_password) {
+        log_info("***    Password: (from config file)                  ***");
+        log_info("***    Manage users from Settings -> Users           ***");
+    } else {
+        log_info("***    Password: admin                               ***");
+        log_info("***    Password change required on first login      ***");
+    }
     log_info("********************************************************");
-
     return 0;
+}
+
+int db_auth_init(void) {
+    pthread_mutex_t *mutex = get_db_mutex();
+    if (!get_db_handle() || !mutex) return -1;
+    // Background storage workers share this connection. Hold the writer mutex
+    // throughout bootstrap, including password hashing and the final COMMIT.
+    pthread_mutex_lock(mutex);
+    int result = bootstrap_admin_locked();
+    pthread_mutex_unlock(mutex);
+    return result == 0 ? db_authorization_migrate_legacy_users(NULL) : result;
 }
 
 /**
@@ -744,22 +791,22 @@ int db_auth_update_user(int64_t user_id, const char *username, const char *email
     char query[512] = "UPDATE users SET updated_at = ?";
 
     if (username) {
-        strncat(query, ", username = ?", sizeof(query) - strlen(query) - 1);
+        safe_strcat(query, ", username = ?", sizeof(query));
     }
 
     if (email) {
-        strncat(query, ", email = ?", sizeof(query) - strlen(query) - 1);
+        safe_strcat(query, ", email = ?", sizeof(query));
     }
 
     if (role >= 0) {
-        strncat(query, ", role = ?", sizeof(query) - strlen(query) - 1);
+        safe_strcat(query, ", role = ?", sizeof(query));
     }
 
     if (is_active >= 0) {
-        strncat(query, ", is_active = ?", sizeof(query) - strlen(query) - 1);
+        safe_strcat(query, ", is_active = ?", sizeof(query));
     }
 
-    strncat(query, " WHERE id = ?;", sizeof(query) - strlen(query) - 1);
+    safe_strcat(query, " WHERE id = ?;", sizeof(query));
 
     // Prepare the statement
     rc = sqlite3_prepare_v2(db, query, -1, &stmt, NULL);
@@ -806,10 +853,96 @@ int db_auth_update_user(int64_t user_id, const char *username, const char *email
     return 0;
 }
 
+static sqlite3 *lock_auth_database(void);
+static void unlock_auth_database(sqlite3 *db);
+static int identity_source_allowed_locked(sqlite3 *db, int64_t user_id, const char *ip);
+static int change_password_locked(int64_t user_id, const char *new_password);
+
+/* Caller holds the application/connection locks and a transaction. */
+static int revoke_credentials_locked(sqlite3 *db, int64_t user_id, const char *keep_session) {
+    const char *statements[] = {
+        "DELETE FROM sessions WHERE user_id=?1 AND (?2 IS NULL OR token<>?2 OR mfa_pending=1);",
+        "DELETE FROM trusted_devices WHERE user_id=?1;"
+    };
+    for (size_t i = 0; i < sizeof(statements) / sizeof(statements[0]); ++i) {
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db, statements[i], -1, &stmt, NULL) != SQLITE_OK) return -1;
+        sqlite3_bind_int64(stmt, 1, user_id);
+        if (i == 0) {
+            if (keep_session && *keep_session) sqlite3_bind_text(stmt, 2, keep_session, -1, SQLITE_STATIC);
+            else sqlite3_bind_null(stmt, 2);
+        }
+        int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_DONE) return -1;
+    }
+    return 0;
+}
+
+int db_auth_update_user_account(int64_t user_id, const char *username,
+                                const char *email, int role, int is_active,
+                                const char *password, bool set_login_cidrs,
+                                const char *allowed_login_cidrs) {
+    char normalized[USER_ALLOWED_LOGIN_CIDRS_MAX] = {0};
+    bool has_entries = false;
+    // Resolve schema/cache work before taking the connection mutex: schema
+    // probes may acquire their own mutex before accessing the database.
+    if (set_login_cidrs &&
+        (!cached_column_exists("users", "allowed_login_cidrs") ||
+         normalize_allowed_login_cidrs(allowed_login_cidrs, normalized,
+                                       sizeof(normalized), &has_entries) != 0)) {
+        return -1;
+    }
+
+    pthread_mutex_t *mutex = get_db_mutex();
+    pthread_mutex_lock(mutex);
+    sqlite3 *db = get_db_handle();
+    if (!db) {
+        pthread_mutex_unlock(mutex);
+        return -1;
+    }
+    // Other legacy helpers use the shared connection without get_db_mutex().
+    // Hold SQLite's recursive connection mutex too, so their statements cannot
+    // join this transaction between our individual updates.
+    sqlite3_mutex *connection_mutex = sqlite3_db_mutex(db);
+    sqlite3_mutex_enter(connection_mutex);
+    int rc = -1;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+        goto done;
+    }
+    rc = db_auth_update_user(user_id, username, email, role, is_active);
+    if (rc == 0 && set_login_cidrs) {
+        sqlite3_stmt *stmt = NULL;
+        rc = -1;
+        if (sqlite3_prepare_v2(db,
+                "UPDATE users SET allowed_login_cidrs = ? WHERE id = ?;",
+                -1, &stmt, NULL) == SQLITE_OK) {
+            if (has_entries) sqlite3_bind_text(stmt, 1, normalized, -1, SQLITE_TRANSIENT);
+            else sqlite3_bind_null(stmt, 1);
+            sqlite3_bind_int64(stmt, 2, user_id);
+            if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
+        }
+        sqlite3_finalize(stmt);
+    }
+    if (rc == 0 && password) {
+        int password_rc = change_password_locked(user_id, password);
+        rc = password_rc == -2 ? -3 : (password_rc == 0 ? 0 : -1);
+    }
+    if (rc == 0 && (password || is_active == 0)) {
+        rc = revoke_credentials_locked(db, user_id, NULL);
+    }
+    if (rc == 0 && sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) rc = -1;
+    if (rc != 0) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+done:
+    sqlite3_mutex_leave(connection_mutex);
+    pthread_mutex_unlock(mutex);
+    return rc;
+}
+
 /**
  * Change a user's password
  */
-int db_auth_change_password(int64_t user_id, const char *new_password) {
+static int change_password_locked(int64_t user_id, const char *new_password) {
     if (!new_password) {
         log_error("New password is required");
         return -1;
@@ -823,7 +956,10 @@ int db_auth_change_password(int64_t user_id, const char *new_password) {
 
     // Check if the user exists and if password changes are locked
     sqlite3_stmt *stmt;
-    int rc = sqlite3_prepare_v2(db, "SELECT id, password_change_locked FROM users WHERE id = ?;", -1, &stmt, NULL);
+    int rc = sqlite3_prepare_v2(
+        db,
+        "SELECT id, password_change_locked, must_change_password FROM users WHERE id = ?;",
+        -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
         return -1;
@@ -843,6 +979,14 @@ int db_auth_change_password(int64_t user_id, const char *new_password) {
         log_warn("Password changes are locked for user: %lld", (long long)user_id);
         sqlite3_finalize(stmt);
         return -2; // Special error code for locked password
+    }
+
+    bool must_change_password = sqlite3_column_int(stmt, 2) != 0;
+    if (must_change_password && strcmp(new_password, "admin") == 0) {
+        log_warn("Default password cannot satisfy required password change for user: %lld",
+                 (long long)user_id);
+        sqlite3_finalize(stmt);
+        return -3;
     }
 
     sqlite3_finalize(stmt);
@@ -901,7 +1045,8 @@ int db_auth_change_password(int64_t user_id, const char *new_password) {
 
     // Update the password
     rc = sqlite3_prepare_v2(db,
-                           "UPDATE users SET password_hash = ?, salt = ?, updated_at = ? "
+                           "UPDATE users SET password_hash = ?, salt = ?, updated_at = ?, "
+                           "must_change_password = 0 "
                            "WHERE id = ?;",
                            -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -924,8 +1069,32 @@ int db_auth_change_password(int64_t user_id, const char *new_password) {
 
     sqlite3_finalize(stmt);
 
-    log_info("Password changed successfully for user: %lld", (long long)user_id);
     return 0;
+}
+
+int db_auth_change_password_verified(int64_t user_id, const char *new_password,
+                                     const char *old_password) {
+    if (!new_password) return -1;
+    sqlite3 *db = lock_auth_database();
+    if (!db) return -1;
+    int result = -1;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    if (old_password && db_auth_verify_password(user_id, old_password) != 0) {
+        result = -4;
+    } else {
+        result = change_password_locked(user_id, new_password);
+        if (result == 0) result = revoke_credentials_locked(db, user_id, NULL);
+    }
+    if (result == 0 && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) result = -1;
+    if (result != 0) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+done:
+    unlock_auth_database(db);
+    if (result == 0) log_info("Password changed and browser credentials revoked for user: %lld", (long long)user_id);
+    return result;
+}
+
+int db_auth_change_password(int64_t user_id, const char *new_password) {
+    return db_auth_change_password_verified(user_id, new_password, NULL);
 }
 
 /**
@@ -987,8 +1156,10 @@ int db_auth_get_user_by_id(int64_t user_id, user_t *user) {
         return -1;
     }
 
-    sqlite3 *db = get_db_handle();
-    if (!db) {
+    /* Request-gate lookup: read a private WAL snapshot so an authenticated
+     * request never waits behind a long statement on the shared handle. */
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db) != 0) {
         log_error("Database not initialized");
         return -1;
     }
@@ -997,6 +1168,7 @@ int db_auth_get_user_by_id(int64_t user_id, user_t *user) {
     int rc = prepare_user_lookup_stmt(db, "WHERE id = ?", &stmt);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
+        db_close_readonly_connection(db);
         return -1;
     }
 
@@ -1005,12 +1177,14 @@ int db_auth_get_user_by_id(int64_t user_id, user_t *user) {
     if (sqlite3_step(stmt) != SQLITE_ROW) {
         log_error("User not found: %lld", (long long)user_id);
         sqlite3_finalize(stmt);
+        db_close_readonly_connection(db);
         return -1;
     }
 
     populate_user_from_stmt(stmt, user);
 
     sqlite3_finalize(stmt);
+    db_close_readonly_connection(db);
 
     return 0;
 }
@@ -1061,8 +1235,10 @@ int db_auth_get_user_by_api_key(const char *api_key, user_t *user) {
         return -1;
     }
 
-    sqlite3 *db = get_db_handle();
-    if (!db) {
+    /* Request-gate lookup on a private read-only WAL snapshot (see
+     * db_auth_get_user_by_id). */
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db) != 0) {
         log_error("Database not initialized");
         return -1;
     }
@@ -1071,6 +1247,7 @@ int db_auth_get_user_by_api_key(const char *api_key, user_t *user) {
     int rc = prepare_user_lookup_stmt(db, "WHERE api_key = ?", &stmt);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
+        db_close_readonly_connection(db);
         return -1;
     }
 
@@ -1079,12 +1256,14 @@ int db_auth_get_user_by_api_key(const char *api_key, user_t *user) {
     if (sqlite3_step(stmt) != SQLITE_ROW) {
         log_debug("User not found for API key");
         sqlite3_finalize(stmt);
+        db_close_readonly_connection(db);
         return -1;
     }
 
     populate_user_from_stmt(stmt, user);
 
     sqlite3_finalize(stmt);
+    db_close_readonly_connection(db);
 
     return 0;
 }
@@ -1510,6 +1689,125 @@ int db_auth_create_session(int64_t user_id, const char *ip_address, const char *
     return 0;
 }
 
+/* The connection mutex also excludes legacy helpers that do not take the
+ * application mutex, preventing them from joining this short transaction. */
+static sqlite3 *lock_auth_database(void) {
+    pthread_mutex_lock(get_db_mutex());
+    sqlite3 *db = get_db_handle();
+    if (!db) { pthread_mutex_unlock(get_db_mutex()); return NULL; }
+    sqlite3_mutex_enter(sqlite3_db_mutex(db));
+    return db;
+}
+static void unlock_auth_database(sqlite3 *db) {
+    sqlite3_mutex_leave(sqlite3_db_mutex(db));
+    pthread_mutex_unlock(get_db_mutex());
+}
+
+int db_auth_create_mfa_challenge_verified(int64_t user_id, const char *password, const char *ip_address,
+                                const char *user_agent, char *token, size_t token_size) {
+    if (token && token_size) token[0] = '\0';
+    if (!token || token_size < 33 || generate_random_string(token, 32) != 0) return -1;
+    sqlite3 *db = lock_auth_database();
+    if (!db) { token[0] = '\0'; return -1; }
+    sqlite3_stmt *stmt = NULL;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    result = identity_source_allowed_locked(db, user_id, ip_address);
+    if (result == 0 && password && db_auth_verify_password(user_id, password) != 0)
+        result = DB_AUTH_IDENTITY_INVALID;
+    if (result != 0) goto rollback;
+    result = DB_AUTH_IDENTITY_ERROR;
+    const char *sql = "INSERT INTO sessions (user_id, token, created_at, last_activity_at, "
+        "idle_expires_at, expires_at, ip_address, user_agent, mfa_pending, mfa_attempts) "
+        "SELECT id, ?1, ?2, ?2, ?2 + 300, ?2 + 300, ?3, ?4, 1, 0 "
+        "FROM users WHERE id = ?5 AND is_active = 1 AND totp_enabled = 1;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, token, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, time(NULL));
+        sqlite3_bind_text(stmt, 3, ip_address ? ip_address : "", -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 4, user_agent ? user_agent : "", -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 5, user_id);
+        if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1) result = 0;
+    }
+    sqlite3_finalize(stmt); stmt = NULL;
+    if (result == 0 && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK) goto done;
+    if (result == 0) result = DB_AUTH_IDENTITY_ERROR;
+rollback:
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+done:
+    sqlite3_finalize(stmt);
+    unlock_auth_database(db);
+    if (result != 0) token[0] = '\0';
+    return result;
+}
+
+int db_auth_create_mfa_challenge(int64_t user_id, const char *ip_address,
+                                const char *user_agent, char *token, size_t token_size) {
+    return db_auth_create_mfa_challenge_verified(user_id, NULL, ip_address, user_agent, token, token_size);
+}
+
+int db_auth_validate_mfa_challenge(const char *token, int64_t *user_id,
+                                  const char *ip_address, const char *user_agent) {
+    if (!token || strnlen(token, 33) != 32 || !user_id) return -1;
+    sqlite3 *db = lock_auth_database();
+    if (!db) return -1;
+    sqlite3_stmt *stmt = NULL;
+    int result = -1;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    const char *sql = "SELECT s.id, s.user_id FROM sessions s JOIN users u ON u.id = s.user_id "
+        "WHERE s.token = ? AND s.mfa_pending = 1 AND s.mfa_attempts < 5 "
+        "AND s.expires_at > ? AND u.is_active = 1 AND u.totp_enabled = 1 "
+        "AND s.ip_address = ? AND s.user_agent = ?;";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) goto rollback;
+    sqlite3_bind_text(stmt, 1, token, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 2, time(NULL));
+    sqlite3_bind_text(stmt, 3, ip_address ? ip_address : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 4, user_agent ? user_agent : "", -1, SQLITE_STATIC);
+    if (sqlite3_step(stmt) != SQLITE_ROW) goto rollback;
+    int64_t id = sqlite3_column_int64(stmt, 0);
+    int64_t owner = sqlite3_column_int64(stmt, 1);
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (sqlite3_prepare_v2(db, "UPDATE sessions SET mfa_attempts = mfa_attempts + 1 WHERE id = ?;",
+                           -1, &stmt, NULL) != SQLITE_OK) goto rollback;
+    sqlite3_bind_int64(stmt, 1, id);
+    if (sqlite3_step(stmt) != SQLITE_DONE || sqlite3_changes(db) != 1) goto rollback;
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) goto rollback;
+    *user_id = owner;
+    result = 0;
+    goto done;
+rollback:
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+done:
+    sqlite3_finalize(stmt);
+    unlock_auth_database(db);
+    return result;
+}
+
+int db_auth_consume_mfa_challenge(const char *token, int64_t user_id) {
+    if (!token || strnlen(token, 33) != 32) return -1;
+    sqlite3 *db = lock_auth_database();
+    if (!db) return -1;
+    sqlite3_stmt *stmt = NULL;
+    int result = -1;
+    const char *sql = "DELETE FROM sessions WHERE token = ? AND user_id = ? "
+        "AND mfa_pending = 1 AND mfa_attempts BETWEEN 1 AND 5 AND expires_at > ? "
+        "AND user_id IN (SELECT id FROM users WHERE is_active = 1 AND totp_enabled = 1);";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, token, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, user_id);
+        sqlite3_bind_int64(stmt, 3, time(NULL));
+        if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1) result = 0;
+    }
+    sqlite3_finalize(stmt);
+    unlock_auth_database(db);
+    return result;
+}
+
 /**
  * Validate a session token
  */
@@ -1520,6 +1818,9 @@ int db_auth_validate_session_with_context(const char *token, int64_t *user_id,
         return -1;
     }
 
+    /* The shared handle is only used for the (throttled) tracking UPDATE
+     * below; every read runs on a private read-only WAL snapshot so the
+     * request gate never waits behind a long retention statement. */
     sqlite3 *db = get_db_handle();
     if (!db) {
         log_error("Database not initialized");
@@ -1532,25 +1833,41 @@ int db_auth_validate_session_with_context(const char *token, int64_t *user_id,
     bool has_ua_column = cached_column_exists("sessions", "user_agent");
     bool has_tracking_columns = has_idle_expires_column && has_last_activity_column;
 
-    // Query the session
-    sqlite3_stmt *stmt;
-    const char *sql = has_tracking_columns
-        ? "SELECT s.id, s.user_id, s.expires_at, s.idle_expires_at, COALESCE(s.last_activity_at, s.created_at), u.is_active "
-          "FROM sessions s "
-          "JOIN users u ON s.user_id = u.id "
-          "WHERE s.token = ?;"
-        : has_idle_expires_column
-        ? "SELECT s.id, s.user_id, s.expires_at, s.idle_expires_at, u.is_active "
-          "FROM sessions s "
-          "JOIN users u ON s.user_id = u.id "
-          "WHERE s.token = ?;"
-        : "SELECT s.id, s.user_id, s.expires_at, u.is_active "
-          "FROM sessions s "
-          "JOIN users u ON s.user_id = u.id "
-          "WHERE s.token = ?;";
-    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    /*
+     * One SELECT fetches the session, its owner's active flag and the stored
+     * client context, so a session check costs exactly one snapshot read.
+     * Column positions are fixed regardless of schema vintage:
+     *   0 id, 1 user_id, 2 expires_at, 3 idle_expires_at, 4 last_activity_at,
+     *   5 is_active, 6 ip_address, 7 user_agent
+     */
+    /* The MFA discriminator is mandatory: a missing/broken schema must fail
+     * closed, never fall back to accepting pending rows as sessions. */
+    char sql[512];
+    int select_written = snprintf(sql, sizeof(sql),
+                           "SELECT s.id, s.user_id, s.expires_at, %s, %s, u.is_active, %s, %s "
+                           "FROM sessions s "
+                           "JOIN users u ON s.user_id = u.id "
+                           "WHERE s.token = ? AND s.mfa_pending = 0;",
+                           has_idle_expires_column ? "s.idle_expires_at" : "s.expires_at",
+                           has_tracking_columns ? "COALESCE(s.last_activity_at, s.created_at)" : "0",
+                           has_ip_column ? "COALESCE(s.ip_address, '')" : "''",
+                           has_ua_column ? "COALESCE(s.user_agent, '')" : "''");
+    if (select_written < 0 || (size_t)select_written >= sizeof(sql)) {
+        log_error("Failed to build session lookup SQL");
+        return -1;
+    }
+
+    sqlite3 *ro = NULL;
+    if (db_open_readonly_connection(&ro) != 0) {
+        log_error("Database not initialized");
+        return -1;
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(ro, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
-        log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
+        log_error("Failed to prepare statement: %s", sqlite3_errmsg(ro));
+        db_close_readonly_connection(ro);
         return -1;
     }
 
@@ -1559,72 +1876,51 @@ int db_auth_validate_session_with_context(const char *token, int64_t *user_id,
     if (sqlite3_step(stmt) != SQLITE_ROW) {
         log_debug("Session not found for token");
         sqlite3_finalize(stmt);
+        db_close_readonly_connection(ro);
         return -1;
     }
 
     int64_t session_id = sqlite3_column_int64(stmt, 0);
-
-    // Check if the session has expired
+    int64_t id = sqlite3_column_int64(stmt, 1);
     time_t expires_at = sqlite3_column_int64(stmt, 2);
     time_t idle_expires_at = has_idle_expires_column ? sqlite3_column_int64(stmt, 3) : expires_at;
     time_t last_activity_at = has_tracking_columns ? sqlite3_column_int64(stmt, 4) : 0;
+    int is_active = sqlite3_column_int(stmt, 5);
+    const char *stored_ip = (const char *)sqlite3_column_text(stmt, 6);
+    const char *stored_ua = (const char *)sqlite3_column_text(stmt, 7);
+    bool update_ip = has_ip_column && tracking_value_differs(stored_ip, ip_address);
+    bool update_ua = has_ua_column && tracking_value_differs(stored_ua, user_agent);
+
+    sqlite3_finalize(stmt);
+    db_close_readonly_connection(ro);
+
     time_t now = time(NULL);
 
+    // Check if the session has expired
     if (now > expires_at || now > idle_expires_at) {
         log_debug("Session has expired");
-        sqlite3_finalize(stmt);
         return -1;
     }
 
     // Check if the user is active
-    int is_active = sqlite3_column_int(stmt, has_tracking_columns ? 5 : (has_idle_expires_column ? 4 : 3));
     if (!is_active) {
         log_debug("User is inactive");
-        sqlite3_finalize(stmt);
         return -1;
     }
 
     // Session is valid
-    int64_t id = sqlite3_column_int64(stmt, 1);
     if (user_id) {
         *user_id = id;
     }
 
-    sqlite3_finalize(stmt);
-
-    bool update_ip = false;
-    bool update_ua = false;
-    if ((has_ip_column && ip_address) || (has_ua_column && user_agent)) {
-        const char *tracking_sql = has_ip_column && has_ua_column
-            ? "SELECT COALESCE(ip_address, ''), COALESCE(user_agent, '') FROM sessions WHERE id = ?;"
-            : has_ip_column
-            ? "SELECT COALESCE(ip_address, '') FROM sessions WHERE id = ?;"
-            : has_ua_column
-            ? "SELECT COALESCE(user_agent, '') FROM sessions WHERE id = ?;"
-            : NULL;
-        if (tracking_sql) {
-            rc = sqlite3_prepare_v2(db, tracking_sql, -1, &stmt, NULL);
-            if (rc == SQLITE_OK) {
-                sqlite3_bind_int64(stmt, 1, session_id);
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
-                    int column_index = 0;
-                    const char *stored_ip = has_ip_column
-                        ? (const char *)sqlite3_column_text(stmt, column_index++)
-                        : "";
-                    const char *stored_ua = has_ua_column
-                        ? (const char *)sqlite3_column_text(stmt, column_index)
-                        : "";
-                    update_ip = has_ip_column && tracking_value_differs(stored_ip, ip_address);
-                    update_ua = has_ua_column && tracking_value_differs(stored_ua, user_agent);
-                }
-                sqlite3_finalize(stmt);
-            } else {
-                log_warn("Failed to prepare session client-context lookup for session %lld: %s",
-                         (long long)session_id, sqlite3_errmsg(db));
-            }
-        }
-    }
-
+    /*
+     * Tracking write-back, on the shared handle. It is already throttled:
+     * last_activity_at/idle_expires_at are only rewritten when the stored
+     * activity is >= 60 s old (or the idle deadline is within 60 s), and the
+     * client IP / user agent only when they actually changed. A steady stream
+     * of authenticated requests therefore costs one UPDATE per minute per
+     * session, not one per request.
+     */
     bool refresh_tracking = has_tracking_columns && should_refresh_session_tracking(now, last_activity_at, idle_expires_at);
     if (refresh_tracking || update_ip || update_ua) {
         time_t new_idle_expires_at = now + default_session_idle_expiry_seconds();
@@ -1840,28 +2136,16 @@ int db_auth_list_user_sessions(int64_t user_id, session_t *sessions, int max_cou
     bool has_last_activity_column = cached_column_exists("sessions", "last_activity_at");
     time_t now = time(NULL);
 
-    const char *sql = has_idle_expires_column && has_last_activity_column
-        ? "SELECT id, user_id, token, created_at, "
-          "COALESCE(last_activity_at, created_at), "
-          "COALESCE(idle_expires_at, expires_at), "
-          "expires_at, COALESCE(ip_address, ''), COALESCE(user_agent, '') "
-          "FROM sessions WHERE user_id = ? "
-          "AND expires_at >= ? "
-          "AND (idle_expires_at IS NULL OR idle_expires_at >= ?) "
-          "ORDER BY COALESCE(last_activity_at, created_at) DESC LIMIT ?;"
-        : has_idle_expires_column
-        ? "SELECT id, user_id, token, created_at, "
-          "created_at, COALESCE(idle_expires_at, expires_at), "
-          "expires_at, COALESCE(ip_address, ''), COALESCE(user_agent, '') "
-          "FROM sessions WHERE user_id = ? "
-          "AND expires_at >= ? "
-          "AND (idle_expires_at IS NULL OR idle_expires_at >= ?) "
-          "ORDER BY created_at DESC LIMIT ?;"
-        : "SELECT id, user_id, token, created_at, "
-          "created_at, expires_at, expires_at, COALESCE(ip_address, ''), COALESCE(user_agent, '') "
-          "FROM sessions WHERE user_id = ? "
-          "AND expires_at >= ? "
-          "ORDER BY created_at DESC LIMIT ?;";
+    char sql[768];
+    snprintf(sql, sizeof(sql),
+        "SELECT id, user_id, token, created_at, %s, %s, expires_at, "
+        "COALESCE(ip_address, ''), COALESCE(user_agent, '') "
+        "FROM sessions WHERE user_id = ? AND mfa_pending = 0 AND expires_at >= ? %s "
+        "ORDER BY %s DESC, id DESC LIMIT ?;",
+        has_last_activity_column ? "COALESCE(last_activity_at, created_at)" : "created_at",
+        has_idle_expires_column ? "COALESCE(idle_expires_at, expires_at)" : "expires_at",
+        has_idle_expires_column ? "AND (idle_expires_at IS NULL OR idle_expires_at >= ?)" : "",
+        has_last_activity_column ? "COALESCE(last_activity_at, created_at)" : "created_at");
 
     sqlite3_stmt *stmt;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -1879,7 +2163,7 @@ int db_auth_list_user_sessions(int64_t user_id, session_t *sessions, int max_cou
     sqlite3_bind_int(stmt, param, max_count);
 
     int count = 0;
-    while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
+    while (count < max_count && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         session_t *session = &sessions[count++];
         memset(session, 0, sizeof(*session));
         session->id = sqlite3_column_int64(stmt, 0);
@@ -1887,9 +2171,9 @@ int db_auth_list_user_sessions(int64_t user_id, session_t *sessions, int max_cou
         const char *token = (const char *)sqlite3_column_text(stmt, 2);
         const char *ip = (const char *)sqlite3_column_text(stmt, 7);
         const char *ua = (const char *)sqlite3_column_text(stmt, 8);
-        if (token) strncpy(session->token, token, sizeof(session->token) - 1);
-        if (ip) strncpy(session->ip_address, ip, sizeof(session->ip_address) - 1);
-        if (ua) strncpy(session->user_agent, ua, sizeof(session->user_agent) - 1);
+        if (token) safe_strcpy(session->token, token, sizeof(session->token), 0);
+        if (ip) safe_strcpy(session->ip_address, ip, sizeof(session->ip_address), 0);
+        if (ua) safe_strcpy(session->user_agent, ua, sizeof(session->user_agent), 0);
         session->created_at = sqlite3_column_int64(stmt, 3);
         session->last_activity_at = sqlite3_column_int64(stmt, 4);
         session->idle_expires_at = sqlite3_column_int64(stmt, 5);
@@ -1897,7 +2181,51 @@ int db_auth_list_user_sessions(int64_t user_id, session_t *sessions, int max_cou
     }
 
     sqlite3_finalize(stmt);
-    return count;
+    return (rc == SQLITE_DONE || (rc == SQLITE_ROW && count == max_count)) ? count : -1;
+}
+
+/* DELETE RETURNING keeps ownership, removal and cookie identity in one statement.
+ * Never infer the current credential from a bounded, time-ordered list. */
+static int revoke_owned_credential(int64_t owner, int64_t id, const char *current_token,
+                                    bool *deleted_current, bool trusted_device) {
+    if (!deleted_current) return -1;
+    *deleted_current = false;
+    if (owner <= 0 || id <= 0) return 1;
+    sqlite3 *db = lock_auth_database();
+    if (!db) return -1;
+    const char *sql = trusted_device
+        ? "DELETE FROM trusted_devices WHERE user_id = ? AND id = ? RETURNING token;"
+        : "DELETE FROM sessions WHERE user_id = ? AND id = ? AND mfa_pending = 0 RETURNING token;";
+    sqlite3_stmt *stmt = NULL;
+    int result = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, owner);
+        sqlite3_bind_int64(stmt, 2, id);
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) result = 1;
+        else if (rc == SQLITE_ROW) {
+            const char *removed_token = (const char *)sqlite3_column_text(stmt, 0);
+            bool matched = current_token && *current_token && removed_token &&
+                           strcmp(current_token, removed_token) == 0;
+            if (sqlite3_step(stmt) == SQLITE_DONE) {
+                *deleted_current = matched;
+                result = 0;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    unlock_auth_database(db);
+    return result;
+}
+
+int db_auth_revoke_session(int64_t user_id, int64_t session_id,
+                           const char *current_token, bool *deleted_current) {
+    return revoke_owned_credential(user_id, session_id, current_token, deleted_current, false);
+}
+
+int db_auth_revoke_trusted_device(int64_t user_id, int64_t device_id,
+                                  const char *current_token, bool *deleted_current) {
+    return revoke_owned_credential(user_id, device_id, current_token, deleted_current, true);
 }
 
 int db_auth_delete_session_by_id(int64_t user_id, int64_t session_id) {
@@ -2083,7 +2411,7 @@ int db_auth_list_trusted_devices(int64_t user_id, trusted_device_t *devices, int
                                "SELECT id, user_id, created_at, COALESCE(last_used_at, created_at), expires_at, "
                                "COALESCE(ip_address, ''), COALESCE(user_agent, '') "
                                "FROM trusted_devices WHERE user_id = ? AND expires_at >= ? "
-                               "ORDER BY COALESCE(last_used_at, created_at) DESC LIMIT ?;",
+                               "ORDER BY COALESCE(last_used_at, created_at) DESC, id DESC LIMIT ?;",
                                -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
@@ -2095,22 +2423,22 @@ int db_auth_list_trusted_devices(int64_t user_id, trusted_device_t *devices, int
     sqlite3_bind_int(stmt, 3, max_count);
 
     int count = 0;
-    while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
+    while (count < max_count && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         trusted_device_t *device = &devices[count++];
         memset(device, 0, sizeof(*device));
         device->id = sqlite3_column_int64(stmt, 0);
         device->user_id = sqlite3_column_int64(stmt, 1);
         const char *ip = (const char *)sqlite3_column_text(stmt, 5);
         const char *ua = (const char *)sqlite3_column_text(stmt, 6);
-        if (ip) strncpy(device->ip_address, ip, sizeof(device->ip_address) - 1);
-        if (ua) strncpy(device->user_agent, ua, sizeof(device->user_agent) - 1);
+        if (ip) safe_strcpy(device->ip_address, ip, sizeof(device->ip_address), 0);
+        if (ua) safe_strcpy(device->user_agent, ua, sizeof(device->user_agent), 0);
         device->created_at = sqlite3_column_int64(stmt, 2);
         device->last_used_at = sqlite3_column_int64(stmt, 3);
         device->expires_at = sqlite3_column_int64(stmt, 4);
     }
 
     sqlite3_finalize(stmt);
-    return count;
+    return (rc == SQLITE_DONE || (rc == SQLITE_ROW && count == max_count)) ? count : -1;
 }
 
 int db_auth_delete_trusted_device_by_id(int64_t user_id, int64_t trusted_device_id) {
@@ -2211,15 +2539,12 @@ int db_auth_get_totp_info(int64_t user_id, char *secret, size_t secret_size, boo
 
     const char *db_secret = (const char *)sqlite3_column_text(stmt, 0);
     if (db_secret && db_secret[0] != '\0') {
-        strncpy(secret, db_secret, secret_size - 1);
-        secret[secret_size - 1] = '\0';
+        safe_strcpy(secret, db_secret, secret_size, 0);
     }
 
     *enabled = sqlite3_column_int(stmt, 1) != 0;
     sqlite3_finalize(stmt);
 
-    /* Return -1 if no secret is configured */
-    if (secret[0] == '\0') return -1;
     return 0;
 }
 
@@ -2227,43 +2552,23 @@ int db_auth_get_totp_info(int64_t user_id, char *secret, size_t secret_size, boo
  * Set or clear the TOTP secret for a user
  */
 int db_auth_set_totp_secret(int64_t user_id, const char *secret) {
-    sqlite3 *db = get_db_handle();
-    if (!db) {
-        log_error("Database not initialized");
-        return -1;
-    }
-
-    if (!cached_column_exists("users", "totp_secret")) {
-        log_error("totp_secret column not available");
-        return -1;
-    }
-
-    sqlite3_stmt *stmt;
-    int rc = sqlite3_prepare_v2(db,
-        "UPDATE users SET totp_secret = ?, updated_at = ? WHERE id = ?;",
-        -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        log_error("Failed to prepare TOTP update: %s", sqlite3_errmsg(db));
-        return -1;
-    }
-
-    if (secret) {
+    if (!secret || !*secret) return db_auth_disable_totp(user_id, NULL);
+    sqlite3 *db = lock_auth_database();
+    if (!db) return DB_AUTH_IDENTITY_ERROR;
+    sqlite3_stmt *stmt = NULL;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    if (sqlite3_prepare_v2(db,
+        "UPDATE users SET totp_secret=?1,updated_at=?2,totp_setup_expires_at=?2+600,totp_last_used_step=-1 "
+        "WHERE id=?3 AND totp_enabled=0;", -1, &stmt, NULL) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, secret, -1, SQLITE_STATIC);
-    } else {
-        sqlite3_bind_null(stmt, 1);
+        sqlite3_bind_int64(stmt, 2, time(NULL));
+        sqlite3_bind_int64(stmt, 3, user_id);
+        if (sqlite3_step(stmt) == SQLITE_DONE)
+            result = sqlite3_changes(db) == 1 ? 0 : DB_AUTH_IDENTITY_CONFLICT;
     }
-    sqlite3_bind_int64(stmt, 2, (int64_t)time(NULL));
-    sqlite3_bind_int64(stmt, 3, user_id);
-
-    rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
-
-    if (rc != SQLITE_DONE) {
-        log_error("Failed to update TOTP secret: %s", sqlite3_errmsg(db));
-        return -1;
-    }
-
-    return 0;
+    unlock_auth_database(db);
+    return result;
 }
 
 /**
@@ -2303,53 +2608,6 @@ int db_auth_enable_totp(int64_t user_id, bool enabled) {
     }
 
     log_info("TOTP %s for user %lld", enabled ? "enabled" : "disabled", (long long)user_id);
-    return 0;
-}
-
-/**
- * Set the allowed_tags restriction for a user.
- * Pass NULL to remove any tag restriction (user can see all streams).
- * Pass an empty string to deny all tagged streams; generally use NULL for unrestricted.
- */
-int db_auth_set_allowed_tags(int64_t user_id, const char *allowed_tags) {
-    sqlite3 *db = get_db_handle();
-    if (!db) {
-        log_error("Database not initialized");
-        return -1;
-    }
-
-    if (!cached_column_exists("users", "allowed_tags")) {
-        log_error("allowed_tags column not available");
-        return -1;
-    }
-
-    sqlite3_stmt *stmt;
-    int rc = sqlite3_prepare_v2(db,
-        "UPDATE users SET allowed_tags = ?, updated_at = ? WHERE id = ?;",
-        -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        log_error("Failed to prepare allowed_tags update: %s", sqlite3_errmsg(db));
-        return -1;
-    }
-
-    if (allowed_tags) {
-        sqlite3_bind_text(stmt, 1, allowed_tags, -1, SQLITE_STATIC);
-    } else {
-        sqlite3_bind_null(stmt, 1);
-    }
-    sqlite3_bind_int64(stmt, 2, (int64_t)time(NULL));
-    sqlite3_bind_int64(stmt, 3, user_id);
-
-    rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
-    if (rc != SQLITE_DONE) {
-        log_error("Failed to update allowed_tags: %s", sqlite3_errmsg(db));
-        return -1;
-    }
-
-    log_info("allowed_tags updated for user %lld: %s", (long long)user_id,
-             allowed_tags ? (allowed_tags[0] ? allowed_tags : "(none)") : "(unrestricted)");
     return 0;
 }
 
@@ -2421,10 +2679,8 @@ bool db_auth_ip_allowed_for_user(const user_t *user, const char *client_ip) {
         return false;
     }
 
-    char cidr_list[USER_ALLOWED_LOGIN_CIDRS_MAX] = {0};
-    size_t cidr_len = strnlen(user->allowed_login_cidrs, sizeof(cidr_list) - 1);
-    memcpy(cidr_list, user->allowed_login_cidrs, cidr_len);
-    cidr_list[cidr_len] = '\0';
+    char cidr_list[USER_ALLOWED_LOGIN_CIDRS_MAX];
+    safe_strcpy(cidr_list, user->allowed_login_cidrs, USER_ALLOWED_LOGIN_CIDRS_MAX, 0);
 
     char *saveptr = NULL;
     for (char *token = strtok_r(cidr_list, ",\n", &saveptr);
@@ -2442,56 +2698,230 @@ bool db_auth_ip_allowed_for_user(const user_t *user, const char *client_ip) {
     return false;
 }
 
-/**
- * Check whether a stream's tags satisfy a user's allowed_tags restriction.
- *
- * Returns true when:
- *   - The user has no tag restriction (has_tag_restriction == false), OR
- *   - The stream's tag list contains at least one tag that appears in the user's allowed_tags list
- *   - An empty allowed_tags string is a restriction that matches no streams
- */
-bool db_auth_stream_allowed_for_user(const user_t *user, const char *stream_tags) {
-    if (!user) return false;
+/* F1c credential transitions: every public operation holds both connection and
+ * application locks, and commits verification/replay state with its effects. */
+static int finish_identity_transaction(sqlite3 *db, int result) {
+    if (result != DB_AUTH_IDENTITY_ERROR &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)
+        result = DB_AUTH_IDENTITY_ERROR;
+    if (result == DB_AUTH_IDENTITY_ERROR) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return result;
+}
 
-    // No restriction: allow all streams
-    if (!user->has_tag_restriction) return true;
-
-    // Stream has no tags: deny access (user requires at least one matching tag)
-    if (!stream_tags || stream_tags[0] == '\0') return false;
-
-    // Tokenize stream_tags and check each against user's allowed_tags
-    char stream_copy[256];
-    strncpy(stream_copy, stream_tags, sizeof(stream_copy) - 1);
-    stream_copy[sizeof(stream_copy) - 1] = '\0';
-
-    char *saveptr = NULL;
-    char *token = strtok_r(stream_copy, ",", &saveptr);
-    while (token) {
-        // Trim leading/trailing whitespace from token
-        while (*token == ' ') token++;
-        char *end = token + strlen(token) - 1;
-        while (end > token && *end == ' ') { *end = '\0'; end--; }
-
-        // Check if this stream tag appears in allowed_tags
-        const char *p = user->allowed_tags;
-        size_t tlen = strlen(token);
-        while (*p) {
-            // Skip leading spaces in allowed list
-            while (*p == ' ') p++;
-            // Compare tag
-            if (strncmp(p, token, tlen) == 0) {
-                char next = p[tlen];
-                if (next == ',' || next == '\0' || next == ' ') {
-                    return true;
-                }
-            }
-            // Advance to next comma
-            while (*p && *p != ',') p++;
-            if (*p == ',') p++;
+static int identity_source_allowed_locked(sqlite3 *db, int64_t user_id, const char *ip) {
+    sqlite3_stmt *stmt = NULL;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    if (sqlite3_prepare_v2(db, "SELECT is_active,allowed_login_cidrs FROM users WHERE id=?",
+                         -1, &stmt, NULL) != SQLITE_OK) return result;
+    sqlite3_bind_int64(stmt, 1, user_id);
+    int step = sqlite3_step(stmt);
+    if (step == SQLITE_ROW) {
+        user_t user = {.id = user_id};
+        const char *cidrs = (const char *)sqlite3_column_text(stmt, 1);
+        if (cidrs && strlen(cidrs) >= sizeof(user.allowed_login_cidrs)) {
+            result = DB_AUTH_IDENTITY_INVALID;
+        } else {
+            if (cidrs) safe_strcpy(user.allowed_login_cidrs, cidrs, sizeof(user.allowed_login_cidrs), 0);
+            user.has_login_cidr_restriction = cidrs && *cidrs;
+            result = sqlite3_column_int(stmt, 0) && db_auth_ip_allowed_for_user(&user, ip)
+                ? 0 : DB_AUTH_IDENTITY_INVALID;
         }
+    } else if (step == SQLITE_DONE) result = DB_AUTH_IDENTITY_INVALID;
+    sqlite3_finalize(stmt);
+    return result;
+}
 
-        token = strtok_r(NULL, ",", &saveptr);
+/* No schema-cache calls under the connection mutex: startup migrations provide
+ * this schema, and a missing security column must fail closed. */
+static int insert_identity_session_locked(sqlite3 *db, int64_t user_id,
+        const char *ip, const char *agent, char token[33]) {
+    if (generate_random_string(token, 32) != 0) return DB_AUTH_IDENTITY_ERROR;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+        "INSERT INTO sessions(user_id,token,created_at,last_activity_at,idle_expires_at,expires_at,ip_address,user_agent,mfa_pending,mfa_attempts) "
+        "VALUES(?1,?2,?3,?3,?4,?5,?6,?7,0,0)", -1, &stmt, NULL) != SQLITE_OK)
+        return DB_AUTH_IDENTITY_ERROR;
+    int64_t now = time(NULL), expires = now + default_session_absolute_expiry_seconds();
+    int64_t idle = now + default_session_idle_expiry_seconds();
+    sqlite3_bind_int64(stmt, 1, user_id);
+    sqlite3_bind_text(stmt, 2, token, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 3, now);
+    sqlite3_bind_int64(stmt, 4, idle < expires ? idle : expires);
+    sqlite3_bind_int64(stmt, 5, expires);
+    sqlite3_bind_text(stmt, 6, ip ? ip : "", -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 7, agent ? agent : "", -1, SQLITE_STATIC);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? 0 : DB_AUTH_IDENTITY_ERROR;
+}
+
+/* A failed or replayed OTP increments the shared account window; a successful
+ * OTP consumes its time step. The caller commits these changes even on INVALID.
+ * New challenges, password success and repeated setup do not clear the bucket. */
+static int check_account_totp_locked(sqlite3 *db, int64_t user_id, const char *code,
+                                    bool enrollment) {
+    sqlite3_stmt *stmt = NULL;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    const char *sql = "SELECT totp_secret,totp_enabled,totp_last_used_step,totp_failed_attempts,"
+        "totp_window_started_at,totp_setup_expires_at,is_active FROM users WHERE id=?";
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return result;
+    sqlite3_bind_int64(stmt, 1, user_id);
+    int step = sqlite3_step(stmt);
+    if (step != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        return step == SQLITE_DONE ? DB_AUTH_IDENTITY_INVALID : result;
     }
+    char secret[64] = {0};
+    const char *stored = (const char *)sqlite3_column_text(stmt, 0);
+    bool enabled = sqlite3_column_int(stmt, 1) != 0;
+    int64_t last = sqlite3_column_int64(stmt, 2);
+    int64_t attempts = sqlite3_column_int64(stmt, 3);
+    int64_t started = sqlite3_column_int64(stmt, 4);
+    int64_t setup_expiry = sqlite3_column_int64(stmt, 5);
+    bool active = sqlite3_column_int(stmt, 6) != 0;
+    bool valid_secret = stored && *stored && strlen(stored) < sizeof(secret);
+    if (valid_secret) safe_strcpy(secret, stored, sizeof(secret), 0);
+    sqlite3_finalize(stmt); stmt = NULL;
+    int64_t now = time(NULL);
+    if (now < 0) return result;
+    if (!active || !valid_secret || (enrollment ? enabled || setup_expiry <= now : !enabled))
+        return DB_AUTH_IDENTITY_CONFLICT;
+    int window = g_config.login_rate_limit_window_seconds >= 10 ? g_config.login_rate_limit_window_seconds : 300;
+    int limit = g_config.login_rate_limit_max_attempts > 0 ? g_config.login_rate_limit_max_attempts : 5;
+    if (started <= now - window) { started = now; attempts = 0; }
+    if (g_config.login_rate_limit_enabled && attempts >= limit) return DB_AUTH_IDENTITY_LIMITED;
+    int64_t matched = -1;
+    bool accepted = totp_match_step(secret, code, (time_t)now, &matched) == 0 && matched > last;
+    if (accepted) {
+        sql = "UPDATE users SET totp_last_used_step=?2,totp_failed_attempts=0,totp_window_started_at=0,"
+              "totp_enabled=1,totp_setup_expires_at=0,updated_at=?3 WHERE id=?1";
+    } else {
+        sql = "UPDATE users SET totp_failed_attempts=?2,totp_window_started_at=?3 WHERE id=?1";
+    }
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return result;
+    sqlite3_bind_int64(stmt, 1, user_id);
+    sqlite3_bind_int64(stmt, 2, accepted ? matched : attempts < INT64_MAX ? attempts + 1 : attempts);
+    sqlite3_bind_int64(stmt, 3, accepted ? now : started);
+    if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1)
+        result = accepted ? 0 : DB_AUTH_IDENTITY_INVALID;
+    sqlite3_finalize(stmt);
+    return result;
+}
 
-    return false;
+int db_auth_verify_totp_enrollment(int64_t user_id, const char *code, const char *keep_session) {
+    sqlite3 *db = lock_auth_database();
+    if (!db) return DB_AUTH_IDENTITY_ERROR;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    result = check_account_totp_locked(db, user_id, code, true);
+    if (result == 0 && revoke_credentials_locked(db, user_id, keep_session) != 0)
+        result = DB_AUTH_IDENTITY_ERROR;
+    result = finish_identity_transaction(db, result);
+done:
+    unlock_auth_database(db);
+    return result;
+}
+
+int db_auth_disable_totp(int64_t user_id, const char *keep_session) {
+    sqlite3 *db = lock_auth_database();
+    if (!db) return DB_AUTH_IDENTITY_ERROR;
+    sqlite3_stmt *stmt = NULL;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    if (sqlite3_prepare_v2(db, "UPDATE users SET totp_secret=NULL,totp_enabled=0,"
+        "totp_last_used_step=-1,totp_setup_expires_at=0,totp_failed_attempts=0,totp_window_started_at=0,"
+        "updated_at=? WHERE id=?", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, time(NULL));
+        sqlite3_bind_int64(stmt, 2, user_id);
+        if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1)
+            result = revoke_credentials_locked(db, user_id, keep_session);
+    }
+    sqlite3_finalize(stmt);
+    result = finish_identity_transaction(db, result);
+done:
+    unlock_auth_database(db);
+    return result;
+}
+
+int db_auth_complete_totp_login(int64_t user_id, const char *code,
+        const char *challenge, const char *password, const char *ip, const char *agent,
+        int trusted_seconds, char session[33], char trusted[33]) {
+    if (session) session[0] = '\0';
+    if (trusted) trusted[0] = '\0';
+    if (!session || !trusted || (!challenge == !password)) return DB_AUTH_IDENTITY_ERROR;
+    sqlite3 *db = lock_auth_database();
+    if (!db) return DB_AUTH_IDENTITY_ERROR;
+    sqlite3_stmt *stmt = NULL;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    result = identity_source_allowed_locked(db, user_id, ip);
+    if (result != 0) goto finish;
+    if (challenge) {
+        const char *sql = "SELECT id FROM sessions WHERE token=?1 AND user_id=?2 AND mfa_pending=1 "
+            "AND mfa_attempts BETWEEN 1 AND 5 AND expires_at>?3 AND ip_address=?4 AND user_agent=?5";
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) { result = -1; goto finish; }
+        sqlite3_bind_text(stmt, 1, challenge, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, user_id);
+        sqlite3_bind_int64(stmt, 3, time(NULL));
+        sqlite3_bind_text(stmt, 4, ip ? ip : "", -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 5, agent ? agent : "", -1, SQLITE_STATIC);
+        int step = sqlite3_step(stmt);
+        result = step == SQLITE_ROW ? 0 : step == SQLITE_DONE ? DB_AUTH_IDENTITY_INVALID : DB_AUTH_IDENTITY_ERROR;
+        sqlite3_finalize(stmt); stmt = NULL;
+        if (result != 0) goto finish;
+    } else if (db_auth_verify_password(user_id, password) != 0) {
+        result = DB_AUTH_IDENTITY_INVALID; goto finish;
+    }
+    result = check_account_totp_locked(db, user_id, code, false);
+    if (result != 0) goto finish;
+    if (challenge) {
+        if (sqlite3_prepare_v2(db, "DELETE FROM sessions WHERE token=? AND user_id=? AND mfa_pending=1",
+                             -1, &stmt, NULL) != SQLITE_OK) { result = -1; goto finish; }
+        sqlite3_bind_text(stmt, 1, challenge, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, user_id);
+        result = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1 ? 0 : -1;
+        sqlite3_finalize(stmt); stmt = NULL;
+        if (result != 0) goto finish;
+    }
+    result = insert_identity_session_locked(db, user_id, ip, agent, session);
+    if (result == 0 && trusted_seconds > 0)
+        result = db_auth_create_trusted_device(user_id, ip, agent, trusted_seconds, trusted, 33);
+finish:
+    result = finish_identity_transaction(db, result);
+done:
+    sqlite3_finalize(stmt);
+    unlock_auth_database(db);
+    if (result != 0) session[0] = trusted[0] = '\0';
+    return result;
+}
+
+int db_auth_create_password_session(int64_t user_id, const char *password,
+        const char *trusted_token, const char *ip, const char *agent, char session[33]) {
+    if (session) session[0] = '\0';
+    if (!session || !password) return DB_AUTH_IDENTITY_ERROR;
+    sqlite3 *db = lock_auth_database();
+    if (!db) return DB_AUTH_IDENTITY_ERROR;
+    int result = DB_AUTH_IDENTITY_ERROR;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) goto done;
+    result = identity_source_allowed_locked(db, user_id, ip);
+    if (result != 0) goto finish;
+    if (db_auth_verify_password(user_id, password) != 0) { result = DB_AUTH_IDENTITY_INVALID; goto finish; }
+    if (sqlite3_prepare_v2(db, "SELECT totp_enabled FROM users WHERE id=?", -1, &stmt, NULL) != SQLITE_OK) { result = -1; goto finish; }
+    sqlite3_bind_int64(stmt, 1, user_id);
+    if (sqlite3_step(stmt) != SQLITE_ROW) { result = -1; goto finish; }
+    bool needs_mfa = sqlite3_column_int(stmt, 0) != 0;
+    sqlite3_finalize(stmt); stmt = NULL;
+    if (needs_mfa && (!trusted_token || !*trusted_token || db_auth_validate_trusted_device(user_id, trusted_token) != 0)) {
+        result = DB_AUTH_IDENTITY_INVALID; goto finish;
+    }
+    result = insert_identity_session_locked(db, user_id, ip, agent, session);
+finish:
+    sqlite3_finalize(stmt); stmt = NULL;
+    result = finish_identity_transaction(db, result);
+done:
+    sqlite3_finalize(stmt);
+    unlock_auth_database(db);
+    if (result != 0) session[0] = '\0';
+    return result;
 }

@@ -32,10 +32,13 @@ sudo bash scripts/install.sh [--prefix=DIR] [--config-dir=DIR] [--data-dir=DIR]
 ```
 
 ### `install_go2rtc.sh`
-Downloads and installs go2rtc binary (opensensor fork with memory leak fixes).
+Builds and installs the pinned OpenSensor go2rtc fork from the initialized
+submodule. Requires Go; stock upstream binaries are incompatible with the
+media authority protocol.
 
 ```bash
-sudo bash scripts/install_go2rtc.sh [-d DIR] [-c DIR] [-v VERSION]
+git submodule update --init go2rtc
+sudo bash scripts/install_go2rtc.sh [-d DIR] [-c DIR] [-a ARCH]
 ```
 
 ### `fix_go2rtc_production.sh`
@@ -84,10 +87,15 @@ bash scripts/bump-version.sh <new_version>   # e.g. 0.13.0
 ```
 
 ### `release.sh`
-Automates the release process (bump, build, tag, push).
+Prepares the version bump, waits for Rust regeneration and successful CI on the
+final commit, then pushes only the release tag. Requires Python 3 and authenticated
+`gh`. See [the release process](../docs/RELEASE_PROCESS.md).
 
 ```bash
-bash scripts/release.sh <new_version> [--no-push]
+bash scripts/release.sh <new_version>
+bash scripts/release.sh <new_version> --prepare-only
+bash scripts/release.sh <new_version> --publish-only  # resume after preparation
+bash scripts/release.sh <new_version> --no-push       # local commit, no tag
 ```
 
 ## Screenshot & Demo Capture
@@ -165,7 +173,7 @@ sudo systemctl start lightnvr
 
 **Building C backend:** GCC/Clang, CMake, libsqlite3-dev, libuv1-dev
 
-**Building web frontend:** Node.js (v14+), npm (v6+)
+**Building web frontend:** Node.js (v26.13+ and <27), npm
 
 **Screenshot capture:** Node.js, Playwright, Chromium
 

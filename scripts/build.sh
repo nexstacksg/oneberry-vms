@@ -143,6 +143,17 @@ if ! command -v cmake &> /dev/null; then
     exit 1
 fi
 
+# Surface libyaml (yaml-0.1) detection for go2rtc override validation (T1).
+# Not fatal — build falls back to the validation-disabled stub.
+if command -v pkg-config &> /dev/null; then
+    if pkg-config --exists yaml-0.1; then
+        echo "libyaml detected: $(pkg-config --modversion yaml-0.1) — YAML validation enabled"
+    else
+        echo "libyaml (yaml-0.1) NOT found — YAML validation will be DISABLED (stub)"
+        echo "  Install: apt-get install libyaml-dev  /  apk add yaml-dev"
+    fi
+fi
+
 # Configure SOD and Tests options
 SOD_OPTION=""
 if [ "$ENABLE_SOD" -eq 1 ]; then
@@ -274,8 +285,14 @@ cd "$BUILD_DIR"
 
 # Use our custom module path
 CMAKE_MODULE_PATH="$(pwd)/../../cmake/modules"
-cmake -DCMAKE_BUILD_TYPE="$BUILD_TYPE" $SOD_OPTION $TEST_OPTION "${GO2RTC_OPTIONS[@]}" $HTTP_BACKEND_OPTION $FFMPEG_CMAKE_OPTIONS \
-      -DCMAKE_MODULE_PATH="$CMAKE_MODULE_PATH" ../..
+TOOLCHAIN_OPTION=()
+if [ -n "${CMAKE_TOOLCHAIN_FILE:-}" ]; then
+    TOOLCHAIN_OPTION=("-DCMAKE_TOOLCHAIN_FILE=$CMAKE_TOOLCHAIN_FILE")
+    echo "Using CMake toolchain: $CMAKE_TOOLCHAIN_FILE"
+fi
+
+cmake -DCMAKE_BUILD_TYPE="$BUILD_TYPE" $SOD_OPTION $TEST_OPTION "${GO2RTC_OPTIONS[@]}" $HTTP_BACKEND_OPTION $FFMPEG_CMAKE_OPTIONS "${TOOLCHAIN_OPTION[@]}" \
+      -DENABLE_SENTRY="${ENABLE_SENTRY:-OFF}" -DCMAKE_MODULE_PATH="$CMAKE_MODULE_PATH" ../..
 
 # Return to project root
 cd ../..

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * Packet Buffer Implementation
  * 
@@ -14,8 +21,11 @@
 #include <errno.h>
 
 #include "video/packet_buffer.h"
+#include "video/streams.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "core/path_utils.h"
+#include "utils/strings.h"
 
 // Global buffer pool
 static packet_buffer_pool_t buffer_pool;
@@ -30,8 +40,14 @@ int init_packet_buffer_pool(size_t memory_limit_mb) {
         return 0;
     }
     
-    memset(&buffer_pool, 0, sizeof(packet_buffer_pool_t));
-    
+    // Clear only the configured buffer slots. buffers[] is sized at the
+    // MAX_STREAMS ceiling, and zeroing all of it would fault in every page
+    // even on an instance running a handful of streams. Every other member of
+    // the pool is assigned explicitly just below, so the full-struct clear
+    // bought nothing.
+    memset(buffer_pool.buffers, 0,
+           (size_t)configured_stream_slots() * sizeof(buffer_pool.buffers[0]));
+
     if (pthread_mutex_init(&buffer_pool.pool_mutex, NULL) != 0) {
         log_error("Failed to initialize buffer pool mutex");
         return -1;
@@ -200,7 +216,8 @@ packet_buffer_t* create_packet_buffer(const char *stream_name, int buffer_second
         return NULL;
     }
     
-    if (!stream_name || buffer_seconds < MIN_BUFFER_SECONDS || buffer_seconds > MAX_BUFFER_SECONDS) {
+    if (!stream_name || buffer_seconds < MIN_BUFFER_SECONDS ||
+        buffer_seconds > MAX_BUFFER_SECONDS + PACKET_BUFFER_TRIGGER_HEADROOM_SECONDS) {
         log_error("Invalid parameters for create_packet_buffer");
         return NULL;
     }
@@ -235,11 +252,14 @@ packet_buffer_t* create_packet_buffer(const char *stream_name, int buffer_second
     }
     buffer->mutex_initialized = true;
 
-    strncpy(buffer->stream_name, stream_name, sizeof(buffer->stream_name) - 1);
+    safe_strcpy(buffer->stream_name, stream_name, sizeof(buffer->stream_name), 0);
     buffer->buffer_seconds = buffer_seconds;
     buffer->mode = mode;
 
-    // Estimate packet count (assume 15 FPS average)
+    // Initial slot estimate assumes a 15 FPS stream. Streams that deliver more
+    // packets per second (higher FPS, audio track) grow the slot array on
+    // demand in packet_buffer_add_packet() so the configured time window is
+    // honoured instead of being silently cut short by the slot count.
     buffer->max_packets = packet_buffer_estimate_packet_count(15, buffer_seconds);
 
     // Allocate packet array
@@ -263,7 +283,13 @@ packet_buffer_t* create_packet_buffer(const char *stream_name, int buffer_second
         if (config) {
             snprintf(buffer->disk_buffer_path, sizeof(buffer->disk_buffer_path),
                     "%s/.packet_buffer_%s", config->storage_path, stream_name);
-            mkdir(buffer->disk_buffer_path, 0755);
+            if (ensure_dir(buffer->disk_buffer_path)) {
+                log_error("Failed to create disk buffer directory %s: %s", buffer->disk_buffer_path, strerror(errno));
+                pthread_mutex_destroy(&buffer->mutex);
+                buffer->mutex_initialized = false;
+                pthread_mutex_unlock(&buffer_pool.pool_mutex);
+                return NULL;
+            }
         }
     }
 
@@ -314,8 +340,7 @@ void destroy_packet_buffer(packet_buffer_t *buffer) {
     pthread_mutex_unlock(&buffer_pool.pool_mutex);
 
     char stream_name_copy[256];
-    strncpy(stream_name_copy, buffer->stream_name, sizeof(stream_name_copy) - 1);
-    stream_name_copy[sizeof(stream_name_copy) - 1] = '\0';
+    safe_strcpy(stream_name_copy, buffer->stream_name, sizeof(stream_name_copy), 0);
 
     buffer->active = false;
 
@@ -329,6 +354,57 @@ void destroy_packet_buffer(packet_buffer_t *buffer) {
 }
 
 /**
+ * Upper bound on packets per second used when growing a buffer's slot array.
+ * Bounds the slot array (not the packet payloads, which are bounded by the
+ * time window) for pathological streams. 120 pps covers 60 FPS video plus a
+ * 48 kHz AAC audio track with headroom.
+ */
+#define PACKET_BUFFER_MAX_PACKETS_PER_SECOND 120
+
+/**
+ * Grow the slot array of a full buffer so more packets fit inside the
+ * configured time window. Caller must hold buffer->mutex.
+ *
+ * Re-linearizes the ring so the oldest packet lands at index 0; head/tail are
+ * rebased accordingly.
+ *
+ * @return 0 if the array was grown, -1 if the ceiling was reached or the
+ *         allocation failed (caller should evict instead).
+ */
+static int packet_buffer_grow_locked(packet_buffer_t *buffer) {
+    int ceiling = packet_buffer_estimate_packet_count(PACKET_BUFFER_MAX_PACKETS_PER_SECOND,
+                                                      buffer->buffer_seconds);
+    if (buffer->max_packets >= ceiling) {
+        return -1;
+    }
+
+    int new_max = buffer->max_packets * 2;
+    if (new_max > ceiling) {
+        new_max = ceiling;
+    }
+
+    buffered_packet_t *grown = (buffered_packet_t *)calloc((size_t)new_max, sizeof(*grown));
+    if (!grown) {
+        log_warn("[%s] Failed to grow packet buffer to %d slots; evicting instead",
+                 buffer->stream_name, new_max);
+        return -1;
+    }
+
+    for (int i = 0; i < buffer->count; i++) {
+        grown[i] = buffer->packets[(buffer->tail + i) % buffer->max_packets];
+    }
+
+    free(buffer->packets);
+    buffer->packets = grown;
+    buffer->tail = 0;
+    buffer->head = buffer->count;   // count < new_max, so no wrap
+    log_info("[%s] Packet buffer slots grown %d -> %d to honour %ds pre-buffer window",
+             buffer->stream_name, buffer->max_packets, new_max, buffer->buffer_seconds);
+    buffer->max_packets = new_max;
+    return 0;
+}
+
+/**
  * Add a packet to the buffer
  */
 int packet_buffer_add_packet(packet_buffer_t *buffer, const AVPacket *packet, time_t timestamp) {
@@ -338,12 +414,39 @@ int packet_buffer_add_packet(packet_buffer_t *buffer, const AVPacket *packet, ti
 
     pthread_mutex_lock(&buffer->mutex);
 
-    // Check if buffer is full
+    // Time-based eviction: remove packets older than buffer_seconds regardless of FPS.
+    // This ensures the pre-buffer never exceeds the configured window even when the
+    // stream runs at a much lower FPS than the 15 fps assumed by max_packets estimation.
+    while (buffer->count > 0) {
+        time_t oldest = buffer->packets[buffer->tail].timestamp;
+        if ((timestamp - oldest) > (time_t)buffer->buffer_seconds) {
+            if (buffer->packets[buffer->tail].packet) {
+                buffer->current_memory_usage -= buffer->packets[buffer->tail].data_size;
+                av_packet_free(&buffer->packets[buffer->tail].packet);
+                buffer->packets[buffer->tail].packet = NULL;
+            }
+            buffer->tail = (buffer->tail + 1) % buffer->max_packets;
+            buffer->count--;
+            buffer->total_packets_dropped++;
+        } else {
+            break;
+        }
+    }
+
+    // The slot array is sized from a 15 FPS estimate. If it is full while the
+    // oldest packet is still inside the configured window, the stream simply
+    // produces more packets per second than that estimate (e.g. 30 FPS video
+    // plus audio). Grow the array instead of evicting, otherwise a 30 s
+    // pre-buffer silently becomes ~15 s (issue #494). Only fall back to
+    // count-based eviction once the growth ceiling is reached.
     if (buffer->count >= buffer->max_packets) {
-        // Remove oldest packet to make room
+        packet_buffer_grow_locked(buffer);
+    }
+    if (buffer->count >= buffer->max_packets) {
         if (buffer->packets[buffer->tail].packet) {
             buffer->current_memory_usage -= buffer->packets[buffer->tail].data_size;
             av_packet_free(&buffer->packets[buffer->tail].packet);
+            buffer->packets[buffer->tail].packet = NULL;
         }
         buffer->tail = (buffer->tail + 1) % buffer->max_packets;
         buffer->count--;
@@ -376,9 +479,11 @@ int packet_buffer_add_packet(packet_buffer_t *buffer, const AVPacket *packet, ti
     buffer->total_bytes_buffered += packet->size;
     buffer->total_packets_buffered++;
 
-    // Update timing
+    // Update timing — always derive from the actual tail after time-based eviction
     if (buffer->count == 0) {
         buffer->oldest_packet_time = timestamp;
+    } else {
+        buffer->oldest_packet_time = buffer->packets[buffer->tail].timestamp;
     }
     buffer->newest_packet_time = timestamp;
 
@@ -493,6 +598,44 @@ int packet_buffer_flush(packet_buffer_t *buffer,
     log_info("Flushed %d packets from buffer for stream: %s", flushed_count, buffer->stream_name);
 
     return flushed_count;
+}
+
+/**
+ * Drop packets that precede the newest video keyframe at or before cutoff
+ */
+int packet_buffer_trim_before(packet_buffer_t *buffer, time_t cutoff, int video_stream_index) {
+    if (!buffer || !buffer->active) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&buffer->mutex);
+
+    int start = -1;
+    for (int i = 0; i < buffer->count; i++) {
+        const buffered_packet_t *slot = &buffer->packets[(buffer->tail + i) % buffer->max_packets];
+        if (slot->timestamp > cutoff) break;
+        if (slot->packet && slot->is_keyframe && slot->stream_index == video_stream_index) {
+            start = i;
+        }
+    }
+
+    int dropped = start > 0 ? start : 0;
+    for (int i = 0; i < dropped; i++) {
+        buffered_packet_t *slot = &buffer->packets[buffer->tail];
+        if (slot->packet) {
+            buffer->current_memory_usage -= slot->data_size;
+            av_packet_free(&slot->packet);
+            slot->packet = NULL;
+        }
+        buffer->tail = (buffer->tail + 1) % buffer->max_packets;
+        buffer->count--;
+    }
+    if (buffer->count > 0) {
+        buffer->oldest_packet_time = buffer->packets[buffer->tail].timestamp;
+    }
+
+    pthread_mutex_unlock(&buffer->mutex);
+    return dropped;
 }
 
 /**
@@ -627,9 +770,9 @@ int packet_buffer_set_memory_limit(packet_buffer_t *buffer, size_t limit_mb) {
         return -1;
     }
 
-    // This is a placeholder for future implementation
-    // Currently, memory is managed at the pool level
-    log_info("Memory limit set to %zu MB for buffer: %s", limit_mb, buffer->stream_name);
+    // Per-buffer limits are not enforced; memory is managed at the pool level
+    log_debug("Per-buffer memory limit (%zu MB) requested for %s is not enforced; "
+              "using pool-level limits", limit_mb, buffer->stream_name);
 
     return 0;
 }
@@ -662,7 +805,7 @@ int packet_buffer_set_disk_fallback(packet_buffer_t *buffer, bool enable, const 
     if (enable) {
         buffer->mode = BUFFER_MODE_HYBRID;
         if (disk_path) {
-            strncpy(buffer->disk_buffer_path, disk_path, sizeof(buffer->disk_buffer_path) - 1);
+            safe_strcpy(buffer->disk_buffer_path, disk_path, sizeof(buffer->disk_buffer_path), 0);
         }
         log_info("Enabled disk fallback for buffer: %s (path: %s)",
                  buffer->stream_name, buffer->disk_buffer_path);

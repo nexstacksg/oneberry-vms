@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * onvif_soap.c – shared WS-Security header generation and SOAP fault
  * parsing for ONVIF requests.
@@ -10,6 +17,7 @@
 
 #include "video/onvif_soap.h"
 #include "core/logger.h"
+#include "utils/strings.h"
 #include "ezxml.h"
 
 #include <stdio.h>
@@ -175,7 +183,7 @@ void onvif_clear_last_fault(void) {
     t_last_fault[0] = '\0';
 }
 
-void onvif_log_soap_fault(char *response, size_t response_len, const char *context) {
+void onvif_log_soap_fault(const char *response, size_t response_len, const char *context) {
     if (!response || response_len == 0) return;
 
     const char *ctx = context ? context : "ONVIF";
@@ -183,12 +191,7 @@ void onvif_log_soap_fault(char *response, size_t response_len, const char *conte
     /* ezxml_parse_str modifies the buffer in-place, so make a copy */
     char *buf = malloc(response_len + 1);
     if (!buf) {
-        /* Fallback: just log raw truncated response */
-        char snippet[256];
-        size_t n = response_len < sizeof(snippet) - 1 ? response_len : sizeof(snippet) - 1;
-        memcpy(snippet, response, n);
-        snippet[n] = '\0';
-        log_error("[%s] SOAP fault (raw): %s", ctx, snippet);
+        log_error("[%s] SOAP fault could not be parsed (allocation failed)", ctx);
         return;
     }
     memcpy(buf, response, response_len);
@@ -196,12 +199,7 @@ void onvif_log_soap_fault(char *response, size_t response_len, const char *conte
 
     ezxml_t xml = ezxml_parse_str(buf, response_len);
     if (!xml) {
-        /* Could not parse XML at all — log raw snippet */
-        char snippet[512];
-        size_t n = response_len < sizeof(snippet) - 1 ? response_len : sizeof(snippet) - 1;
-        memcpy(snippet, response, n);
-        snippet[n] = '\0';
-        log_error("[%s] SOAP fault response (unparseable): %s", ctx, snippet);
+        log_error("[%s] SOAP fault response is not parseable XML", ctx);
         free(buf);
         return;
     }
@@ -217,12 +215,7 @@ void onvif_log_soap_fault(char *response, size_t response_len, const char *conte
     ezxml_t fault = body ? find_with_ns(body, "Fault", env_ns, env_ns_count) : NULL;
 
     if (!fault) {
-        /* No Fault element found — log raw snippet */
-        char snippet[512];
-        size_t n = response_len < sizeof(snippet) - 1 ? response_len : sizeof(snippet) - 1;
-        memcpy(snippet, response, n);
-        snippet[n] = '\0';
-        log_error("[%s] SOAP error response (no Fault element): %s", ctx, snippet);
+        log_error("[%s] SOAP error response has no Fault element", ctx);
         ezxml_free(xml);
         free(buf);
         return;
@@ -257,34 +250,30 @@ void onvif_log_soap_fault(char *response, size_t response_len, const char *conte
         if (faultstring) reason_str = ezxml_txt(faultstring);
     }
 
+    bool have_reason = (reason_str && reason_str[0] != '\0');
+
+    /* Kept for the caller (connection-failure reason shown to the operator);
+     * it is not written to the log. */
     snprintf(t_last_fault, sizeof(t_last_fault), "%s%s%s",
              (subcode_str && subcode_str[0] != '\0') ? subcode_str : (code_str ? code_str : ""),
-             (reason_str && reason_str[0] != '\0') ? ": " : "",
-             (reason_str && reason_str[0] != '\0') ? reason_str : "");
+             have_reason ? ": " : "",
+             have_reason ? reason_str : "");
 
-    /* Build and log the message */
+    /* Log only schema-level codes. Fault reason/detail text is vendor-controlled
+     * and may echo credentials, plate values, URLs, or other request data. */
     if (code_str && code_str[0] != '\0') {
         if (subcode_str && subcode_str[0] != '\0') {
             log_error("[%s] SOAP Fault: Code=%s, Subcode=%s, Reason=%s",
-                      ctx,
-                      code_str,
-                      subcode_str,
-                      (reason_str && reason_str[0] != '\0') ? reason_str : "(none)");
+                      ctx, code_str, subcode_str,
+                      have_reason ? "provided" : "none");
         } else {
             log_error("[%s] SOAP Fault: Code=%s, Reason=%s",
-                      ctx,
-                      code_str,
-                      (reason_str && reason_str[0] != '\0') ? reason_str : "(none)");
+                      ctx, code_str, have_reason ? "provided" : "none");
         }
-    } else if (reason_str && reason_str[0] != '\0') {
-        log_error("[%s] SOAP Fault: %s", ctx, reason_str);
+    } else if (have_reason) {
+        log_error("[%s] SOAP Fault: Reason provided", ctx);
     } else {
-        /* Could not extract anything useful — log raw */
-        char snippet[512];
-        size_t n = response_len < sizeof(snippet) - 1 ? response_len : sizeof(snippet) - 1;
-        memcpy(snippet, response, n);
-        snippet[n] = '\0';
-        log_error("[%s] SOAP Fault (could not extract details): %s", ctx, snippet);
+        log_error("[%s] SOAP Fault without structured code or reason", ctx);
     }
 
     ezxml_free(xml);

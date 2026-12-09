@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file go2rtc_stream.h
  * @brief Module for integrating go2rtc with the existing stream system
@@ -30,14 +37,39 @@ bool go2rtc_stream_init(const char *binary_path, const char *config_dir, int api
  * @param password Optional password for authentication (can be NULL)
  * @param backchannel_enabled Whether to enable two-way audio (backchannel) support
  * @param protocol Stream protocol (TCP or UDP) - used to set transport parameter for go2rtc
- * @param record_audio Whether audio recording is enabled - if true, adds FFmpeg AAC transcoding source
+ * @param record_audio Whether audio recording is enabled - if true, adds an FFmpeg
+ *              `#audio=aac#audio=opus` source (AAC for recording/HLS, OPUS for WebRTC).
+ *              If false, adds an on-demand `#audio=opus` source so live WebRTC keeps
+ *              audio on cameras whose codec it cannot carry. The instance audio
+ *              policy and `#noaudio` suppress both sources.
+ * @param codec Detected or user-declared source video codec (e.g. "h264", "hevc").
+ *              May be NULL or empty when unknown. Used to decide whether to add
+ *              an `ffmpeg:<id>#video=h264` fallback source (with `#hardware`
+ *              appended only when hw_accel_enabled is set) so that
+ *              WebRTC clients without native H.265 decoding can consume
+ *              H.265 streams via on-demand transcoding. The fallback is added
+ *              for anything that isn't explicitly "h264" — unknown codecs are
+ *              treated as "might be H.265" to be safe. An optional hardware
+ *              producer is followed by the bounded software fallback.
  * @return true if stream was registered successfully, false otherwise
  */
 bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
                            const char *secondary_stream_url,
                            const char *username, const char *password,
                            bool backchannel_enabled, stream_protocol_t protocol,
-                           bool record_audio);
+                           bool record_audio, const char *codec);
+
+/**
+ * @brief Register a grid sub-stream whose video codec has not been probed.
+ *
+ * The main stream's codec does not describe this source: an H.264 main may
+ * have a JPEG or H.265 sub-stream. Keep an on-demand H.264 fallback, using
+ * this sub-stream's relay as input. Native compatible video remains preferred.
+ * No extra audio transcoder or backchannel is enabled for grid previews.
+ */
+bool go2rtc_stream_register_substream(const char *stream_id, const char *stream_url,
+                                     const char *username, const char *password,
+                                     stream_protocol_t protocol);
 
 /**
  * @brief Unregister a stream from go2rtc
@@ -46,6 +78,19 @@ bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
  * @return true if stream was unregistered successfully, false otherwise
  */
 bool go2rtc_stream_unregister(const char *stream_id);
+
+/**
+ * @brief Probe whether a TCP port accepts connections (bounded by timeout_ms)
+ *
+ * Used by the health monitor to tell "camera unreachable" apart from
+ * "go2rtc cannot produce media from a reachable camera" before escalating.
+ *
+ * @param host Hostname or IPv4 address
+ * @param port TCP port
+ * @param timeout_ms Connect timeout in milliseconds
+ * @return true if a TCP connection was established, false otherwise
+ */
+bool go2rtc_stream_tcp_port_open(const char *host, int port, int timeout_ms);
 
 /**
  * @brief Get the WebRTC URL for a stream

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,10 +27,17 @@
 #include "video/detection_result.h"
 #include "video/zone_filter.h"
 #include "utils/memory.h"
+#include "utils/strings.h"
 
 #define MAX_MOTION_STREAMS MAX_STREAMS
 #define DEFAULT_SENSITIVITY 0.15f        // Lower sensitivity threshold (was 0.25)
 #define DEFAULT_MIN_MOTION_AREA 0.005f   // Lower min area (was 0.01)
+// A real subject (person, vehicle, package) never fills the entire scene;
+// an event that does is a global brightness/colour-balance shift -- most
+// commonly a camera's IR-cut filter flipping between day and night mode,
+// which can happen at any time of day, not just at dawn/dusk twilight --
+// not a localized object. Caps the false-positive flood that produced.
+#define DEFAULT_MAX_MOTION_AREA 0.90f
 #define DEFAULT_COOLDOWN_TIME 3
 #define DEFAULT_MOTION_HISTORY 2         // Reduced from 3 to save memory
 #define DEFAULT_BLUR_RADIUS 1            // Radius for simple box blur
@@ -56,6 +70,8 @@ typedef struct {
     int channels;
     float sensitivity;                   // Sensitivity threshold
     float min_motion_area;               // Minimum area to trigger detection
+    float max_motion_area;               // Maximum area before a change is treated as a
+                                          // global lighting/exposure shift, not a subject
     int cooldown_time;                   // Time between detections
     int blur_radius;                     // Blur radius for noise reduction
     int noise_threshold;                 // Threshold for noise filtering
@@ -241,12 +257,12 @@ static motion_stream_t *get_motion_stream(const char *stream_name) {
                 return NULL;
             }
             
-            strncpy(motion_streams[i]->stream_name, stream_name, MAX_STREAM_NAME - 1);
-            motion_streams[i]->stream_name[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(motion_streams[i]->stream_name, stream_name, MAX_STREAM_NAME, 0);
             
             // Initialize default values
             motion_streams[i]->sensitivity = DEFAULT_SENSITIVITY;
             motion_streams[i]->min_motion_area = DEFAULT_MIN_MOTION_AREA;
+            motion_streams[i]->max_motion_area = DEFAULT_MAX_MOTION_AREA;
             motion_streams[i]->cooldown_time = DEFAULT_COOLDOWN_TIME;
             motion_streams[i]->history_size = DEFAULT_MOTION_HISTORY;
             motion_streams[i]->blur_radius = DEFAULT_BLUR_RADIUS;
@@ -873,7 +889,6 @@ static float calculate_grid_motion(const unsigned char *curr_frame, const unsign
 
             int cell_pixels = 0;
             int changed_pixels = 0;
-            int total_diff = 0;
 
             // Process each pixel in the cell - use sampling for better performance
             // Sample every other pixel in both dimensions
@@ -892,7 +907,6 @@ static float calculate_grid_motion(const unsigned char *curr_frame, const unsign
                         // Pixel difference exceeds sensitivity threshold
                         if (diff > sensitivity_threshold) {
                             changed_pixels++;
-                            total_diff += diff;
                         }
                     }
 
@@ -900,9 +914,13 @@ static float calculate_grid_motion(const unsigned char *curr_frame, const unsign
                 }
             }
 
-            // Calculate cell motion score
+            // Cell motion score = fraction of (sampled) pixels that changed
+            // significantly.  The previous diff-energy metric
+            // (total_diff / (cell_pixels * 255)) could not realistically
+            // exceed ~0.2 even for a person filling the cell, which made the
+            // UI confidence threshold useless (issue #448).
             float cell_score = (cell_pixels > 0)
-                ? (float)total_diff / (float)(cell_pixels * 255)
+                ? (float)changed_pixels / (float)cell_pixels
                 : 0.0f;
 
             // Store cell score
@@ -941,7 +959,6 @@ static float calculate_grid_motion(const unsigned char *curr_frame, const unsign
 
             int cell_pixels = 0;
             int changed_pixels = 0;
-            int total_diff = 0;
 
             // Process each pixel in the cell
             for (int y = cell_start_y; y < cell_end_y; y++) {
@@ -959,7 +976,6 @@ static float calculate_grid_motion(const unsigned char *curr_frame, const unsign
                         // Pixel difference exceeds sensitivity threshold
                         if (diff > (sensitivity * 255.0f)) {
                             changed_pixels++;
-                            total_diff += diff;
                         }
                     }
 
@@ -967,14 +983,11 @@ static float calculate_grid_motion(const unsigned char *curr_frame, const unsign
                 }
             }
 
-            // Calculate cell motion score
-            float cell_area = (cell_pixels > 0)
+            // Cell motion score = fraction of pixels that changed
+            // significantly (see embedded path above and issue #448).
+            float cell_score = (cell_pixels > 0)
                 ? (float)changed_pixels / (float)cell_pixels
                 : 0.0f;
-            float cell_score = (cell_pixels > 0)
-                ? (float)total_diff / (float)(cell_pixels * 255)
-                : 0.0f;
-            (void)cell_area; // suppress unused warning
 
             // Store cell score
             grid_scores[cell_idx] = cell_score;
@@ -1275,11 +1288,12 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
         );
 
         // Determine if motion is detected based on area threshold
-        motion_detected = (motion_area >= stream->min_motion_area) && (motion_score > 0.01f);
+        motion_detected = (motion_area >= stream->min_motion_area) &&
+                          (motion_area <= stream->max_motion_area) &&
+                          (motion_score > 0.01f);
     } else {
         // Simple frame differencing (original approach with improvements)
         int changed_pixels = 0;
-        int total_diff = 0;
         #if EMBEDDED_DEVICE_OPTIMIZATION
         // pixel_count adjusted after sampling loop (1/4 of pixels processed)
         int pixel_count = 0;
@@ -1301,7 +1315,6 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
                     // Count pixels that changed more than the sensitivity threshold
                     if ((float)diff > (stream->sensitivity * 255.0f)) {
                         changed_pixels++;
-                        total_diff += diff;
                     }
                 }
             }
@@ -1325,18 +1338,20 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
                 // Count pixels that changed more than the sensitivity threshold
                 if (diff > (stream->sensitivity * 255.0f)) {
                     changed_pixels++;
-                    total_diff += diff;
                 }
             }
         }
         #endif
 
-        // Calculate motion metrics
+        // Calculate motion metrics; score = fraction of the frame that
+        // changed significantly (see issue #448 for why diff-energy was
+        // replaced with coverage)
         motion_area = (float)changed_pixels / (float)pixel_count;
-        motion_score = (float)total_diff / (float)(pixel_count * 255);
+        motion_score = motion_area;
 
         // Determine if motion is detected based on area threshold
-        motion_detected = (motion_area >= stream->min_motion_area);
+        motion_detected = (motion_area >= stream->min_motion_area) &&
+                          (motion_area <= stream->max_motion_area);
     }
 
     // Add current frame to history
@@ -1372,8 +1387,12 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
             // ----------------------------------------------------------
             // Connected-component clustering of active grid cells.
             // Each connected region of cells with score > 0.01 becomes
-            // its own detection with a tight bounding box and the mean
-            // score of its constituent cells as the confidence value.
+            // its own detection with a tight bounding box.  Confidence is
+            // sqrt(peak cell coverage): the peak (not the mean) so edge
+            // cells the object barely clips don't dilute the value, and
+            // sqrt because half a cell's pixels changing is already
+            // near-certain motion — this maps typical real motion into
+            // the 40-100% range the UI threshold slider expects (#448).
             // ----------------------------------------------------------
             int gs = stream->grid_size;
             int total = gs * gs;
@@ -1432,7 +1451,7 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
 
             for (int c = 0; c < clamp; c++) {
                 int min_x = gs, min_y = gs, max_x = -1, max_y = -1;
-                float sum_score = 0.0f;
+                float peak_score = 0.0f;
                 int cell_count = 0;
 
                 for (int i = 0; i < total; i++) {
@@ -1444,22 +1463,23 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
                     if (cx > max_x) max_x = cx;
                     if (cy < min_y) min_y = cy;
                     if (cy > max_y) max_y = cy;
-                    sum_score += stream->grid_scores[i];
+                    if (stream->grid_scores[i] > peak_score)
+                        peak_score = stream->grid_scores[i];
                     cell_count++;
                 }
 
                 if (max_x < 0 || cell_count == 0)
                     continue;
 
-                float conf = sum_score / (float)cell_count;
+                float conf = sqrtf(peak_score);
+                if (conf > 1.0f) conf = 1.0f;
                 float bx = (float)min_x / (float)gs;
                 float by = (float)min_y / (float)gs;
                 float bw = (float)(max_x - min_x + 1) / (float)gs;
                 float bh = (float)(max_y - min_y + 1) / (float)gs;
 
                 int ri = result->count;
-                strncpy(result->detections[ri].label, MOTION_LABEL, MAX_LABEL_LENGTH - 1);
-                result->detections[ri].label[MAX_LABEL_LENGTH - 1] = '\0';
+                safe_strcpy(result->detections[ri].label, MOTION_LABEL, MAX_LABEL_LENGTH, 0);
                 result->detections[ri].confidence = conf;
                 result->detections[ri].x = bx;
                 result->detections[ri].y = by;
@@ -1471,11 +1491,14 @@ int detect_motion(const char *stream_name, const unsigned char *frame_data,
             log_debug("Motion detected in stream %s: score=%.3f, area=%.2f%%, clusters=%d",
                     stream_name, motion_score, motion_area * 100.0f, result->count);
         } else {
-            // Non-grid path: single full-frame detection
+            // Non-grid path: single full-frame detection.  sqrt maps the
+            // changed-area fraction into a usable confidence range — an
+            // object covering 25% of the frame is near-certain motion.
+            float conf = sqrtf(motion_score);
+            if (conf > 1.0f) conf = 1.0f;
             result->count = 1;
-            strncpy(result->detections[0].label, MOTION_LABEL, MAX_LABEL_LENGTH - 1);
-            result->detections[0].label[MAX_LABEL_LENGTH - 1] = '\0';
-            result->detections[0].confidence = motion_score;
+            safe_strcpy(result->detections[0].label, MOTION_LABEL, MAX_LABEL_LENGTH, 0);
+            result->detections[0].confidence = conf;
             result->detections[0].x = 0.0f;
             result->detections[0].y = 0.0f;
             result->detections[0].width = 1.0f;

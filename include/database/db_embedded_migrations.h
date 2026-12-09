@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file db_embedded_migrations.h
  * @brief Auto-generated embedded SQL migrations.
@@ -624,43 +631,1847 @@ static const char migration_0039_down[] =
     "SELECT 1;";
 
 static const char migration_0040_up[] =
-    "ALTER TABLE streams ADD COLUMN secondary_url TEXT DEFAULT '';";
+    "ALTER TABLE streams ADD COLUMN go2rtc_source_override TEXT DEFAULT '';\n"
+    "ALTER TABLE streams ADD COLUMN sub_stream_url TEXT DEFAULT '';";
 
 static const char migration_0040_down[] =
     "SELECT 1;";
 
 static const char migration_0041_up[] =
-    "ALTER TABLE streams ADD COLUMN recording_quality TEXT DEFAULT 'high';";
+    "ALTER TABLE streams ADD COLUMN audio_voice_enhancement INTEGER DEFAULT 0;";
 
 static const char migration_0041_down[] =
     "SELECT 1;";
 
 static const char migration_0042_up[] =
+    "ALTER TABLE streams ADD COLUMN detection_url TEXT DEFAULT '';";
+
+static const char migration_0042_down[] =
+    "SELECT 1;";
+
+static const char migration_0043_up[] =
+    "-- Backfill disk_pressure_eligible on existing recordings.\n"
+    "-- A prior bug inserted every recording with disk_pressure_eligible = 0,\n"
+    "-- which left the emergency disk-pressure eviction path with no candidates\n"
+    "-- and allowed disks to fill to 100%. Eligibility is derived from the\n"
+    "-- protection flag: any unprotected recording may be evicted under pressure.\n"
+    "UPDATE recordings SET disk_pressure_eligible = 1 WHERE protected = 0;\n"
+    "UPDATE recordings SET disk_pressure_eligible = 0 WHERE protected = 1;";
+
+static const char migration_0043_down[] =
+    "SELECT 1;";
+
+static const char migration_0044_up[] =
+    "ALTER TABLE streams ADD COLUMN publish_url TEXT DEFAULT '';";
+
+static const char migration_0044_down[] =
+    "SELECT 1;";
+
+static const char migration_0045_up[] =
+    "ALTER TABLE recordings ADD COLUMN schedule_restricted INTEGER DEFAULT NULL;\n"
+    "ALTER TABLE streams ADD COLUMN detection_record_on_schedule INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE streams ADD COLUMN detection_recording_schedule TEXT DEFAULT NULL;";
+
+static const char migration_0045_down[] =
+    "SELECT 1;";
+
+static const char migration_0046_up[] =
+    "ALTER TABLE detections ADD COLUMN source TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE detections ADD COLUMN event_end_time INTEGER DEFAULT NULL;\n"
+    "UPDATE detections SET event_end_time = timestamp WHERE source = '';\n"
+    "CREATE INDEX IF NOT EXISTS idx_detections_external_interval "
+    "ON detections(stream_name, source, timestamp, event_end_time);";
+
+static const char migration_0046_down[] =
+    "SELECT 1;";
+
+static const char migration_0047_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_recordings_start_time "
+    "ON recordings(start_time);\n"
+    "CREATE INDEX IF NOT EXISTS idx_recordings_complete_stream_start "
+    "ON recordings(is_complete, stream_name, start_time);\n"
+    "CREATE INDEX IF NOT EXISTS idx_detections_stream_timestamp "
+    "ON detections(stream_name, timestamp);\n"
+    "CREATE INDEX IF NOT EXISTS idx_detections_recording_id "
+    "ON detections(recording_id);\n"
+    "CREATE INDEX IF NOT EXISTS idx_recordings_history_start "
+    "ON recordings(start_time DESC) "
+    "WHERE is_complete = 1 AND end_time IS NOT NULL;\n"
+    "CREATE INDEX IF NOT EXISTS idx_detections_unlinked_stream_time_label "
+    "ON detections(stream_name, timestamp, label) "
+    "WHERE recording_id IS NULL AND source != 'external_motion';";
+
+static const char migration_0047_down[] =
+    "DROP INDEX IF EXISTS idx_detections_unlinked_stream_time_label;\n"
+    "DROP INDEX IF EXISTS idx_recordings_history_start;";
+
+static const char migration_0048_up[] =
+    "ALTER TABLE streams ADD COLUMN camera_uuid TEXT NOT NULL DEFAULT '';\n"
+    "\n"
+    "UPDATE streams\n"
+    "SET camera_uuid = lower(\n"
+    "    hex(randomblob(4)) || '-' ||\n"
+    "    hex(randomblob(2)) || '-4' ||\n"
+    "    substr(hex(randomblob(2)), 2) || '-' ||\n"
+    "    substr('89ab', (abs(random()) % 4) + 1, 1) ||\n"
+    "    substr(hex(randomblob(2)), 2) || '-' ||\n"
+    "    hex(randomblob(6))\n"
+    ")\n"
+    "WHERE camera_uuid = '';\n"
+    "\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_streams_camera_uuid\n"
+    "ON streams(camera_uuid);";
+
+static const char migration_0048_down[] =
+    "DROP INDEX IF EXISTS idx_streams_camera_uuid;\n"
+    "SELECT 1;";
+
+static const char migration_0049_up[] =
+    "CREATE TABLE camera_locations (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    uuid TEXT NOT NULL UNIQUE,\n"
+    "    parent_uuid TEXT REFERENCES camera_locations(uuid) ON DELETE RESTRICT,\n"
+    "    name TEXT NOT NULL,\n"
+    "    type TEXT NOT NULL DEFAULT 'area',\n"
+    "    sort_order INTEGER NOT NULL DEFAULT 0,\n"
+    "    metadata_json TEXT NOT NULL DEFAULT '{}',\n"
+    "    is_system INTEGER NOT NULL DEFAULT 0,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX idx_camera_locations_sibling_name\n"
+    "ON camera_locations(ifnull(parent_uuid, ''), name COLLATE NOCASE);\n"
+    "\n"
+    "CREATE INDEX idx_camera_locations_parent\n"
+    "ON camera_locations(parent_uuid, sort_order, name COLLATE NOCASE);\n"
+    "\n"
+    "INSERT INTO camera_locations (uuid, parent_uuid, name, type, is_system)\n"
+    "VALUES (\n"
+    "    lower(\n"
+    "        hex(randomblob(4)) || '-' ||\n"
+    "        hex(randomblob(2)) || '-4' ||\n"
+    "        substr(hex(randomblob(2)), 2) || '-' ||\n"
+    "        substr('89ab', (abs(random()) % 4) + 1, 1) ||\n"
+    "        substr(hex(randomblob(2)), 2) || '-' ||\n"
+    "        hex(randomblob(6))\n"
+    "    ),\n"
+    "    NULL,\n"
+    "    'Unassigned',\n"
+    "    'system',\n"
+    "    1\n"
+    ");\n"
+    "\n"
+    "ALTER TABLE streams ADD COLUMN location_uuid TEXT DEFAULT NULL\n"
+    "REFERENCES camera_locations(uuid) ON DELETE RESTRICT;\n"
+    "\n"
+    "UPDATE streams\n"
+    "SET location_uuid = (SELECT uuid FROM camera_locations WHERE is_system = 1 LIMIT 1)\n"
+    "WHERE location_uuid IS NULL;\n"
+    "\n"
+    "CREATE INDEX idx_streams_location_uuid\n"
+    "ON streams(location_uuid);";
+
+static const char migration_0049_down[] =
+    "DROP INDEX IF EXISTS idx_streams_location_uuid;\n"
+    "UPDATE streams SET location_uuid = NULL;\n"
+    "DROP INDEX IF EXISTS idx_camera_locations_parent;\n"
+    "DROP INDEX IF EXISTS idx_camera_locations_sibling_name;\n"
+    "DROP TABLE IF EXISTS camera_locations;\n"
+    "SELECT 1;";
+
+static const char migration_0050_up[] =
+    "CREATE TABLE camera_tags (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    uuid TEXT NOT NULL UNIQUE,\n"
+    "    label TEXT NOT NULL,\n"
+    "    color TEXT NOT NULL DEFAULT '',\n"
+    "    description TEXT NOT NULL DEFAULT '',\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX idx_camera_tags_label\n"
+    "ON camera_tags(label COLLATE NOCASE);\n"
+    "\n"
+    "CREATE TABLE camera_tag_assignments (\n"
+    "    camera_uuid TEXT NOT NULL REFERENCES streams(camera_uuid) ON DELETE CASCADE,\n"
+    "    tag_uuid TEXT NOT NULL REFERENCES camera_tags(uuid) ON DELETE CASCADE,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    PRIMARY KEY (camera_uuid, tag_uuid)\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX idx_camera_tag_assignments_tag\n"
+    "ON camera_tag_assignments(tag_uuid, camera_uuid);";
+
+static const char migration_0050_down[] =
+    "DROP INDEX IF EXISTS idx_camera_tag_assignments_tag;\n"
+    "DROP TABLE IF EXISTS camera_tag_assignments;\n"
+    "DROP INDEX IF EXISTS idx_camera_tags_label;\n"
+    "DROP TABLE IF EXISTS camera_tags;\n"
+    "SELECT 1;";
+
+static const char migration_0051_up[] =
+    "CREATE TABLE camera_collections (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    uuid TEXT NOT NULL UNIQUE,\n"
+    "    name TEXT NOT NULL,\n"
+    "    description TEXT NOT NULL DEFAULT '',\n"
+    "    collection_type TEXT NOT NULL CHECK (collection_type IN ('static', 'smart')),\n"
+    "    selector_json TEXT NOT NULL DEFAULT '',\n"
+    "    is_shared INTEGER NOT NULL DEFAULT 1,\n"
+    "    owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX idx_camera_collections_name\n"
+    "ON camera_collections(name COLLATE NOCASE);\n"
+    "\n"
+    "CREATE INDEX idx_camera_collections_owner\n"
+    "ON camera_collections(owner_user_id, is_shared);\n"
+    "\n"
+    "CREATE TABLE camera_collection_members (\n"
+    "    collection_uuid TEXT NOT NULL REFERENCES camera_collections(uuid) ON DELETE CASCADE,\n"
+    "    camera_uuid TEXT NOT NULL REFERENCES streams(camera_uuid) ON DELETE CASCADE,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    PRIMARY KEY (collection_uuid, camera_uuid)\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX idx_camera_collection_members_camera\n"
+    "ON camera_collection_members(camera_uuid, collection_uuid);";
+
+static const char migration_0051_down[] =
+    "DROP INDEX IF EXISTS idx_camera_collection_members_camera;\n"
+    "DROP TABLE IF EXISTS camera_collection_members;\n"
+    "DROP INDEX IF EXISTS idx_camera_collections_owner;\n"
+    "DROP INDEX IF EXISTS idx_camera_collections_name;\n"
+    "DROP TABLE IF EXISTS camera_collections;\n"
+    "SELECT 1;";
+
+static const char migration_0052_up[] =
+    "ALTER TABLE users ADD COLUMN authorization_mode TEXT NOT NULL DEFAULT 'legacy' "
+    "CHECK (authorization_mode IN ('legacy', 'policy'));\n"
+    "CREATE TABLE authz_actions ("
+    "action_key TEXT PRIMARY KEY, category TEXT NOT NULL, description TEXT NOT NULL, "
+    "camera_scoped INTEGER NOT NULL DEFAULT 0, destructive INTEGER NOT NULL DEFAULT 0, "
+    "sort_order INTEGER NOT NULL DEFAULT 0);\n"
+    "CREATE TABLE authz_roles ("
+    "uuid TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+    "description TEXT NOT NULL DEFAULT '', is_builtin INTEGER NOT NULL DEFAULT 0, "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')), "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')));\n"
+    "CREATE TABLE authz_role_actions ("
+    "role_uuid TEXT NOT NULL REFERENCES authz_roles(uuid) ON DELETE CASCADE, "
+    "action_key TEXT NOT NULL REFERENCES authz_actions(action_key) ON DELETE RESTRICT, "
+    "PRIMARY KEY (role_uuid, action_key));\n"
+    "CREATE TABLE authz_grants ("
+    "uuid TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+    "role_uuid TEXT NOT NULL REFERENCES authz_roles(uuid) ON DELETE RESTRICT, "
+    "scope_type TEXT NOT NULL DEFAULT 'all' CHECK (scope_type IN ('all', 'selector')), "
+    "selector_json TEXT, enabled INTEGER NOT NULL DEFAULT 1, "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')), "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')), "
+    "CHECK ((scope_type = 'all' AND selector_json IS NULL) OR "
+    "(scope_type = 'selector' AND selector_json IS NOT NULL)));\n"
+    "CREATE INDEX idx_authz_grants_user ON authz_grants(user_id, enabled);\n"
+    "CREATE INDEX idx_authz_grants_role ON authz_grants(role_uuid);\n"
+    "CREATE TABLE authz_policy_state ("
+    "id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL DEFAULT 1, "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')));\n"
+    "INSERT INTO authz_policy_state (id, version) VALUES (1, 1);\n"
+    "INSERT INTO authz_actions "
+    "(action_key, category, description, camera_scoped, destructive, sort_order) VALUES "
+    "('live.view','Live video','View a camera live stream',1,0,10),"
+    "('audio.listen','Live video','Listen to camera audio',1,0,20),"
+    "('audio.talk','Live video','Transmit audio to a camera',1,0,30),"
+    "('recordings.replay','Recordings','Replay recorded video',1,0,40),"
+    "('recordings.export','Recordings','Download or export recorded video',1,0,50),"
+    "('snapshot.create','Recordings','Create or download a camera snapshot',1,0,60),"
+    "('ptz.control','Camera operation','Move PTZ cameras and manage presets',1,0,70),"
+    "('evidence.protect','Recordings','Protect or release recordings from retention',1,1,80),"
+    "('recording.delete','Recordings','Permanently delete recordings',1,1,90),"
+    "('camera.configure','Camera administration','Add, change, or remove camera configuration',1,1,100),"
+    "('fleet.execute_job','Camera administration','Execute a bulk fleet operation',1,1,110),"
+    "('storage.configure','System administration','Change storage and retention configuration',0,1,120),"
+    "('events.configure','System administration','Change event routes and destinations',0,1,130),"
+    "('users.manage','System administration','Manage users, roles, and grants',0,1,140),"
+    "('system.admin','System administration','Change or control the lightNVR system',0,1,150);\n"
+    "INSERT INTO authz_roles (uuid,name,description,is_builtin) VALUES "
+    "('00000000-0000-4000-8000-000000000001','Administrator','All lightNVR actions over every resource',1),"
+    "('00000000-0000-4000-8000-000000000002','Operator','Day-to-day camera and recording operation',1),"
+    "('00000000-0000-4000-8000-000000000003','Viewer','Read-only live and recording access',1),"
+    "('00000000-0000-4000-8000-000000000004','API Operator','Programmatic camera and recording operation',1);\n"
+    "INSERT INTO authz_role_actions (role_uuid,action_key) "
+    "SELECT '00000000-0000-4000-8000-000000000001',action_key FROM authz_actions;\n"
+    "INSERT INTO authz_role_actions (role_uuid,action_key) VALUES "
+    "('00000000-0000-4000-8000-000000000002','live.view'),"
+    "('00000000-0000-4000-8000-000000000002','audio.listen'),"
+    "('00000000-0000-4000-8000-000000000002','audio.talk'),"
+    "('00000000-0000-4000-8000-000000000002','recordings.replay'),"
+    "('00000000-0000-4000-8000-000000000002','recordings.export'),"
+    "('00000000-0000-4000-8000-000000000002','snapshot.create'),"
+    "('00000000-0000-4000-8000-000000000002','ptz.control'),"
+    "('00000000-0000-4000-8000-000000000002','evidence.protect'),"
+    "('00000000-0000-4000-8000-000000000002','recording.delete'),"
+    "('00000000-0000-4000-8000-000000000002','camera.configure'),"
+    "('00000000-0000-4000-8000-000000000003','live.view'),"
+    "('00000000-0000-4000-8000-000000000003','audio.listen'),"
+    "('00000000-0000-4000-8000-000000000003','recordings.replay'),"
+    "('00000000-0000-4000-8000-000000000003','recordings.export'),"
+    "('00000000-0000-4000-8000-000000000003','snapshot.create'),"
+    "('00000000-0000-4000-8000-000000000004','live.view'),"
+    "('00000000-0000-4000-8000-000000000004','audio.listen'),"
+    "('00000000-0000-4000-8000-000000000004','audio.talk'),"
+    "('00000000-0000-4000-8000-000000000004','recordings.replay'),"
+    "('00000000-0000-4000-8000-000000000004','recordings.export'),"
+    "('00000000-0000-4000-8000-000000000004','snapshot.create'),"
+    "('00000000-0000-4000-8000-000000000004','ptz.control'),"
+    "('00000000-0000-4000-8000-000000000004','evidence.protect'),"
+    "('00000000-0000-4000-8000-000000000004','recording.delete'),"
+    "('00000000-0000-4000-8000-000000000004','camera.configure');";
+
+static const char migration_0052_down[] =
+    "DROP TABLE IF EXISTS authz_policy_state;\n"
+    "DROP INDEX IF EXISTS idx_authz_grants_role;\n"
+    "DROP INDEX IF EXISTS idx_authz_grants_user;\n"
+    "DROP TABLE IF EXISTS authz_grants;\n"
+    "DROP TABLE IF EXISTS authz_role_actions;\n"
+    "DROP TABLE IF EXISTS authz_roles;\n"
+    "DROP TABLE IF EXISTS authz_actions;\n"
+    "SELECT 1;";
+
+static const char migration_0053_up[] =
+    "CREATE TABLE authz_grants_new ("
+    "uuid TEXT PRIMARY KEY, "
+    "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+    "role_uuid TEXT NOT NULL REFERENCES authz_roles(uuid) ON DELETE RESTRICT, "
+    "scope_type TEXT NOT NULL DEFAULT 'all' CHECK (scope_type IN ('all','selector','collection')), "
+    "selector_json TEXT, "
+    "collection_uuid TEXT REFERENCES camera_collections(uuid) ON DELETE RESTRICT, "
+    "enabled INTEGER NOT NULL DEFAULT 1, "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "CHECK ((scope_type='all' AND selector_json IS NULL AND collection_uuid IS NULL) OR "
+    "(scope_type='selector' AND selector_json IS NOT NULL AND collection_uuid IS NULL) OR "
+    "(scope_type='collection' AND selector_json IS NULL AND collection_uuid IS NOT NULL)));\n"
+    "INSERT INTO authz_grants_new "
+    "(uuid,user_id,role_uuid,scope_type,selector_json,enabled,created_at,updated_at) "
+    "SELECT uuid,user_id,role_uuid,scope_type,selector_json,enabled,created_at,updated_at "
+    "FROM authz_grants;\n"
+    "DROP INDEX idx_authz_grants_role;\n"
+    "DROP INDEX idx_authz_grants_user;\n"
+    "DROP TABLE authz_grants;\n"
+    "ALTER TABLE authz_grants_new RENAME TO authz_grants;\n"
+    "CREATE INDEX idx_authz_grants_user ON authz_grants(user_id,enabled);\n"
+    "CREATE INDEX idx_authz_grants_role ON authz_grants(role_uuid);\n"
+    "CREATE INDEX idx_authz_grants_collection ON authz_grants(collection_uuid) "
+    "WHERE collection_uuid IS NOT NULL;";
+
+static const char migration_0053_down[] =
+    "CREATE TABLE authz_grants_old ("
+    "uuid TEXT PRIMARY KEY, "
+    "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+    "role_uuid TEXT NOT NULL REFERENCES authz_roles(uuid) ON DELETE RESTRICT, "
+    "scope_type TEXT NOT NULL DEFAULT 'all' CHECK (scope_type IN ('all','selector')), "
+    "selector_json TEXT, enabled INTEGER NOT NULL DEFAULT 1, "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "CHECK ((scope_type='all' AND selector_json IS NULL) OR "
+    "(scope_type='selector' AND selector_json IS NOT NULL)));\n"
+    "INSERT INTO authz_grants_old "
+    "(uuid,user_id,role_uuid,scope_type,selector_json,enabled,created_at,updated_at) "
+    "SELECT uuid,user_id,role_uuid,scope_type,selector_json,enabled,created_at,updated_at "
+    "FROM authz_grants WHERE scope_type!='collection';\n"
+    "DROP INDEX idx_authz_grants_collection;\n"
+    "DROP INDEX idx_authz_grants_role;\n"
+    "DROP INDEX idx_authz_grants_user;\n"
+    "DROP TABLE authz_grants;\n"
+    "ALTER TABLE authz_grants_old RENAME TO authz_grants;\n"
+    "CREATE INDEX idx_authz_grants_user ON authz_grants(user_id,enabled);\n"
+    "CREATE INDEX idx_authz_grants_role ON authz_grants(role_uuid);\n"
+    "SELECT 1;";
+
+static const char migration_0054_up[] =
+    "CREATE TABLE authz_api_tokens ("
+    "uuid TEXT PRIMARY KEY, "
+    "user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, "
+    "created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, "
+    "description TEXT NOT NULL, token_prefix TEXT NOT NULL, "
+    "token_hash TEXT NOT NULL UNIQUE, "
+    "action_mask INTEGER NOT NULL CHECK (action_mask>0), "
+    "scope_type TEXT NOT NULL CHECK (scope_type IN ('all','selector','collection')), "
+    "selector_json TEXT, "
+    "collection_uuid TEXT REFERENCES camera_collections(uuid) ON DELETE RESTRICT, "
+    "expires_at INTEGER NOT NULL, revoked_at INTEGER, last_used_at INTEGER, "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "CHECK ((scope_type='all' AND selector_json IS NULL AND collection_uuid IS NULL) OR "
+    "(scope_type='selector' AND selector_json IS NOT NULL AND collection_uuid IS NULL) OR "
+    "(scope_type='collection' AND selector_json IS NULL AND collection_uuid IS NOT NULL)), "
+    "CHECK (expires_at>created_at));\n"
+    "CREATE INDEX idx_authz_api_tokens_user "
+    "ON authz_api_tokens(user_id,created_at DESC);\n"
+    "CREATE INDEX idx_authz_api_tokens_active "
+    "ON authz_api_tokens(token_hash,expires_at) WHERE revoked_at IS NULL;";
+
+static const char migration_0054_down[] =
+    "DROP INDEX IF EXISTS idx_authz_api_tokens_active;\n"
+    "DROP INDEX IF EXISTS idx_authz_api_tokens_user;\n"
+    "DROP TABLE IF EXISTS authz_api_tokens;\n"
+    "SELECT 1;";
+
+static const char migration_0055_up[] =
+    "CREATE TABLE audit_events ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "uuid TEXT NOT NULL UNIQUE, "
+    "occurred_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "request_id TEXT NOT NULL, "
+    "principal_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL, "
+    "principal_username TEXT NOT NULL DEFAULT '', "
+    "auth_method TEXT NOT NULL DEFAULT 'unknown', "
+    "api_token_uuid TEXT, action TEXT NOT NULL, target_type TEXT, "
+    "target_uuid TEXT, "
+    "outcome TEXT NOT NULL CHECK (outcome IN "
+    "('allowed','denied','success','failure','error')), "
+    "remote_address TEXT, details_json TEXT NOT NULL DEFAULT '{}');\n"
+    "CREATE INDEX idx_audit_events_occurred "
+    "ON audit_events(occurred_at DESC,id DESC);\n"
+    "CREATE INDEX idx_audit_events_principal "
+    "ON audit_events(principal_user_id,occurred_at DESC);\n"
+    "CREATE INDEX idx_audit_events_action_outcome "
+    "ON audit_events(action,outcome,occurred_at DESC);\n"
+    "CREATE INDEX idx_audit_events_target "
+    "ON audit_events(target_uuid,occurred_at DESC) "
+    "WHERE target_uuid IS NOT NULL;\n"
+    "INSERT OR IGNORE INTO system_settings(key,value) "
+    "VALUES ('audit_retention_days','365');";
+
+static const char migration_0055_down[] =
+    "DELETE FROM system_settings WHERE key='audit_retention_days';\n"
+    "DROP INDEX IF EXISTS idx_audit_events_target;\n"
+    "DROP INDEX IF EXISTS idx_audit_events_action_outcome;\n"
+    "DROP INDEX IF EXISTS idx_audit_events_principal;\n"
+    "DROP INDEX IF EXISTS idx_audit_events_occurred;\n"
+    "DROP TABLE IF EXISTS audit_events;\n"
+    "SELECT 1;";
+
+static const char migration_0056_up[] =
+    "ALTER TABLE authz_actions "
+    "ADD COLUMN bit_index INTEGER NOT NULL DEFAULT -1;\n"
+    "UPDATE authz_actions SET bit_index = CASE action_key "
+    "WHEN 'live.view' THEN 0 "
+    "WHEN 'audio.listen' THEN 1 "
+    "WHEN 'audio.talk' THEN 2 "
+    "WHEN 'recordings.replay' THEN 3 "
+    "WHEN 'recordings.export' THEN 4 "
+    "WHEN 'snapshot.create' THEN 5 "
+    "WHEN 'ptz.control' THEN 6 "
+    "WHEN 'evidence.protect' THEN 7 "
+    "WHEN 'recording.delete' THEN 8 "
+    "WHEN 'camera.configure' THEN 9 "
+    "WHEN 'fleet.execute_job' THEN 10 "
+    "WHEN 'storage.configure' THEN 11 "
+    "WHEN 'events.configure' THEN 12 "
+    "WHEN 'users.manage' THEN 13 "
+    "WHEN 'system.admin' THEN 14 "
+    "ELSE -1 END;\n"
+    "CREATE UNIQUE INDEX idx_authz_actions_bit_index "
+    "ON authz_actions(bit_index);\n"
+    "CREATE TRIGGER trg_streams_camera_uuid_insert "
+    "BEFORE INSERT ON streams "
+    "FOR EACH ROW WHEN NEW.camera_uuid IS NULL OR NEW.camera_uuid = '' "
+    "BEGIN "
+    "SELECT RAISE(ABORT, 'streams.camera_uuid must be a generated UUID'); "
+    "END;\n"
+    "CREATE TRIGGER trg_streams_camera_uuid_update "
+    "BEFORE UPDATE OF camera_uuid ON streams "
+    "FOR EACH ROW WHEN NEW.camera_uuid IS NULL OR NEW.camera_uuid = '' "
+    "BEGIN "
+    "SELECT RAISE(ABORT, 'streams.camera_uuid must be a generated UUID'); "
+    "END;\n"
+    "INSERT OR IGNORE INTO system_settings (key, value) "
+    "VALUES ('camera_tags_backfill_completed', '0');";
+
+static const char migration_0056_down[] =
+    "DROP TRIGGER IF EXISTS trg_streams_camera_uuid_update;\n"
+    "DROP TRIGGER IF EXISTS trg_streams_camera_uuid_insert;\n"
+    "DROP INDEX IF EXISTS idx_authz_actions_bit_index;\n"
+    "DELETE FROM system_settings "
+    "WHERE key = 'camera_tags_backfill_completed';\n"
+    "SELECT 1;";
+
+static const char migration_0057_up[] =
+    "CREATE TABLE event_outbox ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "event_id TEXT NOT NULL, event_source TEXT NOT NULL, "
+    "event_type TEXT NOT NULL, subject TEXT NOT NULL, "
+    "destination TEXT NOT NULL, topic TEXT NOT NULL, "
+    "envelope_json TEXT NOT NULL, "
+    "envelope_bytes INTEGER NOT NULL CHECK (envelope_bytes>0), "
+    "severity INTEGER NOT NULL CHECK (severity BETWEEN 0 AND 3), "
+    "state TEXT NOT NULL DEFAULT 'pending' CHECK "
+    "(state IN ('pending','delivering','delivered','dead')), "
+    "attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count>=0), "
+    "next_attempt_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "last_attempt_at INTEGER, lease_expires_at INTEGER, "
+    "delivered_at INTEGER, dead_at INTEGER, "
+    "last_error TEXT NOT NULL DEFAULT '', "
+    "UNIQUE(event_source,event_id,destination));\n"
+    "CREATE INDEX idx_event_outbox_due ON event_outbox("
+    "destination,state,next_attempt_at,severity DESC,id) "
+    "WHERE state='pending';\n"
+    "CREATE INDEX idx_event_outbox_lease ON event_outbox("
+    "state,lease_expires_at) WHERE state='delivering';\n"
+    "CREATE INDEX idx_event_outbox_expiry ON event_outbox(state,expires_at);\n"
+    "CREATE INDEX idx_event_outbox_terminal ON event_outbox("
+    "state,updated_at,id) WHERE state IN ('delivered','dead');";
+
+static const char migration_0057_down[] =
+    "DROP INDEX IF EXISTS idx_event_outbox_terminal;\n"
+    "DROP INDEX IF EXISTS idx_event_outbox_expiry;\n"
+    "DROP INDEX IF EXISTS idx_event_outbox_lease;\n"
+    "DROP INDEX IF EXISTS idx_event_outbox_due;\n"
+    "DROP TABLE IF EXISTS event_outbox;\n"
+    "SELECT 1;";
+
+static const char migration_0058_up[] =
+    "CREATE TABLE event_routes ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL UNIQUE, "
+    "name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', "
+    "enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), "
+    "destination_key TEXT NOT NULL DEFAULT 'mqtt:default', "
+    "scope_type TEXT NOT NULL DEFAULT 'all' CHECK "
+    "(scope_type IN ('all','selector')), selector_json TEXT, "
+    "predicate_json TEXT NOT NULL DEFAULT '{\"version\":1}', "
+    "schedule_json TEXT NOT NULL DEFAULT "
+    "'{\"version\":1,\"timezone\":\"UTC\",\"windows\":[]}', "
+    "debounce_seconds INTEGER NOT NULL DEFAULT 0 CHECK "
+    "(debounce_seconds BETWEEN 0 AND 86400), "
+    "cooldown_seconds INTEGER NOT NULL DEFAULT 0 CHECK "
+    "(cooldown_seconds BETWEEN 0 AND 604800), "
+    "grouping_window_seconds INTEGER NOT NULL DEFAULT 0 CHECK "
+    "(grouping_window_seconds BETWEEN 0 AND 3600), "
+    "max_events_per_minute INTEGER NOT NULL DEFAULT 0 CHECK "
+    "(max_events_per_minute BETWEEN 0 AND 60000), "
+    "revision INTEGER NOT NULL DEFAULT 1 CHECK (revision>=1), "
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), "
+    "CHECK ((scope_type='all' AND selector_json IS NULL) OR "
+    "(scope_type='selector' AND selector_json IS NOT NULL)));\n"
+    "CREATE UNIQUE INDEX idx_event_routes_name "
+    "ON event_routes(name COLLATE NOCASE);\n"
+    "CREATE INDEX idx_event_routes_delivery "
+    "ON event_routes(enabled,destination_key,uuid);\n"
+    "CREATE TABLE event_route_types ("
+    "route_uuid TEXT NOT NULL REFERENCES event_routes(uuid) ON DELETE CASCADE, "
+    "event_type TEXT NOT NULL, PRIMARY KEY(route_uuid,event_type));\n"
+    "CREATE INDEX idx_event_route_types_type "
+    "ON event_route_types(event_type,route_uuid);";
+
+static const char migration_0058_down[] =
+    "DROP INDEX IF EXISTS idx_event_route_types_type;\n"
+    "DROP TABLE IF EXISTS event_route_types;\n"
+    "DROP INDEX IF EXISTS idx_event_routes_delivery;\n"
+    "DROP INDEX IF EXISTS idx_event_routes_name;\n"
+    "DROP TABLE IF EXISTS event_routes;\n"
+    "SELECT 1;";
+
+static const char migration_0059_up[] =
+    "CREATE TABLE event_route_suppression_state ("
+    "route_uuid TEXT NOT NULL REFERENCES event_routes(uuid) ON DELETE CASCADE, "
+    "event_type TEXT NOT NULL, subject TEXT NOT NULL, "
+    "last_observed_at INTEGER NOT NULL DEFAULT 0 CHECK(last_observed_at>=0), "
+    "last_allowed_at INTEGER NOT NULL DEFAULT 0 CHECK(last_allowed_at>=0), "
+    "rate_window_started_at INTEGER NOT NULL DEFAULT 0 "
+    "CHECK(rate_window_started_at>=0), "
+    "rate_window_count INTEGER NOT NULL DEFAULT 0 CHECK(rate_window_count>=0), "
+    "group_started_at INTEGER NOT NULL DEFAULT 0 CHECK(group_started_at>=0), "
+    "suppressed_count INTEGER NOT NULL DEFAULT 0 CHECK(suppressed_count>=0), "
+    "last_allowed_event_id TEXT NOT NULL DEFAULT '', "
+    "last_reason TEXT NOT NULL DEFAULT 'allowed' CHECK(last_reason IN "
+    "('allowed','debounce','cooldown','grouping','rate')), "
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')), "
+    "PRIMARY KEY(route_uuid,event_type,subject));\n"
+    "CREATE INDEX idx_event_route_suppression_updated "
+    "ON event_route_suppression_state(updated_at,route_uuid);";
+
+static const char migration_0059_down[] =
+    "DROP INDEX IF EXISTS idx_event_route_suppression_updated;\n"
+    "DROP TABLE IF EXISTS event_route_suppression_state;\n"
+    "SELECT 1;";
+
+static const char migration_0060_up[] =
+    "CREATE TABLE event_destinations ("
+    "uuid TEXT PRIMARY KEY, name TEXT NOT NULL, "
+    "description TEXT NOT NULL DEFAULT '', "
+    "enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), "
+    "destination_type TEXT NOT NULL DEFAULT 'mqtt' "
+    "CHECK(destination_type='mqtt'), broker_host TEXT NOT NULL, "
+    "broker_port INTEGER NOT NULL CHECK(broker_port BETWEEN 1 AND 65535), "
+    "client_id TEXT NOT NULL, topic_template TEXT NOT NULL, "
+    "username TEXT NOT NULL DEFAULT '', password TEXT NOT NULL DEFAULT '', "
+    "tls_mode TEXT NOT NULL DEFAULT 'system' CHECK(tls_mode IN "
+    "('disabled','system','custom_ca','mutual')), "
+    "ca_file TEXT NOT NULL DEFAULT '', cert_file TEXT NOT NULL DEFAULT '', "
+    "key_file TEXT NOT NULL DEFAULT '', "
+    "keepalive_seconds INTEGER NOT NULL DEFAULT 60 "
+    "CHECK(keepalive_seconds BETWEEN 5 AND 3600), "
+    "qos INTEGER NOT NULL DEFAULT 1 CHECK(qos BETWEEN 0 AND 2), "
+    "revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1), "
+    "created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')), "
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')));\n"
+    "CREATE UNIQUE INDEX idx_event_destinations_name "
+    "ON event_destinations(name COLLATE NOCASE);\n"
+    "CREATE UNIQUE INDEX idx_event_destinations_client "
+    "ON event_destinations(broker_host COLLATE NOCASE,broker_port,client_id);\n"
+    "CREATE INDEX idx_event_destinations_enabled "
+    "ON event_destinations(enabled,destination_type,uuid);";
+
+static const char migration_0060_down[] =
+    "DROP INDEX IF EXISTS idx_event_destinations_enabled;\n"
+    "DROP INDEX IF EXISTS idx_event_destinations_client;\n"
+    "DROP INDEX IF EXISTS idx_event_destinations_name;\n"
+    "DROP TABLE IF EXISTS event_destinations;\n"
+    "SELECT 1;";
+
+static const char migration_0061_up[] =
+    "ALTER TABLE recordings ADD COLUMN camera_uuid TEXT;\n"
+    "ALTER TABLE detections ADD COLUMN camera_uuid TEXT;\n"
+    "UPDATE recordings SET camera_uuid = ("
+    "SELECT streams.camera_uuid FROM streams "
+    "WHERE streams.name = recordings.stream_name) "
+    "WHERE camera_uuid IS NULL AND EXISTS ("
+    "SELECT 1 FROM streams WHERE streams.name = recordings.stream_name);\n"
+    "UPDATE detections SET camera_uuid = COALESCE(("
+    "SELECT recordings.camera_uuid FROM recordings "
+    "WHERE recordings.id = detections.recording_id), ("
+    "SELECT streams.camera_uuid FROM streams "
+    "WHERE streams.name = detections.stream_name)) "
+    "WHERE camera_uuid IS NULL;\n"
+    "CREATE INDEX idx_recordings_camera_time "
+    "ON recordings(camera_uuid, start_time, end_time) "
+    "WHERE camera_uuid IS NOT NULL;\n"
+    "CREATE INDEX idx_detections_camera_time_id "
+    "ON detections(camera_uuid, timestamp, id) "
+    "WHERE camera_uuid IS NOT NULL;";
+
+static const char migration_0061_down[] =
+    "DROP INDEX IF EXISTS idx_detections_camera_time_id;\n"
+    "DROP INDEX IF EXISTS idx_recordings_camera_time;\n"
+    "SELECT 1;";
+
+static const char migration_0062_up[] =
+    "CREATE INDEX idx_detections_camera_label_time_id "
+    "ON detections(camera_uuid, label, timestamp DESC, id DESC) "
+    "WHERE camera_uuid IS NOT NULL;\n"
+    "CREATE INDEX idx_detections_camera_zone_time_id "
+    "ON detections(camera_uuid, zone_id, timestamp DESC, id DESC) "
+    "WHERE camera_uuid IS NOT NULL AND zone_id != '';\n"
+    "CREATE INDEX idx_detections_camera_source_time_id "
+    "ON detections(camera_uuid, source, timestamp DESC, id DESC) "
+    "WHERE camera_uuid IS NOT NULL;";
+
+static const char migration_0062_down[] =
+    "DROP INDEX IF EXISTS idx_detections_camera_source_time_id;\n"
+    "DROP INDEX IF EXISTS idx_detections_camera_zone_time_id;\n"
+    "DROP INDEX IF EXISTS idx_detections_camera_label_time_id;";
+
+static const char migration_0063_up[] =
+    "ALTER TABLE users "
+    "ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0 "
+    "CHECK (must_change_password IN (0, 1));";
+
+static const char migration_0063_down[] =
+    "SELECT 1;";
+
+static const char migration_0064_up[] =
+    "CREATE TABLE investigation_bookmarks ("
+    "uuid TEXT PRIMARY KEY,"
+    "owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,"
+    "title TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',"
+    "start_time INTEGER NOT NULL,end_time INTEGER NOT NULL,"
+    "cursor_time INTEGER NOT NULL,primary_camera_uuid TEXT NOT NULL,"
+    "filters_json TEXT NOT NULL DEFAULT '{}',"
+    "representative_result_json TEXT,revision INTEGER NOT NULL DEFAULT 1,"
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')) ,"
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')) ,"
+    "CHECK (end_time > start_time),"
+    "CHECK (cursor_time >= start_time AND cursor_time <= end_time));"
+    "CREATE INDEX idx_investigation_bookmarks_owner_updated "
+    "ON investigation_bookmarks(owner_user_id,updated_at DESC,uuid);"
+    "CREATE TABLE investigation_bookmark_cameras ("
+    "bookmark_uuid TEXT NOT NULL REFERENCES investigation_bookmarks(uuid) "
+    "ON DELETE CASCADE,camera_uuid TEXT NOT NULL,sort_order INTEGER NOT NULL,"
+    "PRIMARY KEY (bookmark_uuid,camera_uuid),"
+    "UNIQUE (bookmark_uuid,sort_order));"
+    "CREATE INDEX idx_investigation_bookmark_cameras_camera "
+    "ON investigation_bookmark_cameras(camera_uuid,bookmark_uuid);";
+
+static const char migration_0064_down[] =
+    "DROP INDEX IF EXISTS idx_investigation_bookmark_cameras_camera;"
+    "DROP TABLE IF EXISTS investigation_bookmark_cameras;"
+    "DROP INDEX IF EXISTS idx_investigation_bookmarks_owner_updated;"
+    "DROP TABLE IF EXISTS investigation_bookmarks;"
+    "SELECT 1;";
+
+static const char migration_0065_up[] =
+    "CREATE TABLE IF NOT EXISTS storage_targets("
+    "uuid TEXT PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE,"
+    "target_type TEXT NOT NULL DEFAULT 'filesystem' CHECK(target_type IN('filesystem')),"
+    "root_path TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN(0,1)),"
+    "is_default INTEGER NOT NULL DEFAULT 0 CHECK(is_default IN(0,1)),"
+    "storage_class TEXT NOT NULL DEFAULT 'hot' CHECK(storage_class IN('hot','warm','cold')),"
+    "reserve_bytes INTEGER NOT NULL DEFAULT 0 CHECK(reserve_bytes>=0),"
+    "high_watermark_pct REAL NOT NULL DEFAULT 90.0 CHECK(high_watermark_pct>0 AND high_watermark_pct<100),"
+    "low_watermark_pct REAL NOT NULL DEFAULT 80.0 CHECK(low_watermark_pct>=0 AND low_watermark_pct<high_watermark_pct),"
+    "health_status TEXT NOT NULL DEFAULT 'unknown' CHECK(health_status IN('unknown','healthy','degraded','unavailable','disabled')),"
+    "capacity_bytes INTEGER NOT NULL DEFAULT 0,available_bytes INTEGER NOT NULL DEFAULT 0,"
+    "filesystem_device INTEGER NOT NULL DEFAULT 0,last_probe_at INTEGER,last_success_at INTEGER,"
+    "last_error TEXT NOT NULL DEFAULT '',"
+    "recording_count INTEGER NOT NULL DEFAULT 0 CHECK(recording_count>=0),"
+    "recording_bytes INTEGER NOT NULL DEFAULT 0 CHECK(recording_bytes>=0),"
+    "revision INTEGER NOT NULL DEFAULT 1,"
+    "created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')));"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_targets_name ON storage_targets(name COLLATE NOCASE);"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_targets_root_path ON storage_targets(root_path);"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_targets_one_default ON storage_targets(is_default) WHERE is_default=1;"
+    "CREATE INDEX IF NOT EXISTS idx_storage_targets_enabled ON storage_targets(enabled,name COLLATE NOCASE);"
+    "ALTER TABLE recordings ADD COLUMN storage_target_uuid TEXT REFERENCES storage_targets(uuid) ON DELETE SET NULL;"
+    "ALTER TABLE recordings ADD COLUMN object_key TEXT;"
+    "ALTER TABLE recordings ADD COLUMN placement_reason TEXT;"
+    "ALTER TABLE recordings ADD COLUMN storage_policy_version INTEGER;"
+    "CREATE INDEX IF NOT EXISTS idx_recordings_storage_target_time ON recordings(storage_target_uuid,start_time DESC);"
+    "CREATE TRIGGER IF NOT EXISTS trg_recordings_storage_target_insert AFTER INSERT ON recordings "
+    "FOR EACH ROW WHEN NEW.storage_target_uuid IS NOT NULL BEGIN "
+    "UPDATE storage_targets SET recording_count=recording_count+1,"
+    "recording_bytes=recording_bytes+MAX(COALESCE(NEW.size_bytes,0),0) WHERE uuid=NEW.storage_target_uuid;END;"
+    "CREATE TRIGGER IF NOT EXISTS trg_recordings_storage_target_delete AFTER DELETE ON recordings "
+    "FOR EACH ROW WHEN OLD.storage_target_uuid IS NOT NULL BEGIN "
+    "UPDATE storage_targets SET recording_count=MAX(recording_count-1,0),"
+    "recording_bytes=MAX(recording_bytes-MAX(COALESCE(OLD.size_bytes,0),0),0) WHERE uuid=OLD.storage_target_uuid;END;"
+    "CREATE TRIGGER IF NOT EXISTS trg_recordings_storage_target_update "
+    "AFTER UPDATE OF storage_target_uuid,size_bytes ON recordings FOR EACH ROW BEGIN "
+    "UPDATE storage_targets SET recording_count=MAX(recording_count-1,0),"
+    "recording_bytes=MAX(recording_bytes-MAX(COALESCE(OLD.size_bytes,0),0),0) "
+    "WHERE OLD.storage_target_uuid IS NOT NULL AND uuid=OLD.storage_target_uuid;"
+    "UPDATE storage_targets SET recording_count=recording_count+1,"
+    "recording_bytes=recording_bytes+MAX(COALESCE(NEW.size_bytes,0),0) "
+    "WHERE NEW.storage_target_uuid IS NOT NULL AND uuid=NEW.storage_target_uuid;END;";
+
+static const char migration_0065_down[] =
+    "DROP TRIGGER IF EXISTS trg_recordings_storage_target_update;"
+    "DROP TRIGGER IF EXISTS trg_recordings_storage_target_delete;"
+    "DROP TRIGGER IF EXISTS trg_recordings_storage_target_insert;"
+    "DROP INDEX IF EXISTS idx_recordings_storage_target_time;"
+    "DROP INDEX IF EXISTS idx_storage_targets_enabled;"
+    "DROP INDEX IF EXISTS idx_storage_targets_one_default;"
+    "DROP INDEX IF EXISTS idx_storage_targets_root_path;"
+    "DROP INDEX IF EXISTS idx_storage_targets_name;"
+    "DROP TABLE IF EXISTS storage_targets;";
+
+static const char migration_0066_up[] =
+    "ALTER TABLE storage_targets ADD COLUMN mount_required INTEGER NOT NULL DEFAULT 0 CHECK(mount_required IN(0,1));"
+    "ALTER TABLE storage_targets ADD COLUMN mount_guard_path TEXT NOT NULL DEFAULT '';"
+    "CREATE TABLE IF NOT EXISTS storage_policies("
+    "uuid TEXT PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE,"
+    "enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN(0,1)),"
+    "priority INTEGER NOT NULL DEFAULT 100,selector_json TEXT NOT NULL,"
+    "primary_target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,"
+    "fallback_mode TEXT NOT NULL DEFAULT 'default' CHECK(fallback_mode IN('default','target','pause','fail')),"
+    "fallback_target_uuid TEXT REFERENCES storage_targets(uuid) ON DELETE RESTRICT,"
+    "revision INTEGER NOT NULL DEFAULT 1,"
+    "created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "CHECK((fallback_mode='target' AND fallback_target_uuid IS NOT NULL) OR"
+    "(fallback_mode!='target' AND fallback_target_uuid IS NULL)),"
+    "CHECK(fallback_target_uuid IS NULL OR fallback_target_uuid!=primary_target_uuid));"
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_storage_policies_name ON storage_policies(name COLLATE NOCASE);"
+    "CREATE INDEX IF NOT EXISTS idx_storage_policies_evaluation ON storage_policies(enabled,priority DESC,name COLLATE NOCASE,uuid);";
+
+static const char migration_0066_down[] =
+    "DROP INDEX IF EXISTS idx_storage_policies_evaluation;"
+    "DROP INDEX IF EXISTS idx_storage_policies_name;"
+    "DROP TABLE IF EXISTS storage_policies;";
+
+static const char migration_0067_up[] =
+    "CREATE TABLE fleet_saved_views("
+    "uuid TEXT PRIMARY KEY,owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,"
+    "name TEXT NOT NULL COLLATE NOCASE,is_shared INTEGER NOT NULL DEFAULT 0 CHECK(is_shared IN(0,1)),"
+    "selector_json TEXT NOT NULL,search_text TEXT NOT NULL DEFAULT '',collection_uuid TEXT,"
+    "columns_json TEXT NOT NULL DEFAULT '[]',"
+    "sort_by TEXT NOT NULL DEFAULT 'name' CHECK(sort_by IN('name','camera_uuid','location','health','enabled','recording_mode','address')),"
+    "sort_order TEXT NOT NULL DEFAULT 'asc' CHECK(sort_order IN('asc','desc')),"
+    "revision INTEGER NOT NULL DEFAULT 1,"
+    "created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')));"
+    "CREATE UNIQUE INDEX idx_fleet_saved_views_owner_name "
+    "ON fleet_saved_views(COALESCE(owner_user_id,0),name COLLATE NOCASE);"
+    "CREATE INDEX idx_fleet_saved_views_visible "
+    "ON fleet_saved_views(is_shared,owner_user_id,name COLLATE NOCASE,uuid);";
+
+static const char migration_0067_down[] =
+    "DROP INDEX IF EXISTS idx_fleet_saved_views_visible;"
+    "DROP INDEX IF EXISTS idx_fleet_saved_views_owner_name;"
+    "DROP TABLE IF EXISTS fleet_saved_views;";
+
+static const char migration_0068_up[] =
+    "CREATE TABLE storage_migration_jobs("
+    "uuid TEXT PRIMARY KEY,recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,"
+    "owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,"
+    "operation TEXT NOT NULL DEFAULT 'move' CHECK(operation IN('move')),"
+    "source_target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,"
+    "source_object_key TEXT NOT NULL,"
+    "destination_target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,"
+    "destination_object_key TEXT NOT NULL,"
+    "state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN('queued','copying','verifying','committing','cleanup_pending','retry_wait','completed','failed','cancelled')),"
+    "checksum_mode TEXT NOT NULL DEFAULT 'sha256' CHECK(checksum_mode IN('sha256')),"
+    "checksum TEXT NOT NULL DEFAULT '',bytes_total INTEGER NOT NULL DEFAULT 0 CHECK(bytes_total>=0),"
+    "bytes_copied INTEGER NOT NULL DEFAULT 0 CHECK(bytes_copied>=0),"
+    "attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count>=0),"
+    "max_attempts INTEGER NOT NULL DEFAULT 5 CHECK(max_attempts BETWEEN 1 AND 20),"
+    "next_attempt_at INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',"
+    "revision INTEGER NOT NULL DEFAULT 1,created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),started_at INTEGER,completed_at INTEGER,"
+    "CHECK(source_target_uuid<>destination_target_uuid));"
+    "CREATE UNIQUE INDEX idx_storage_migration_one_active_recording ON storage_migration_jobs(recording_id) WHERE state NOT IN('completed','failed','cancelled');"
+    "CREATE INDEX idx_storage_migration_due ON storage_migration_jobs(state,next_attempt_at,created_at);"
+    "CREATE INDEX idx_storage_migration_destination ON storage_migration_jobs(destination_target_uuid,state);";
+
+static const char migration_0068_down[] =
+    "DROP INDEX IF EXISTS idx_storage_migration_destination;"
+    "DROP INDEX IF EXISTS idx_storage_migration_due;"
+    "DROP INDEX IF EXISTS idx_storage_migration_one_active_recording;"
+    "DROP TABLE IF EXISTS storage_migration_jobs;";
+
+static const char migration_0069_up[] =
+    "ALTER TABLE streams ADD COLUMN playback_transport TEXT NOT NULL DEFAULT 'auto' "
+    "CHECK(playback_transport IN('auto','webrtc_only','mse_only','hls_only','webrtc_then_mse','mse_then_hls'));";
+
+static const char migration_0069_down[] =
+    "-- SQLite cannot drop a column while retaining compatibility with older builds.";
+
+static const char migration_0070_up[] =
+    "CREATE TABLE onvif_discovery_inventory("
+    "uuid TEXT PRIMARY KEY,endpoint TEXT NOT NULL,device_service TEXT NOT NULL,"
+    "media_service TEXT NOT NULL DEFAULT '',ptz_service TEXT NOT NULL DEFAULT '',"
+    "imaging_service TEXT NOT NULL DEFAULT '',manufacturer TEXT NOT NULL DEFAULT '',"
+    "model TEXT NOT NULL DEFAULT '',firmware_version TEXT NOT NULL DEFAULT '',"
+    "serial_number TEXT NOT NULL DEFAULT '',hardware_id TEXT NOT NULL DEFAULT '',"
+    "ip_address TEXT NOT NULL DEFAULT '',mac_address TEXT NOT NULL DEFAULT '' COLLATE NOCASE,"
+    "first_seen_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,"
+    "last_scan_network TEXT NOT NULL DEFAULT 'auto',"
+    "online INTEGER NOT NULL DEFAULT 1 CHECK(online IN(0,1)),"
+    "claim_state TEXT NOT NULL DEFAULT 'unclaimed' CHECK(claim_state IN('unclaimed','claimed','ignored')),"
+    "claimed_camera_uuid TEXT REFERENCES streams(camera_uuid) ON DELETE SET NULL,"
+    "duplicate_suspected INTEGER NOT NULL DEFAULT 0 CHECK(duplicate_suspected IN(0,1)),"
+    "revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>=1),"
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')));"
+    "CREATE INDEX idx_onvif_inventory_seen ON onvif_discovery_inventory(last_seen_at DESC,uuid);"
+    "CREATE INDEX idx_onvif_inventory_serial ON onvif_discovery_inventory(serial_number) WHERE serial_number!='';"
+    "CREATE INDEX idx_onvif_inventory_mac ON onvif_discovery_inventory(mac_address) WHERE mac_address!='';"
+    "CREATE INDEX idx_onvif_inventory_endpoint ON onvif_discovery_inventory(endpoint);"
+    "CREATE INDEX idx_onvif_inventory_claim ON onvif_discovery_inventory(claim_state,online,last_seen_at DESC);"
+    "CREATE TABLE onvif_discovery_addresses("
+    "inventory_uuid TEXT NOT NULL REFERENCES onvif_discovery_inventory(uuid) ON DELETE CASCADE,"
+    "address_type TEXT NOT NULL CHECK(address_type IN('endpoint','service','ip')),"
+    "address TEXT NOT NULL,first_seen_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,"
+    "PRIMARY KEY(inventory_uuid,address_type,address));"
+    "CREATE INDEX idx_onvif_discovery_addresses_address ON onvif_discovery_addresses(address,inventory_uuid);"
+    "CREATE TRIGGER trg_onvif_inventory_unclaim_deleted_stream BEFORE DELETE ON streams FOR EACH ROW BEGIN "
+    "UPDATE onvif_discovery_inventory SET claim_state='unclaimed',claimed_camera_uuid=NULL,"
+    "revision=revision+1,updated_at=strftime('%s','now') WHERE claimed_camera_uuid=OLD.camera_uuid;END;";
+
+static const char migration_0070_down[] =
+    "DROP TRIGGER IF EXISTS trg_onvif_inventory_unclaim_deleted_stream;"
+    "DROP INDEX IF EXISTS idx_onvif_discovery_addresses_address;"
+    "DROP TABLE IF EXISTS onvif_discovery_addresses;"
+    "DROP INDEX IF EXISTS idx_onvif_inventory_claim;"
+    "DROP INDEX IF EXISTS idx_onvif_inventory_endpoint;"
+    "DROP INDEX IF EXISTS idx_onvif_inventory_mac;"
+    "DROP INDEX IF EXISTS idx_onvif_inventory_serial;"
+    "DROP INDEX IF EXISTS idx_onvif_inventory_seen;"
+    "DROP TABLE IF EXISTS onvif_discovery_inventory;";
+
+static const char migration_0071_up[] =
+    "ALTER TABLE storage_targets ADD COLUMN migration_bandwidth_bps INTEGER NOT NULL DEFAULT 0\n    CHECK (migration_bandwidth_bps = 0 OR migration_bandwidth_bps >= 65536);\nALTER TABLE storage_targets ADD COLUMN archival_window_start_minute INTEGER NOT NULL DEFAULT 0\n    CHECK (archival_window_start_minute BETWEEN 0 AND 1439);\nALTER TABLE storage_targets ADD COLUMN archival_window_end_minute INTEGER NOT NULL DEFAULT 0\n    CHECK (archival_window_end_minute BETWEEN 0 AND 1439);\nALTER TABLE storage_targets ADD COLUMN replica_count INTEGER NOT NULL DEFAULT 0\n    CHECK (replica_count >= 0);\nALTER TABLE storage_targets ADD COLUMN replica_bytes INTEGER NOT NULL DEFAULT 0\n    CHECK (replica_bytes >= 0);\n\nCREATE TABLE storage_migration_jobs_v2 (\n    uuid TEXT PRIMARY KEY,\n    recording_id INTEGER NOT NULL\n        REFERENCES recordings(id) ON DELETE CASCADE,\n    owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,\n    operation TEXT NOT NULL DEFAULT 'move'\n        CHECK (operation IN ('move', 'copy')),\n    source_target_uuid TEXT NOT NULL\n        REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n    source_object_key TEXT NOT NULL,\n    destination_target_uuid TEXT NOT NULL\n        REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n    destination_object_key TEXT NOT NULL,\n    state TEXT NOT NULL DEFAULT 'queued'\n        CHECK (state IN ('queued', 'copying', 'verifying', 'committing',\n                         'cleanup_pending', 'retry_wait', 'completed',\n                         'failed', 'cancelled')),\n    checksum_mode TEXT NOT NULL DEFAULT 'sha256'\n        CHECK (checksum_mode IN ('sha256')),\n    checksum TEXT NOT NULL DEFAULT '',\n    bytes_total INTEGER NOT NULL DEFAULT 0 CHECK (bytes_total >= 0),\n    bytes_copied INTEGER NOT NULL DEFAULT 0 CHECK (bytes_copied >= 0),\n    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),\n    max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 20),\n    next_attempt_at INTEGER NOT NULL DEFAULT 0,\n    last_error TEXT NOT NULL DEFAULT '',\n    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),\n    bandwidth_limit_bps INTEGER NOT NULL DEFAULT 0\n        CHECK (bandwidth_limit_bps = 0 OR bandwidth_limit_bps >= 65536),\n    window_start_minute INTEGER NOT NULL DEFAULT 0\n        CHECK (window_start_minute BETWEEN 0 AND 1439),\n    window_end_minute INTEGER NOT NULL DEFAULT 0\n        CHECK (window_end_minute BETWEEN 0 AND 1439),\n    revision INTEGER NOT NULL DEFAULT 1,\n    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n    started_at INTEGER,\n    completed_at INTEGER,\n    CHECK (source_target_uuid <> destination_target_uuid)\n);\n\nINSERT INTO storage_migration_jobs_v2(\n    uuid, recording_id, owner_user_id, operation, source_target_uuid,\n    source_object_key, destination_target_uuid, destination_object_key, state,\n    checksum_mode, checksum, bytes_total, bytes_copied, attempt_count,\n    max_attempts, next_attempt_at, last_error, revision, created_at, updated_at,\n    started_at, completed_at)\nSELECT uuid, recording_id, owner_user_id, operation, source_target_uuid,\n       source_object_key, destination_target_uuid, destination_object_key, state,\n       checksum_mode, checksum, bytes_total, bytes_copied, attempt_count,\n       max_attempts, next_attempt_at, last_error, revision, created_at, updated_at,\n       started_at, completed_at\nFROM storage_migration_jobs;\n\nDROP TABLE storage_migration_jobs;\nALTER TABLE storage_migration_jobs_v2 RENAME TO storage_migration_jobs;\n\nCREATE UNIQUE INDEX idx_storage_migration_one_active_recording\n    ON storage_migration_jobs(recording_id)\n    WHERE state NOT IN ('completed', 'failed', 'cancelled');\nCREATE INDEX idx_storage_migration_due\n    ON storage_migration_jobs(state, next_attempt_at, created_at);\nCREATE INDEX idx_storage_migration_destination\n    ON storage_migration_jobs(destination_target_uuid, state);\n\nCREATE TABLE storage_recording_copies (\n    uuid TEXT PRIMARY KEY,\n    recording_id INTEGER NOT NULL\n        REFERENCES recordings(id) ON DELETE CASCADE,\n    target_uuid TEXT NOT NULL\n        REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n    object_key TEXT NOT NULL,\n    checksum_mode TEXT NOT NULL DEFAULT 'sha256'\n        CHECK (checksum_mode IN ('sha256')),\n    checksum TEXT NOT NULL,\n    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),\n    verified_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n    UNIQUE(recording_id, target_uuid),\n    UNIQUE(target_uuid, object_key)\n);\n\nCREATE INDEX idx_storage_recording_copies_recording\n    ON storage_recording_copies(recording_id);\nCREATE INDEX idx_storage_recording_copies_target\n    ON storage_recording_copies(target_uuid, recording_id);\n\nCREATE TRIGGER trg_storage_recording_copy_insert\nAFTER INSERT ON storage_recording_copies\nBEGIN\n    UPDATE storage_targets\n    SET replica_count = replica_count + 1,\n        replica_bytes = replica_bytes + NEW.size_bytes\n    WHERE uuid = NEW.target_uuid;\nEND;\n\nCREATE TRIGGER trg_storage_recording_copy_delete\nAFTER DELETE ON storage_recording_copies\nBEGIN\n    UPDATE storage_targets\n    SET replica_count = MAX(replica_count - 1, 0),\n        replica_bytes = MAX(replica_bytes - OLD.size_bytes, 0)\n    WHERE uuid = OLD.target_uuid;\nEND;";
+
+static const char migration_0071_down[] =
+    "DROP TRIGGER IF EXISTS trg_storage_recording_copy_delete;\nDROP TRIGGER IF EXISTS trg_storage_recording_copy_insert;\nDROP INDEX IF EXISTS idx_storage_recording_copies_target;\nDROP INDEX IF EXISTS idx_storage_recording_copies_recording;\nDROP TABLE IF EXISTS storage_recording_copies;\n\nCREATE TABLE storage_migration_jobs_v1 (\n    uuid TEXT PRIMARY KEY,\n    recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,\n    owner_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,\n    operation TEXT NOT NULL DEFAULT 'move' CHECK (operation IN ('move')),\n    source_target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n    source_object_key TEXT NOT NULL,\n    destination_target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n    destination_object_key TEXT NOT NULL,\n    state TEXT NOT NULL DEFAULT 'queued'\n        CHECK (state IN ('queued', 'copying', 'verifying', 'committing',\n                         'cleanup_pending', 'retry_wait', 'completed',\n                         'failed', 'cancelled')),\n    checksum_mode TEXT NOT NULL DEFAULT 'sha256' CHECK (checksum_mode IN ('sha256')),\n    checksum TEXT NOT NULL DEFAULT '',\n    bytes_total INTEGER NOT NULL DEFAULT 0 CHECK (bytes_total >= 0),\n    bytes_copied INTEGER NOT NULL DEFAULT 0 CHECK (bytes_copied >= 0),\n    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),\n    max_attempts INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 20),\n    next_attempt_at INTEGER NOT NULL DEFAULT 0,\n    last_error TEXT NOT NULL DEFAULT '',\n    revision INTEGER NOT NULL DEFAULT 1,\n    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n    started_at INTEGER,\n    completed_at INTEGER,\n    CHECK (source_target_uuid <> destination_target_uuid)\n);\nINSERT INTO storage_migration_jobs_v1\nSELECT uuid, recording_id, owner_user_id, operation, source_target_uuid,\n       source_object_key, destination_target_uuid, destination_object_key, state,\n       checksum_mode, checksum, bytes_total, bytes_copied, attempt_count,\n       max_attempts, next_attempt_at, last_error, revision, created_at, updated_at,\n       started_at, completed_at\nFROM storage_migration_jobs WHERE operation = 'move';\nDROP TABLE storage_migration_jobs;\nALTER TABLE storage_migration_jobs_v1 RENAME TO storage_migration_jobs;\nCREATE UNIQUE INDEX idx_storage_migration_one_active_recording\n    ON storage_migration_jobs(recording_id)\n    WHERE state NOT IN ('completed', 'failed', 'cancelled');\nCREATE INDEX idx_storage_migration_due\n    ON storage_migration_jobs(state, next_attempt_at, created_at);\nCREATE INDEX idx_storage_migration_destination\n    ON storage_migration_jobs(destination_target_uuid, state);\n\n-- Target control columns are intentionally retained on rollback; older code\n-- ignores additive columns and preserving them avoids a lossy table rebuild.";
+
+static const char migration_0072_up[] =
+    "CREATE TABLE storage_pools (\n"
+    "    uuid TEXT PRIMARY KEY,\n"
+    "    name TEXT NOT NULL UNIQUE COLLATE NOCASE,\n"
+    "    strategy TEXT NOT NULL DEFAULT 'most_free' CHECK (strategy IN ('most_free', 'round_robin', 'priority')),\n"
+    "    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),\n"
+    "    allocation_cursor INTEGER NOT NULL DEFAULT 0 CHECK (allocation_cursor >= 0),\n"
+    "    revision INTEGER NOT NULL DEFAULT 1,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "CREATE TABLE storage_pool_members (\n"
+    "    pool_uuid TEXT NOT NULL REFERENCES storage_pools(uuid) ON DELETE CASCADE,\n"
+    "    target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n"
+    "    position INTEGER NOT NULL DEFAULT 0,\n"
+    "    weight INTEGER NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 1000),\n"
+    "    PRIMARY KEY(pool_uuid, target_uuid)\n"
+    ");\n"
+    "CREATE INDEX idx_storage_pool_members_order ON storage_pool_members(pool_uuid, position, target_uuid);\n"
+    "ALTER TABLE storage_policies ADD COLUMN primary_pool_uuid TEXT REFERENCES storage_pools(uuid) ON DELETE RESTRICT;\n"
+    "ALTER TABLE storage_policies ADD COLUMN minimum_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (minimum_retention_days BETWEEN 0 AND 36500);\n"
+    "ALTER TABLE storage_policies ADD COLUMN desired_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (desired_retention_days BETWEEN 0 AND 36500);\n"
+    "ALTER TABLE storage_policies ADD COLUMN maximum_retention_days INTEGER NOT NULL DEFAULT 0 CHECK (maximum_retention_days BETWEEN 0 AND 36500);\n"
+    "ALTER TABLE storage_policies ADD COLUMN required_copy_count INTEGER NOT NULL DEFAULT 1 CHECK (required_copy_count BETWEEN 1 AND 8);\n"
+    "ALTER TABLE storage_policies ADD COLUMN replication_pool_uuid TEXT REFERENCES storage_pools(uuid) ON DELETE RESTRICT;\n"
+    "ALTER TABLE storage_policies ADD COLUMN migration_after_days INTEGER NOT NULL DEFAULT 0 CHECK (migration_after_days BETWEEN 0 AND 36500);\n"
+    "ALTER TABLE storage_policies ADD COLUMN migration_target_uuid TEXT REFERENCES storage_targets(uuid) ON DELETE RESTRICT;\n"
+    "ALTER TABLE storage_policies ADD COLUMN pressure_priority INTEGER NOT NULL DEFAULT 100 CHECK (pressure_priority BETWEEN -1000000 AND 1000000);\n"
+    "CREATE TABLE storage_policy_violations (\n"
+    "    uuid TEXT PRIMARY KEY,\n"
+    "    policy_uuid TEXT NOT NULL REFERENCES storage_policies(uuid) ON DELETE CASCADE,\n"
+    "    recording_id INTEGER REFERENCES recordings(id) ON DELETE CASCADE,\n"
+    "    camera_uuid TEXT,\n"
+    "    scope_key TEXT NOT NULL,\n"
+    "    violation_type TEXT NOT NULL CHECK (violation_type IN ('copy_count', 'minimum_retention', 'target_unavailable', 'migration_failed')),\n"
+    "    details TEXT NOT NULL DEFAULT '',\n"
+    "    first_seen_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    last_seen_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),\n"
+    "    resolved_at INTEGER,\n"
+    "    UNIQUE(policy_uuid, scope_key, violation_type)\n"
+    ");\n"
+    "CREATE INDEX idx_storage_policy_violations_active ON storage_policy_violations(policy_uuid, resolved_at, violation_type);";
+
+static const char migration_0072_down[] =
+    "DROP INDEX IF EXISTS idx_storage_policy_violations_active;\n"
+    "DROP TABLE IF EXISTS storage_policy_violations;";
+
+static const char migration_0073_up[] =
+    "ALTER TABLE streams ADD COLUMN eptz_config TEXT NOT NULL DEFAULT '' "
+    "CHECK(length(eptz_config) <= 1023);";
+
+static const char migration_0073_down[] =
+    "-- SQLite cannot drop a column while retaining compatibility with older builds.";
+
+static const char migration_0074_up[] =
+    "CREATE TABLE user_workspace_preferences (\n"
+    "    owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,\n"
+    "    workspace_key TEXT NOT NULL CHECK (workspace_key IN "
+    "('live.navigator','investigation')),\n"
+    "    is_visible INTEGER NOT NULL CHECK (is_visible IN (0, 1)),\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "CREATE UNIQUE INDEX idx_user_workspace_preferences_owner_key "
+    "ON user_workspace_preferences(COALESCE(owner_user_id, 0), workspace_key);\n"
+    "CREATE TABLE camera_observations (\n"
+    "    camera_uuid TEXT PRIMARY KEY REFERENCES streams(camera_uuid) "
+    "ON DELETE CASCADE,\n"
+    "    first_video_at INTEGER NOT NULL DEFAULT 0,\n"
+    "    last_video_at INTEGER NOT NULL DEFAULT 0,\n"
+    "    last_recording_at INTEGER NOT NULL DEFAULT 0,\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "CREATE INDEX idx_camera_observations_last_video "
+    "ON camera_observations(last_video_at DESC, camera_uuid);\n"
+    "INSERT INTO camera_observations(camera_uuid, first_video_at, "
+    "last_video_at, last_recording_at) "
+    "SELECT r.camera_uuid, MIN(r.start_time), "
+    "MAX(COALESCE(r.end_time, r.start_time)), "
+    "MAX(COALESCE(r.end_time, r.start_time)) "
+    "FROM recordings r JOIN streams s ON s.camera_uuid = r.camera_uuid "
+    "WHERE r.camera_uuid IS NOT NULL AND r.camera_uuid <> '' "
+    "AND r.is_complete = 1 GROUP BY r.camera_uuid;";
+
+static const char migration_0074_down[] =
+    "DROP INDEX IF EXISTS idx_camera_observations_last_video;\n"
+    "DROP TABLE IF EXISTS camera_observations;\n"
+    "DROP INDEX IF EXISTS idx_user_workspace_preferences_owner_key;\n"
+    "DROP TABLE IF EXISTS user_workspace_preferences;";
+
+static const char migration_0075_up[] =
+    "CREATE TABLE live_saved_layouts ("
+    "uuid TEXT PRIMARY KEY,"
+    "owner_user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,"
+    "name TEXT NOT NULL COLLATE NOCASE,"
+    "is_shared INTEGER NOT NULL DEFAULT 0 CHECK (is_shared IN (0,1)),"
+    "location_uuid TEXT REFERENCES camera_locations(uuid) ON DELETE SET NULL,"
+    "availability TEXT NOT NULL DEFAULT 'live' CHECK (availability IN "
+    "('all','live','offline','never_connected','disabled')),"
+    "columns INTEGER NOT NULL CHECK (columns BETWEEN 1 AND 9),"
+    "rows INTEGER NOT NULL CHECK (rows BETWEEN 1 AND 9),"
+    "camera_slots_json TEXT NOT NULL DEFAULT '[]',"
+    "revision INTEGER NOT NULL DEFAULT 1,"
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
+    "CHECK (columns * rows <= 36));"
+    "CREATE UNIQUE INDEX idx_live_saved_layouts_owner_name ON "
+    "live_saved_layouts(COALESCE(owner_user_id,0),name COLLATE NOCASE);"
+    "CREATE INDEX idx_live_saved_layouts_visible ON "
+    "live_saved_layouts(is_shared,owner_user_id,name COLLATE NOCASE);";
+
+static const char migration_0075_down[] =
+    "DROP INDEX IF EXISTS idx_live_saved_layouts_visible;"
+    "DROP INDEX IF EXISTS idx_live_saved_layouts_owner_name;"
+    "DROP TABLE IF EXISTS live_saved_layouts;";
+
+static const char migration_0076_up[] =
+    "CREATE TABLE operator_floor_plans ("
+    "uuid TEXT PRIMARY KEY,"
+    "name TEXT NOT NULL COLLATE NOCASE,"
+    "location_uuid TEXT REFERENCES camera_locations(uuid) ON DELETE SET NULL,"
+    "parent_plan_uuid TEXT REFERENCES operator_floor_plans(uuid) ON DELETE SET NULL,"
+    "canvas_width INTEGER NOT NULL DEFAULT 1200 CHECK (canvas_width BETWEEN 400 AND 4000),"
+    "canvas_height INTEGER NOT NULL DEFAULT 800 CHECK (canvas_height BETWEEN 300 AND 4000),"
+    "revision INTEGER NOT NULL DEFAULT 1,"
+    "created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));"
+    "CREATE UNIQUE INDEX idx_operator_floor_plans_name ON "
+    "operator_floor_plans(name COLLATE NOCASE);"
+    "CREATE INDEX idx_operator_floor_plans_location ON "
+    "operator_floor_plans(location_uuid,name COLLATE NOCASE);"
+    "CREATE TABLE operator_floor_plan_cameras ("
+    "plan_uuid TEXT NOT NULL REFERENCES operator_floor_plans(uuid) ON DELETE CASCADE,"
+    "camera_uuid TEXT NOT NULL REFERENCES streams(camera_uuid) ON DELETE CASCADE,"
+    "x REAL NOT NULL CHECK (x >= 0.0 AND x <= 1.0),"
+    "y REAL NOT NULL CHECK (y >= 0.0 AND y <= 1.0),"
+    "rotation REAL NOT NULL DEFAULT 0.0 CHECK (rotation >= -180.0 AND rotation <= 180.0),"
+    "fov REAL NOT NULL DEFAULT 65.0 CHECK (fov >= 1.0 AND fov <= 180.0),"
+    "PRIMARY KEY (plan_uuid,camera_uuid));"
+    "CREATE INDEX idx_operator_floor_plan_cameras_camera ON "
+    "operator_floor_plan_cameras(camera_uuid,plan_uuid);";
+
+static const char migration_0076_down[] =
+    "DROP INDEX IF EXISTS idx_operator_floor_plan_cameras_camera;"
+    "DROP TABLE IF EXISTS operator_floor_plan_cameras;"
+    "DROP INDEX IF EXISTS idx_operator_floor_plans_location;"
+    "DROP INDEX IF EXISTS idx_operator_floor_plans_name;"
+    "DROP TABLE IF EXISTS operator_floor_plans;";
+
+static const char migration_0077_up[] =
+    "CREATE TABLE stream_detection_engines("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "stream_id INTEGER NOT NULL REFERENCES streams(id) ON DELETE CASCADE,"
+    "engine_key TEXT NOT NULL,"
+    "engine_type TEXT NOT NULL CHECK(engine_type IN('motion','object','onvif','api','external')),"
+    "model_path TEXT NOT NULL DEFAULT '',"
+    "enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN(0,1)),"
+    "threshold REAL NOT NULL DEFAULT 0.5 CHECK(threshold>=0.0 AND threshold<=1.0),"
+    "interval_seconds INTEGER NOT NULL DEFAULT 5 CHECK(interval_seconds BETWEEN 1 AND 86400),"
+    "sort_order INTEGER NOT NULL DEFAULT 0,"
+    "config_json TEXT NOT NULL DEFAULT '{}',"
+    "created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "updated_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),"
+    "UNIQUE(stream_id,engine_key));"
+    "CREATE INDEX idx_stream_detection_engines_stream_order ON "
+    "stream_detection_engines(stream_id,enabled DESC,sort_order,id);"
+    "INSERT INTO stream_detection_engines(stream_id,engine_key,engine_type,model_path,enabled,"
+    "threshold,interval_seconds,sort_order,config_json) "
+    "SELECT id,'legacy-primary',CASE WHEN detection_model='motion' THEN 'motion' "
+    "WHEN detection_model='onvif' THEN 'onvif' WHEN detection_model='api-detection' "
+    "OR detection_model LIKE 'http://%' OR detection_model LIKE 'https://%' THEN 'api' "
+    "ELSE 'object' END,detection_model,1,CASE WHEN detection_threshold BETWEEN 0.0 AND 1.0 "
+    "THEN detection_threshold ELSE 0.5 END,CASE WHEN detection_interval BETWEEN 1 AND 86400 "
+    "THEN detection_interval ELSE 5 END,0,'{}' FROM streams "
+    "WHERE detection_model IS NOT NULL AND trim(detection_model)<>'';"
+    "CREATE TRIGGER trg_stream_detection_engines_after_insert AFTER INSERT ON streams "
+    "WHEN NEW.detection_model IS NOT NULL AND trim(NEW.detection_model)<>'' BEGIN "
+    "INSERT INTO stream_detection_engines(stream_id,engine_key,engine_type,model_path,enabled,"
+    "threshold,interval_seconds,sort_order,config_json) VALUES(NEW.id,'legacy-primary',"
+    "CASE WHEN NEW.detection_model='motion' THEN 'motion' WHEN NEW.detection_model='onvif' "
+    "THEN 'onvif' WHEN NEW.detection_model='api-detection' OR NEW.detection_model LIKE 'http://%' "
+    "OR NEW.detection_model LIKE 'https://%' THEN 'api' ELSE 'object' END,NEW.detection_model,1,"
+    "CASE WHEN NEW.detection_threshold BETWEEN 0.0 AND 1.0 THEN NEW.detection_threshold ELSE 0.5 END,"
+    "CASE WHEN NEW.detection_interval BETWEEN 1 AND 86400 THEN NEW.detection_interval ELSE 5 END,0,'{}'); END;"
+    "CREATE TRIGGER trg_stream_detection_engines_after_update AFTER UPDATE OF detection_model,"
+    "detection_threshold,detection_interval ON streams BEGIN "
+    "DELETE FROM stream_detection_engines WHERE stream_id=NEW.id AND engine_key='legacy-primary' "
+    "AND(NEW.detection_model IS NULL OR trim(NEW.detection_model)='');"
+    "INSERT INTO stream_detection_engines(stream_id,engine_key,engine_type,model_path,enabled,"
+    "threshold,interval_seconds,sort_order,config_json) SELECT NEW.id,'legacy-primary',"
+    "CASE WHEN NEW.detection_model='motion' THEN 'motion' WHEN NEW.detection_model='onvif' THEN 'onvif' "
+    "WHEN NEW.detection_model='api-detection' OR NEW.detection_model LIKE 'http://%' "
+    "OR NEW.detection_model LIKE 'https://%' THEN 'api' ELSE 'object' END,NEW.detection_model,1,"
+    "CASE WHEN NEW.detection_threshold BETWEEN 0.0 AND 1.0 THEN NEW.detection_threshold ELSE 0.5 END,"
+    "CASE WHEN NEW.detection_interval BETWEEN 1 AND 86400 THEN NEW.detection_interval ELSE 5 END,0,'{}' "
+    "WHERE NEW.detection_model IS NOT NULL AND trim(NEW.detection_model)<>'' "
+    "ON CONFLICT(stream_id,engine_key) DO UPDATE SET engine_type=excluded.engine_type,"
+    "model_path=excluded.model_path,enabled=excluded.enabled,threshold=excluded.threshold,"
+    "interval_seconds=excluded.interval_seconds,updated_at=strftime('%s','now'); END;";
+
+static const char migration_0077_down[] =
+    "DROP TRIGGER IF EXISTS trg_stream_detection_engines_after_update;"
+    "DROP TRIGGER IF EXISTS trg_stream_detection_engines_after_insert;"
+    "DROP INDEX IF EXISTS idx_stream_detection_engines_stream_order;"
+    "DROP TABLE IF EXISTS stream_detection_engines;";
+
+static const char migration_0078_up[] =
+    "CREATE TABLE lpr_reads("
+    "uuid TEXT PRIMARY KEY,camera_uuid TEXT NOT NULL,stream_name TEXT NOT NULL,"
+    "observed_at_ms INTEGER NOT NULL,received_at_ms INTEGER NOT NULL,"
+    "source TEXT NOT NULL CHECK(source IN('onvif_profile_m','onvif_vendor','vendor_api','metadata_track')),"
+    "vendor_topic TEXT NOT NULL DEFAULT '',plate_nonce BLOB NOT NULL CHECK(length(plate_nonce)=12),"
+    "plate_ciphertext BLOB NOT NULL,plate_tag BLOB NOT NULL CHECK(length(plate_tag)=16),"
+    "plate_exact_hmac BLOB NOT NULL CHECK(length(plate_exact_hmac)=32),"
+    "dedupe_hmac BLOB NOT NULL CHECK(length(dedupe_hmac)=32),"
+    "confidence REAL CHECK(confidence IS NULL OR(confidence>=0.0 AND confidence<=1.0)),"
+    "country TEXT,region TEXT,plate_type TEXT,direction TEXT,lane TEXT,vehicle_type TEXT,"
+    "vehicle_color TEXT,object_id TEXT,correlation_id TEXT,bbox_left REAL,bbox_top REAL,"
+    "bbox_right REAL,bbox_bottom REAL,recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,"
+    "created_at INTEGER NOT NULL DEFAULT(strftime('%s','now')),UNIQUE(dedupe_hmac));"
+    "CREATE INDEX idx_lpr_reads_camera_time ON lpr_reads(camera_uuid,observed_at_ms DESC);"
+    "CREATE INDEX idx_lpr_reads_exact_time ON lpr_reads(plate_exact_hmac,observed_at_ms DESC);"
+    "CREATE INDEX idx_lpr_reads_retention ON lpr_reads(received_at_ms);"
+    "INSERT OR IGNORE INTO system_settings(key,value) VALUES('lpr_retention_days','30');"
+    "INSERT INTO authz_actions(action_key,category,description,camera_scoped,destructive,sort_order,bit_index) VALUES"
+    "('lpr.read','License plates','View protected plate values',1,0,160,15),"
+    "('lpr.search','License plates','Search protected plate reads',1,0,170,16),"
+    "('lpr.export','License plates','Export protected plate reads',1,0,180,17),"
+    "('lpr.delete','License plates','Permanently delete protected plate reads',1,1,190,18);"
+    "INSERT INTO authz_role_actions(role_uuid,action_key) SELECT "
+    "'00000000-0000-4000-8000-000000000001',action_key FROM authz_actions "
+    "WHERE action_key IN('lpr.read','lpr.search','lpr.export','lpr.delete');";
+
+static const char migration_0078_down[] =
+    "DELETE FROM authz_role_actions WHERE action_key IN('lpr.read','lpr.search','lpr.export','lpr.delete');"
+    "DELETE FROM authz_actions WHERE action_key IN('lpr.read','lpr.search','lpr.export','lpr.delete');"
+    "DELETE FROM system_settings WHERE key='lpr_retention_days';"
+    "DROP INDEX IF EXISTS idx_lpr_reads_retention;"
+    "DROP INDEX IF EXISTS idx_lpr_reads_exact_time;"
+    "DROP INDEX IF EXISTS idx_lpr_reads_camera_time;"
+    "DROP TABLE IF EXISTS lpr_reads;";
+
+static const char migration_0079_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_detections_stream_label "
+    "ON detections(stream_name,label) "
+    "WHERE label IS NOT NULL AND TRIM(label)<>'';";
+
+static const char migration_0079_down[] =
+    "DROP INDEX IF EXISTS idx_detections_stream_label;";
+
+static const char migration_0080_up[] =
+    "ALTER TABLE operator_floor_plans ADD COLUMN background_mime TEXT "
+    "CHECK (background_mime IS NULL OR background_mime IN ('image/png', "
+    "'image/jpeg'));";
+
+static const char migration_0080_down[] =
+    "ALTER TABLE operator_floor_plans DROP COLUMN background_mime;";
+
+static const char migration_0081_up[] =
+    "CREATE TABLE system_health_process_runs (\n"
+    "    run_id TEXT PRIMARY KEY\n"
+    "        CHECK (length(run_id) = 36 AND substr(run_id, 9, 1) = '-'\n"
+    "            AND substr(run_id, 14, 1) = '-' AND substr(run_id, 19, 1) = '-'\n"
+    "            AND substr(run_id, 24, 1) = '-'),\n"
+    "    boot_id TEXT NOT NULL\n"
+    "        CHECK (length(boot_id) BETWEEN 1 AND 63\n"
+    "            AND boot_id NOT GLOB '*[^A-Za-z0-9_.:-]*'),\n"
+    "    started_at_ms INTEGER NOT NULL CHECK (started_at_ms > 0),\n"
+    "    closed_at_ms INTEGER CHECK (\n"
+    "        closed_at_ms IS NULL OR closed_at_ms >= started_at_ms),\n"
+    "    clean_close INTEGER NOT NULL DEFAULT 0 CHECK (clean_close IN (0, 1)),\n"
+    "    CHECK ((clean_close = 0 AND closed_at_ms IS NULL)\n"
+    "        OR (clean_close = 1 AND closed_at_ms IS NOT NULL))\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX idx_system_health_runs_latest\n"
+    "ON system_health_process_runs(started_at_ms DESC, run_id DESC);\n"
+    "\n"
+    "CREATE TABLE system_health_incidents (\n"
+    "    uuid TEXT PRIMARY KEY\n"
+    "        CHECK (length(uuid) = 36 AND substr(uuid, 9, 1) = '-'\n"
+    "            AND substr(uuid, 14, 1) = '-' AND substr(uuid, 19, 1) = '-'\n"
+    "            AND substr(uuid, 24, 1) = '-'),\n"
+    "    condition_code TEXT NOT NULL CHECK (condition_code IN (\n"
+    "        'memory.available_low', 'memory.oom_kill', 'memory.swap_thrash',\n"
+    "        'cpu.saturation', 'cpu.throttled', 'io.pressure',\n"
+    "        'filesystem.bytes_low', 'filesystem.inodes_low',\n"
+    "        'filesystem.read_only', 'filesystem.write_failed', 'thermal.high',\n"
+    "        'network.link_down', 'network.error_rate',\n"
+    "        'clock.unsynchronized', 'clock.jump', 'process.fd_exhaustion',\n"
+    "        'process.pid_exhaustion', 'process.allocation_failed',\n"
+    "        'storage.device_prefail', 'storage.device_critical',\n"
+    "        'hardware.ecc_corrected', 'hardware.ecc_uncorrectable',\n"
+    "        'hardware.fan_failed', 'hardware.power_unstable',\n"
+    "        'health.collector_stale', 'system.unexpected_restart',\n"
+    "        'event.delivery_degraded')),\n"
+    "    subject TEXT NOT NULL CHECK (length(subject) BETWEEN 1 AND 63\n"
+    "        AND subject NOT GLOB '*[^A-Za-z0-9_.:-]*'),\n"
+    "    scope TEXT NOT NULL CHECK (\n"
+    "        scope IN ('process', 'container', 'host', 'filesystem', 'device')),\n"
+    "    state TEXT NOT NULL CHECK (state IN ('open', 'recovering', 'closed')),\n"
+    "    severity TEXT NOT NULL CHECK (severity IN ('warning', 'error', 'critical')),\n"
+    "    first_seen_at_ms INTEGER NOT NULL CHECK (first_seen_at_ms > 0),\n"
+    "    last_seen_at_ms INTEGER NOT NULL CHECK (last_seen_at_ms >= first_seen_at_ms),\n"
+    "    closed_at_ms INTEGER,\n"
+    "    last_observation_json TEXT NOT NULL\n"
+    "        CHECK (length(last_observation_json) BETWEEN 2 AND 2048),\n"
+    "    alert_event_id TEXT CHECK (alert_event_id IS NULL OR\n"
+    "        (length(alert_event_id) = 36 AND substr(alert_event_id, 9, 1) = '-'\n"
+    "            AND substr(alert_event_id, 14, 1) = '-'\n"
+    "            AND substr(alert_event_id, 19, 1) = '-'\n"
+    "            AND substr(alert_event_id, 24, 1) = '-')),\n"
+    "    recovery_event_id TEXT CHECK (recovery_event_id IS NULL OR\n"
+    "        (length(recovery_event_id) = 36 AND substr(recovery_event_id, 9, 1) = '-'\n"
+    "            AND substr(recovery_event_id, 14, 1) = '-'\n"
+    "            AND substr(recovery_event_id, 19, 1) = '-'\n"
+    "            AND substr(recovery_event_id, 24, 1) = '-')),\n"
+    "    reconciliation_state TEXT NOT NULL DEFAULT 'none' CHECK (\n"
+    "        reconciliation_state IN ('none', 'alert_pending', 'recovery_pending',\n"
+    "                                 'reconciled', 'delivery_failed')),\n"
+    "    boot_id TEXT NOT NULL CHECK (length(boot_id) BETWEEN 1 AND 63\n"
+    "        AND boot_id NOT GLOB '*[^A-Za-z0-9_.:-]*'),\n"
+    "    run_id TEXT NOT NULL CHECK (length(run_id) = 36\n"
+    "        AND substr(run_id, 9, 1) = '-' AND substr(run_id, 14, 1) = '-'\n"
+    "        AND substr(run_id, 19, 1) = '-' AND substr(run_id, 24, 1) = '-'),\n"
+    "    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),\n"
+    "    CHECK ((state = 'closed' AND closed_at_ms IS NOT NULL\n"
+    "            AND closed_at_ms >= last_seen_at_ms)\n"
+    "        OR (state <> 'closed' AND closed_at_ms IS NULL))\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX idx_system_health_incidents_active\n"
+    "ON system_health_incidents(condition_code, subject)\n"
+    "WHERE state <> 'closed';\n"
+    "\n"
+    "CREATE INDEX idx_system_health_incidents_list\n"
+    "ON system_health_incidents(last_seen_at_ms DESC, uuid DESC);\n"
+    "\n"
+    "CREATE TABLE system_health_incident_transitions (\n"
+    "    id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    transition_uuid TEXT NOT NULL UNIQUE CHECK (length(transition_uuid) = 36\n"
+    "        AND substr(transition_uuid, 9, 1) = '-'\n"
+    "        AND substr(transition_uuid, 14, 1) = '-'\n"
+    "        AND substr(transition_uuid, 19, 1) = '-'\n"
+    "        AND substr(transition_uuid, 24, 1) = '-'),\n"
+    "    incident_uuid TEXT NOT NULL REFERENCES system_health_incidents(uuid)\n"
+    "        ON DELETE CASCADE,\n"
+    "    kind TEXT NOT NULL CHECK (\n"
+    "        kind IN ('open', 'escalation', 'material_change', 'recovery', 'one_shot')),\n"
+    "    from_state TEXT CHECK (\n"
+    "        from_state IS NULL OR from_state IN ('open', 'recovering', 'closed')),\n"
+    "    to_state TEXT NOT NULL CHECK (to_state IN ('open', 'recovering', 'closed')),\n"
+    "    severity TEXT NOT NULL CHECK (severity IN ('warning', 'error', 'critical')),\n"
+    "    observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms > 0),\n"
+    "    safe_observation_json TEXT NOT NULL\n"
+    "        CHECK (length(safe_observation_json) BETWEEN 2 AND 2048),\n"
+    "    event_id TEXT CHECK (event_id IS NULL OR (length(event_id) = 36\n"
+    "        AND substr(event_id, 9, 1) = '-' AND substr(event_id, 14, 1) = '-'\n"
+    "        AND substr(event_id, 19, 1) = '-' AND substr(event_id, 24, 1) = '-')),\n"
+    "    reconciliation_state TEXT NOT NULL CHECK (\n"
+    "        reconciliation_state IN ('none', 'alert_pending', 'recovery_pending',\n"
+    "                                 'reconciled', 'delivery_failed')),\n"
+    "    boot_id TEXT NOT NULL CHECK (length(boot_id) BETWEEN 1 AND 63\n"
+    "        AND boot_id NOT GLOB '*[^A-Za-z0-9_.:-]*'),\n"
+    "    run_id TEXT NOT NULL CHECK (length(run_id) = 36\n"
+    "        AND substr(run_id, 9, 1) = '-' AND substr(run_id, 14, 1) = '-'\n"
+    "        AND substr(run_id, 19, 1) = '-' AND substr(run_id, 24, 1) = '-')\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX idx_system_health_transitions_incident\n"
+    "ON system_health_incident_transitions(\n"
+    "    incident_uuid, observed_at_ms DESC, id DESC);\n"
+    "\n"
+    "CREATE INDEX idx_system_health_transitions_retention\n"
+    "ON system_health_incident_transitions(observed_at_ms, id);";
+
+static const char migration_0081_down[] =
+    "DROP INDEX IF EXISTS idx_system_health_transitions_retention;\n"
+    "DROP INDEX IF EXISTS idx_system_health_transitions_incident;\n"
+    "DROP TABLE IF EXISTS system_health_incident_transitions;\n"
+    "DROP INDEX IF EXISTS idx_system_health_incidents_list;\n"
+    "DROP INDEX IF EXISTS idx_system_health_incidents_active;\n"
+    "DROP TABLE IF EXISTS system_health_incidents;\n"
+    "DROP INDEX IF EXISTS idx_system_health_runs_latest;\n"
+    "DROP TABLE IF EXISTS system_health_process_runs;";
+
+static const char migration_0082_up[] =
+    "ALTER TABLE event_destinations\n"
+    "ADD COLUMN status_topic_template TEXT NOT NULL DEFAULT '';";
+
+static const char migration_0082_down[] =
+    "ALTER TABLE event_destinations DROP COLUMN status_topic_template;";
+
+static const char migration_0083_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_detections_open_external_motion\n"
+    "ON detections(id)\n"
+    "WHERE source = 'external_motion' AND event_end_time IS NULL;";
+
+static const char migration_0083_down[] =
+    "DROP INDEX IF EXISTS idx_detections_open_external_motion;";
+
+static const char migration_0084_up[] =
+    "ALTER TABLE storage_targets RENAME COLUMN target_type TO legacy_target_type;\n"
+    "ALTER TABLE storage_targets ADD COLUMN target_type TEXT NOT NULL DEFAULT 'filesystem'\n"
+    "    CHECK (target_type IN ('filesystem','s3'));\n"
+    "ALTER TABLE storage_targets ADD COLUMN endpoint TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_targets ADD COLUMN region TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_targets ADD COLUMN bucket TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_targets ADD COLUMN credential_ref TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_targets ADD COLUMN archive_budget_bytes INTEGER NOT NULL DEFAULT 0\n"
+    "    CHECK (archive_budget_bytes >= 0);\n"
+    "\n"
+    "ALTER TABLE storage_policies ADD COLUMN archive_after_seconds INTEGER NOT NULL DEFAULT -1\n"
+    "    CHECK (archive_after_seconds BETWEEN -1 AND 2147483647);\n"
+    "ALTER TABLE storage_policies ADD COLUMN hot_residency_seconds INTEGER NOT NULL DEFAULT -1\n"
+    "    CHECK (hot_residency_seconds BETWEEN -1 AND 2147483647);\n"
+    "ALTER TABLE storage_policies ADD COLUMN archive_protected INTEGER NOT NULL DEFAULT 0\n"
+    "    CHECK (archive_protected IN (0,1));\n"
+    "ALTER TABLE storage_policies ADD COLUMN archive_on_pressure INTEGER NOT NULL DEFAULT 0\n"
+    "    CHECK (archive_on_pressure IN (0,1));\n"
+    "\n"
+    "ALTER TABLE recordings ADD COLUMN storage_policy_uuid TEXT;\n"
+    "UPDATE recordings SET storage_policy_uuid=substr(placement_reason,instr(placement_reason,':')+1)\n"
+    "    WHERE placement_reason LIKE 'policy-%';\n"
+    "CREATE TRIGGER trg_recording_policy_identity AFTER INSERT ON recordings\n"
+    "WHEN NEW.storage_policy_uuid IS NULL AND NEW.placement_reason LIKE 'policy-%'\n"
+    "BEGIN\n"
+    "    UPDATE recordings SET storage_policy_uuid=substr(NEW.placement_reason,instr(NEW.placement_reason,':')+1)\n"
+    "        WHERE id=NEW.id;\n"
+    "END;\n"
+    "ALTER TABLE recordings ADD COLUMN archive_checksum TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE recordings ADD COLUMN deletion_pending INTEGER NOT NULL DEFAULT 0\n"
+    "    CHECK (deletion_pending IN (0,1));\n"
+    "\n"
+    "CREATE TABLE storage_deletions (\n"
+    "    uuid TEXT PRIMARY KEY,\n"
+    "    recording_id INTEGER NOT NULL,\n"
+    "    camera_uuid TEXT NOT NULL DEFAULT '',\n"
+    "    stream_name TEXT NOT NULL DEFAULT '',\n"
+    "    reason TEXT NOT NULL,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),\n"
+    "    completed_at INTEGER\n"
+    ");\n"
+    "CREATE TABLE storage_deletion_objects (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    deletion_uuid TEXT NOT NULL REFERENCES storage_deletions(uuid) ON DELETE CASCADE,\n"
+    "    target_uuid TEXT REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n"
+    "    original_target_uuid TEXT NOT NULL DEFAULT '',\n"
+    "    upload_id TEXT NOT NULL DEFAULT '',\n"
+    "    object_key TEXT NOT NULL DEFAULT '',\n"
+    "    file_path TEXT NOT NULL DEFAULT '',\n"
+    "    size_bytes INTEGER NOT NULL DEFAULT 0,\n"
+    "    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','retry_wait','completed')),\n"
+    "    attempt_count INTEGER NOT NULL DEFAULT 0,\n"
+    "    next_attempt_at INTEGER NOT NULL DEFAULT 0,\n"
+    "    last_error TEXT NOT NULL DEFAULT '',\n"
+    "    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))\n"
+    ");\n"
+    "CREATE TRIGGER trg_deletion_target_identity AFTER INSERT ON storage_deletion_objects\n"
+    "BEGIN\n"
+    "    UPDATE storage_deletion_objects SET original_target_uuid=COALESCE(NEW.target_uuid,'') WHERE id=NEW.id;\n"
+    "END;\n"
+    "CREATE INDEX idx_storage_deletion_due ON storage_deletion_objects(state,next_attempt_at,id);\n"
+    "CREATE INDEX idx_storage_deletion_recording ON storage_deletions(recording_id);\n"
+    "\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN upload_id TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN upload_parts TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN artifacts_cleaned INTEGER NOT NULL DEFAULT 0 CHECK(artifacts_cleaned IN(0,1));\n"
+    "\n"
+    "CREATE TABLE storage_retrieval_jobs (\n"
+    "    recording_id INTEGER PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,\n"
+    "    target_uuid TEXT NOT NULL REFERENCES storage_targets(uuid) ON DELETE RESTRICT,\n"
+    "    object_key TEXT NOT NULL,\n"
+    "    checksum TEXT NOT NULL,\n"
+    "    size_bytes INTEGER NOT NULL,\n"
+    "    file_path TEXT NOT NULL,\n"
+    "    state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','fetching','ready','failed')),\n"
+    "    last_access_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),\n"
+    "    next_attempt_at INTEGER NOT NULL DEFAULT 0,\n"
+    "    last_error TEXT NOT NULL DEFAULT ''\n"
+    ");\n"
+    "CREATE TABLE storage_read_leases (\n"
+    "    recording_id INTEGER PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,\n"
+    "    expires_at INTEGER NOT NULL\n"
+    ");\n"
+    "\n"
+    "-- Retain the policy revision selected at capture. Legacy unattributed rows\n"
+    "-- continue using the existing stream/system rules.\n"
+    "CREATE TABLE storage_policy_versions AS SELECT * FROM storage_policies;\n"
+    "CREATE UNIQUE INDEX idx_storage_policy_version ON storage_policy_versions(uuid,revision);\n"
+    "CREATE TRIGGER trg_storage_policy_snapshot_insert AFTER INSERT ON storage_policies\n"
+    "BEGIN\n"
+    "    INSERT INTO storage_policy_versions SELECT * FROM storage_policies WHERE uuid=NEW.uuid;\n"
+    "END;\n"
+    "CREATE TRIGGER trg_storage_policy_snapshot_update AFTER UPDATE ON storage_policies\n"
+    "WHEN NEW.revision<>OLD.revision\n"
+    "BEGIN\n"
+    "    INSERT INTO storage_policy_versions SELECT * FROM storage_policies WHERE uuid=NEW.uuid;\n"
+    "END;\n"
+    "CREATE TRIGGER trg_storage_policy_snapshot_delete AFTER DELETE ON storage_policies\n"
+    "BEGIN\n"
+    "    DELETE FROM storage_policy_versions WHERE uuid=OLD.uuid AND NOT EXISTS(SELECT 1 FROM recordings r\n"
+    "        WHERE r.storage_policy_uuid=storage_policy_versions.uuid AND r.storage_policy_version=storage_policy_versions.revision);\n"
+    "END;\n"
+    "UPDATE recordings SET storage_policy_version=(SELECT revision FROM storage_policies p\n"
+    "    WHERE p.uuid=recordings.storage_policy_uuid) WHERE storage_policy_uuid IN(SELECT uuid FROM storage_policies);\n"
+    "CREATE VIEW storage_recording_policies AS\n"
+    "SELECT r.id AS recording_id,v.* FROM recordings r JOIN storage_policy_versions v\n"
+    "    ON v.uuid=r.storage_policy_uuid AND v.revision=r.storage_policy_version\n"
+    "UNION ALL\n"
+    "SELECT r.id AS recording_id,p.* FROM recordings r JOIN storage_policies p\n"
+    "    ON p.uuid=COALESCE(r.storage_policy_uuid,substr(r.placement_reason,instr(r.placement_reason,':')+1))\n"
+    "    WHERE NOT EXISTS(SELECT 1 FROM storage_policy_versions v WHERE v.uuid=r.storage_policy_uuid\n"
+    "        AND v.revision=r.storage_policy_version);\n";
+
+static const char migration_0084_down[] =
+    "-- Retain additive metadata and deletion inventory: removing it would orphan media.\n"
+    "SELECT 1;\n";
+
+static const char migration_0085_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_storage_migration_recording_state\n"
+    "    ON storage_migration_jobs(recording_id, state);";
+
+static const char migration_0085_down[] =
+    "DROP INDEX IF EXISTS idx_storage_migration_recording_state;";
+
+static const char migration_0086_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_recordings_deletion_pending\n"
+    "    ON recordings(deletion_pending) WHERE deletion_pending = 1;\n"
+    "CREATE INDEX IF NOT EXISTS idx_storage_deletion_object_deletion\n"
+    "    ON storage_deletion_objects(deletion_uuid);\n"
+    "CREATE INDEX IF NOT EXISTS idx_storage_deletion_object_open\n"
+    "    ON storage_deletion_objects(next_attempt_at, id) WHERE state <> 'completed';\n"
+    "CREATE INDEX IF NOT EXISTS idx_storage_deletion_completed\n"
+    "    ON storage_deletions(completed_at);";
+
+static const char migration_0086_down[] =
+    "DROP INDEX IF EXISTS idx_storage_deletion_completed;\n"
+    "DROP INDEX IF EXISTS idx_storage_deletion_object_open;\n"
+    "DROP INDEX IF EXISTS idx_storage_deletion_object_deletion;\n"
+    "DROP INDEX IF EXISTS idx_recordings_deletion_pending;";
+
+static const char migration_0087_up[] =
+    "ALTER TABLE operator_floor_plans ADD COLUMN sketch_json TEXT;";
+
+static const char migration_0087_down[] =
+    "ALTER TABLE operator_floor_plans DROP COLUMN sketch_json;";
+
+static const char migration_0088_up[] =
+    "CREATE TABLE camera_favorites (\n"
+    "    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,\n"
+    "    camera_uuid TEXT NOT NULL REFERENCES streams(camera_uuid) ON DELETE CASCADE,\n"
+    "    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))\n"
+    ");\n"
+    "\n"
+    "CREATE UNIQUE INDEX idx_camera_favorites_user_camera\n"
+    "ON camera_favorites(COALESCE(user_id, 0), camera_uuid);\n"
+    "\n"
+    "CREATE INDEX idx_camera_favorites_camera\n"
+    "ON camera_favorites(camera_uuid);";
+
+static const char migration_0088_down[] =
+    "DROP INDEX IF EXISTS idx_camera_favorites_camera;\n"
+    "DROP INDEX IF EXISTS idx_camera_favorites_user_camera;\n"
+    "DROP TABLE IF EXISTS camera_favorites;";
+
+static const char migration_0089_up[] =
+    "CREATE INDEX idx_recordings_storage_policy_revision\n"
+    "    ON recordings(storage_policy_uuid, storage_policy_version);\n"
+    "DROP VIEW storage_recording_policies;\n"
+    "CREATE VIEW storage_recording_policies AS\n"
+    "SELECT r.id AS recording_id,v.* FROM storage_policy_versions v CROSS JOIN recordings r\n"
+    "    ON v.uuid=r.storage_policy_uuid AND v.revision=r.storage_policy_version\n"
+    "UNION ALL\n"
+    "SELECT r.id AS recording_id,p.* FROM storage_policies p CROSS JOIN recordings r\n"
+    "    ON p.uuid=COALESCE(r.storage_policy_uuid,substr(r.placement_reason,instr(r.placement_reason,':')+1))\n"
+    "    WHERE NOT EXISTS(SELECT 1 FROM storage_policy_versions v WHERE v.uuid=r.storage_policy_uuid\n"
+    "        AND v.revision=r.storage_policy_version);";
+
+static const char migration_0089_down[] =
+    "DROP VIEW storage_recording_policies;\n"
+    "CREATE VIEW storage_recording_policies AS\n"
+    "SELECT r.id AS recording_id,v.* FROM recordings r JOIN storage_policy_versions v\n"
+    "    ON v.uuid=r.storage_policy_uuid AND v.revision=r.storage_policy_version\n"
+    "UNION ALL\n"
+    "SELECT r.id AS recording_id,p.* FROM recordings r JOIN storage_policies p\n"
+    "    ON p.uuid=COALESCE(r.storage_policy_uuid,substr(r.placement_reason,instr(r.placement_reason,':')+1))\n"
+    "    WHERE NOT EXISTS(SELECT 1 FROM storage_policy_versions v WHERE v.uuid=r.storage_policy_uuid\n"
+    "        AND v.revision=r.storage_policy_version);\n"
+    "DROP INDEX idx_recordings_storage_policy_revision;";
+
+static const char migration_0090_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_detections_external_motion_camera_end\n"
+    "    ON detections(camera_uuid, event_end_time, timestamp)\n"
+    "    WHERE source = 'external_motion' AND camera_uuid IS NOT NULL;";
+
+static const char migration_0090_down[] =
+    "DROP INDEX IF EXISTS idx_detections_external_motion_camera_end;";
+
+static const char migration_0091_up[] =
+    "ALTER TABLE recordings ADD COLUMN playback_issue TEXT NOT NULL DEFAULT '';";
+
+static const char migration_0091_down[] =
+    "ALTER TABLE recordings DROP COLUMN playback_issue;";
+
+static const char migration_0092_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_detections_legacy_stream_label\n"
+    "ON detections(stream_name, label)\n"
+    "WHERE (camera_uuid IS NULL OR camera_uuid = '')\n"
+    "  AND label IS NOT NULL AND TRIM(label) <> '';";
+
+static const char migration_0092_down[] =
+    "DROP INDEX IF EXISTS idx_detections_legacy_stream_label;";
+
+static const char migration_0093_up[] =
+    "DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE totp_enabled = 1);\n"
+    "ALTER TABLE sessions ADD COLUMN mfa_pending INTEGER NOT NULL DEFAULT 0 CHECK (mfa_pending IN (0, 1));\n"
+    "ALTER TABLE sessions ADD COLUMN mfa_attempts INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0093_down[] =
+    "DELETE FROM sessions WHERE mfa_pending = 1;\n"
+    "ALTER TABLE sessions DROP COLUMN mfa_attempts;\n"
+    "ALTER TABLE sessions DROP COLUMN mfa_pending;";
+
+static const char migration_0094_up[] =
+    "ALTER TABLE users ADD COLUMN totp_last_used_step INTEGER NOT NULL DEFAULT -1;\n"
+    "ALTER TABLE users ADD COLUMN totp_failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (totp_failed_attempts >= 0);\n"
+    "ALTER TABLE users ADD COLUMN totp_window_started_at INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE users ADD COLUMN totp_setup_expires_at INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0094_down[] =
+    "-- Pending challenges must not survive removal of replay protection.\n"
+    "DELETE FROM sessions WHERE mfa_pending = 1;\n"
+    "ALTER TABLE users DROP COLUMN totp_setup_expires_at;\n"
+    "ALTER TABLE users DROP COLUMN totp_window_started_at;\n"
+    "ALTER TABLE users DROP COLUMN totp_failed_attempts;\n"
+    "ALTER TABLE users DROP COLUMN totp_last_used_step;";
+
+static const char migration_0095_up[] =
+    "CREATE TABLE observation_assets (\n"
+    "    uuid TEXT PRIMARY KEY,\n"
+    "    camera_uuid TEXT NOT NULL,\n"
+    "    state TEXT NOT NULL CHECK (state IN ('pending', 'ready', 'unavailable', 'expired')),\n"
+    "    reason TEXT CHECK (reason IS NULL OR length(reason) BETWEEN 1 AND 32),\n"
+    "    origin TEXT CHECK (origin IS NULL OR origin IN ('inference_input', 'submitted_image')),\n"
+    "    media_type TEXT,\n"
+    "    path TEXT,\n"
+    "    bytes INTEGER CHECK (bytes IS NULL OR bytes >= 0),\n"
+    "    width INTEGER CHECK (width IS NULL OR width > 0),\n"
+    "    height INTEGER CHECK (height IS NULL OR height > 0),\n"
+    "    captured_at_ms INTEGER,\n"
+    "    transform_json TEXT,\n"
+    "    protected INTEGER NOT NULL DEFAULT 0 CHECK (protected IN (0, 1)),\n"
+    "    expires_at_ms INTEGER,\n"
+    "    created_at_ms INTEGER NOT NULL,\n"
+    "    updated_at_ms INTEGER NOT NULL,\n"
+    "    CHECK ((state IN ('pending', 'ready')) = (reason IS NULL))\n"
+    ");\n"
+    "\n"
+    "-- Reconciliation scans by state; retention walks one camera's ready assets\n"
+    "-- oldest first.\n"
+    "CREATE INDEX idx_observation_assets_state_camera\n"
+    "ON observation_assets(state, camera_uuid, created_at_ms);\n"
+    "\n"
+    "CREATE TABLE object_observations (\n"
+    "    uuid TEXT PRIMARY KEY,\n"
+    "    camera_uuid TEXT NOT NULL,\n"
+    "    stream_name_at_capture TEXT NOT NULL,\n"
+    "    batch_id TEXT NOT NULL,\n"
+    "    object_index INTEGER NOT NULL CHECK (object_index BETWEEN 0 AND 19),\n"
+    "    observed_at_ms INTEGER NOT NULL,\n"
+    "    created_at_ms INTEGER NOT NULL,\n"
+    "    engine_key TEXT NOT NULL,\n"
+    "    engine_type TEXT NOT NULL CHECK (engine_type IN ('object', 'api', 'onvif', 'external')),\n"
+    "    model TEXT,\n"
+    "    model_version TEXT,\n"
+    "    label TEXT NOT NULL CHECK (length(label) BETWEEN 1 AND 31),\n"
+    "    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),\n"
+    "    box_x REAL,\n"
+    "    box_y REAL,\n"
+    "    box_width REAL,\n"
+    "    box_height REAL,\n"
+    "    track_id TEXT,\n"
+    "    track_namespace TEXT,\n"
+    "    track_session TEXT,\n"
+    "    recording_id INTEGER REFERENCES recordings(id) ON DELETE SET NULL,\n"
+    "    asset_uuid TEXT REFERENCES observation_assets(uuid),\n"
+    "    revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),\n"
+    "    UNIQUE(batch_id, object_index),\n"
+    "    -- Normalized xywh relative to the stored evidence image; all or nothing.\n"
+    "    -- The 1e-6 slack absorbs rounding to 6 decimals. IS NOT NULL is explicit\n"
+    "    -- because a CHECK that evaluates to NULL passes.\n"
+    "    CHECK ((box_x IS NULL AND box_y IS NULL AND box_width IS NULL AND box_height IS NULL)\n"
+    "        OR (box_x IS NOT NULL AND box_y IS NOT NULL\n"
+    "            AND box_width IS NOT NULL AND box_height IS NOT NULL\n"
+    "            AND box_x >= 0.0 AND box_y >= 0.0\n"
+    "            AND box_width > 0.0 AND box_height > 0.0\n"
+    "            AND box_x + box_width <= 1.000001 AND box_y + box_height <= 1.000001)),\n"
+    "    CHECK ((track_id IS NULL AND track_namespace IS NULL AND track_session IS NULL)\n"
+    "        OR (track_id IS NOT NULL AND length(track_id) BETWEEN 1 AND 64\n"
+    "            AND track_namespace IS NOT NULL AND track_session IS NOT NULL))\n"
+    ");\n"
+    "\n"
+    "CREATE INDEX idx_object_observations_camera_time\n"
+    "ON object_observations(camera_uuid, observed_at_ms);\n"
+    "\n"
+    "CREATE INDEX idx_object_observations_label_time\n"
+    "ON object_observations(label, observed_at_ms);\n"
+    "\n"
+    "CREATE INDEX idx_object_observations_created\n"
+    "ON object_observations(created_at_ms);\n"
+    "\n"
+    "-- Asset transitions bump every referencing observation; refcount is derived.\n"
+    "CREATE INDEX idx_object_observations_asset\n"
+    "ON object_observations(asset_uuid);\n"
+    "\n"
+    "-- Keeps the ON DELETE SET NULL action cheap on every recording delete.\n"
+    "CREATE INDEX idx_object_observations_recording\n"
+    "ON object_observations(recording_id);\n"
+    "\n"
+    "-- seq is the history cursor: monotonic persistence order, never reused.\n"
+    "CREATE TABLE observation_changes (\n"
+    "    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "    observation_uuid TEXT NOT NULL REFERENCES object_observations(uuid) ON DELETE CASCADE,\n"
+    "    revision INTEGER NOT NULL CHECK (revision >= 1),\n"
+    "    cause TEXT NOT NULL CHECK (cause IN ('created', 'evidence', 'classification')),\n"
+    "    evidence_state TEXT NOT NULL CHECK (evidence_state IN ('pending', 'ready', 'unavailable', 'expired')),\n"
+    "    evidence_reason TEXT CHECK (evidence_reason IS NULL OR length(evidence_reason) BETWEEN 1 AND 32),\n"
+    "    created_at_ms INTEGER NOT NULL,\n"
+    "    UNIQUE(observation_uuid, revision),\n"
+    "    CHECK ((evidence_state IN ('pending', 'ready')) = (evidence_reason IS NULL)),\n"
+    "    CHECK ((cause = 'created') = (revision = 1))\n"
+    ");\n"
+    "\n"
+    "CREATE TABLE observation_publications (\n"
+    "    change_seq INTEGER PRIMARY KEY REFERENCES observation_changes(seq) ON DELETE CASCADE,\n"
+    "    message_id TEXT NOT NULL UNIQUE,\n"
+    "    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN (\n"
+    "        'pending', 'relayed', 'relayed_no_route', 'expired', 'failed'\n"
+    "    )),\n"
+    "    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),\n"
+    "    last_error TEXT,\n"
+    "    updated_at_ms INTEGER NOT NULL\n"
+    ");\n"
+    "\n"
+    "-- The relay reads pending rows in seq order.\n"
+    "CREATE INDEX idx_observation_publications_pending\n"
+    "ON observation_publications(change_seq) WHERE state = 'pending';\n"
+    "\n"
+    "-- One row. epoch_uuid identifies this DB generation for cursors (contract\n"
+    "-- D9); oldest_seq is the lowest seq that may still be retained (prune\n"
+    "-- boundary, initially 1). Kept out of system_settings so it can be written\n"
+    "-- inside observation transactions.\n"
+    "CREATE TABLE observation_meta (\n"
+    "    id INTEGER PRIMARY KEY CHECK (id = 1),\n"
+    "    epoch_uuid TEXT NOT NULL CHECK (length(epoch_uuid) = 36),\n"
+    "    oldest_seq INTEGER NOT NULL DEFAULT 1 CHECK (oldest_seq >= 1)\n"
+    ");\n"
+    "\n"
+    "INSERT INTO observation_meta (id, epoch_uuid, oldest_seq)\n"
+    "VALUES (\n"
+    "    1,\n"
+    "    lower(\n"
+    "        hex(randomblob(4)) || '-' ||\n"
+    "        hex(randomblob(2)) || '-4' ||\n"
+    "        substr(hex(randomblob(2)), 2) || '-' ||\n"
+    "        substr('89ab', (abs(random()) % 4) + 1, 1) ||\n"
+    "        substr(hex(randomblob(2)), 2) || '-' ||\n"
+    "        hex(randomblob(6))\n"
+    "    ),\n"
+    "    1\n"
+    ");\n"
+    "\n"
+    "-- Per-camera evidence settings (contract section 13). Evidence is off by\n"
+    "-- default; an empty label list means every object label.\n"
+    "ALTER TABLE streams ADD COLUMN observation_evidence_enabled INTEGER NOT NULL DEFAULT 0\n"
+    "    CHECK (observation_evidence_enabled IN (0, 1));\n"
+    "ALTER TABLE streams ADD COLUMN observation_labels TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE streams ADD COLUMN observation_max_age_days INTEGER NOT NULL DEFAULT 7\n"
+    "    CHECK (observation_max_age_days > 0);\n"
+    "ALTER TABLE streams ADD COLUMN observation_max_bytes INTEGER NOT NULL DEFAULT 2147483648\n"
+    "    CHECK (observation_max_bytes > 0);\n"
+    "\n"
+    "INSERT OR IGNORE INTO system_settings (key, value)\n"
+    "VALUES ('observation_history_retention_days', '30');\n"
+    "\n"
+    "INSERT OR IGNORE INTO system_settings (key, value)\n"
+    "VALUES ('observation_global_queue_bytes', '33554432');";
+
+static const char migration_0095_down[] =
+    "-- Drops all observation history and evidence metadata; take a backup first.\n"
+    "-- Evidence files under <storage_path>/observations are left on disk.\n"
+    "DELETE FROM system_settings WHERE key IN (\n"
+    "    'observation_history_retention_days', 'observation_global_queue_bytes'\n"
+    ");\n"
+    "ALTER TABLE streams DROP COLUMN observation_max_bytes;\n"
+    "ALTER TABLE streams DROP COLUMN observation_max_age_days;\n"
+    "ALTER TABLE streams DROP COLUMN observation_labels;\n"
+    "ALTER TABLE streams DROP COLUMN observation_evidence_enabled;\n"
+    "DROP TABLE IF EXISTS observation_meta;\n"
+    "DROP INDEX IF EXISTS idx_observation_publications_pending;\n"
+    "DROP TABLE IF EXISTS observation_publications;\n"
+    "DROP TABLE IF EXISTS observation_changes;\n"
+    "DROP INDEX IF EXISTS idx_object_observations_recording;\n"
+    "DROP INDEX IF EXISTS idx_object_observations_asset;\n"
+    "DROP INDEX IF EXISTS idx_object_observations_created;\n"
+    "DROP INDEX IF EXISTS idx_object_observations_label_time;\n"
+    "DROP INDEX IF EXISTS idx_object_observations_camera_time;\n"
+    "DROP TABLE IF EXISTS object_observations;\n"
+    "DROP INDEX IF EXISTS idx_observation_assets_state_camera;\n"
+    "DROP TABLE IF EXISTS observation_assets;";
+
+static const char migration_0096_up[] =
+    "CREATE TABLE observation_classifications (\n"
+    "    observation_uuid TEXT NOT NULL REFERENCES object_observations(uuid) ON DELETE CASCADE,\n"
+    "    key TEXT NOT NULL CHECK (length(key) BETWEEN 3 AND 65),\n"
+    "    writer_namespace TEXT NOT NULL CHECK (length(writer_namespace) BETWEEN 1 AND 32),\n"
+    "    writer_user_id INTEGER NOT NULL CHECK (writer_user_id > 0),\n"
+    "    classifier TEXT NOT NULL CHECK (length(classifier) BETWEEN 1 AND 64),\n"
+    "    model_version TEXT CHECK (model_version IS NULL OR length(model_version) BETWEEN 1 AND 64),\n"
+    "    label TEXT NOT NULL CHECK (length(CAST(label AS BLOB)) BETWEEN 1 AND 128),\n"
+    "    taxonomy_id TEXT CHECK (taxonomy_id IS NULL OR length(taxonomy_id) BETWEEN 1 AND 64),\n"
+    "    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),\n"
+    "    classified_at_ms INTEGER NOT NULL CHECK (classified_at_ms >= 0),\n"
+    "    input_asset_uuid TEXT NOT NULL CHECK (length(input_asset_uuid) = 36),\n"
+    "    input_revision INTEGER NOT NULL CHECK (input_revision >= 1),\n"
+    "    kind TEXT NOT NULL CHECK (kind IN ('automated', 'owner_confirmed')),\n"
+    "    annotation_revision INTEGER NOT NULL DEFAULT 1 CHECK (annotation_revision >= 1),\n"
+    "    created_at_ms INTEGER NOT NULL,\n"
+    "    updated_at_ms INTEGER NOT NULL,\n"
+    "    PRIMARY KEY (observation_uuid, key),\n"
+    "    -- The key's namespace segment is the writer's namespace.\n"
+    "    CHECK (substr(key, 1, length(writer_namespace) + 1) = writer_namespace || '/')\n"
+    ");\n"
+    "\n"
+    "-- New persisted action-mask positions are appended; existing positions never\n"
+    "-- move. Built-in roles fail closed: only Administrator receives the action.\n"
+    "INSERT INTO authz_actions\n"
+    "    (action_key, category, description, camera_scoped, destructive, sort_order, bit_index)\n"
+    "VALUES\n"
+    "    ('observations.annotate', 'Integrations',\n"
+    "     'Annotate detection observations with classifier results', 1, 0, 200, 19);\n"
+    "\n"
+    "INSERT INTO authz_role_actions (role_uuid, action_key)\n"
+    "SELECT '00000000-0000-4000-8000-000000000001', action_key\n"
+    "FROM authz_actions\n"
+    "WHERE action_key = 'observations.annotate';";
+
+static const char migration_0096_down[] =
+    "-- Drops all classification annotations; take a backup first.\n"
+    "DELETE FROM authz_role_actions WHERE action_key = 'observations.annotate';\n"
+    "DELETE FROM authz_actions WHERE action_key = 'observations.annotate';\n"
+    "DROP TABLE IF EXISTS observation_classifications;";
+
+static const char migration_0097_up[] =
+    "CREATE INDEX IF NOT EXISTS idx_detections_retention_end\n"
+    "ON detections(event_end_time)\n"
+    "WHERE event_end_time IS NOT NULL;\n"
+    "\n"
+    "CREATE INDEX IF NOT EXISTS idx_detections_retention_point\n"
+    "ON detections(timestamp)\n"
+    "WHERE event_end_time IS NULL\n"
+    "  AND (source IS NULL OR source != 'external_motion');";
+
+static const char migration_0097_down[] =
+    "DROP INDEX IF EXISTS idx_detections_retention_point;\n"
+    "DROP INDEX IF EXISTS idx_detections_retention_end;";
+
+static const char migration_0098_up[] =
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_identity_known INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_ctime_sec INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_ctime_nsec INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0098_down[] =
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_ctime_nsec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_ctime_sec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_ino;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_dev;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_identity_known;";
+
+static const char migration_0099_up[] =
+    "ALTER TABLE storage_deletion_objects ADD COLUMN deletion_kind TEXT NOT NULL DEFAULT 'ordinary'\n"
+    "    CHECK (deletion_kind IN ('ordinary','verified_source','abort_upload'));\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN migration_job_uuid TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_checksum TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_identity_known INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_ctime_sec INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_ctime_nsec INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0099_down[] =
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_ctime_nsec;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_ctime_sec;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_ino;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_dev;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_identity_known;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_checksum;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN migration_job_uuid;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN deletion_kind;";
+
+static const char migration_0100_up[] =
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_etag TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN staging_path TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN staging_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN staging_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_etag TEXT NOT NULL DEFAULT '';";
+
+static const char migration_0100_down[] =
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_etag;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN staging_ino;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN staging_dev;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN staging_path;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_etag;";
+
+static const char migration_0101_up[] =
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_identity_known INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_ctime_sec INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_ctime_nsec INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0101_down[] =
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_ctime_nsec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_ctime_sec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_ino;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_dev;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_identity_known;";
+
+static const char migration_0102_up[] =
+    "ALTER TABLE storage_migration_jobs\n"
+    "    ADD COLUMN legacy_staging_scan_cursor TEXT NOT NULL DEFAULT '';";
+
+static const char migration_0102_down[] =
+    "ALTER TABLE storage_migration_jobs DROP COLUMN legacy_staging_scan_cursor;";
+
+static const char migration_9001_up[] =
+    "ALTER TABLE streams ADD COLUMN secondary_url TEXT DEFAULT '';";
+
+static const char migration_9001_down[] =
+    "-- SQLite does not support DROP COLUMN in older versions; migration is left intentionally empty.";
+
+static const char migration_9002_up[] =
     "ALTER TABLE recordings ADD COLUMN container TEXT DEFAULT 'mp4';\n"
     "ALTER TABLE recordings ADD COLUMN duration_ms INTEGER DEFAULT 0;\n"
     "ALTER TABLE recordings ADD COLUMN first_keyframe_time INTEGER DEFAULT NULL;\n"
     "ALTER TABLE recordings ADD COLUMN last_keyframe_time INTEGER DEFAULT NULL;\n"
     "ALTER TABLE recordings ADD COLUMN first_pts INTEGER DEFAULT NULL;\n"
     "ALTER TABLE recordings ADD COLUMN last_pts INTEGER DEFAULT NULL;\n"
+    "\n"
     "CREATE INDEX IF NOT EXISTS idx_recordings_stream_complete_time\n"
     "ON recordings(stream_name, is_complete, start_time, end_time);\n"
+    "\n"
     "CREATE INDEX IF NOT EXISTS idx_recordings_cleanup_complete_time\n"
     "ON recordings(is_complete, start_time);";
 
-static const char migration_0042_down[] =
+static const char migration_9002_down[] =
     "DROP INDEX IF EXISTS idx_recordings_cleanup_complete_time;\n"
     "DROP INDEX IF EXISTS idx_recordings_stream_complete_time;\n"
     "SELECT 1;";
 
-static const char migration_0043_up[] =
+static const char migration_9003_up[] =
     "UPDATE recordings\n"
     "SET retention_tier = 2, disk_pressure_eligible = 1\n"
     "WHERE protected = 0 AND retention_tier = 0 AND disk_pressure_eligible = 0;";
 
-static const char migration_0043_down[] =
+static const char migration_9003_down[] =
     "SELECT 1;";
 
-static const char migration_0044_up[] =
+static const char migration_9004_up[] =
     "CREATE TABLE IF NOT EXISTS cloud_uploads (\n"
     "    recording_id INTEGER PRIMARY KEY,\n"
     "    status INTEGER NOT NULL DEFAULT 0,\n"
@@ -674,12 +2485,12 @@ static const char migration_0044_up[] =
     "CREATE INDEX IF NOT EXISTS idx_cloud_uploads_status ON cloud_uploads(status, next_attempt);\n"
     "CREATE INDEX IF NOT EXISTS idx_cloud_uploads_uploaded_at ON cloud_uploads(uploaded_at);";
 
-static const char migration_0044_down[] =
+static const char migration_9004_down[] =
     "DROP INDEX IF EXISTS idx_cloud_uploads_uploaded_at;\n"
     "DROP INDEX IF EXISTS idx_cloud_uploads_status;\n"
     "DROP TABLE IF EXISTS cloud_uploads;";
 
-static const char migration_0045_up[] =
+static const char migration_9005_up[] =
     "CREATE TABLE IF NOT EXISTS nas_backups (\n"
     "    recording_id INTEGER PRIMARY KEY,\n"
     "    status INTEGER NOT NULL DEFAULT 0,\n"
@@ -693,10 +2504,16 @@ static const char migration_0045_up[] =
     "CREATE INDEX IF NOT EXISTS idx_nas_backups_status ON nas_backups(status, next_attempt);\n"
     "CREATE INDEX IF NOT EXISTS idx_nas_backups_backed_up_at ON nas_backups(backed_up_at);";
 
-static const char migration_0045_down[] =
+static const char migration_9005_down[] =
     "DROP INDEX IF EXISTS idx_nas_backups_backed_up_at;\n"
     "DROP INDEX IF EXISTS idx_nas_backups_status;\n"
     "DROP TABLE IF EXISTS nas_backups;";
+
+static const char migration_9006_up[] =
+    "ALTER TABLE streams ADD COLUMN recording_quality TEXT DEFAULT 'high';";
+
+static const char migration_9006_down[] =
+    "SELECT 1;";
 
 static const migration_t embedded_migrations_data[] = {
     {
@@ -974,48 +2791,489 @@ static const migration_t embedded_migrations_data[] = {
     },
     {
         .version = "0040",
-        .description = "add_stream_secondary_url",
+        .description = "add_go2rtc_source_override_and_sub_stream_url",
         .sql_up = migration_0040_up,
         .sql_down = migration_0040_down,
         .is_embedded = true
     },
     {
         .version = "0041",
-        .description = "add_stream_recording_quality",
+        .description = "add_audio_voice_enhancement",
         .sql_up = migration_0041_up,
         .sql_down = migration_0041_down,
         .is_embedded = true
     },
     {
         .version = "0042",
-        .description = "add_archive_segment_metadata",
+        .description = "add_detection_url",
         .sql_up = migration_0042_up,
         .sql_down = migration_0042_down,
         .is_embedded = true
     },
     {
         .version = "0043",
-        .description = "fix_recording_storage_defaults",
+        .description = "backfill_disk_pressure_eligible",
         .sql_up = migration_0043_up,
         .sql_down = migration_0043_down,
         .is_embedded = true
     },
     {
         .version = "0044",
-        .description = "add_cloud_uploads",
+        .description = "add_stream_publish_url",
         .sql_up = migration_0044_up,
         .sql_down = migration_0044_down,
         .is_embedded = true
     },
     {
         .version = "0045",
-        .description = "add_nas_backups",
+        .description = "add_recording_schedule_metadata_and_detection_schedule",
         .sql_up = migration_0045_up,
         .sql_down = migration_0045_down,
         .is_embedded = true
     },
+    {
+        .version = "0046",
+        .description = "add_detection_event_intervals",
+        .sql_up = migration_0046_up,
+        .sql_down = migration_0046_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0047",
+        .description = "optimize_recording_history",
+        .sql_up = migration_0047_up,
+        .sql_down = migration_0047_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0048",
+        .description = "add_camera_uuid",
+        .sql_up = migration_0048_up,
+        .sql_down = migration_0048_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0049",
+        .description = "add_camera_locations",
+        .sql_up = migration_0049_up,
+        .sql_down = migration_0049_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0050",
+        .description = "add_normalized_camera_tags",
+        .sql_up = migration_0050_up,
+        .sql_down = migration_0050_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0051",
+        .description = "add_camera_collections",
+        .sql_up = migration_0051_up,
+        .sql_down = migration_0051_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0052",
+        .description = "add_authorization_policy",
+        .sql_up = migration_0052_up,
+        .sql_down = migration_0052_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0053",
+        .description = "add_collection_authorization_scope",
+        .sql_up = migration_0053_up,
+        .sql_down = migration_0053_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0054",
+        .description = "add_scoped_api_tokens",
+        .sql_up = migration_0054_up,
+        .sql_down = migration_0054_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0055",
+        .description = "add_audit_events",
+        .sql_up = migration_0055_up,
+        .sql_down = migration_0055_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0056",
+        .description = "harden_authorization_metadata",
+        .sql_up = migration_0056_up,
+        .sql_down = migration_0056_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0057",
+        .description = "add_event_outbox",
+        .sql_up = migration_0057_up,
+        .sql_down = migration_0057_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0058",
+        .description = "add_event_routes",
+        .sql_up = migration_0058_up,
+        .sql_down = migration_0058_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0059",
+        .description = "add_event_route_suppression",
+        .sql_up = migration_0059_up,
+        .sql_down = migration_0059_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0060",
+        .description = "add_event_destinations",
+        .sql_up = migration_0060_up,
+        .sql_down = migration_0060_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0061",
+        .description = "add_capture_camera_identity",
+        .sql_up = migration_0061_up,
+        .sql_down = migration_0061_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0062",
+        .description = "add_investigation_search_indexes",
+        .sql_up = migration_0062_up,
+        .sql_down = migration_0062_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0063",
+        .description = "add_must_change_password",
+        .sql_up = migration_0063_up,
+        .sql_down = migration_0063_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0064",
+        .description = "add_investigation_bookmarks",
+        .sql_up = migration_0064_up,
+        .sql_down = migration_0064_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0065",
+        .description = "add_storage_targets",
+        .sql_up = migration_0065_up,
+        .sql_down = migration_0065_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0066",
+        .description = "add_storage_placement_policies",
+        .sql_up = migration_0066_up,
+        .sql_down = migration_0066_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0067",
+        .description = "add_fleet_saved_views",
+        .sql_up = migration_0067_up,
+        .sql_down = migration_0067_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0068",
+        .description = "add_storage_migration_jobs",
+        .sql_up = migration_0068_up,
+        .sql_down = migration_0068_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0069",
+        .description = "add_stream_playback_transport",
+        .sql_up = migration_0069_up,
+        .sql_down = migration_0069_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0070",
+        .description = "add_onvif_discovery_inventory",
+        .sql_up = migration_0070_up,
+        .sql_down = migration_0070_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0071",
+        .description = "complete_storage_migration_controls",
+        .sql_up = migration_0071_up,
+        .sql_down = migration_0071_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0072",
+        .description = "add_storage_pools_and_lifecycle",
+        .sql_up = migration_0072_up,
+        .sql_down = migration_0072_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0073",
+        .description = "add_stream_eptz_config",
+        .sql_up = migration_0073_up,
+        .sql_down = migration_0073_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0074",
+        .description = "add_operator_workspace_foundations",
+        .sql_up = migration_0074_up,
+        .sql_down = migration_0074_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0075",
+        .description = "add_live_saved_layouts",
+        .sql_up = migration_0075_up,
+        .sql_down = migration_0075_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0076",
+        .description = "add_operator_floor_plans",
+        .sql_up = migration_0076_up,
+        .sql_down = migration_0076_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0077",
+        .description = "add_stream_detection_engines",
+        .sql_up = migration_0077_up,
+        .sql_down = migration_0077_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0078",
+        .description = "add_protected_lpr_reads",
+        .sql_up = migration_0078_up,
+        .sql_down = migration_0078_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0079",
+        .description = "add_scoped_detection_label_index",
+        .sql_up = migration_0079_up,
+        .sql_down = migration_0079_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0080",
+        .description = "add_floor_plan_background",
+        .sql_up = migration_0080_up,
+        .sql_down = migration_0080_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0081",
+        .description = "add_system_health_incidents",
+        .sql_up = migration_0081_up,
+        .sql_down = migration_0081_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0082",
+        .description = "add_event_destination_status_topic",
+        .sql_up = migration_0082_up,
+        .sql_down = migration_0082_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0083",
+        .description = "index_open_external_motion",
+        .sql_up = migration_0083_up,
+        .sql_down = migration_0083_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0084",
+        .description = "add_external_recording_archive",
+        .sql_up = migration_0084_up,
+        .sql_down = migration_0084_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0085",
+        .description = "index_recording_migration_lookups",
+        .sql_up = migration_0085_up,
+        .sql_down = migration_0085_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0086",
+        .description = "index_storage_deletion_ledger",
+        .sql_up = migration_0086_up,
+        .sql_down = migration_0086_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0087",
+        .description = "add_floor_plan_sketch",
+        .sql_up = migration_0087_up,
+        .sql_down = migration_0087_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0088",
+        .description = "add_camera_favorites",
+        .sql_up = migration_0088_up,
+        .sql_down = migration_0088_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0089",
+        .description = "optimize_storage_recording_policies",
+        .sql_up = migration_0089_up,
+        .sql_down = migration_0089_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0090",
+        .description = "index_external_motion_intervals",
+        .sql_up = migration_0090_up,
+        .sql_down = migration_0090_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0091",
+        .description = "add_recording_playback_issue",
+        .sql_up = migration_0091_up,
+        .sql_down = migration_0091_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0092",
+        .description = "index_legacy_detection_labels",
+        .sql_up = migration_0092_up,
+        .sql_down = migration_0092_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0093",
+        .description = "separate_mfa_challenges",
+        .sql_up = migration_0093_up,
+        .sql_down = migration_0093_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0094",
+        .description = "totp_replay_and_attempts",
+        .sql_up = migration_0094_up,
+        .sql_down = migration_0094_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0095",
+        .description = "add_object_observations",
+        .sql_up = migration_0095_up,
+        .sql_down = migration_0095_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0096",
+        .description = "add_observation_classifications",
+        .sql_up = migration_0096_up,
+        .sql_down = migration_0096_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0097",
+        .description = "index_detection_retention",
+        .sql_up = migration_0097_up,
+        .sql_down = migration_0097_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0098",
+        .description = "storage_migration_source_identity",
+        .sql_up = migration_0098_up,
+        .sql_down = migration_0098_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0099",
+        .description = "storage_deletion_object_ownership",
+        .sql_up = migration_0099_up,
+        .sql_down = migration_0099_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0100",
+        .description = "storage_migration_source_etag",
+        .sql_up = migration_0100_up,
+        .sql_down = migration_0100_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0101",
+        .description = "storage_migration_destination_identity",
+        .sql_up = migration_0101_up,
+        .sql_down = migration_0101_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0102",
+        .description = "storage_migration_legacy_scan_cursor",
+        .sql_up = migration_0102_up,
+        .sql_down = migration_0102_down,
+        .is_embedded = true
+    },
+    {
+        .version = "9001",
+        .description = "add_stream_secondary_url",
+        .sql_up = migration_9001_up,
+        .sql_down = migration_9001_down,
+        .is_embedded = true
+    },
+    {
+        .version = "9002",
+        .description = "add_archive_segment_metadata",
+        .sql_up = migration_9002_up,
+        .sql_down = migration_9002_down,
+        .is_embedded = true
+    },
+    {
+        .version = "9003",
+        .description = "fix_recording_storage_defaults",
+        .sql_up = migration_9003_up,
+        .sql_down = migration_9003_down,
+        .is_embedded = true
+    },
+    {
+        .version = "9004",
+        .description = "add_cloud_uploads",
+        .sql_up = migration_9004_up,
+        .sql_down = migration_9004_down,
+        .is_embedded = true
+    },
+    {
+        .version = "9005",
+        .description = "add_nas_backups",
+        .sql_up = migration_9005_up,
+        .sql_down = migration_9005_down,
+        .is_embedded = true
+    },
+    {
+        .version = "9006",
+        .description = "add_stream_recording_quality",
+        .sql_up = migration_9006_up,
+        .sql_down = migration_9006_down,
+        .is_embedded = true
+    },
 };
 
-#define EMBEDDED_MIGRATIONS_COUNT 45
+#define EMBEDDED_MIGRATIONS_COUNT 108
 
 #endif /* DB_EMBEDDED_MIGRATIONS_H */

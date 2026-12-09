@@ -103,7 +103,7 @@ test.describe('Authentication @ui @auth', () => {
       // Wait for the JavaScript-based redirect to login page
       // This happens after the page makes an API call and receives a 401
       try {
-        await page.waitForURL('**/login.html**', { timeout: 10000 });
+        await expect(page).toHaveURL(/\/login\.html(?:[?#]|$)/, { timeout: 10000 });
       } catch (e) {
         await page.screenshot({ path: 'test-results/auth-redirect-after-logout-failed.png' });
         throw new Error(`Expected redirect to login after logout, but URL is: ${page.url()}`);
@@ -111,6 +111,7 @@ test.describe('Authentication @ui @auth', () => {
 
       // Should be redirected to login
       expect(page.url()).toContain('login');
+      await expect(new LoginPage(page).usernameInput).toBeVisible();
       await page.screenshot({ path: 'test-results/auth-protected-after-logout.png' });
     });
   });
@@ -128,7 +129,11 @@ test.describe('Authentication @ui @auth', () => {
       await sleep(1000);
       expect(page.url()).not.toContain('login');
       
-      await page.goto('/settings.html', { waitUntil: 'domcontentloaded' });
+      // T2 (#399) restructured settings into tabs; the session list lives
+      // on the Auth/Security tab (hash `#auth`). Inactive tab panels are
+      // mounted-but-CSS-hidden, so without the hash the session rows are
+      // present in the DOM yet not visible.
+      await page.goto('/settings.html#auth', { waitUntil: 'domcontentloaded' });
       await sleep(1000);
       expect(page.url()).not.toContain('login');
 
@@ -169,10 +174,12 @@ test.describe('Authentication @ui @auth', () => {
         // Wait for the JavaScript-based redirect to login page
         // This happens after the page makes an API call and receives a 401
         try {
-          await page.waitForURL('**/login.html**', { timeout: 10000 });
+          await expect(page).toHaveURL(/\/login\.html(?:[?#]|$)/, { timeout: 10000 });
         } catch (e) {
           // If redirect didn't happen within timeout, take screenshot and fail with useful info
-          await page.screenshot({ path: `test-results/auth-redirect-failed-${pagePath.replace(/\//g, '_')}.png` });
+          await page.screenshot({
+            path: `test-results/auth-redirect-failed-${pagePath.replace(/\//g, '_')}.png`,
+          }).catch(() => {});
           throw new Error(`Expected redirect to login from ${pagePath}, but URL is: ${page.url()}`);
         }
 
@@ -183,4 +190,3 @@ test.describe('Authentication @ui @auth', () => {
     });
   });
 });
-

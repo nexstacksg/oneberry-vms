@@ -1,5 +1,10 @@
-#include "video/onvif_discovery_response.h"
-#include "core/logger.h"
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +21,10 @@
 #include <netinet/ip.h>
 #include "utils/poll_wait.h"
 
+#include "video/onvif_discovery_response.h"
+#include "core/logger.h"
+#include "utils/strings.h"
+
 // Helper function to extract content between XML tags
 static char* extract_xml_content(const char *xml, const char *tag_start, const char *tag_end, char *buffer, size_t buffer_size) {
     const char *start = strstr(xml, tag_start);
@@ -30,24 +39,9 @@ static char* extract_xml_content(const char *xml, const char *tag_start, const c
     }
     
     size_t len = end - start;
-    if (len >= buffer_size) {
-        len = buffer_size - 1;
-    }
-    
-    strncpy(buffer, start, len);
-    buffer[len] = '\0';
-    
     // Trim leading/trailing whitespace
-    char *trim_start = buffer;
-    char *trim_end = buffer + len - 1;
-    
-    while (*trim_start && isspace(*trim_start)) trim_start++;
-    while (trim_end > trim_start && isspace(*trim_end)) *trim_end-- = '\0';
-    
-    if (trim_start != buffer) {
-        memmove(buffer, trim_start, strlen(trim_start) + 1);
-    }
-    
+    copy_trimmed_value(buffer, buffer_size, start, len);
+
     return buffer;
 }
 
@@ -85,11 +79,9 @@ int parse_device_info(const char *response, onvif_device_info_t *device_info) {
     // Initialize device info
     memset(device_info, 0, sizeof(onvif_device_info_t));
     
-    // Log the first 500 characters of the response for debugging
-    char debug_buffer[501];
-    strncpy(debug_buffer, response, 500);
-    debug_buffer[500] = '\0';
-    log_info("Parsing response: %s...", debug_buffer);
+    // Discovery XML can contain serial numbers, addresses, and vendor-specific
+    // metadata.  Keep diagnostics structural rather than logging the payload.
+    log_debug("Parsing ONVIF discovery response (%zu bytes)", strlen(response));
     
     // Check if this is a valid ONVIF response and not a probe message
     if (strstr(response, "Probe") && !strstr(response, "ProbeMatch")) {
@@ -120,21 +112,8 @@ int parse_device_info(const char *response, onvif_device_info_t *device_info) {
                     const char *end = strstr(start, "</");
                     if (end) {
                         size_t len = end - start;
-                        if (len < sizeof(xaddrs)) {
-                            strncpy(xaddrs, start, len);
-                            xaddrs[len] = '\0';
-                            
-                            // Trim whitespace
-                            char *trim_start = xaddrs;
-                            char *trim_end = xaddrs + len - 1;
-                            
-                            while (*trim_start && isspace(*trim_start)) trim_start++;
-                            while (trim_end > trim_start && isspace(*trim_end)) *trim_end-- = '\0';
-                            
-                            if (trim_start != xaddrs) {
-                                memmove(xaddrs, trim_start, strlen(trim_start) + 1);
-                            }
-                        }
+                        // Trim whitespace
+                        copy_trimmed_value(xaddrs, sizeof(xaddrs), start, len);
                     }
                 }
             }
@@ -149,14 +128,39 @@ int parse_device_info(const char *response, onvif_device_info_t *device_info) {
     log_debug("Found XAddrs: %s", xaddrs);
     
     // Split multiple URLs if present (some devices return multiple space-separated URLs)
-    const char *url = strtok(xaddrs, " \t\n\r");
+    char *saveptr = NULL;
+    const char *url = strtok_r(xaddrs, " \t\n\r", &saveptr);
     if (url) {
-        strncpy(device_info->device_service, url, MAX_URL_LENGTH - 1);
-        device_info->device_service[MAX_URL_LENGTH - 1] = '\0';
-        
-        // Also store as endpoint
-        strncpy(device_info->endpoint, url, MAX_URL_LENGTH - 1);
-        device_info->endpoint[MAX_URL_LENGTH - 1] = '\0';
+        safe_strcpy(device_info->device_service, url, MAX_URL_LENGTH, 0);
+
+        /*
+         * EndpointReference/Address is normally a stable URN UUID and remains
+         * unchanged when DHCP moves the device. Preserve it as the discovery
+         * identity while keeping XAddr as the routable device service. Some
+         * minimal responders omit EndpointReference, so retain XAddr as the
+         * conservative fallback.
+         */
+        const char *endpoint_reference = strstr(response, "EndpointReference");
+        const char *address_tag = endpoint_reference
+            ? strstr(endpoint_reference, "Address>") : NULL;
+        char endpoint_reference_address[MAX_URL_LENGTH] = {0};
+        if (address_tag) {
+            const char *address_start = strchr(address_tag, '>');
+            if (address_start) {
+                address_start++;
+                const char *address_end = strstr(address_start, "</");
+                if (address_end) {
+                    copy_trimmed_value(endpoint_reference_address,
+                                       sizeof(endpoint_reference_address),
+                                       address_start,
+                                       (size_t)(address_end - address_start));
+                }
+            }
+        }
+        safe_strcpy(device_info->endpoint,
+                    endpoint_reference_address[0]
+                        ? endpoint_reference_address : url,
+                    MAX_URL_LENGTH, 0);
         
         log_debug("Found device service URL: %s", device_info->device_service);
     } else {
@@ -179,8 +183,7 @@ int parse_device_info(const char *response, onvif_device_info_t *device_info) {
                 len = sizeof(device_info->ip_address) - 1;
             }
             
-            strncpy(device_info->ip_address, ip_start, len);
-            device_info->ip_address[len] = '\0';
+            safe_strcpy(device_info->ip_address, ip_start, 64, len);
             log_debug("Extracted IP address: %s", device_info->ip_address);
         }
     }
@@ -197,8 +200,7 @@ int parse_device_info(const char *response, onvif_device_info_t *device_info) {
     if (strlen(types) > 0) {
         // Extract model information if available
         if (strstr(types, "NetworkVideoTransmitter")) {
-            strncpy(device_info->model, "NetworkVideoTransmitter", sizeof(device_info->model) - 1);
-            device_info->model[sizeof(device_info->model) - 1] = '\0';
+            safe_strcpy(device_info->model, "NetworkVideoTransmitter", sizeof(device_info->model), 0);
         }
     }
 
@@ -392,6 +394,7 @@ int receive_discovery_responses(onvif_device_info_t *devices, int max_devices) {
         if (ret < 0) {
             log_error("Select failed: %s", strerror(errno));
             close(sock);
+            free(buffer);
             return -1;
         } else if (ret == 0) {
             // Timeout, no data available
@@ -453,8 +456,7 @@ int receive_discovery_responses(onvif_device_info_t *devices, int max_devices) {
             
             // Dump the first 500 characters of response for debugging
             char debug_buffer[501];
-            strncpy(debug_buffer, buffer, 500);
-            debug_buffer[500] = '\0';
+            safe_strcpy(debug_buffer, buffer, 501, 0);
             log_info("Response (first 500 chars): %s", debug_buffer);
             
             // Parse device information
@@ -642,6 +644,7 @@ int receive_extended_discovery_responses(onvif_device_info_t *devices, int max_d
         if (ret < 0) {
             log_error("Select failed: %s", strerror(errno));
             close(sock);
+            free(buffer);
             return count;  // Return any devices found so far
         } else if (ret == 0) {
             // Timeout, no data available
@@ -672,8 +675,8 @@ int receive_extended_discovery_responses(onvif_device_info_t *devices, int max_d
             // Null-terminate the buffer
             buffer[ret] = '\0';
 
-            // Dump the full response for debugging
-            log_info("Full response: %s", buffer);
+            log_debug("Received ONVIF discovery response payload (%d bytes)",
+                      (int)ret);
 
             // Parse device information
             if (parse_device_info(buffer, &devices[count]) == 0) {

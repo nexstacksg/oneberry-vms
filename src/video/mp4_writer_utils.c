@@ -1,7 +1,15 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * Utility functions for MP4 writer
  */
 
+#include "video/recording_file.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +19,7 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <signal.h>
+#include <errno.h>
 
 // Define PATH_MAX if not defined
 #ifndef PATH_MAX
@@ -29,41 +38,78 @@
 #include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <libswresample/swresample.h>
+#ifdef LIGHTNVR_HAVE_AVFILTER
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+#endif
 #include <pthread.h>
 
 #include "core/config.h"
 #include "core/logger.h"
+#include "core/path_utils.h"
+#include "utils/strings.h"
 #include "video/mp4_writer.h"
 #include "video/mp4_writer_internal.h"
+
 #include "video/ffmpeg_utils.h"
+#include "video/faac_encoder.h"
+#include "telemetry/recording_io_metrics.h"
 
 // Structure to hold audio transcoding context
 typedef struct {
     AVCodecContext *decoder_ctx;
-    AVCodecContext *encoder_ctx;
+    faac_adapter_t *faac_enc;
     SwrContext *swr_ctx;
     AVAudioFifo *fifo;          // Buffer to accumulate samples for the encoder
-    int64_t fifo_pts;           // Running PTS for frames read from the FIFO
     AVFrame *frame;
     AVFrame *resampled_frame;
     AVPacket *in_pkt;
     AVPacket *out_pkt;
     int initialized;
+    uint64_t faac_input_samples;
+    uint64_t faac_output_frames;
+    bool faac_flushed;
+    int64_t next_faac_pts;
+
+    // Voice-enhancement filter graph (discussion #395, issue #652).
+    // filter_graph is NULL when the feature is disabled, the graph hasn't
+    // been built yet (it is built lazily from the first decoded frame), or
+    // building it failed.  When the graph is active its S16 output feeds the
+    // FIFO directly and swr_ctx is bypassed.
+    bool voice_enhancement_enabled;
+    bool filter_failed;            // build/run failed (or unsupported); logged once
+#ifdef LIGHTNVR_HAVE_AVFILTER
+    AVFilterGraph *filter_graph;
+    AVFilterContext *filter_buffersrc_ctx;
+    AVFilterContext *filter_buffersink_ctx;
+    int64_t filter_next_pts;       // synthetic input pts, 1/sample_rate units
+#endif
 } audio_transcoder_t;
 
 /**
  * Get the effective encoder frame size, applying a fallback when the
  * encoder does not set frame_size.
  */
-static int get_encoder_frame_size(const AVCodecContext *encoder_ctx)
+static int get_encoder_frame_size(const audio_transcoder_t *transcoder)
 {
-    if (!encoder_ctx) {
+    if (!transcoder) {
         return DEFAULT_AAC_FRAME_SIZE;
     }
-    if (encoder_ctx->frame_size > 0) {
-        return encoder_ctx->frame_size;
+    if (transcoder->faac_enc) {
+        return faac_adapter_get_frame_samples(transcoder->faac_enc);
     }
     return DEFAULT_AAC_FRAME_SIZE;
+}
+
+static faac_encoder_config_t make_faac_config(int sample_rate, int channels)
+{
+    return (faac_encoder_config_t){
+        .sample_rate = (uint32_t)sample_rate,
+        .num_channels = (uint32_t)channels,
+        .bit_rate_per_channel = sample_rate >= 32000 ? 64000 : 32000,
+        .object_type = FAAC_OBJ_AUTO
+    };
 }
 
 // Global transcoder context for each stream
@@ -71,13 +117,221 @@ static audio_transcoder_t audio_transcoders[MAX_STREAMS] = {0};
 static char audio_transcoder_stream_names[MAX_STREAMS][MAX_STREAM_NAME] = {{0}};
 static pthread_mutex_t audio_transcoder_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static inline void lock_audio_transcoders(void) {
-    pthread_mutex_lock(&audio_transcoder_mutex);
+// Voice-enhancement opt-in staged for streams that don't yet have a transcoder
+// slot — read once at init_audio_transcoder() time so the flag is correct on
+// the very first packet of a recording session (discussion #395).
+// Protected by audio_transcoder_mutex.
+typedef struct {
+    char stream_name[MAX_STREAM_NAME];
+    bool enabled;
+} voice_enhancement_pending_t;
+static voice_enhancement_pending_t voice_enhancement_pending[MAX_STREAMS] = {0};
+
+#ifdef LIGHTNVR_HAVE_AVFILTER
+#ifndef LIGHTNVR_AUDIO_DENOISE
+#define LIGHTNVR_AUDIO_DENOISE 1
+#endif
+
+// Speech-band defaults for the voice-enhancement chain.  The highpass (two
+// cascaded 2-pole sections, 24 dB/octave: roughly -25 dB at 50 Hz and -19 dB at
+// 60 Hz) removes mains hum, wind rumble and handling noise while leaving voice
+// fundamentals mostly intact; the lowpass trims hiss above the
+// speech band and is only added when the source actually carries content up
+// there (narrowband G.711 at 8 kHz already stops at 4 kHz); afftdn lowers the
+// remaining broadband noise floor while tracking it adaptively.  afftdn is the
+// expensive stage, so embedded builds leave it out (LIGHTNVR_AUDIO_DENOISE=0).
+#define VOICE_HIGHPASS_HZ 100
+#define VOICE_LOWPASS_HZ 8000
+#define VOICE_DENOISE_OPTS "nr=12:nf=-40:tn=1"
+
+static void voice_filter_free(audio_transcoder_t *t)
+{
+    avfilter_graph_free(&t->filter_graph);
+    t->filter_buffersrc_ctx = NULL;
+    t->filter_buffersink_ctx = NULL;
 }
 
-static inline void unlock_audio_transcoders(void) {
-    pthread_mutex_unlock(&audio_transcoder_mutex);
+/* abuffer -> highpass x2 [-> lowpass] [-> afftdn] -> aformat(s16, rate) -> abuffersink.
+ * The output matches what the FIFO holds (interleaved S16 at the decoder's rate
+ * and channel count), so filtered frames bypass swr_ctx. */
+static int voice_filter_build(audio_transcoder_t *t, const AVFrame *frame,
+                              const char *stream_name)
+{
+    char layout[64];
+    char args[256];
+    char chain[256];
+    AVFilterInOut *outputs = NULL;
+    AVFilterInOut *inputs = NULL;
+    int sr = frame->sample_rate > 0 ? frame->sample_rate : t->decoder_ctx->sample_rate;
+    const char *fmt_name = av_get_sample_fmt_name(frame->format);
+    if (sr <= 0 || !fmt_name) return AVERROR(EINVAL);
+
+    int ret = av_channel_layout_describe(&frame->ch_layout, layout, sizeof(layout));
+    if (ret < 0) return ret;
+
+    t->filter_graph = avfilter_graph_alloc();
+    if (!t->filter_graph) return AVERROR(ENOMEM);
+    // The transcoder already runs on the recording thread; a worker pool for
+    // a mono speech chain costs more than it saves.
+    t->filter_graph->nb_threads = 1;
+
+    snprintf(args, sizeof(args),
+             "time_base=1/%d:sample_rate=%d:sample_fmt=%s:channel_layout=%s",
+             sr, sr, fmt_name, layout);
+    ret = avfilter_graph_create_filter(&t->filter_buffersrc_ctx,
+                                       avfilter_get_by_name("abuffer"), "in",
+                                       args, NULL, t->filter_graph);
+    if (ret < 0) goto fail;
+    ret = avfilter_graph_create_filter(&t->filter_buffersink_ctx,
+                                       avfilter_get_by_name("abuffersink"), "out",
+                                       NULL, NULL, t->filter_graph);
+    if (ret < 0) goto fail;
+
+    size_t len = (size_t)snprintf(chain, sizeof(chain), "highpass=f=%d,highpass=f=%d",
+                                  VOICE_HIGHPASS_HZ, VOICE_HIGHPASS_HZ);
+    if (sr / 2 > VOICE_LOWPASS_HZ) {
+        len += (size_t)snprintf(chain + len, sizeof(chain) - len, ",lowpass=f=%d",
+                                VOICE_LOWPASS_HZ);
+    }
+#if LIGHTNVR_AUDIO_DENOISE
+    if (avfilter_get_by_name("afftdn")) {
+        len += (size_t)snprintf(chain + len, sizeof(chain) - len, ",afftdn=%s",
+                                VOICE_DENOISE_OPTS);
+    }
+#endif
+    snprintf(chain + len, sizeof(chain) - len, ",aformat=sample_fmts=s16:sample_rates=%d", sr);
+
+    outputs = avfilter_inout_alloc();
+    inputs = avfilter_inout_alloc();
+    if (!outputs || !inputs) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    outputs->name = av_strdup("in");
+    outputs->filter_ctx = t->filter_buffersrc_ctx;
+    inputs->name = av_strdup("out");
+    inputs->filter_ctx = t->filter_buffersink_ctx;
+    if (!outputs->name || !inputs->name) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+
+    ret = avfilter_graph_parse_ptr(t->filter_graph, chain, &inputs, &outputs, NULL);
+    if (ret < 0) goto fail;
+    ret = avfilter_graph_config(t->filter_graph, NULL);
+    if (ret < 0) goto fail;
+
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    t->filter_next_pts = 0;
+    log_info("Voice enhancement active for %s (%d Hz, %s): %s",
+             stream_name, sr, layout, chain);
+    return 0;
+
+fail:
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    voice_filter_free(t);
+    return ret;
 }
+
+/* Move every frame the graph has ready into the encoder FIFO. */
+static int voice_filter_drain(audio_transcoder_t *t)
+{
+    AVFrame *out = t->resampled_frame;
+    for (;;) {
+        av_frame_unref(out);
+        int ret = av_buffersink_get_frame(t->filter_buffersink_ctx, out);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return 0;
+        if (ret < 0) return ret;
+        int nb_samples = out->nb_samples;
+        ret = av_audio_fifo_write(t->fifo, (void **)out->data, nb_samples);
+        av_frame_unref(out);
+        if (ret < nb_samples) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
+            return AVERROR(ENOMEM);
+        }
+    }
+}
+
+/* Signal EOF, drain the samples the filters still hold, and free the graph. */
+static int voice_filter_finish(audio_transcoder_t *t)
+{
+    if (!t->filter_graph) return 0;
+    int ret = av_buffersrc_add_frame_flags(t->filter_buffersrc_ctx, NULL, 0);
+    if (ret >= 0) ret = voice_filter_drain(t);
+    voice_filter_free(t);
+    return ret;
+}
+
+static void voice_filter_disable(audio_transcoder_t *t, const char *stream_name,
+                                 const char *what, int err)
+{
+    char errbuf[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(err, errbuf, sizeof(errbuf));
+    log_warn("Voice enhancement disabled for %s: %s (%s); recording audio unfiltered",
+             stream_name, what, errbuf);
+    voice_filter_free(t);
+    t->filter_failed = true;
+}
+
+/**
+ * Route the decoded frame in t->frame through the voice-enhancement graph.
+ *
+ * @return true when the frame was consumed (its filtered samples are in the
+ *         FIFO), false when the caller should take the plain swr path.  Never
+ *         fails the recording: a graph that can't be built or run is logged
+ *         once and the stream continues unfiltered.
+ */
+static bool voice_filter_process(audio_transcoder_t *t, const char *stream_name)
+{
+    if (!t->voice_enhancement_enabled) {
+        // Switched off mid-recording: keep the samples the graph still holds.
+        if (t->filter_graph) {
+            int ret = voice_filter_finish(t);
+            if (ret < 0) voice_filter_disable(t, stream_name, "drain failed", ret);
+        }
+        return false;
+    }
+    if (t->filter_failed) return false;
+
+    if (!t->filter_graph) {
+        int ret = voice_filter_build(t, t->frame, stream_name);
+        if (ret < 0) {
+            voice_filter_disable(t, stream_name, "filter graph setup failed", ret);
+            return false;
+        }
+    }
+
+    t->frame->pts = t->filter_next_pts;
+    int ret = av_buffersrc_add_frame_flags(t->filter_buffersrc_ctx, t->frame,
+                                           AV_BUFFERSRC_FLAG_KEEP_REF);
+    if (ret < 0) {
+        voice_filter_disable(t, stream_name, "frame rejected", ret);
+        return false;
+    }
+    t->filter_next_pts += t->frame->nb_samples;
+
+    ret = voice_filter_drain(t);
+    if (ret < 0) voice_filter_disable(t, stream_name, "filtering failed", ret);
+    return true;
+}
+#else
+static void voice_filter_free(audio_transcoder_t *t) { (void)t; }
+static int voice_filter_finish(audio_transcoder_t *t) { (void)t; return 0; }
+
+static bool voice_filter_process(audio_transcoder_t *t, const char *stream_name)
+{
+    if (t->voice_enhancement_enabled && !t->filter_failed) {
+        log_warn("Voice enhancement requested for %s but this build has no "
+                 "libavfilter support (ENABLE_AUDIO_FILTERS=OFF); recording audio unfiltered",
+                 stream_name);
+        t->filter_failed = true;
+    }
+    return false;
+}
+#endif
 
 /**
  * Initialize audio transcoder for a stream
@@ -93,9 +347,6 @@ static int init_audio_transcoder(const char *stream_name,
     int ret = -1;
     int slot = -1;
     const AVCodec *decoder = NULL;
-    const AVCodec *encoder = NULL;
-
-    lock_audio_transcoders();
 
     // Find an empty slot or existing entry for this stream
     for (int i = 0; i < g_config.max_streams; i++) {
@@ -105,14 +356,12 @@ static int init_audio_transcoder(const char *stream_name,
         } else if (audio_transcoder_stream_names[i][0] != '\0' &&
                   strcmp(audio_transcoder_stream_names[i], stream_name) == 0) {
             // Stream already has a transcoder, return its index
-            unlock_audio_transcoders();
             return i;
         }
     }
 
     if (slot == -1) {
         log_error("No available slots for audio transcoder registration");
-        unlock_audio_transcoders();
         return -1;
     }
 
@@ -121,21 +370,14 @@ static int init_audio_transcoder(const char *stream_name,
     if (!decoder) {
         log_error("Failed to find decoder for PCM audio (codec_id=%d) in %s",
                  codec_params->codec_id, stream_name);
-        unlock_audio_transcoders();
-        return -1;
-    }
-
-    // Find the AAC encoder
-    encoder = avcodec_find_encoder(AV_CODEC_ID_AAC);
-    if (!encoder) {
-        log_error("Failed to find AAC encoder for %s", stream_name);
-        unlock_audio_transcoders();
         return -1;
     }
 
     // Create decoder context
     audio_transcoders[slot].decoder_ctx = avcodec_alloc_context3(decoder);
     if (!audio_transcoders[slot].decoder_ctx) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate decoder context for %s", stream_name);
         goto cleanup;
     }
@@ -157,80 +399,61 @@ static int init_audio_transcoder(const char *stream_name,
         goto cleanup;
     }
 
-    // Create encoder context
-    audio_transcoders[slot].encoder_ctx = avcodec_alloc_context3(encoder);
-    if (!audio_transcoders[slot].encoder_ctx) {
-        log_error("Failed to allocate encoder context for %s", stream_name);
+    int sr = audio_transcoders[slot].decoder_ctx->sample_rate;
+    int nb_ch = 1;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+    if (audio_transcoders[slot].decoder_ctx->ch_layout.nb_channels > 0)
+        nb_ch = audio_transcoders[slot].decoder_ctx->ch_layout.nb_channels;
+#else
+    if (audio_transcoders[slot].decoder_ctx->channels > 0)
+        nb_ch = audio_transcoders[slot].decoder_ctx->channels;
+#endif
+    if (nb_ch < MIN_AUDIO_CHANNELS) nb_ch = MIN_AUDIO_CHANNELS;
+
+    faac_encoder_config_t faac_cfg = make_faac_config(sr, nb_ch);
+
+    audio_transcoders[slot].faac_enc = faac_adapter_open(&faac_cfg);
+    if (!audio_transcoders[slot].faac_enc) {
+        log_error("Failed to open FAAC encoder for %s", stream_name);
         goto cleanup;
     }
 
-    // Set encoder parameters
-    audio_transcoders[slot].encoder_ctx->sample_fmt = AV_SAMPLE_FMT_FLTP; // AAC requires float planar format
-    audio_transcoders[slot].encoder_ctx->sample_rate = audio_transcoders[slot].decoder_ctx->sample_rate;
+    enum AVSampleFormat enc_sample_fmt = AV_SAMPLE_FMT_S16;
 
-    // Handle channel layout using the newer FFmpeg API (5.0+)
+    // Set up sample format conversion for the encoder
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-    // Copy channel layout from decoder to encoder
-    av_channel_layout_copy(&audio_transcoders[slot].encoder_ctx->ch_layout,
-                          &audio_transcoders[slot].decoder_ctx->ch_layout);
-
-    // If channel layout is not set, default to stereo
-    if (audio_transcoders[slot].encoder_ctx->ch_layout.nb_channels == 0) {
-        av_channel_layout_default(&audio_transcoders[slot].encoder_ctx->ch_layout, 2); // Default to stereo
-    }
-#else
-    // For older FFmpeg versions
-    audio_transcoders[slot].encoder_ctx->channels = audio_transcoders[slot].decoder_ctx->channels;
-    audio_transcoders[slot].encoder_ctx->channel_layout = av_get_default_channel_layout(audio_transcoders[slot].decoder_ctx->channels);
-#endif
-
-    // Scale bit rate based on sample rate and channels to avoid
-    // "Too many bits per frame" warnings from the AAC encoder.
-    {
-        int sr = audio_transcoders[slot].encoder_ctx->sample_rate;
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-        int ch = audio_transcoders[slot].encoder_ctx->ch_layout.nb_channels;
-#else
-        int ch = audio_transcoders[slot].encoder_ctx->channels;
-#endif
-        if (ch < MIN_AUDIO_CHANNELS) ch = MIN_AUDIO_CHANNELS;
-        // 64 kbps per channel for ≥32 kHz, 32 kbps per channel for lower rates
-        int64_t br = (sr >= 32000) ? 64000LL * ch : 32000LL * ch;
-        audio_transcoders[slot].encoder_ctx->bit_rate = br;
-    }
-    audio_transcoders[slot].encoder_ctx->time_base = (AVRational){1, audio_transcoders[slot].encoder_ctx->sample_rate};
-
-    // Open encoder
-    ret = avcodec_open2(audio_transcoders[slot].encoder_ctx, encoder, NULL);
-    if (ret < 0) {
-        log_ffmpeg_error(ret, "Failed to open AAC encoder");
-        goto cleanup;
-    }
-
-    // Set up sample format conversion (PCM decoders output S16, AAC needs FLTP)
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+    AVChannelLayout out_ch_layout;
+    av_channel_layout_default(&out_ch_layout, nb_ch);
     ret = swr_alloc_set_opts2(&audio_transcoders[slot].swr_ctx,
-                              &audio_transcoders[slot].encoder_ctx->ch_layout,
-                              audio_transcoders[slot].encoder_ctx->sample_fmt,
-                              audio_transcoders[slot].encoder_ctx->sample_rate,
+                              &out_ch_layout,
+                              enc_sample_fmt,
+                              sr,
                               &audio_transcoders[slot].decoder_ctx->ch_layout,
                               audio_transcoders[slot].decoder_ctx->sample_fmt,
                               audio_transcoders[slot].decoder_ctx->sample_rate,
                               0, NULL);
+    av_channel_layout_uninit(&out_ch_layout);
     if (ret < 0 || !audio_transcoders[slot].swr_ctx) {
+        if (ret == AVERROR(ENOMEM) || !audio_transcoders[slot].swr_ctx) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        ENOMEM);
+        }
         log_ffmpeg_error(ret, "Failed to allocate SwrContext");
         goto cleanup;
     }
 #else
     audio_transcoders[slot].swr_ctx = swr_alloc_set_opts(NULL,
-        audio_transcoders[slot].encoder_ctx->channel_layout,
-        audio_transcoders[slot].encoder_ctx->sample_fmt,
-        audio_transcoders[slot].encoder_ctx->sample_rate,
+        av_get_default_channel_layout(nb_ch),
+        enc_sample_fmt,
+        sr,
         audio_transcoders[slot].decoder_ctx->channel_layout,
         audio_transcoders[slot].decoder_ctx->sample_fmt,
         audio_transcoders[slot].decoder_ctx->sample_rate,
         0, NULL);
     if (!audio_transcoders[slot].swr_ctx) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate SwrContext for %s", stream_name);
         ret = AVERROR(ENOMEM);
         goto cleanup;
@@ -244,30 +467,31 @@ static int init_audio_transcoder(const char *stream_name,
     }
 
     // Allocate an audio FIFO to buffer samples for the AAC encoder.
-    // AAC requires exactly frame_size (1024) samples per frame, but PCM
-    // packets are typically much smaller (e.g. 160 samples at 8 kHz/20 ms).
     {
-        int enc_frame_size = get_encoder_frame_size(audio_transcoders[slot].encoder_ctx);
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-        int nb_ch = audio_transcoders[slot].encoder_ctx->ch_layout.nb_channels;
-#else
-        int nb_ch = audio_transcoders[slot].encoder_ctx->channels;
-#endif
-        if (nb_ch < 1) nb_ch = 1;
+        int enc_frame_size = get_encoder_frame_size(&audio_transcoders[slot]);
         audio_transcoders[slot].fifo = av_audio_fifo_alloc(
-            audio_transcoders[slot].encoder_ctx->sample_fmt,
+            enc_sample_fmt,
             nb_ch,
             enc_frame_size * 4);
         if (!audio_transcoders[slot].fifo) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        ENOMEM);
             log_error("Failed to allocate audio FIFO for %s", stream_name);
             goto cleanup;
         }
     }
-    audio_transcoders[slot].fifo_pts = 0;
+    audio_transcoders[slot].faac_input_samples = 0;
+    audio_transcoders[slot].faac_output_frames = 0;
+    audio_transcoders[slot].faac_flushed = false;
+    audio_transcoders[slot].next_faac_pts =
+        -(int64_t)faac_adapter_get_encoder_delay(audio_transcoders[slot].faac_enc);
 
     // Allocate frame and packets
     audio_transcoders[slot].frame = av_frame_alloc();
     if (!audio_transcoders[slot].frame) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate frame for %s", stream_name);
         goto cleanup;
     }
@@ -275,55 +499,67 @@ static int init_audio_transcoder(const char *stream_name,
     // Allocate resampled frame for format-converted audio
     audio_transcoders[slot].resampled_frame = av_frame_alloc();
     if (!audio_transcoders[slot].resampled_frame) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate resampled frame for %s", stream_name);
         goto cleanup;
     }
 
     audio_transcoders[slot].in_pkt = av_packet_alloc();
     if (!audio_transcoders[slot].in_pkt) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate input packet for %s", stream_name);
         goto cleanup;
     }
 
     audio_transcoders[slot].out_pkt = av_packet_alloc();
     if (!audio_transcoders[slot].out_pkt) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate output packet for %s", stream_name);
         goto cleanup;
     }
+
+    // Pick up any voice-enhancement opt-in staged before this slot was
+    // allocated.  The filter graph itself is built lazily in
+    // transcode_audio_packet() once the decoder frame format is known.
+    audio_transcoders[slot].voice_enhancement_enabled = false;
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (voice_enhancement_pending[i].stream_name[0] != '\0' &&
+            strcmp(voice_enhancement_pending[i].stream_name, stream_name) == 0) {
+            audio_transcoders[slot].voice_enhancement_enabled =
+                voice_enhancement_pending[i].enabled;
+            break;
+        }
+    }
+    audio_transcoders[slot].filter_failed = false;
+#ifdef LIGHTNVR_HAVE_AVFILTER
+    audio_transcoders[slot].filter_graph = NULL;
+    audio_transcoders[slot].filter_buffersrc_ctx = NULL;
+    audio_transcoders[slot].filter_buffersink_ctx = NULL;
+    audio_transcoders[slot].filter_next_pts = 0;
+#endif
 
     // Mark as initialized
     audio_transcoders[slot].initialized = 1;
 
     // Store stream name
-    strncpy(audio_transcoder_stream_names[slot], stream_name, MAX_STREAM_NAME - 1);
-    audio_transcoder_stream_names[slot][MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(audio_transcoder_stream_names[slot], stream_name, MAX_STREAM_NAME, 0);
 
-    log_info("Successfully initialized audio transcoder from PCM to AAC for %s", stream_name);
+    log_info("Successfully initialized FAAC audio transcoder for %s (Sample rate: %d, Channels: %d, Delay: %d)",
+             stream_name, sr, nb_ch, faac_adapter_get_encoder_delay(audio_transcoders[slot].faac_enc));
 
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-    log_info("Sample rate: %d, Channels: %d, Bit rate: %ld",
-            audio_transcoders[slot].encoder_ctx->sample_rate,
-            audio_transcoders[slot].encoder_ctx->ch_layout.nb_channels,
-            audio_transcoders[slot].encoder_ctx->bit_rate);
-#else
-    log_info("Sample rate: %d, Channels: %d, Bit rate: %ld",
-            audio_transcoders[slot].encoder_ctx->sample_rate,
-            audio_transcoders[slot].encoder_ctx->channels,
-            audio_transcoders[slot].encoder_ctx->bit_rate);
-#endif
-
-    pthread_mutex_unlock(&audio_transcoder_mutex);
     return slot;
 
 cleanup:
+    if (audio_transcoders[slot].faac_enc) {
+        faac_adapter_close(&audio_transcoders[slot].faac_enc);
+    }
+
     if (audio_transcoders[slot].decoder_ctx) {
         avcodec_free_context(&audio_transcoders[slot].decoder_ctx);
         audio_transcoders[slot].decoder_ctx = NULL;
-    }
-
-    if (audio_transcoders[slot].encoder_ctx) {
-        avcodec_free_context(&audio_transcoders[slot].encoder_ctx);
-        audio_transcoders[slot].encoder_ctx = NULL;
     }
 
     if (audio_transcoders[slot].swr_ctx) {
@@ -359,7 +595,6 @@ cleanup:
     audio_transcoders[slot].initialized = 0;
     audio_transcoder_stream_names[slot][0] = '\0';
 
-    pthread_mutex_unlock(&audio_transcoder_mutex);
     return -1;
 }
 
@@ -375,14 +610,13 @@ void cleanup_audio_transcoder(const char *stream_name) {
         if (audio_transcoder_stream_names[i][0] != '\0' &&
             strcmp(audio_transcoder_stream_names[i], stream_name) == 0) {
             // Found the transcoder for this stream
+            if (audio_transcoders[i].faac_enc) {
+                faac_adapter_close(&audio_transcoders[i].faac_enc);
+            }
+
             if (audio_transcoders[i].decoder_ctx) {
                 avcodec_free_context(&audio_transcoders[i].decoder_ctx);
                 audio_transcoders[i].decoder_ctx = NULL;
-            }
-
-            if (audio_transcoders[i].encoder_ctx) {
-                avcodec_free_context(&audio_transcoders[i].encoder_ctx);
-                audio_transcoders[i].encoder_ctx = NULL;
             }
 
             if (audio_transcoders[i].swr_ctx) {
@@ -415,7 +649,11 @@ void cleanup_audio_transcoder(const char *stream_name) {
                 audio_transcoders[i].out_pkt = NULL;
             }
 
+            voice_filter_free(&audio_transcoders[i]);
+
             audio_transcoders[i].initialized = 0;
+            audio_transcoders[i].voice_enhancement_enabled = false;
+            audio_transcoders[i].filter_failed = false;
             audio_transcoder_stream_names[i][0] = '\0';
 
             log_info("Cleaned up audio transcoder for stream %s", stream_name);
@@ -423,7 +661,228 @@ void cleanup_audio_transcoder(const char *stream_name) {
         }
     }
 
+    // Drop any staged voice-enhancement opt-in for this stream too.
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (voice_enhancement_pending[i].stream_name[0] != '\0' &&
+            strcmp(voice_enhancement_pending[i].stream_name, stream_name) == 0) {
+            voice_enhancement_pending[i].stream_name[0] = '\0';
+            voice_enhancement_pending[i].enabled = false;
+            break;
+        }
+    }
+
     pthread_mutex_unlock(&audio_transcoder_mutex);
+}
+
+void set_audio_voice_enhancement(const char *stream_name, bool enabled) {
+    if (!stream_name || stream_name[0] == '\0') {
+        return;
+    }
+
+    pthread_mutex_lock(&audio_transcoder_mutex);
+
+    // If the transcoder slot already exists, flip the flag in place.  The
+    // transcode path reads it on the next packet: it builds the graph when
+    // enabled, or drains and frees it when disabled.
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (audio_transcoders[i].initialized &&
+            audio_transcoder_stream_names[i][0] != '\0' &&
+            strcmp(audio_transcoder_stream_names[i], stream_name) == 0) {
+            if (audio_transcoders[i].voice_enhancement_enabled != enabled) {
+                audio_transcoders[i].voice_enhancement_enabled = enabled;
+                // A fresh opt-in gets a fresh attempt at building the graph.
+                audio_transcoders[i].filter_failed = false;
+                log_info("Audio voice enhancement %s for stream %s (live)",
+                         enabled ? "enabled" : "disabled", stream_name);
+            }
+            pthread_mutex_unlock(&audio_transcoder_mutex);
+            return;
+        }
+    }
+
+    // No slot yet — stage the preference so init_audio_transcoder() picks
+    // it up when the slot is allocated on the first audio packet.
+    int free_slot = -1;
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (voice_enhancement_pending[i].stream_name[0] != '\0' &&
+            strcmp(voice_enhancement_pending[i].stream_name, stream_name) == 0) {
+            voice_enhancement_pending[i].enabled = enabled;
+            pthread_mutex_unlock(&audio_transcoder_mutex);
+            return;
+        }
+        if (free_slot < 0 && voice_enhancement_pending[i].stream_name[0] == '\0') {
+            free_slot = i;
+        }
+    }
+
+    if (free_slot >= 0) {
+        safe_strcpy(voice_enhancement_pending[free_slot].stream_name, stream_name,
+                    MAX_STREAM_NAME, 0);
+        voice_enhancement_pending[free_slot].enabled = enabled;
+    } else {
+        log_warn("No staging slot available for voice-enhancement opt-in (stream=%s)",
+                 stream_name);
+    }
+
+    pthread_mutex_unlock(&audio_transcoder_mutex);
+}
+
+bool get_audio_voice_enhancement(const char *stream_name) {
+    if (!stream_name || stream_name[0] == '\0') {
+        return false;
+    }
+
+    bool enabled = false;
+    pthread_mutex_lock(&audio_transcoder_mutex);
+
+    // Prefer the live transcoder slot if one exists — that's the value the
+    // transcode path actually uses.
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (audio_transcoders[i].initialized &&
+            audio_transcoder_stream_names[i][0] != '\0' &&
+            strcmp(audio_transcoder_stream_names[i], stream_name) == 0) {
+            enabled = audio_transcoders[i].voice_enhancement_enabled;
+            pthread_mutex_unlock(&audio_transcoder_mutex);
+            return enabled;
+        }
+    }
+
+    // Otherwise report any staged opt-in that init_audio_transcoder() will pick
+    // up when the slot is first allocated.
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (voice_enhancement_pending[i].stream_name[0] != '\0' &&
+            strcmp(voice_enhancement_pending[i].stream_name, stream_name) == 0) {
+            enabled = voice_enhancement_pending[i].enabled;
+            break;
+        }
+    }
+
+    pthread_mutex_unlock(&audio_transcoder_mutex);
+    return enabled;
+}
+
+static int encode_faac_block(audio_transcoder_t *transcoder, const void *pcm,
+                             uint32_t total_samples, int samples_per_channel,
+                             AVPacket *packet)
+{
+    uint32_t capacity = faac_adapter_get_max_output_bytes(transcoder->faac_enc);
+    uint8_t *buffer = av_malloc(capacity);
+    if (!buffer) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
+        return AVERROR(ENOMEM);
+    }
+
+    uint32_t bytes_written = 0;
+    int ret = faac_adapter_encode(transcoder->faac_enc, pcm, total_samples,
+                                  buffer, capacity, &bytes_written);
+    if (ret < 0) {
+        av_free(buffer);
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_PACKET, ret);
+        return AVERROR_EXTERNAL;
+    }
+
+    if (total_samples > 0) {
+        transcoder->faac_input_samples += av_rescale(samples_per_channel,
+            faac_adapter_get_sample_rate(transcoder->faac_enc),
+            transcoder->decoder_ctx->sample_rate);
+    }
+    av_packet_unref(packet);
+    if (bytes_written > 0) {
+        ret = av_new_packet(packet, (int)bytes_written);
+        if (ret == AVERROR(ENOMEM)) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE, ret);
+        }
+        if (ret >= 0) {
+            memcpy(packet->data, buffer, bytes_written);
+            transcoder->faac_output_frames++;
+            packet->pts = packet->dts = transcoder->next_faac_pts;
+            packet->duration = faac_adapter_get_frame_samples(transcoder->faac_enc);
+            packet->time_base = (AVRational){1, (int)faac_adapter_get_sample_rate(transcoder->faac_enc)};
+            transcoder->next_faac_pts += packet->duration;
+        }
+    }
+    av_free(buffer);
+    return ret < 0 ? ret : 0;
+}
+
+static int append_packet(AVPacket ***packets, int *count, AVPacket *packet)
+{
+    AVPacket **grown = av_realloc_array(*packets, (size_t)*count + 1,
+                                        sizeof(**packets));
+    if (!grown) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
+        return AVERROR(ENOMEM);
+    }
+    *packets = grown;
+    (*packets)[(*count)++] = packet;
+    return 0;
+}
+
+static int encode_faac_and_collect(audio_transcoder_t *transcoder,
+                                   const void *pcm, uint32_t total_samples,
+                                   int samples_per_channel,
+                                   AVPacket ***packets, int *packet_count,
+                                   bool *produced_packet)
+{
+    *produced_packet = false;
+    AVPacket *packet = av_packet_alloc();
+    if (!packet) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
+        return AVERROR(ENOMEM);
+    }
+    int ret = encode_faac_block(transcoder, pcm, total_samples,
+                                samples_per_channel, packet);
+    if (ret >= 0 && packet->size > 0) {
+        ret = append_packet(packets, packet_count, packet);
+        if (ret >= 0) {
+            *produced_packet = true;
+            return 0;
+        }
+    }
+    av_packet_free(&packet);
+    return ret;
+}
+
+/* Produce one access unit, consuming buffered full frames until FAAC emits
+ * output or needs more PCM. A zero-sized output means the caller may stop
+ * draining; it must never leave complete PCM frames waiting behind priming. */
+static int receive_audio_packet(audio_transcoder_t *t, AVPacket *packet)
+{
+    av_packet_unref(packet);
+    if (t->faac_flushed) return AVERROR_EOF;
+    int frame_size = get_encoder_frame_size(t);
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+    int channels = t->decoder_ctx->ch_layout.nb_channels;
+#else
+    int channels = t->decoder_ctx->channels;
+#endif
+    if (channels < 1) channels = 1;
+    while (av_audio_fifo_size(t->fifo) >= frame_size) {
+        AVFrame *f = t->resampled_frame;
+        av_frame_unref(f);
+        f->format = AV_SAMPLE_FMT_S16;
+        f->sample_rate = t->decoder_ctx->sample_rate;
+        f->nb_samples = frame_size;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+        av_channel_layout_default(&f->ch_layout, channels);
+#else
+        f->channel_layout = av_get_default_channel_layout(channels);
+        f->channels = channels;
+#endif
+        int ret = av_frame_get_buffer(f, 0);
+        if (ret < 0) return ret;
+        ret = av_audio_fifo_read(t->fifo, (void **)f->data, frame_size);
+        if (ret != frame_size) return AVERROR(EINVAL);
+        ret = encode_faac_block(t, f->data[0], (uint32_t)frame_size * channels,
+                               frame_size, packet);
+        if (ret < 0 || packet->size > 0) return ret;
+    }
+    return 0;
 }
 
 /**
@@ -435,14 +894,14 @@ void cleanup_audio_transcoder(const char *stream_name) {
  * @param input_stream Original input stream
  * @return 0 on success, negative on error
  */
-int transcode_audio_packet(const char *stream_name,
+static int transcode_audio_packet_locked(const char *stream_name,
                           const AVPacket *in_pkt,
                           AVPacket *out_pkt,
                           const AVStream *input_stream) {
     int ret = 0;
     int transcoder_idx = -1;
 
-    // Find the transcoder for this stream
+    // Find the transcoder for this stream. audio_transcoder_mutex is held.
     for (int i = 0; i < g_config.max_streams; i++) {
         if (audio_transcoders[i].initialized &&
             audio_transcoder_stream_names[i][0] != '\0' &&
@@ -453,6 +912,7 @@ int transcode_audio_packet(const char *stream_name,
     }
 
     if (transcoder_idx == -1) {
+        if (!in_pkt) return 0;
         // Initialize a new transcoder
         transcoder_idx = init_audio_transcoder(stream_name,
                                              input_stream->codecpar,
@@ -462,6 +922,10 @@ int transcode_audio_packet(const char *stream_name,
             return -1;
         }
     }
+
+    if (!in_pkt)
+        return receive_audio_packet(&audio_transcoders[transcoder_idx], out_pkt);
+    if (audio_transcoders[transcoder_idx].faac_flushed) return AVERROR_EOF;
 
     // Copy input packet to our internal packet
     av_packet_unref(audio_transcoders[transcoder_idx].in_pkt);
@@ -495,21 +959,33 @@ int transcode_audio_packet(const char *stream_name,
         return ret;
     }
 
-    // Convert sample format from decoder output (e.g. S16) to encoder input (FLTP),
-    // then buffer through the FIFO so the AAC encoder always receives exactly
-    // frame_size (1024) samples — regardless of how small the incoming PCM packets are.
-    AVFrame *enc_frame = NULL;
-    if (audio_transcoders[transcoder_idx].swr_ctx) {
+    // Convert to interleaved S16 and buffer independently of PCM packet size.
+    int sr = audio_transcoders[transcoder_idx].decoder_ctx->sample_rate;
+    int nb_ch = 1;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+    if (audio_transcoders[transcoder_idx].decoder_ctx->ch_layout.nb_channels > 0)
+        nb_ch = audio_transcoders[transcoder_idx].decoder_ctx->ch_layout.nb_channels;
+#else
+    if (audio_transcoders[transcoder_idx].decoder_ctx->channels > 0)
+        nb_ch = audio_transcoders[transcoder_idx].decoder_ctx->channels;
+#endif
+    if (nb_ch < MIN_AUDIO_CHANNELS) nb_ch = MIN_AUDIO_CHANNELS;
+
+    enum AVSampleFormat enc_sample_fmt = AV_SAMPLE_FMT_S16;
+
+    // Voice enhancement, when on, filters the frame straight into the FIFO.
+    bool filtered = voice_filter_process(&audio_transcoders[transcoder_idx], stream_name);
+
+    if (!filtered && audio_transcoders[transcoder_idx].swr_ctx) {
         AVFrame *resampled = audio_transcoders[transcoder_idx].resampled_frame;
         av_frame_unref(resampled);
-        resampled->format = audio_transcoders[transcoder_idx].encoder_ctx->sample_fmt;
-        resampled->sample_rate = audio_transcoders[transcoder_idx].encoder_ctx->sample_rate;
+        resampled->format = enc_sample_fmt;
+        resampled->sample_rate = sr;
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-        av_channel_layout_copy(&resampled->ch_layout,
-                               &audio_transcoders[transcoder_idx].encoder_ctx->ch_layout);
+        av_channel_layout_default(&resampled->ch_layout, nb_ch);
 #else
-        resampled->channel_layout = audio_transcoders[transcoder_idx].encoder_ctx->channel_layout;
-        resampled->channels = audio_transcoders[transcoder_idx].encoder_ctx->channels;
+        resampled->channel_layout = av_get_default_channel_layout(nb_ch);
+        resampled->channels = nb_ch;
 #endif
         // Let swr determine the output nb_samples
         resampled->nb_samples = swr_get_out_samples(audio_transcoders[transcoder_idx].swr_ctx,
@@ -520,6 +996,11 @@ int transcode_audio_packet(const char *stream_name,
 
         ret = av_frame_get_buffer(resampled, 0);
         if (ret < 0) {
+            if (ret == AVERROR(ENOMEM)) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_ALLOCATE,
+                                            ret);
+            }
             log_ffmpeg_error(ret, "Failed to allocate resampled frame buffer");
             return ret;
         }
@@ -539,91 +1020,138 @@ int transcode_audio_packet(const char *stream_name,
             ret = av_audio_fifo_write(audio_transcoders[transcoder_idx].fifo,
                                       (void **)resampled->data, resampled->nb_samples);
             if (ret < resampled->nb_samples) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_ALLOCATE,
+                                            ENOMEM);
                 log_error("Failed to write samples to audio FIFO for %s", stream_name);
                 return AVERROR(ENOMEM);
             }
-
-            // The AAC encoder needs exactly frame_size samples per frame.
-            int enc_frame_size = get_encoder_frame_size(audio_transcoders[transcoder_idx].encoder_ctx);
-
-            if (av_audio_fifo_size(audio_transcoders[transcoder_idx].fifo) < enc_frame_size) {
-                // Not enough samples yet — return without producing an output packet.
-                return 0;
-            }
-
-            // Prepare a frame with exactly enc_frame_size samples from the FIFO.
-            av_frame_unref(resampled);
-            resampled->format      = audio_transcoders[transcoder_idx].encoder_ctx->sample_fmt;
-            resampled->nb_samples  = enc_frame_size;
-            resampled->sample_rate = audio_transcoders[transcoder_idx].encoder_ctx->sample_rate;
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-            av_channel_layout_copy(&resampled->ch_layout,
-                                   &audio_transcoders[transcoder_idx].encoder_ctx->ch_layout);
-#else
-            resampled->channel_layout = audio_transcoders[transcoder_idx].encoder_ctx->channel_layout;
-            resampled->channels       = audio_transcoders[transcoder_idx].encoder_ctx->channels;
-#endif
-            ret = av_frame_get_buffer(resampled, 0);
-            if (ret < 0) {
-                log_ffmpeg_error(ret, "Failed to allocate encoder frame buffer");
-                return ret;
-            }
-
-            ret = av_audio_fifo_read(audio_transcoders[transcoder_idx].fifo,
-                                      (void **)resampled->data, enc_frame_size);
-            if (ret < enc_frame_size) {
-                log_error("Failed to read enough samples from audio FIFO for %s", stream_name);
-                return AVERROR(EINVAL);
-            }
-            resampled->nb_samples = ret;
-            resampled->pts        = audio_transcoders[transcoder_idx].fifo_pts;
-            audio_transcoders[transcoder_idx].fifo_pts += ret;
-            enc_frame = resampled;
-        } else {
-            // No FIFO (shouldn't happen for AAC encoding) — fall through directly.
-            resampled->pts = audio_transcoders[transcoder_idx].frame->pts;
-            enc_frame = resampled;
         }
-    } else {
-        enc_frame = audio_transcoders[transcoder_idx].frame;
     }
+    ret = receive_audio_packet(&audio_transcoders[transcoder_idx], out_pkt);
+    if (ret >= 0 && out_pkt->size > 0) out_pkt->stream_index = in_pkt->stream_index;
+    return ret;
+}
 
-    // Send frame to encoder
-    ret = avcodec_send_frame(audio_transcoders[transcoder_idx].encoder_ctx,
-                            enc_frame);
-    if (ret < 0) {
-        log_ffmpeg_error(ret, "Failed to send frame to encoder");
-        return ret;
-    }
-
-    // Receive packet from encoder
-    av_packet_unref(audio_transcoders[transcoder_idx].out_pkt);
-    ret = avcodec_receive_packet(audio_transcoders[transcoder_idx].encoder_ctx,
-                                audio_transcoders[transcoder_idx].out_pkt);
-    if (ret < 0) {
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-            // Need more input or end of file, not an error
-            return 0;
-        }
-        log_ffmpeg_error(ret, "Failed to receive packet from encoder");
-        return ret;
-    }
-
-    // Copy output packet to caller's packet
+int transcode_audio_packet(const char *stream_name, const AVPacket *in_pkt,
+                           AVPacket *out_pkt, const AVStream *input_stream)
+{
+    if (!stream_name || !out_pkt || !input_stream) return AVERROR(EINVAL);
     av_packet_unref(out_pkt);
-    ret = av_packet_ref(out_pkt, audio_transcoders[transcoder_idx].out_pkt);
-    if (ret < 0) {
-        log_ffmpeg_error(ret, "Failed to copy output packet");
-        return ret;
+    pthread_mutex_lock(&audio_transcoder_mutex);
+    int ret = transcode_audio_packet_locked(stream_name, in_pkt, out_pkt, input_stream);
+    pthread_mutex_unlock(&audio_transcoder_mutex);
+    return ret;
+}
+
+static int transcode_audio_flush_locked(const char *stream_name, AVPacket ***packets_out,
+                          int *packet_count_out, int *discard_padding_out)
+{
+    if (!stream_name || !packets_out || !packet_count_out || !discard_padding_out)
+        return AVERROR(EINVAL);
+    *packets_out = NULL;
+    *packet_count_out = 0;
+    *discard_padding_out = 0;
+    audio_transcoder_t *t = NULL;
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (audio_transcoders[i].initialized && audio_transcoder_stream_names[i][0] &&
+            strcmp(audio_transcoder_stream_names[i], stream_name) == 0) {
+            t = &audio_transcoders[i]; break;
+        }
+    }
+    if (!t || !t->faac_enc || t->faac_flushed) return 0;
+
+    /* The voice-enhancement filters hold back samples too (afftdn works in
+       overlapping windows). An error here only costs that tail. */
+    int filter_ret = voice_filter_finish(t);
+    if (filter_ret < 0) {
+        log_warn("Failed to drain voice-enhancement filter for %s: %d", stream_name, filter_ret);
     }
 
-    // Set output packet time base to match the encoder's time base
-    out_pkt->time_base = audio_transcoders[transcoder_idx].encoder_ctx->time_base;
+    /* swr may retain samples for filter delay even when input and output rates
+       match. Drain those before the FIFO's final partial frame. */
+    if (t->swr_ctx && t->fifo) {
+        for (;;) {
+            int cap = swr_get_out_samples(t->swr_ctx, 0);
+            if (cap <= 0) break;
+            AVFrame *f = t->resampled_frame;
+            av_frame_unref(f);
+            f->format = AV_SAMPLE_FMT_S16;
+            f->sample_rate = t->decoder_ctx->sample_rate;
+            f->nb_samples = cap;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+            av_channel_layout_copy(&f->ch_layout, &t->decoder_ctx->ch_layout);
+#else
+            f->channel_layout = t->decoder_ctx->channel_layout;
+            f->channels = t->decoder_ctx->channels;
+#endif
+            int ret = av_frame_get_buffer(f, 0);
+            if (ret < 0) return ret;
+            ret = swr_convert(t->swr_ctx, f->data, cap, NULL, 0);
+            if (ret < 0) return ret;
+            if (ret == 0) break;
+            f->nb_samples = ret;
+            int converted_samples = ret;
+            ret = av_audio_fifo_write(t->fifo, (void **)f->data, converted_samples);
+            if (ret != converted_samples) return AVERROR(ENOMEM);
+        }
+    }
 
-    // Set output packet stream index to match the input packet
-    out_pkt->stream_index = in_pkt->stream_index;
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(59, 37, 100)
+    int channels = t->decoder_ctx->channels;
+#else
+    int channels = t->decoder_ctx->ch_layout.nb_channels;
+#endif
+    if (channels < 1) channels = 1;
+    int pending = t->fifo ? av_audio_fifo_size(t->fifo) : 0;
+    while (pending > 0) {
+        int block_samples = FFMIN(pending, get_encoder_frame_size(t));
+        AVFrame *f = t->resampled_frame;
+        av_frame_unref(f);
+        f->format = AV_SAMPLE_FMT_S16; f->sample_rate = t->decoder_ctx->sample_rate;
+        f->nb_samples = block_samples;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+        av_channel_layout_default(&f->ch_layout, channels);
+#else
+        f->channel_layout = av_get_default_channel_layout(channels); f->channels = channels;
+#endif
+        int ret = av_frame_get_buffer(f, 0); if (ret < 0) return ret;
+        ret = av_audio_fifo_read(t->fifo, (void **)f->data, block_samples);
+        if (ret != block_samples) return AVERROR(EINVAL);
+        bool produced_packet;
+        ret = encode_faac_and_collect(t, f->data[0],
+                                      (uint32_t)block_samples * channels, block_samples,
+                                      packets_out, packet_count_out,
+                                      &produced_packet);
+        if (ret < 0) return ret;
+        pending -= block_samples;
+    }
 
+    /* FAAC explicitly requires zero-sample calls until it returns no bytes. */
+    for (;;) {
+        bool produced_packet;
+        int ret = encode_faac_and_collect(t, NULL, 0, 0,
+                                          packets_out, packet_count_out,
+                                          &produced_packet);
+        if (ret < 0) return ret;
+        if (!produced_packet) break;
+    }
+    t->faac_flushed = true;
+    uint64_t coded = t->faac_output_frames * faac_adapter_get_frame_samples(t->faac_enc);
+    uint64_t accounted = faac_adapter_get_encoder_delay(t->faac_enc) + t->faac_input_samples;
+    if (coded > accounted && coded - accounted <= INT_MAX)
+        *discard_padding_out = (int)(coded - accounted);
     return 0;
+}
+
+int transcode_audio_flush(const char *stream_name, AVPacket ***packets_out,
+                          int *packet_count_out, int *discard_padding_out)
+{
+    pthread_mutex_lock(&audio_transcoder_mutex);
+    int ret = transcode_audio_flush_locked(stream_name, packets_out, packet_count_out,
+                                           discard_padding_out);
+    pthread_mutex_unlock(&audio_transcoder_mutex);
+    return ret;
 }
 
 /**
@@ -641,19 +1169,16 @@ int transcode_pcm_to_aac(const AVCodecParameters *codec_params,
                                  AVCodecParameters **transcoded_params) {
     int ret = 0;
     AVCodecContext *decoder_ctx = NULL;
-    AVCodecContext *encoder_ctx = NULL;
     const AVCodec *decoder = NULL;
-    const AVCodec *encoder = NULL;
-    AVFrame *frame = NULL;
-    AVPacket *pkt = NULL;
 
     // Allocate output codec parameters
     *transcoded_params = avcodec_parameters_alloc();
     if (!*transcoded_params) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate transcoded codec parameters for %s",
                 stream_name ? stream_name : "unknown");
-        ret = AVERROR(ENOMEM);
-        goto cleanup;
+        return AVERROR(ENOMEM);
     }
 
     // Find the PCM decoder for the specific codec
@@ -665,18 +1190,11 @@ int transcode_pcm_to_aac(const AVCodecParameters *codec_params,
         goto cleanup;
     }
 
-    // Find the AAC encoder
-    encoder = avcodec_find_encoder(AV_CODEC_ID_AAC);
-    if (!encoder) {
-        log_error("Failed to find AAC encoder for %s",
-                stream_name ? stream_name : "unknown");
-        ret = AVERROR_ENCODER_NOT_FOUND;
-        goto cleanup;
-    }
-
     // Create decoder context
     decoder_ctx = avcodec_alloc_context3(decoder);
     if (!decoder_ctx) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate decoder context for %s",
                 stream_name ? stream_name : "unknown");
         ret = AVERROR(ENOMEM);
@@ -700,77 +1218,79 @@ int transcode_pcm_to_aac(const AVCodecParameters *codec_params,
         goto cleanup;
     }
 
-    // Create encoder context
-    encoder_ctx = avcodec_alloc_context3(encoder);
-    if (!encoder_ctx) {
-        log_error("Failed to allocate encoder context for %s",
-                stream_name ? stream_name : "unknown");
-        ret = AVERROR(ENOMEM);
+    int sr = decoder_ctx->sample_rate;
+    int nb_ch = 1;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
+    if (decoder_ctx->ch_layout.nb_channels > 0)
+        nb_ch = decoder_ctx->ch_layout.nb_channels;
+#else
+    if (decoder_ctx->channels > 0)
+        nb_ch = decoder_ctx->channels;
+#endif
+    if (nb_ch < MIN_AUDIO_CHANNELS) nb_ch = MIN_AUDIO_CHANNELS;
+
+    faac_encoder_config_t faac_cfg = make_faac_config(sr, nb_ch);
+
+    faac_adapter_t *faac_enc = faac_adapter_open(&faac_cfg);
+    if (!faac_enc) {
+        log_error("Failed to open FAAC encoder for %s", stream_name ? stream_name : "unknown");
+        ret = -1;
         goto cleanup;
     }
 
-    // Set encoder parameters
-    encoder_ctx->sample_fmt = AV_SAMPLE_FMT_FLTP; // AAC requires float planar format
-    encoder_ctx->sample_rate = decoder_ctx->sample_rate;
+    int profile = faac_adapter_get_object_type(faac_enc) == FAAC_OBJ_HE_AAC_V1
+        ? AV_PROFILE_AAC_HE
+        : AV_PROFILE_AAC_LOW;
 
-    // Handle channel layout using the newer FFmpeg API (5.0+)
+    (*transcoded_params)->codec_type = AVMEDIA_TYPE_AUDIO;
+    (*transcoded_params)->codec_id = AV_CODEC_ID_AAC;
+    /* FAAC keeps the configured full output rate while coding HE-AAC's core
+     * at half rate; its access units therefore span 2048 full-rate samples. */
+    (*transcoded_params)->sample_rate = (int)faac_adapter_get_sample_rate(faac_enc);
+    (*transcoded_params)->bit_rate =
+        (int64_t)faac_cfg.bit_rate_per_channel * nb_ch;
+    (*transcoded_params)->profile = profile;
+    (*transcoded_params)->frame_size = faac_adapter_get_frame_samples(faac_enc);
+    (*transcoded_params)->initial_padding = faac_adapter_get_encoder_delay(faac_enc);
+
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-    // Copy channel layout from decoder to encoder
-    av_channel_layout_copy(&encoder_ctx->ch_layout, &decoder_ctx->ch_layout);
-
-    // If channel layout is not set, default to stereo
-    if (encoder_ctx->ch_layout.nb_channels == 0) {
-        av_channel_layout_default(&encoder_ctx->ch_layout, 2); // Default to stereo
+    av_channel_layout_copy(&(*transcoded_params)->ch_layout, &decoder_ctx->ch_layout);
+    if ((*transcoded_params)->ch_layout.nb_channels == 0) {
+        av_channel_layout_default(&(*transcoded_params)->ch_layout, nb_ch);
     }
 #else
-    // For older FFmpeg versions
-    encoder_ctx->channels = decoder_ctx->channels;
-    encoder_ctx->channel_layout = av_get_default_channel_layout(decoder_ctx->channels);
+    (*transcoded_params)->channels = nb_ch;
+    (*transcoded_params)->channel_layout = av_get_default_channel_layout(nb_ch);
 #endif
 
-    // Scale bit rate based on sample rate and channels
+    const uint8_t *asc = NULL;
+    size_t asc_len = 0;
+    if (faac_adapter_get_asc(faac_enc, &asc, &asc_len) < 0 || asc_len == 0) {
+        log_error("FAAC did not provide AudioSpecificConfig for %s", stream_name ? stream_name : "unknown");
+        faac_adapter_close(&faac_enc);
+        ret = AVERROR_INVALIDDATA;
+        goto cleanup;
+    }
     {
-        int sr = encoder_ctx->sample_rate;
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-        int ch = encoder_ctx->ch_layout.nb_channels;
-#else
-        int ch = encoder_ctx->channels;
-#endif
-        if (ch < MIN_AUDIO_CHANNELS) ch = MIN_AUDIO_CHANNELS;
-        encoder_ctx->bit_rate = (sr >= 32000) ? 64000LL * ch : 32000LL * ch;
+        (*transcoded_params)->extradata = av_malloc(asc_len + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!(*transcoded_params)->extradata) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING, RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
+            faac_adapter_close(&faac_enc);
+            ret = AVERROR(ENOMEM);
+            goto cleanup;
+        }
+        memcpy((*transcoded_params)->extradata, asc, asc_len);
+        memset((*transcoded_params)->extradata + asc_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        (*transcoded_params)->extradata_size = (int)asc_len;
     }
-    encoder_ctx->time_base = (AVRational){1, encoder_ctx->sample_rate};
+    faac_adapter_close(&faac_enc);
 
-    // Open encoder
-    ret = avcodec_open2(encoder_ctx, encoder, NULL);
-    if (ret < 0) {
-        log_ffmpeg_error(ret, "Failed to open AAC encoder");
-        goto cleanup;
-    }
-
-    // Get the encoder parameters
-    ret = avcodec_parameters_from_context(*transcoded_params, encoder_ctx);
-    if (ret < 0) {
-        log_ffmpeg_error(ret, "Failed to get parameters from encoder context");
-        goto cleanup;
-    }
-
-    log_info("Successfully configured transcoding from PCM to AAC for %s",
-            stream_name ? stream_name : "unknown");
-
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
-    log_info("Sample rate: %d, Channels: %d, Bit rate: %ld",
-            encoder_ctx->sample_rate, encoder_ctx->ch_layout.nb_channels, encoder_ctx->bit_rate);
-#else
-    log_info("Sample rate: %d, Channels: %d, Bit rate: %ld",
-            encoder_ctx->sample_rate, encoder_ctx->channels, encoder_ctx->bit_rate);
-#endif
-
-    ret = 0; // Success
+    log_info("Successfully configured transcoding from PCM to AAC via FAAC for %s (Sample rate: %d, Channels: %d, Delay: %d)",
+            stream_name ? stream_name : "unknown", sr, nb_ch, (*transcoded_params)->initial_padding);
+    ret = 0;
 
 cleanup:
     if (decoder_ctx) avcodec_free_context(&decoder_ctx);
-    if (encoder_ctx) avcodec_free_context(&encoder_ctx);
 
     if (ret < 0 && *transcoded_params) {
         avcodec_parameters_free(transcoded_params);
@@ -912,6 +1432,8 @@ int apply_h264_annexb_filter(AVPacket *packet, enum AVCodecID codec_id) {
     // Create a new packet for the filtered data
     AVPacket *new_pkt = av_packet_alloc();
     if (!new_pkt) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         return AVERROR(ENOMEM);
     }
 
@@ -919,6 +1441,10 @@ int apply_h264_annexb_filter(AVPacket *packet, enum AVCodecID codec_id) {
     int new_size = packet->size + 4;
     int ret = av_new_packet(new_pkt, new_size);
     if (ret < 0) {
+        if (ret == AVERROR(ENOMEM)) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE, ret);
+        }
         av_packet_free(&new_pkt);
         return ret;
     }
@@ -979,6 +1505,8 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
     // First, ensure the directory exists
     char *dir_path = malloc(PATH_MAX);
     if (!dir_path) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to allocate memory for directory path");
         return -1;
     }
@@ -995,8 +1523,7 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
     const char *last_slash = strrchr(writer->output_path, '/');
     if (last_slash) {
         size_t dir_len = last_slash - writer->output_path;
-        strncpy(dir_path, writer->output_path, dir_len);
-        dir_path[dir_len] = '\0';
+        safe_strcpy(dir_path, writer->output_path, PATH_MAX, dir_len);
 
         // Log the directory we're working with
         log_info("Ensuring MP4 output directory exists: %s", dir_path);
@@ -1013,11 +1540,19 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
 
     // Create directory if it doesn't exist
     if (mkdir_recursive(dir_path) != 0) {
+        int directory_error = errno;
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_FILESYSTEM,
+                                    directory_error);
         log_warn("Failed to create directory: %s", dir_path);
     }
 
     // Set permissions to ensure it's writable
-    if (chmod_recursive(dir_path, 0777) != 0) {
+    if (chmod_path(dir_path, 0755)) {
+        int permission_error = errno;
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_FILESYSTEM,
+                                    permission_error);
         log_warn("Failed to set permissions: %s", dir_path);
     }
 
@@ -1029,6 +1564,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
     // Create output format context
     ret = avformat_alloc_output_context2(&writer->output_ctx, NULL, "mp4", writer->output_path);
     if (ret < 0 || !writer->output_ctx) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE,
+                                    ret < 0 ? ret : ENOMEM);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to create output format context for MP4 writer: %s", error_buf);
@@ -1045,6 +1583,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
     if (input_stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
         AVStream *out_stream = avformat_new_stream(writer->output_ctx, NULL);
         if (!out_stream) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        ENOMEM);
             log_error("Failed to create output stream for MP4 writer");
             avformat_free_context(writer->output_ctx);
             writer->output_ctx = NULL;
@@ -1103,10 +1644,65 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
         // Store video stream index
         writer->video_stream_idx = 0;  // First stream is video
 
-        // We don't add an audio stream here - we'll add it when we find an audio stream in the input
-        // This exactly matches rtsp_recorder.c behavior
-        log_info("Video stream initialized for %s. Audio stream will be added when detected.",
-                writer->stream_name ? writer->stream_name : "unknown");
+        // Declare the audio stream NOW, before avformat_write_header().
+        // For MP4 containers all streams must be registered before the header is
+        // written — adding a stream afterwards is illegal and silently produces
+        // video-only files even if the transcoder later initialises successfully.
+        // pending_audio_codecpar is populated by udt_start_recording() via the
+        // stateless transcode_pcm_to_aac(); it is NULL for non-UDT paths (e.g.
+        // record_segment) which handle audio registration themselves.
+        if (writer->has_audio && writer->pending_audio_codecpar) {
+            AVStream *a_stream = avformat_new_stream(writer->output_ctx, NULL);
+            if (a_stream) {
+                int aret = avcodec_parameters_copy(a_stream->codecpar,
+                                                   writer->pending_audio_codecpar);
+                if (aret < 0) {
+                    char errbuf[AV_ERROR_MAX_STRING_SIZE] = {0};
+                    av_strerror(aret, errbuf, AV_ERROR_MAX_STRING_SIZE);
+                    log_error("Failed to copy pending audio codec params for %s: %s",
+                              writer->stream_name ? writer->stream_name : "unknown", errbuf);
+                    // The newly created stream is partially configured — leaving it in
+                    // output_ctx would produce an invalid stream table and cause
+                    // avformat_write_header() to fail with an opaque error.
+                    // Treat this as a hard init failure and clean up entirely.
+                    avcodec_parameters_free(&writer->pending_audio_codecpar);
+                    writer->pending_audio_codecpar = NULL;
+                    avformat_free_context(writer->output_ctx);
+                    writer->output_ctx = NULL;
+                    free(dir_path);
+                    return -1;
+                } else {
+                    a_stream->codecpar->codec_tag = 0;
+                    // Use the stored input time_base directly. Reconstructing from
+                    // sample_rate is unsafe: it can be 0 for some pass-through codecs,
+                    // producing an invalid {1,0} time base. Fall back only when needed.
+                    if (writer->pending_audio_time_base.den > 0) {
+                        a_stream->time_base = writer->pending_audio_time_base;
+                    } else if (writer->pending_audio_codecpar->sample_rate > 0) {
+                        a_stream->time_base = (AVRational){1, writer->pending_audio_codecpar->sample_rate};
+                    } else {
+                        a_stream->time_base = (AVRational){1, 48000}; // safe default
+                    }
+                    writer->audio.stream_idx = a_stream->index;
+                    writer->audio.time_base  = a_stream->time_base;
+                    log_info("Audio stream (AAC) declared at index %d before header write for %s",
+                             writer->audio.stream_idx,
+                             writer->stream_name ? writer->stream_name : "unknown");
+                }
+            } else {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_ALLOCATE,
+                                            ENOMEM);
+                log_error("Failed to create audio stream for %s — recording video-only",
+                          writer->stream_name ? writer->stream_name : "unknown");
+                writer->has_audio = 0;
+            }
+            avcodec_parameters_free(&writer->pending_audio_codecpar);
+            writer->pending_audio_codecpar = NULL;
+        } else {
+            log_info("Video stream initialized for %s. No pending audio codec params (non-UDT path or audio disabled).",
+                    writer->stream_name ? writer->stream_name : "unknown");
+        }
     }
     else if (input_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
         // Check if the audio codec is compatible with MP4 format
@@ -1137,6 +1733,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
                     
                     AVStream *dummy_video = avformat_new_stream(writer->output_ctx, NULL);
                     if (!dummy_video) {
+                        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                                    RECORDING_IO_OPERATION_ALLOCATE,
+                                                    ENOMEM);
                         log_error("Failed to create dummy video stream for MP4 writer");
                         avcodec_parameters_free(&transcoded_params);
                         avformat_free_context(writer->output_ctx);
@@ -1157,6 +1756,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
                     // Now add the transcoded audio stream
                     AVStream *audio_stream = avformat_new_stream(writer->output_ctx, NULL);
                     if (!audio_stream) {
+                        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                                    RECORDING_IO_OPERATION_ALLOCATE,
+                                                    ENOMEM);
                         log_error("Failed to create audio stream for MP4 writer");
                         avcodec_parameters_free(&transcoded_params);
                         avformat_free_context(writer->output_ctx);
@@ -1233,6 +1835,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
 
             AVStream *dummy_video = avformat_new_stream(writer->output_ctx, NULL);
             if (!dummy_video) {
+                recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                            RECORDING_IO_OPERATION_ALLOCATE,
+                                            ENOMEM);
                 log_error("Failed to create dummy video stream for MP4 writer");
                 avformat_free_context(writer->output_ctx);
                 writer->output_ctx = NULL;
@@ -1263,6 +1868,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
 
         AVStream *dummy_video = avformat_new_stream(writer->output_ctx, NULL);
         if (!dummy_video) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        ENOMEM);
             log_error("Failed to create dummy video stream for MP4 writer");
             avformat_free_context(writer->output_ctx);
             writer->output_ctx = NULL;
@@ -1282,6 +1890,9 @@ int mp4_writer_initialize(mp4_writer_t *writer, const AVPacket *pkt, const AVStr
         // Now add the audio stream
         AVStream *audio_stream = avformat_new_stream(writer->output_ctx, NULL);
         if (!audio_stream) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_ALLOCATE,
+                                        ENOMEM);
             log_error("Failed to create audio stream for MP4 writer");
             avformat_free_context(writer->output_ctx);
             writer->output_ctx = NULL;
@@ -1319,7 +1930,7 @@ skip_audio_stream:
     if (writer->audio.stream_idx == -1) {
         writer->audio.first_dts = AV_NOPTS_VALUE;
         writer->audio.last_pts = 0;
-        writer->audio.last_dts = 0;
+        writer->audio.last_dts = AV_NOPTS_VALUE;
         writer->audio.initialized = 0; // Explicitly initialize to 0
     }
 
@@ -1329,11 +1940,21 @@ skip_audio_stream:
 
     // Set options for fast start - EXACTLY match rtsp_recorder.c
     AVDictionary *opts = NULL;
-    av_dict_set(&opts, "movflags", "+faststart", 0);  // This is the ONLY option in rtsp_recorder.c
+    if (config_get_mp4_faststart(&g_config)) {  // [storage] mp4_faststart (default true)
+        av_dict_set(&opts, "movflags", "+faststart", 0);  // This is the ONLY option in rtsp_recorder.c
+    }
 
     // Open output file
-    ret = avio_open(&writer->output_ctx->pb, writer->output_path, AVIO_FLAG_WRITE);
+    if (writer->reserved_output) {
+        writer->output_ctx->pb = writer->reserved_output;
+        writer->reserved_output = NULL;
+        ret = 0;
+    } else {
+        ret = recording_file_open(&writer->output_ctx->pb, writer->output_path);
+    }
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_OPEN, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to open output file for MP4 writer: %s (error: %s)",
@@ -1359,10 +1980,17 @@ skip_audio_stream:
     // Write file header
     ret = avformat_write_header(writer->output_ctx, &opts);
     if (ret < 0) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_HEADER, ret);
         char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
         av_strerror(ret, error_buf, AV_ERROR_MAX_STRING_SIZE);
         log_error("Failed to write header for MP4 writer: %s", error_buf);
-        avio_closep(&writer->output_ctx->pb);
+        int close_ret = recording_file_close(&writer->output_ctx->pb);
+        if (close_ret < 0) {
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_CLOSE,
+                                        close_ret);
+        }
         avformat_free_context(writer->output_ctx);
         writer->output_ctx = NULL;
         av_dict_free(&opts);
@@ -1413,6 +2041,12 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
     if (!writer->output_ctx) {
         log_error("NULL output context in mp4_writer_add_audio_stream for %s",
                  writer->stream_name ? writer->stream_name : "unknown");
+        return -1;
+    }
+
+    if (writer->is_initialized) {
+        log_error("Cannot add audio stream after MP4 header for %s",
+                  writer->stream_name ? writer->stream_name : "unknown");
         return -1;
     }
 
@@ -1523,7 +2157,7 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
     // This ensures that these values are set even if stream creation fails
     writer->audio.first_dts = AV_NOPTS_VALUE;  // Initialize to AV_NOPTS_VALUE to match rtsp_recorder.c
     writer->audio.last_pts = 0;
-    writer->audio.last_dts = 0;
+    writer->audio.last_dts = AV_NOPTS_VALUE;
     writer->audio.initialized = 0;  // Don't mark as initialized until we receive the first packet
     writer->audio.time_base = safe_time_base;  // Store the timebase in the audio state
 
@@ -1622,6 +2256,8 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
     // Create a new audio stream in the output
     audio_stream = avformat_new_stream(writer->output_ctx, NULL);
     if (!audio_stream) {
+        recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                    RECORDING_IO_OPERATION_ALLOCATE, ENOMEM);
         log_error("Failed to create audio stream for MP4 writer for %s",
                  writer->stream_name ? writer->stream_name : "unknown");
         avcodec_parameters_free(&local_codec_params);

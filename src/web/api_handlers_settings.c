@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
@@ -5,6 +12,7 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -20,19 +28,31 @@
 #define LOG_COMPONENT "SettingsAPI"
 #include "core/logger.h"
 #include "core/config.h"
+#include "utils/strings.h"
 #include "database/db_core.h"
 #include "database/db_streams.h"
 #include "database/db_system_settings.h"
 #include "storage/storage_manager.h"
 #include "database/db_auth.h"
+#include "database/db_system_settings.h"
 #include "video/stream_manager.h"
 #include "video/streams.h"
 #include "video/mp4_recording.h"
+#include "video/recording_path.h"
 #include "video/go2rtc/go2rtc_process.h"
+#include "video/go2rtc/go2rtc_api.h"
 #include "video/go2rtc/go2rtc_stream.h"
 #include "video/go2rtc/go2rtc_integration.h"
+#include "video/go2rtc/go2rtc_lifecycle.h"
 #include "video/hls/hls_api.h"
 #include "core/mqtt_client.h"
+#include "core/mqtt_delivery_worker.h"
+#include "storage/storage_manager.h"
+#include "telemetry/system_health_policy.h"
+#include "core/authorization.h"
+#include "database/db_fleet_query.h"
+#include "web/audit_log.h"
+#include "utils/yaml_validate.h"
 
 /**
  * @brief Validate that a path is safe to use as a storage path.
@@ -98,6 +118,20 @@ static bool string_array_contains(cJSON *array, const char *value) {
         if (cJSON_IsString(item) && item->valuestring && strcmp(item->valuestring, value) == 0) {
             return true;
         }
+    }
+    return false;
+}
+
+static bool health_setting_key_allowed(const char *name) {
+    static const char *const keys[] = {
+        "health_enabled", "health_profile", "health_fast_interval_seconds",
+        "health_normal_interval_seconds", "health_slow_interval_seconds",
+        "health_device_interval_seconds", "health_write_probe_enabled",
+        "health_hardware_provider", "health_presence_interval_seconds",
+        "health_incident_retention_days", "health_condition_overrides"
+    };
+    for (size_t index = 0; index < sizeof(keys) / sizeof(keys[0]); ++index) {
+        if (strcmp(name, keys[index]) == 0) return true;
     }
     return false;
 }
@@ -276,30 +310,29 @@ static int64_t get_live_layout_user_id(cJSON *layout) {
     return LIVE_LAYOUT_UNOWNED_USER_ID;
 }
 
+// Names of the cameras this user may watch live, as an object used as a set.
+// Uses the centralized live.view decision (legacy role/tag users included),
+// the same one the per-camera endpoints apply.
 static cJSON *build_allowed_live_layout_cameras(const user_t *user) {
     cJSON *allowed = cJSON_CreateObject();
     if (!allowed) return NULL;
 
-    stream_config_t *all_streams = calloc(g_config.max_streams, sizeof(stream_config_t));
-    if (!all_streams) {
+    fleet_camera_t *cameras = NULL;
+    int camera_count = 0;
+    if (db_fleet_camera_load(&cameras, &camera_count) != 0 ||
+        authorization_filter_cameras(user, AUTHZ_LIVE_VIEW, cameras, &camera_count) != 0) {
+        // Fail closed: the caller answers 500 instead of showing every camera
+        free(cameras);
         cJSON_Delete(allowed);
         return NULL;
     }
 
-    int stream_count = get_all_stream_configs(all_streams, g_config.max_streams);
-    if (stream_count < 0) {
-        free(all_streams);
-        cJSON_Delete(allowed);
-        return NULL;
+    for (int i = 0; i < camera_count; i++) {
+        if (cameras[i].name[0] == '\0') continue;
+        cJSON_AddBoolToObject(allowed, cameras[i].name, true);
     }
 
-    for (int i = 0; i < stream_count; i++) {
-        if (all_streams[i].name[0] == '\0') continue;
-        if (!db_auth_stream_allowed_for_user(user, all_streams[i].tags)) continue;
-        cJSON_AddBoolToObject(allowed, all_streams[i].name, true);
-    }
-
-    free(all_streams);
+    free(cameras);
     return allowed;
 }
 
@@ -792,7 +825,7 @@ static cJSON *merge_user_live_layouts(cJSON *stored, cJSON *user_layouts, const 
     return merged;
 }
 
-void handle_get_locations(const http_request_t *req, http_response_t *res) {
+void handle_get_location_catalog(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/locations request");
 
     if (g_config.web_auth_enabled) {
@@ -837,7 +870,7 @@ void handle_get_locations(const http_request_t *req, http_response_t *res) {
     free(json);
 }
 
-void handle_put_locations(const http_request_t *req, http_response_t *res) {
+void handle_put_location_catalog(const http_request_t *req, http_response_t *res) {
     log_info("Handling PUT /api/locations request");
 
     if (!httpd_check_admin_privileges(req, res)) {
@@ -949,7 +982,7 @@ static bool check_locked_live_layouts(cJSON *stored, cJSON *submitted, const use
     return true;
 }
 
-void handle_get_live_layouts(const http_request_t *req, http_response_t *res) {
+void handle_get_live_view_layouts(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/live-layouts request");
 
     user_t user;
@@ -1006,7 +1039,7 @@ void handle_get_live_layouts(const http_request_t *req, http_response_t *res) {
     free(json);
 }
 
-void handle_put_live_layouts(const http_request_t *req, http_response_t *res) {
+void handle_put_live_view_layouts(const http_request_t *req, http_response_t *res) {
     log_info("Handling PUT /api/live-layouts request");
 
     user_t user;
@@ -1153,6 +1186,224 @@ void handle_put_live_layouts(const http_request_t *req, http_response_t *res) {
     free(response_json);
 }
 
+static int health_json_u32(const cJSON *settings, const char *name,
+                           uint32_t *destination, bool *touched,
+                           char error[SYSTEM_HEALTH_POLICY_ERROR_LENGTH]) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, name);
+    if (!item) return 0;
+    *touched = true;
+    if (!cJSON_IsNumber(item) || item->valuedouble < 0.0 ||
+        item->valuedouble > (double)UINT32_MAX) {
+        snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                 "%s must be a non-negative whole number", name);
+        return -1;
+    }
+    uint32_t parsed = (uint32_t)item->valuedouble;
+    if ((double)parsed != item->valuedouble) {
+        snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                 "%s must be a non-negative whole number", name);
+        return -1;
+    }
+    *destination = parsed;
+    return 0;
+}
+
+static int health_json_bool(const cJSON *settings, const char *name,
+                            bool *destination, bool *touched,
+                            char error[SYSTEM_HEALTH_POLICY_ERROR_LENGTH]) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, name);
+    if (!item) return 0;
+    *touched = true;
+    if (!cJSON_IsBool(item)) {
+        snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                 "%s must be boolean", name);
+        return -1;
+    }
+    *destination = cJSON_IsTrue(item);
+    return 0;
+}
+
+static int health_json_string(const cJSON *settings, const char *name,
+                              char *destination, size_t destination_size,
+                              bool *touched,
+                              char error[SYSTEM_HEALTH_POLICY_ERROR_LENGTH]) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(settings, name);
+    if (!item) return 0;
+    *touched = true;
+    if (!cJSON_IsString(item) || !item->valuestring ||
+        strlen(item->valuestring) >= destination_size) {
+        snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                 "%s must be a bounded string", name);
+        return -1;
+    }
+    safe_strcpy(destination, item->valuestring, destination_size, 0);
+    return 0;
+}
+
+/*
+ * Prepare a complete policy without mutating g_config or the active snapshot.
+ * Return 1 for an update, 0 when no health field is present, -1 for a client
+ * validation error, or -2 when the existing DB value cannot be read.
+ */
+static int prepare_health_policy_update(
+    const cJSON *settings, system_health_policy_t *candidate,
+    char **canonical_out, bool *persist_overrides,
+    char error[SYSTEM_HEALTH_POLICY_ERROR_LENGTH]) {
+    bool touched = false;
+    *canonical_out = NULL;
+    *persist_overrides = false;
+    error[0] = '\0';
+
+    for (const cJSON *item = settings->child; item; item = item->next) {
+        if (item->string && strncmp(item->string, "health_", 7U) == 0 &&
+            !health_setting_key_allowed(item->string)) {
+            snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                     "unknown health setting: %.96s", item->string);
+            return -1;
+        }
+    }
+
+    system_health_policy_settings_t scalar = g_config.health;
+    if (health_json_bool(settings, "health_enabled", &scalar.enabled,
+                         &touched, error) != 0 ||
+        health_json_string(settings, "health_profile", scalar.profile,
+                           sizeof(scalar.profile), &touched, error) != 0 ||
+        health_json_u32(settings, "health_fast_interval_seconds",
+                        &scalar.fast_interval_seconds, &touched, error) != 0 ||
+        health_json_u32(settings, "health_normal_interval_seconds",
+                        &scalar.normal_interval_seconds, &touched, error) != 0 ||
+        health_json_u32(settings, "health_slow_interval_seconds",
+                        &scalar.slow_interval_seconds, &touched, error) != 0 ||
+        health_json_u32(settings, "health_device_interval_seconds",
+                        &scalar.device_interval_seconds, &touched, error) != 0 ||
+        health_json_bool(settings, "health_write_probe_enabled",
+                         &scalar.write_probe_enabled, &touched, error) != 0 ||
+        health_json_string(settings, "health_hardware_provider",
+                           scalar.hardware_provider,
+                           sizeof(scalar.hardware_provider), &touched,
+                           error) != 0 ||
+        health_json_u32(settings, "health_presence_interval_seconds",
+                        &scalar.presence_interval_seconds, &touched, error) != 0 ||
+        health_json_u32(settings, "health_incident_retention_days",
+                        &scalar.incident_retention_days, &touched, error) != 0) {
+        return -1;
+    }
+
+    const cJSON *override_object = cJSON_GetObjectItemCaseSensitive(
+        settings, "health_condition_overrides");
+    char *override_json = NULL;
+    if (override_object) {
+        touched = true;
+        *persist_overrides = true;
+        if (!cJSON_IsObject(override_object)) {
+            snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                     "health_condition_overrides must be an object");
+            return -1;
+        }
+        override_json = cJSON_PrintUnformatted(override_object);
+        if (!override_json) {
+            snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                     "could not allocate health overrides");
+            return -2;
+        }
+    }
+    if (!touched) return 0;
+
+    if (!override_json) {
+        size_t stored_length = 0;
+        int result = db_get_system_setting_alloc(
+            SYSTEM_HEALTH_OVERRIDES_SETTING_KEY, &override_json,
+            &stored_length);
+        (void)stored_length;
+        if (result < 0) {
+            snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                     "could not read existing health overrides");
+            return -2;
+        }
+    }
+
+    char *canonical = calloc(SYSTEM_HEALTH_OVERRIDE_JSON_MAX + 1U, 1U);
+    if (!canonical) {
+        free(override_json);
+        snprintf(error, SYSTEM_HEALTH_POLICY_ERROR_LENGTH,
+                 "could not allocate health policy");
+        return -2;
+    }
+    int result = system_health_policy_build(
+        &scalar, override_json, candidate, canonical,
+        SYSTEM_HEALTH_OVERRIDE_JSON_MAX + 1U, error);
+    free(override_json);
+    if (result != 0) {
+        free(canonical);
+        return -1;
+    }
+    *canonical_out = canonical;
+    return 1;
+}
+
+static void add_health_settings_json(cJSON *settings) {
+    cJSON_AddBoolToObject(settings, "health_enabled", g_config.health.enabled);
+    cJSON_AddStringToObject(settings, "health_profile", g_config.health.profile);
+    cJSON_AddNumberToObject(settings, "health_fast_interval_seconds",
+                            g_config.health.fast_interval_seconds);
+    cJSON_AddNumberToObject(settings, "health_normal_interval_seconds",
+                            g_config.health.normal_interval_seconds);
+    cJSON_AddNumberToObject(settings, "health_slow_interval_seconds",
+                            g_config.health.slow_interval_seconds);
+    cJSON_AddNumberToObject(settings, "health_device_interval_seconds",
+                            g_config.health.device_interval_seconds);
+    cJSON_AddBoolToObject(settings, "health_write_probe_enabled",
+                          g_config.health.write_probe_enabled);
+    cJSON_AddStringToObject(settings, "health_hardware_provider",
+                            g_config.health.hardware_provider);
+    cJSON_AddNumberToObject(settings, "health_presence_interval_seconds",
+                            g_config.health.presence_interval_seconds);
+    cJSON_AddNumberToObject(settings, "health_incident_retention_days",
+                            g_config.health.incident_retention_days);
+
+    char *stored = NULL;
+    size_t stored_length = 0;
+    int db_result = db_get_system_setting_alloc(
+        SYSTEM_HEALTH_OVERRIDES_SETTING_KEY, &stored, &stored_length);
+    (void)stored_length;
+    system_health_policy_t candidate;
+    char *canonical = calloc(SYSTEM_HEALTH_OVERRIDE_JSON_MAX + 1U, 1U);
+    char error[SYSTEM_HEALTH_POLICY_ERROR_LENGTH];
+    error[0] = '\0';
+    int build_result = canonical
+        ? system_health_policy_build(&g_config.health,
+                                     db_result == 0 ? stored : NULL,
+                                     &candidate, canonical,
+                                     SYSTEM_HEALTH_OVERRIDE_JSON_MAX + 1U,
+                                     error)
+        : -1;
+    free(stored);
+
+    if (db_result >= 0 && build_result == 0) {
+        cJSON *overrides = cJSON_Parse(canonical);
+        if (overrides) {
+            cJSON_AddItemToObject(settings, "health_condition_overrides",
+                                  overrides);
+        }
+        char *effective_json = calloc(65536U, 1U);
+        if (effective_json &&
+            system_health_policy_serialize(&candidate, effective_json,
+                                           65536U) == 0) {
+            cJSON *effective = cJSON_Parse(effective_json);
+            if (effective) {
+                cJSON_AddItemToObject(settings, "health_effective_policy",
+                                      effective);
+            }
+        }
+        free(effective_json);
+    } else {
+        log_error("Rejected persisted health policy; active policy unchanged: %s",
+                  build_result == 0 ? "atomic replacement failed" : error);
+        cJSON_AddNullToObject(settings, "health_condition_overrides");
+    }
+    free(canonical);
+}
+
 /**
  * @brief Background task for MQTT reinit after settings change.
  *
@@ -1163,22 +1414,31 @@ typedef struct {
     bool mqtt_now_enabled;  // Whether MQTT is enabled after the settings change
 } mqtt_settings_task_t;
 
-static void mqtt_settings_worker(mqtt_settings_task_t *task) {
-    if (!task) return;
+static void *mqtt_settings_worker(void *argument) {
+    mqtt_settings_task_t *task = argument;
+    if (!task) return NULL;
 
     log_set_thread_context("Settings", NULL);
     log_info("MQTT settings worker: reinitializing MQTT client...");
 
+    // Prevent a durable publish from racing broker teardown. Any pending or
+    // leased row remains recoverable in SQLite.
+    mqtt_delivery_worker_shutdown();
     int rc = mqtt_reinit(&g_config);
     // cppcheck-suppress knownConditionTrueFalse
     if (rc != 0) {
         log_error("MQTT settings worker: reinit failed (rc=%d)", rc);
+#ifdef ENABLE_MQTT
+    } else if (mqtt_delivery_worker_start() != 0) {
+        log_error("MQTT settings worker: delivery worker restart failed");
+#endif
     } else {
         log_info("MQTT settings worker: reinit complete (mqtt_enabled=%s)",
-                 task->mqtt_now_enabled ? "true" : "false");
+                 g_config.mqtt_enabled ? "true" : "false");
     }
 
     free(task);
+    return NULL;
 }
 
 /**
@@ -1206,6 +1466,16 @@ static void go2rtc_settings_worker(go2rtc_settings_task_t *task) {
     if (!task->becoming_enabled) {
         // go2rtc is being DISABLED — stop health monitor, stop go2rtc, start native HLS
         log_info("go2rtc settings worker: disabling go2rtc...");
+
+        go2rtc_lifecycle_guard_t lifecycle_guard;
+        bool lifecycle_entered = go2rtc_lifecycle_begin(
+            GO2RTC_LIFECYCLE_CLEANUP, false, true, &lifecycle_guard);
+        if (!lifecycle_entered) {
+            log_error("go2rtc settings worker: failed to enter lifecycle for disable");
+            free(all_streams);
+            free(task);
+            return;
+        }
 
         // Stop the health monitor first so it doesn't restart go2rtc
         go2rtc_integration_cleanup();
@@ -1240,6 +1510,10 @@ static void go2rtc_settings_worker(go2rtc_settings_task_t *task) {
         // Without this, the stream module remains "initialized" with potentially
         // stale state, and go2rtc_integration_full_start() skips the init step.
         go2rtc_stream_cleanup();
+
+        if (lifecycle_entered) {
+            go2rtc_lifecycle_end(&lifecycle_guard, true);
+        }
 
         // Restart MP4 recordings with direct camera URLs (go2rtc is now disabled)
         for (int i = 0; i < stream_count; i++) {
@@ -1284,16 +1558,10 @@ static void go2rtc_settings_worker(go2rtc_settings_task_t *task) {
             }
         }
 
-        // Stop go2rtc if already running
-        if (go2rtc_process_is_running()) {
-            if (!go2rtc_process_stop()) {
-                log_warn("Failed to stop go2rtc process cleanly, continuing anyway");
-            }
-            sleep(2);
-        }
-
-        // Full go2rtc startup: init, start, register streams
-        if (!go2rtc_integration_full_start()) {
+        // One serialized reconfigure operation handles both the already-running
+        // and freshly-enabled cases. This keeps stop/start atomic with respect
+        // to refresh workers and the health monitor.
+        if (!go2rtc_integration_restart_process()) {
             log_error("Failed to start go2rtc integration");
 
             // go2rtc failed to start — restart recordings with direct URLs as fallback
@@ -1336,29 +1604,239 @@ static void go2rtc_settings_worker(go2rtc_settings_task_t *task) {
 }
 
 /**
+ * @brief Build a cJSON object describing a yaml_validation_result_t.
+ *
+ * Shape:
+ *   {
+ *     "valid": true|false,
+ *     "libyaml_available": true|false,
+ *     "error": { "line": N, "column": N, "message": "..." }?,  // when invalid
+ *     "warnings": ["...", ...]                                   // always
+ *   }
+ *
+ * Caller takes ownership of the returned object.  Returns NULL on OOM.
+ */
+static cJSON *go2rtc_validation_result_to_json(const yaml_validation_result_t *r) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+
+    /* `valid` is asserted ONLY for actual validation outcomes:
+     *   r->valid == 1  → valid: true
+     *   r->valid == 0  → valid: false (real failure, error{} populated)
+     *   r->valid == -1 → valid: true (libyaml unavailable; we can't prove
+     *                    invalid, so don't block the user). The
+     *                    `libyaml_available: false` + `skipped` fields tell
+     *                    the API consumer this was not a real check. */
+    cJSON_AddBoolToObject(root, "valid", r->valid != 0);
+    cJSON_AddBoolToObject(root, "libyaml_available", r->valid != -1);
+    cJSON_AddBoolToObject(root, "skipped", r->valid == -1);
+
+    if (r->valid == 0) {
+        cJSON *err = cJSON_CreateObject();
+        if (err) {
+            cJSON_AddNumberToObject(err, "line", r->err_line);
+            cJSON_AddNumberToObject(err, "column", r->err_column);
+            cJSON_AddStringToObject(err, "message", r->err_message);
+            cJSON_AddBoolToObject(err, "duplicate_keys", r->duplicate_keys != 0);
+            cJSON_AddBoolToObject(err, "non_mapping_root", r->non_mapping_root != 0);
+            cJSON_AddBoolToObject(err, "parse_error", r->parse_error != 0);
+            cJSON_AddItemToObject(root, "error", err);
+        }
+    } else if (r->valid == -1) {
+        /* Surface the skip reason in a dedicated object too, for callers
+         * that want a structured message rather than just the boolean. */
+        cJSON *skip_obj = cJSON_CreateObject();
+        if (skip_obj) {
+            cJSON_AddStringToObject(skip_obj, "message", r->err_message);
+            cJSON_AddItemToObject(root, "skip_reason", skip_obj);
+        }
+    }
+
+    cJSON *warnings = cJSON_CreateArray();
+    if (!warnings) {
+        /* Stable contract: every successful response carries warnings: [].
+         * Treat a CreateArray failure as OOM so the caller can return 500
+         * rather than silently shipping a result that's missing a field
+         * the API documents as always-present. */
+        cJSON_Delete(root);
+        return NULL;
+    }
+    for (int i = 0; i < r->warning_count; i++) {
+        cJSON_AddItemToArray(warnings,
+            cJSON_CreateString(r->warnings[i]));
+    }
+    cJSON_AddItemToObject(root, "warnings", warnings);
+
+    return root;
+}
+
+void handle_post_settings_go2rtc_validate(const http_request_t *req,
+                                          http_response_t *res) {
+    log_info("Handling POST /api/settings/go2rtc/validate request");
+
+    if (!httpd_authorize_global_action(req, res, AUTHZ_SYSTEM_ADMIN)) {
+        return;
+    }
+
+    /* Empty body or {"override":""} both mean "validate the empty document",
+     * which is by definition valid. We only require valid JSON when a body
+     * was actually sent — httpd_parse_json_body returns NULL for body_len==0,
+     * which we want to treat as "validate empty" rather than 400. */
+    cJSON *body = NULL;
+    const char *src = "";
+    size_t src_len = 0;
+    if (req->body_len > 0) {
+        body = httpd_parse_json_body(req);
+        if (!body) {
+            http_response_set_json_error(res, 400, "Invalid JSON in request body");
+            return;
+        }
+        cJSON *override = cJSON_GetObjectItem(body, "override");
+        if (override && cJSON_IsString(override) && override->valuestring) {
+            src = override->valuestring;
+            src_len = strlen(src);
+        }
+    }
+
+    /* Same hard cap as the save path so the validator can't be used as a
+     * denial-of-service vector via huge payloads. */
+    if (src_len >= 65536) {
+        cJSON_Delete(body);
+        http_response_set_json_error(res, 413,
+            "override exceeds 65535 byte limit");
+        return;
+    }
+
+    yaml_validation_result_t r;
+    yaml_validate_go2rtc_override(src, src_len, &r);
+
+    cJSON *result = go2rtc_validation_result_to_json(&r);
+    cJSON_Delete(body);
+    if (!result) {
+        http_response_set_json_error(res, 500, "Out of memory");
+        return;
+    }
+
+    char *result_str = cJSON_PrintUnformatted(result);
+    cJSON_Delete(result);
+    if (!result_str) {
+        http_response_set_json_error(res, 500, "Out of memory");
+        return;
+    }
+
+    http_response_set_json(res, 200, result_str);
+    free(result_str);
+}
+
+/**
+ * @brief GET /api/client-config
+ *
+ * Browser playback needs a small runtime contract, but the full settings
+ * document contains paths, network topology and integration configuration.
+ * Keep this endpoint authenticated and intentionally limited to values that
+ * are already observable through the viewer UI.
+ */
+// Settings every signed-in user may read; nothing sensitive.
+static void send_client_config(http_response_t *res);
+
+void handle_get_client_config(const http_request_t *req, http_response_t *res) {
+    user_t user;
+    if (!httpd_check_action_access(req, &user)) {
+        http_response_set_json_error(res, 401, "Unauthorized");
+        return;
+    }
+    send_client_config(res);
+}
+
+static void send_client_config(http_response_t *res) {
+    cJSON *config = cJSON_CreateObject();
+    if (!config) {
+        http_response_set_json_error(res, 500, "Failed to create client config");
+        return;
+    }
+    cJSON_AddBoolToObject(config, "go2rtc_enabled", g_config.go2rtc_enabled);
+    cJSON_AddBoolToObject(config, "web_auth_enabled",
+                          g_config.web_auth_enabled);
+    cJSON_AddBoolToObject(config, "demo_mode", g_config.demo_mode);
+    cJSON_AddBoolToObject(config, "audio_disabled", g_config.audio_disabled);
+    cJSON_AddBoolToObject(config, "auto_disabled", g_config.auto_disabled);
+    bool go2rtc_available = false;
+    if (g_config.go2rtc_enabled) {
+        int go2rtc_pid = -1;
+        if (go2rtc_process_try_get_pid(&go2rtc_pid)) {
+            go2rtc_available = go2rtc_pid > 0;
+        } else {
+            /*
+             * A reload/start/stop currently owns the lifecycle guard.  API
+             * workers must never wait behind it: the browser can keep using
+             * its existing playback path while the transition completes.
+             */
+            go2rtc_available = true;
+        }
+    }
+    cJSON_AddBoolToObject(config, "go2rtc_available", go2rtc_available);
+    cJSON_AddNumberToObject(config, "go2rtc_api_port",
+                            g_config.go2rtc_api_port);
+    cJSON_AddStringToObject(config, "go2rtc_base_path", go2rtc_api_get_base_path());
+    cJSON_AddBoolToObject(config, "webrtc_disabled", g_config.webrtc_disabled);
+    cJSON_AddBoolToObject(config, "hls_disabled", g_config.hls_disabled);
+    cJSON_AddBoolToObject(config, "mse_disabled", g_config.mse_disabled);
+    cJSON_AddStringToObject(config, "default_playback_transport",
+                            playback_transport_is_valid(g_config.default_playback_transport)
+                                ? g_config.default_playback_transport : "auto");
+    cJSON_AddBoolToObject(config, "go2rtc_force_native_hls",
+                          g_config.go2rtc_force_native_hls);
+    cJSON_AddNumberToObject(config, "webrtc_connection_timeout_ms",
+                            g_config.webrtc_connection_timeout_ms);
+    cJSON_AddNumberToObject(config, "webrtc_ice_recovery_timeout_ms",
+                            g_config.webrtc_ice_recovery_timeout_ms);
+    cJSON_AddBoolToObject(config, "generate_thumbnails",
+                          g_config.generate_thumbnails);
+    cJSON_AddNumberToObject(config, "thumbnails_per_recording",
+                            g_config.thumbnails_per_recording);
+    // Most cameras on one Live View layout (read by the live view of every user)
+    cJSON_AddNumberToObject(config, "live_layout_max_items",
+                            g_config.live_layout_max_items);
+    char *json = cJSON_PrintUnformatted(config);
+    cJSON_Delete(config);
+    if (!json) {
+        http_response_set_json_error(res, 500, "Failed to serialize client config");
+        return;
+    }
+    http_response_set_json(res, 200, json);
+    free(json);
+}
+
+/**
  * @brief Direct handler for GET /api/settings
  */
 void handle_get_settings(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/settings request");
 
-    // Check authentication if enabled
-    // In demo mode, allow unauthenticated viewer access to read settings
-    if (g_config.web_auth_enabled) {
-        user_t user;
-        if (g_config.demo_mode) {
-            if (!httpd_check_viewer_access(req, &user)) {
-                log_error("Authentication failed for GET /api/settings request");
-                http_response_set_json_error(res, 401, "Unauthorized");
-                return;
-            }
-        } else {
-            if (!httpd_get_authenticated_user(req, &user)) {
-                log_error("Authentication failed for GET /api/settings request");
-                http_response_set_json_error(res, 401, "Unauthorized");
-                return;
-            }
+    // The Oneberry web UI reads /api/settings on pages every user opens (live
+    // view, header, recordings). Full settings stay admin-only as upstream
+    // made them; other signed-in users get the non-sensitive client config
+    // (the same fields as GET /api/client-config) instead of a 403.
+    {
+        user_t reader;
+        authorization_evaluation_t admin_evaluation = {0};
+        memset(&reader, 0, sizeof(reader));
+        if (!httpd_check_action_access(req, &reader)) {
+            http_response_set_json_error(res, 401, "Unauthorized");
+            return;
+        }
+        if (authorization_evaluate(&reader, AUTHZ_SYSTEM_ADMIN, NULL,
+                                   &admin_evaluation) != 0) {
+            http_response_set_json_error(res, 500, "Failed to evaluate authorization");
+            return;
+        }
+        if (admin_evaluation.decision != AUTHZ_DECISION_ALLOW) {
+            send_client_config(res);
+            return;
         }
     }
+
+    if (!httpd_authorize_global_action(req, res, AUTHZ_SYSTEM_ADMIN)) return;
 
     // Get global configuration
     // Create JSON object
@@ -1372,19 +1850,47 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     // Add settings properties
     cJSON_AddNumberToObject(settings, "web_thread_pool_size", g_config.web_thread_pool_size);
     cJSON_AddNumberToObject(settings, "web_port", g_config.web_port);
+    cJSON_AddStringToObject(settings, "web_bind_ip", g_config.web_bind_ip);
     cJSON_AddStringToObject(settings, "web_root", g_config.web_root);
     cJSON_AddBoolToObject(settings, "web_auth_enabled", g_config.web_auth_enabled);
     cJSON_AddBoolToObject(settings, "demo_mode", g_config.demo_mode);
     // Note: web_username and web_password removed - user management is now fully database-based
+    cJSON_AddBoolToObject(settings, "audio_disabled",  g_config.audio_disabled);
+    cJSON_AddBoolToObject(settings, "auto_disabled",   g_config.auto_disabled);
     cJSON_AddBoolToObject(settings, "webrtc_disabled", g_config.webrtc_disabled);
+    cJSON_AddBoolToObject(settings, "hls_disabled",    g_config.hls_disabled);
+    cJSON_AddBoolToObject(settings, "mse_disabled",    g_config.mse_disabled);
+    add_health_settings_json(settings);
     
     cJSON_AddStringToObject(settings, "storage_path", g_config.storage_path);
     cJSON_AddStringToObject(settings, "storage_path_hls", g_config.storage_path_hls);
     cJSON_AddNumberToObject(settings, "max_storage_size", (double)g_config.max_storage_size);
     cJSON_AddNumberToObject(settings, "retention_days", g_config.retention_days);
+    {
+        char lpr_retention[32] = {0};
+        int days = 30;
+        if (db_get_system_setting("lpr_retention_days", lpr_retention,
+                                  sizeof(lpr_retention)) == 0) {
+            char *end = NULL;
+            long parsed = strtol(lpr_retention, &end, 10);
+            if (end != lpr_retention && *end == '\0' && parsed >= 1 &&
+                parsed <= 36500) {
+                days = (int)parsed;
+            }
+        }
+        cJSON_AddNumberToObject(settings, "lpr_retention_days", days);
+    }
     cJSON_AddBoolToObject(settings, "auto_delete_oldest", g_config.auto_delete_oldest);
+    cJSON_AddBoolToObject(settings, "mp4_faststart", config_get_mp4_faststart(&g_config));
+    cJSON_AddNumberToObject(settings, "storage_min_free_pct", g_config.storage_min_free_pct);
+    cJSON_AddNumberToObject(settings, "storage_pressure_warning_pct", g_config.storage_pressure_warning_pct);
+    cJSON_AddNumberToObject(settings, "storage_pressure_critical_pct", g_config.storage_pressure_critical_pct);
+    cJSON_AddNumberToObject(settings, "storage_pressure_emergency_pct", g_config.storage_pressure_emergency_pct);
     cJSON_AddBoolToObject(settings, "generate_thumbnails", g_config.generate_thumbnails);
+    cJSON_AddNumberToObject(settings, "thumbnails_per_recording", g_config.thumbnails_per_recording);
+    cJSON_AddStringToObject(settings, "mp4_directory_format", g_config.mp4_directory_format);
     cJSON_AddNumberToObject(settings, "max_streams", g_config.max_streams);
+    cJSON_AddNumberToObject(settings, "max_streams_ceiling", MAX_STREAMS);
     cJSON_AddStringToObject(settings, "log_file", g_config.log_file);
     cJSON_AddNumberToObject(settings, "log_level", g_config.log_level);
     cJSON_AddStringToObject(settings, "pid_file", g_config.pid_file);
@@ -1392,6 +1898,9 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     cJSON_AddNumberToObject(settings, "db_backup_interval_minutes", g_config.db_backup_interval_minutes);
     cJSON_AddNumberToObject(settings, "db_backup_retention_count", g_config.db_backup_retention_count);
     cJSON_AddStringToObject(settings, "db_post_backup_script", g_config.db_post_backup_script);
+    cJSON_AddStringToObject(settings, "db_backup_verify",
+                            g_config.db_backup_verify == DB_BACKUP_VERIFY_OFF ? "off" :
+                            g_config.db_backup_verify == DB_BACKUP_VERIFY_QUICK ? "quick" : "full");
     cJSON_AddStringToObject(settings, "models_path", g_config.models_path);
     cJSON_AddNumberToObject(settings, "buffer_size", g_config.buffer_size);
     cJSON_AddBoolToObject(settings, "use_swap", g_config.use_swap);
@@ -1422,12 +1931,22 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     // API detection settings
     cJSON_AddStringToObject(settings, "api_detection_url", g_config.api_detection_url);
     cJSON_AddStringToObject(settings, "api_detection_backend", g_config.api_detection_backend);
+    cJSON_AddStringToObject(settings, "api_detection_format", g_config.api_detection_format);
+    cJSON_AddStringToObject(settings, "api_detection_detector_name", g_config.api_detection_detector_name);
 
     // Detection defaults
     cJSON_AddNumberToObject(settings, "default_detection_threshold", g_config.default_detection_threshold);
     cJSON_AddNumberToObject(settings, "pre_detection_buffer", g_config.default_pre_detection_buffer);
     cJSON_AddNumberToObject(settings, "post_detection_buffer", g_config.default_post_detection_buffer);
-    cJSON_AddStringToObject(settings, "buffer_strategy", g_config.default_buffer_strategy);
+    cJSON_AddStringToObject(settings, "default_playback_transport",
+                            playback_transport_is_valid(g_config.default_playback_transport)
+                                ? g_config.default_playback_transport : "auto");
+    cJSON_AddNumberToObject(settings, "detection_grace_period", g_config.detection_grace_period);
+
+    // In-process LiteRT detection engine settings
+    cJSON_AddBoolToObject(settings,   "detection_engine_enabled",  g_config.detection_engine.enabled);
+    cJSON_AddNumberToObject(settings, "detection_engine_threads",  g_config.detection_engine.num_threads);
+    cJSON_AddStringToObject(settings, "detection_engine_delegate", g_config.detection_engine.delegate);
 
     // Auth timeout
     cJSON_AddNumberToObject(settings, "auth_timeout_hours", g_config.auth_timeout_hours);
@@ -1446,6 +1965,7 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     cJSON_AddStringToObject(settings, "go2rtc_binary_path", g_config.go2rtc_binary_path);
     cJSON_AddStringToObject(settings, "go2rtc_config_dir", g_config.go2rtc_config_dir);
     cJSON_AddNumberToObject(settings, "go2rtc_api_port", g_config.go2rtc_api_port);
+    cJSON_AddStringToObject(settings, "go2rtc_base_path", go2rtc_api_get_base_path());
     cJSON_AddNumberToObject(settings, "go2rtc_rtsp_port", g_config.go2rtc_rtsp_port);
     cJSON_AddBoolToObject(settings, "go2rtc_webrtc_enabled", g_config.go2rtc_webrtc_enabled);
     cJSON_AddNumberToObject(settings, "go2rtc_webrtc_listen_port", g_config.go2rtc_webrtc_listen_port);
@@ -1453,7 +1973,61 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     cJSON_AddStringToObject(settings, "go2rtc_stun_server", g_config.go2rtc_stun_server);
     cJSON_AddStringToObject(settings, "go2rtc_external_ip", g_config.go2rtc_external_ip);
     cJSON_AddStringToObject(settings, "go2rtc_ice_servers", g_config.go2rtc_ice_servers);
+    cJSON_AddNumberToObject(settings, "webrtc_connection_timeout_ms", g_config.webrtc_connection_timeout_ms);
+    cJSON_AddNumberToObject(settings, "webrtc_ice_recovery_timeout_ms", g_config.webrtc_ice_recovery_timeout_ms);
     cJSON_AddBoolToObject(settings, "go2rtc_force_native_hls", g_config.go2rtc_force_native_hls);
+
+    // go2rtc global config override (stored in system_settings table).
+    // Value can be up to ~64 KB (ffmpeg templates, HomeKit blocks, etc.), so
+    // read it into a heap buffer rather than a large stack array — on musl
+    // libuv worker threads the default stack is only 128 KB.
+    {
+        char *go2rtc_config_override_buf = NULL;
+        size_t go2rtc_config_override_len = 0;
+        int rc_override = db_get_system_setting_alloc("go2rtc_config_override",
+                                                      &go2rtc_config_override_buf,
+                                                      &go2rtc_config_override_len);
+        if (rc_override == 0 && go2rtc_config_override_buf) {
+            cJSON_AddStringToObject(settings, "go2rtc_config_override", go2rtc_config_override_buf);
+        } else {
+            cJSON_AddStringToObject(settings, "go2rtc_config_override", "");
+        }
+        (void)go2rtc_config_override_len; /* length only needed for potential future logging */
+        free(go2rtc_config_override_buf); /* free(NULL) is well-defined */
+    }
+
+    /* T4b/T14 — quarantine surface so the UI can render an inline banner.
+     * `go2rtc_config_override_disabled_reason` is set by the runtime
+     * crash-loop guard (T4b) and the upgrade-validator (T14); presence is
+     * the signal.  `go2rtc_config_override_quarantined` carries the
+     * pre-upgrade value the user may want to copy back after fixing it. */
+    {
+        char *reason = NULL;
+        size_t reason_len = 0;
+        int rc = db_get_system_setting_alloc(
+            "go2rtc_config_override_disabled_reason", &reason, &reason_len);
+        if (rc == 0 && reason && reason_len > 0) {
+            cJSON_AddStringToObject(settings,
+                "go2rtc_config_override_disabled_reason", reason);
+        } else {
+            cJSON_AddStringToObject(settings,
+                "go2rtc_config_override_disabled_reason", "");
+        }
+        free(reason);
+
+        char *quar = NULL;
+        size_t quar_len = 0;
+        rc = db_get_system_setting_alloc(
+            "go2rtc_config_override_quarantined", &quar, &quar_len);
+        if (rc == 0 && quar && quar_len > 0) {
+            cJSON_AddStringToObject(settings,
+                "go2rtc_config_override_quarantined", quar);
+        } else {
+            cJSON_AddStringToObject(settings,
+                "go2rtc_config_override_quarantined", "");
+        }
+        free(quar);
+    }
 
     // MQTT settings
     cJSON_AddBoolToObject(settings, "mqtt_enabled", g_config.mqtt_enabled);
@@ -1514,7 +2088,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     log_info("Handling POST /api/settings request");
 
     // Check if user has admin privileges to modify settings
-    if (!httpd_check_admin_privileges(req, res)) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_SYSTEM_ADMIN)) {
         return;  // Error response already sent
     }
 
@@ -1524,6 +2098,20 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_error("Failed to parse settings JSON from request body");
         http_response_set_json_error(res, 400, "Invalid JSON in request body");
         return;
+    }
+
+    // Preflight: reject an unknown api_detection_format before any setting is
+    // applied, so a bad request cannot leave g_config partially updated.
+    {
+        const cJSON *format = cJSON_GetObjectItem(settings, "api_detection_format");
+        api_detection_format_t parsed_format;
+        if (format && cJSON_IsString(format) &&
+            !api_detection_format_parse(format->valuestring, &parsed_format)) {
+            log_warn("Rejected invalid api_detection_format setting");
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400, "Invalid api_detection_format: expected light-object-detect or doods2");
+            return;
+        }
     }
 
     // Update settings
@@ -1541,23 +2129,23 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // Snapshot current MQTT settings before parsing new values
     bool old_mqtt_enabled = g_config.mqtt_enabled;
     char old_mqtt_broker_host[256];
-    strncpy(old_mqtt_broker_host, g_config.mqtt_broker_host, sizeof(old_mqtt_broker_host));
+    safe_strcpy(old_mqtt_broker_host, g_config.mqtt_broker_host, sizeof(old_mqtt_broker_host), 0);
     int old_mqtt_broker_port = g_config.mqtt_broker_port;
     char old_mqtt_username[128];
-    strncpy(old_mqtt_username, g_config.mqtt_username, sizeof(old_mqtt_username));
+    safe_strcpy(old_mqtt_username, g_config.mqtt_username, sizeof(old_mqtt_username), 0);
     char old_mqtt_password[128];
-    strncpy(old_mqtt_password, g_config.mqtt_password, sizeof(old_mqtt_password));
+    safe_strcpy(old_mqtt_password, g_config.mqtt_password, sizeof(old_mqtt_password), 0);
     char old_mqtt_client_id[128];
-    strncpy(old_mqtt_client_id, g_config.mqtt_client_id, sizeof(old_mqtt_client_id));
+    safe_strcpy(old_mqtt_client_id, g_config.mqtt_client_id, sizeof(old_mqtt_client_id), 0);
     char old_mqtt_topic_prefix[256];
-    strncpy(old_mqtt_topic_prefix, g_config.mqtt_topic_prefix, sizeof(old_mqtt_topic_prefix));
+    safe_strcpy(old_mqtt_topic_prefix, g_config.mqtt_topic_prefix, sizeof(old_mqtt_topic_prefix), 0);
     bool old_mqtt_tls_enabled = g_config.mqtt_tls_enabled;
     int old_mqtt_keepalive = g_config.mqtt_keepalive;
     int old_mqtt_qos = g_config.mqtt_qos;
     bool old_mqtt_retain = g_config.mqtt_retain;
     bool old_mqtt_ha_discovery = g_config.mqtt_ha_discovery;
     char old_mqtt_ha_discovery_prefix[128];
-    strncpy(old_mqtt_ha_discovery_prefix, g_config.mqtt_ha_discovery_prefix, sizeof(old_mqtt_ha_discovery_prefix));
+    safe_strcpy(old_mqtt_ha_discovery_prefix, g_config.mqtt_ha_discovery_prefix, sizeof(old_mqtt_ha_discovery_prefix), 0);
     int old_mqtt_ha_snapshot_interval = g_config.mqtt_ha_snapshot_interval;
 
     // Web thread pool size (requires restart; stored in config only)
@@ -1583,11 +2171,33 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated web_port: %d", g_config.web_port);
     }
 
+    // Web bind address
+    cJSON *web_bind_ip = cJSON_GetObjectItem(settings, "web_bind_ip");
+    if (web_bind_ip && cJSON_IsString(web_bind_ip)) {
+        const char *new_bind_ip = web_bind_ip->valuestring;
+        bool bind_ip_empty = (new_bind_ip == NULL);
+
+        if (!bind_ip_empty) {
+            while (isspace((unsigned char)*new_bind_ip)) {
+                new_bind_ip++;
+            }
+            bind_ip_empty = (*new_bind_ip == '\0');
+        }
+
+        if (bind_ip_empty) {
+            log_warn("Rejected empty web_bind_ip update");
+        } else if (strcmp(g_config.web_bind_ip, new_bind_ip) != 0) {
+            safe_strcpy(g_config.web_bind_ip, new_bind_ip, sizeof(g_config.web_bind_ip), 0);
+            settings_changed = true;
+            restart_required = true;
+            log_info("Updated web_bind_ip: %s (restart required)", g_config.web_bind_ip);
+        }
+    }
+
     // Web root
     cJSON *web_root = cJSON_GetObjectItem(settings, "web_root");
     if (web_root && cJSON_IsString(web_root)) {
-        strncpy(g_config.web_root, web_root->valuestring, sizeof(g_config.web_root) - 1);
-        g_config.web_root[sizeof(g_config.web_root) - 1] = '\0';
+        safe_strcpy(g_config.web_root, web_root->valuestring, sizeof(g_config.web_root), 0);
         settings_changed = true;
         log_info("Updated web_root: %s", g_config.web_root);
     }
@@ -1610,20 +2220,80 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
 
     // Note: web_username and web_password settings removed - user management is now fully database-based
 
-    // WebRTC disabled - track old value to detect changes
+    // Instance-wide audio compliance policy. When go2rtc is active, restart
+    // its media workers so every registered source is rebuilt video-only.
+    cJSON *audio_disabled = cJSON_GetObjectItem(settings, "audio_disabled");
+    if (audio_disabled && cJSON_IsBool(audio_disabled)) {
+        bool new_audio_disabled = cJSON_IsTrue(audio_disabled);
+        if (new_audio_disabled != g_config.audio_disabled) {
+            g_config.audio_disabled = new_audio_disabled;
+            settings_changed = true;
+            if (g_config.go2rtc_enabled) {
+                go2rtc_config_changed = true;
+                go2rtc_becoming_enabled = true;
+            }
+            log_info("Updated audio_disabled: %s%s",
+                     g_config.audio_disabled ? "true" : "false",
+                     g_config.go2rtc_enabled ? "; restarting go2rtc media workers" : "");
+        }
+    }
+
+    // Dashboard view methods (#397) — Auto / WebRTC / HLS / MSE can be
+    // individually disabled. Auto is a selection policy rather than a media
+    // transport, so at least one of the three concrete transports must remain.
+    cJSON *auto_disabled   = cJSON_GetObjectItem(settings, "auto_disabled");
     cJSON *webrtc_disabled = cJSON_GetObjectItem(settings, "webrtc_disabled");
+    cJSON *hls_disabled    = cJSON_GetObjectItem(settings, "hls_disabled");
+    cJSON *mse_disabled    = cJSON_GetObjectItem(settings, "mse_disabled");
+    {
+        bool new_webrtc_disabled = (webrtc_disabled && cJSON_IsBool(webrtc_disabled))
+            ? cJSON_IsTrue(webrtc_disabled) : g_config.webrtc_disabled;
+        bool new_hls_disabled    = (hls_disabled && cJSON_IsBool(hls_disabled))
+            ? cJSON_IsTrue(hls_disabled)    : g_config.hls_disabled;
+        bool new_mse_disabled    = (mse_disabled && cJSON_IsBool(mse_disabled))
+            ? cJSON_IsTrue(mse_disabled)    : g_config.mse_disabled;
+
+        if (new_webrtc_disabled && new_hls_disabled && new_mse_disabled) {
+            log_warn("Rejected settings: all three concrete playback transports disabled");
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400,
+                "At least one dashboard view method (WebRTC, HLS, or MSE) must remain enabled");
+            return;
+        }
+    }
+
+    if (auto_disabled && cJSON_IsBool(auto_disabled)) {
+        g_config.auto_disabled = cJSON_IsTrue(auto_disabled);
+        settings_changed = true;
+        log_info("Updated auto_disabled: %s", g_config.auto_disabled ? "true" : "false");
+    }
+
     if (webrtc_disabled && cJSON_IsBool(webrtc_disabled)) {
         bool old_webrtc_disabled = g_config.webrtc_disabled;
         g_config.webrtc_disabled = cJSON_IsTrue(webrtc_disabled);
         settings_changed = true;
         log_info("Updated webrtc_disabled: %s", g_config.webrtc_disabled ? "true" : "false");
 
-        // If webrtc_disabled changed, we need to restart go2rtc
+        // If webrtc_disabled changed, we need to restart go2rtc so its
+        // generated config reflects the new WebRTC state.  HLS/MSE don't
+        // change go2rtc's config — they're UI-side view toggles only.
         if (old_webrtc_disabled != g_config.webrtc_disabled) {
             go2rtc_config_changed = true;
             go2rtc_becoming_enabled = g_config.go2rtc_enabled;  // restart, not a toggle
             log_info("WebRTC disabled setting changed, will restart go2rtc");
         }
+    }
+
+    if (hls_disabled && cJSON_IsBool(hls_disabled)) {
+        g_config.hls_disabled = cJSON_IsTrue(hls_disabled);
+        settings_changed = true;
+        log_info("Updated hls_disabled: %s", g_config.hls_disabled ? "true" : "false");
+    }
+
+    if (mse_disabled && cJSON_IsBool(mse_disabled)) {
+        g_config.mse_disabled = cJSON_IsTrue(mse_disabled);
+        settings_changed = true;
+        log_info("Updated mse_disabled: %s", g_config.mse_disabled ? "true" : "false");
     }
 
     // Auth timeout hours
@@ -1662,9 +2332,8 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             http_response_set_json_error(res, 400, "Invalid trusted_proxy_cidrs: expected comma- or newline-separated IPv4/IPv6 CIDRs");
             return;
         }
-        strncpy(g_config.trusted_proxy_cidrs, trusted_proxy_cidrs->valuestring,
-                sizeof(g_config.trusted_proxy_cidrs) - 1);
-        g_config.trusted_proxy_cidrs[sizeof(g_config.trusted_proxy_cidrs) - 1] = '\0';
+        safe_strcpy(g_config.trusted_proxy_cidrs, trusted_proxy_cidrs->valuestring,
+                sizeof(g_config.trusted_proxy_cidrs), 0);
         settings_changed = true;
         log_info("Updated trusted_proxy_cidrs");
     }
@@ -1719,8 +2388,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
                 "Invalid storage_path: must be an absolute path without shell metacharacters");
             return;
         }
-        strncpy(g_config.storage_path, storage_path->valuestring, sizeof(g_config.storage_path) - 1);
-        g_config.storage_path[sizeof(g_config.storage_path) - 1] = '\0';
+        safe_strcpy(g_config.storage_path, storage_path->valuestring, sizeof(g_config.storage_path), 0);
         settings_changed = true;
         log_info("Updated storage_path: %s", g_config.storage_path);
     }
@@ -1737,11 +2405,26 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
                 "Invalid storage_path_hls: must be an absolute path without shell metacharacters");
             return;
         }
-        strncpy(g_config.storage_path_hls, hls_path_val, sizeof(g_config.storage_path_hls) - 1);
-        g_config.storage_path_hls[sizeof(g_config.storage_path_hls) - 1] = '\0';
+        safe_strcpy(g_config.storage_path_hls, hls_path_val, sizeof(g_config.storage_path_hls), 0);
         settings_changed = true;
         log_info("Updated storage_path_hls: %s",
                  hls_path_val[0] ? hls_path_val : "(cleared, will use storage_path)");
+    }
+
+    // Safe, preset-only MP4 recording directory layout.
+    cJSON *mp4_directory_format = cJSON_GetObjectItem(settings, "mp4_directory_format");
+    if (mp4_directory_format && cJSON_IsString(mp4_directory_format)) {
+        if (!mp4_directory_format_is_valid(mp4_directory_format->valuestring)) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400,
+                "mp4_directory_format must be flat, year_month, or year_month_day");
+            return;
+        }
+        safe_strcpy(g_config.mp4_directory_format,
+                    mp4_directory_format->valuestring,
+                    sizeof(g_config.mp4_directory_format), 0);
+        settings_changed = true;
+        log_info("Updated mp4_directory_format: %s", g_config.mp4_directory_format);
     }
     
     // Max storage size
@@ -1758,12 +2441,45 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // Retention days
     cJSON *retention_days = cJSON_GetObjectItem(settings, "retention_days");
     if (retention_days && cJSON_IsNumber(retention_days)) {
+        if (retention_days->valueint < 0 || retention_days->valueint > 365) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400,
+                "retention_days must be between 0 and 365");
+            return;
+        }
         g_config.retention_days = retention_days->valueint;
+        // Applied to the storage manager below, together with max_storage_size
         if (g_config.retention_days != old_retention_days) {
             storage_manager_changed = true;
         }
         settings_changed = true;
         log_info("Updated retention_days: %d", g_config.retention_days);
+    }
+
+    // Protected LPR metadata is retained independently of video.
+    cJSON *lpr_retention_days = cJSON_GetObjectItem(
+        settings, "lpr_retention_days");
+    if (lpr_retention_days) {
+        if (!cJSON_IsNumber(lpr_retention_days) ||
+            lpr_retention_days->valuedouble !=
+                (double)lpr_retention_days->valueint ||
+            lpr_retention_days->valueint < 1 ||
+            lpr_retention_days->valueint > 36500) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(
+                res, 400,
+                "lpr_retention_days must be an integer between 1 and 36500");
+            return;
+        }
+        char value[32];
+        snprintf(value, sizeof(value), "%d", lpr_retention_days->valueint);
+        if (db_set_system_setting("lpr_retention_days", value) != 0) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(
+                res, 500, "Failed to save LPR retention setting");
+            return;
+        }
+        log_info("Updated protected LPR retention policy");
     }
     
     // Auto delete oldest
@@ -1774,6 +2490,44 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated auto_delete_oldest: %s", g_config.auto_delete_oldest ? "true" : "false");
     }
 
+    // MP4 faststart (applies to segments opened after the change)
+    cJSON *mp4_faststart = cJSON_GetObjectItem(settings, "mp4_faststart");
+    if (mp4_faststart && cJSON_IsBool(mp4_faststart)) {
+        bool enabled = cJSON_IsTrue(mp4_faststart);
+        config_set_mp4_faststart(&g_config, enabled);
+        settings_changed = true;
+        log_info("Updated mp4_faststart: %s", enabled ? "true" : "false");
+    }
+
+    // Capacity-based retention: minimum free-space headroom to maintain (%)
+    cJSON *min_free_pct = cJSON_GetObjectItem(settings, "storage_min_free_pct");
+    if (min_free_pct && cJSON_IsNumber(min_free_pct)) {
+        int v = min_free_pct->valueint;
+        if (v < 0) v = 0;
+        if (v > 90) v = 90;
+        g_config.storage_min_free_pct = v;
+        settings_changed = true;
+        log_info("Updated storage_min_free_pct: %d", g_config.storage_min_free_pct);
+    }
+
+    // Disk-pressure thresholds (%). Only apply the trio if it stays well-ordered.
+    cJSON *warn = cJSON_GetObjectItem(settings, "storage_pressure_warning_pct");
+    cJSON *crit = cJSON_GetObjectItem(settings, "storage_pressure_critical_pct");
+    cJSON *emerg = cJSON_GetObjectItem(settings, "storage_pressure_emergency_pct");
+    if (warn && crit && emerg && cJSON_IsNumber(warn) && cJSON_IsNumber(crit) && cJSON_IsNumber(emerg)) {
+        double w = warn->valuedouble, c = crit->valuedouble, e = emerg->valuedouble;
+        if (e > 0.0 && c > e && w > c && w <= 100.0) {
+            g_config.storage_pressure_warning_pct = w;
+            g_config.storage_pressure_critical_pct = c;
+            g_config.storage_pressure_emergency_pct = e;
+            settings_changed = true;
+            log_info("Updated disk pressure thresholds: warning=%.1f critical=%.1f emergency=%.1f", w, c, e);
+        } else {
+            log_warn("Ignoring disk pressure thresholds (must satisfy 0 < emergency < critical < warning <= 100): "
+                     "warning=%.1f critical=%.1f emergency=%.1f", w, c, e);
+        }
+    }
+
     // Generate thumbnails (grid view)
     cJSON *generate_thumbnails = cJSON_GetObjectItem(settings, "generate_thumbnails");
     if (generate_thumbnails && cJSON_IsBool(generate_thumbnails)) {
@@ -1782,11 +2536,20 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated generate_thumbnails: %s", g_config.generate_thumbnails ? "true" : "false");
     }
 
+    // Thumbnails per recording (1 or 3). Anything else is coerced to 3 — we
+    // don't want a typo turning the whole grid into dead cards.
+    cJSON *tpr = cJSON_GetObjectItem(settings, "thumbnails_per_recording");
+    if (tpr && cJSON_IsNumber(tpr)) {
+        int n = tpr->valueint;
+        g_config.thumbnails_per_recording = (n <= 1) ? 1 : 3;
+        settings_changed = true;
+        log_info("Updated thumbnails_per_recording: %d", g_config.thumbnails_per_recording);
+    }
+
     // Models path
     cJSON *models_path = cJSON_GetObjectItem(settings, "models_path");
     if (models_path && cJSON_IsString(models_path)) {
-        strncpy(g_config.models_path, models_path->valuestring, sizeof(g_config.models_path) - 1);
-        g_config.models_path[sizeof(g_config.models_path) - 1] = '\0';
+        safe_strcpy(g_config.models_path, models_path->valuestring, sizeof(g_config.models_path), 0);
         settings_changed = true;
         log_info("Updated models_path: %s", g_config.models_path);
     }
@@ -1811,8 +2574,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // Log file
     cJSON *log_file = cJSON_GetObjectItem(settings, "log_file");
     if (log_file && cJSON_IsString(log_file)) {
-        strncpy(g_config.log_file, log_file->valuestring, sizeof(g_config.log_file) - 1);
-        g_config.log_file[sizeof(g_config.log_file) - 1] = '\0';
+        safe_strcpy(g_config.log_file, log_file->valuestring, sizeof(g_config.log_file), 0);
         settings_changed = true;
         log_info("Updated log_file: %s", g_config.log_file);
     }
@@ -1837,8 +2599,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // Syslog ident
     cJSON *syslog_ident = cJSON_GetObjectItem(settings, "syslog_ident");
     if (syslog_ident && cJSON_IsString(syslog_ident)) {
-        strncpy(g_config.syslog_ident, syslog_ident->valuestring, sizeof(g_config.syslog_ident) - 1);
-        g_config.syslog_ident[sizeof(g_config.syslog_ident) - 1] = '\0';
+        safe_strcpy(g_config.syslog_ident, syslog_ident->valuestring, sizeof(g_config.syslog_ident), 0);
         settings_changed = true;
         log_info("Updated syslog_ident: %s", g_config.syslog_ident);
     }
@@ -1921,20 +2682,37 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated default_post_detection_buffer: %d seconds", g_config.default_post_detection_buffer);
     }
 
-    // Buffer strategy (default for new streams)
-    cJSON *buffer_strategy = cJSON_GetObjectItem(settings, "buffer_strategy");
-    if (buffer_strategy && cJSON_IsString(buffer_strategy)) {
-        strncpy(g_config.default_buffer_strategy, buffer_strategy->valuestring, sizeof(g_config.default_buffer_strategy) - 1);
-        g_config.default_buffer_strategy[sizeof(g_config.default_buffer_strategy) - 1] = '\0';
+    // Playback transport profile applied to newly-created streams.
+    cJSON *default_playback_transport =
+        cJSON_GetObjectItem(settings, "default_playback_transport");
+    if (default_playback_transport) {
+        if (!cJSON_IsString(default_playback_transport) ||
+            !playback_transport_is_valid(default_playback_transport->valuestring)) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400,
+                "default_playback_transport is invalid");
+            return;
+        }
+        safe_strcpy(g_config.default_playback_transport,
+                    default_playback_transport->valuestring,
+                    sizeof(g_config.default_playback_transport), 0);
         settings_changed = true;
-        log_info("Updated default_buffer_strategy: %s", g_config.default_buffer_strategy);
+        log_info("Updated default_playback_transport: %s",
+                 g_config.default_playback_transport);
+    }
+
+    // Detection grace period
+    cJSON *detection_grace_period = cJSON_GetObjectItem(settings, "detection_grace_period");
+    if (detection_grace_period && cJSON_IsNumber(detection_grace_period)) {
+        config_set_detection_grace_period(&g_config, detection_grace_period->valueint);
+        settings_changed = true;
+        log_info("Updated detection_grace_period: %d seconds", g_config.detection_grace_period);
     }
 
     // API detection URL
     cJSON *api_detection_url = cJSON_GetObjectItem(settings, "api_detection_url");
     if (api_detection_url && cJSON_IsString(api_detection_url)) {
-        strncpy(g_config.api_detection_url, api_detection_url->valuestring, sizeof(g_config.api_detection_url) - 1);
-        g_config.api_detection_url[sizeof(g_config.api_detection_url) - 1] = '\0';
+        safe_strcpy(g_config.api_detection_url, api_detection_url->valuestring, sizeof(g_config.api_detection_url), 0);
         settings_changed = true;
         log_info("Updated api_detection_url: %s", g_config.api_detection_url);
     }
@@ -1942,10 +2720,51 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // API detection backend
     cJSON *api_detection_backend = cJSON_GetObjectItem(settings, "api_detection_backend");
     if (api_detection_backend && cJSON_IsString(api_detection_backend)) {
-        strncpy(g_config.api_detection_backend, api_detection_backend->valuestring, sizeof(g_config.api_detection_backend) - 1);
-        g_config.api_detection_backend[sizeof(g_config.api_detection_backend) - 1] = '\0';
+        safe_strcpy(g_config.api_detection_backend, api_detection_backend->valuestring, sizeof(g_config.api_detection_backend), 0);
         settings_changed = true;
         log_info("Updated api_detection_backend: %s", g_config.api_detection_backend);
+    }
+
+    // API detection request format (light-object-detect or doods2); validated above.
+    cJSON *api_detection_format = cJSON_GetObjectItem(settings, "api_detection_format");
+    if (api_detection_format && cJSON_IsString(api_detection_format) &&
+        config_set_api_detection_format(&g_config, api_detection_format->valuestring)) {
+        settings_changed = true;
+        log_info("Updated api_detection_format: %s", g_config.api_detection_format);
+    }
+
+    // DOODS2 detector name
+    cJSON *api_detection_detector_name = cJSON_GetObjectItem(settings, "api_detection_detector_name");
+    if (api_detection_detector_name && cJSON_IsString(api_detection_detector_name)) {
+        const char *detector_name = api_detection_detector_name->valuestring;
+        safe_strcpy(g_config.api_detection_detector_name, detector_name[0] ? detector_name : "default",
+                    sizeof(g_config.api_detection_detector_name), 0);
+        settings_changed = true;
+        log_info("Updated api_detection_detector_name: %s", g_config.api_detection_detector_name);
+    }
+
+    // In-process LiteRT (TFLite) detection engine settings
+    cJSON *de_enabled = cJSON_GetObjectItem(settings, "detection_engine_enabled");
+    if (de_enabled && cJSON_IsBool(de_enabled)) {
+        g_config.detection_engine.enabled = cJSON_IsTrue(de_enabled);
+        settings_changed = true;
+        log_info("Updated detection_engine.enabled: %s",
+                 g_config.detection_engine.enabled ? "true" : "false");
+    }
+    cJSON *de_threads = cJSON_GetObjectItem(settings, "detection_engine_threads");
+    if (de_threads && cJSON_IsNumber(de_threads)) {
+        config_set_detection_engine_threads(&g_config, de_threads->valueint);
+        settings_changed = true;
+        log_info("Updated detection_engine.num_threads: %d", g_config.detection_engine.num_threads);
+    }
+    cJSON *de_delegate = cJSON_GetObjectItem(settings, "detection_engine_delegate");
+    if (de_delegate && cJSON_IsString(de_delegate)) {
+        if (config_set_detection_engine_delegate(&g_config, de_delegate->valuestring)) {
+            settings_changed = true;
+            log_info("Updated detection_engine.delegate: %s", g_config.detection_engine.delegate);
+        } else {
+            log_warn("Ignored unknown detection_engine_delegate '%s'", de_delegate->valuestring);
+        }
     }
 
     // go2rtc settings
@@ -1968,16 +2787,14 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
 
     cJSON *go2rtc_binary_path = cJSON_GetObjectItem(settings, "go2rtc_binary_path");
     if (go2rtc_binary_path && cJSON_IsString(go2rtc_binary_path)) {
-        strncpy(g_config.go2rtc_binary_path, go2rtc_binary_path->valuestring, sizeof(g_config.go2rtc_binary_path) - 1);
-        g_config.go2rtc_binary_path[sizeof(g_config.go2rtc_binary_path) - 1] = '\0';
+        safe_strcpy(g_config.go2rtc_binary_path, go2rtc_binary_path->valuestring, sizeof(g_config.go2rtc_binary_path), 0);
         settings_changed = true;
         log_info("Updated go2rtc_binary_path: %s", g_config.go2rtc_binary_path);
     }
 
     cJSON *go2rtc_config_dir = cJSON_GetObjectItem(settings, "go2rtc_config_dir");
     if (go2rtc_config_dir && cJSON_IsString(go2rtc_config_dir)) {
-        strncpy(g_config.go2rtc_config_dir, go2rtc_config_dir->valuestring, sizeof(g_config.go2rtc_config_dir) - 1);
-        g_config.go2rtc_config_dir[sizeof(g_config.go2rtc_config_dir) - 1] = '\0';
+        safe_strcpy(g_config.go2rtc_config_dir, go2rtc_config_dir->valuestring, sizeof(g_config.go2rtc_config_dir), 0);
         settings_changed = true;
         log_info("Updated go2rtc_config_dir: %s", g_config.go2rtc_config_dir);
     }
@@ -2010,6 +2827,24 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated go2rtc_webrtc_listen_port: %d", g_config.go2rtc_webrtc_listen_port);
     }
 
+    cJSON *webrtc_connection_timeout_ms = cJSON_GetObjectItem(settings, "webrtc_connection_timeout_ms");
+    if (webrtc_connection_timeout_ms && cJSON_IsNumber(webrtc_connection_timeout_ms)) {
+        int v = webrtc_connection_timeout_ms->valueint;
+        if (v < 1000) v = 1000;  // Minimum 1s to avoid unusable UI
+        g_config.webrtc_connection_timeout_ms = v;
+        settings_changed = true;
+        log_info("Updated webrtc_connection_timeout_ms: %d", g_config.webrtc_connection_timeout_ms);
+    }
+
+    cJSON *webrtc_ice_recovery_timeout_ms = cJSON_GetObjectItem(settings, "webrtc_ice_recovery_timeout_ms");
+    if (webrtc_ice_recovery_timeout_ms && cJSON_IsNumber(webrtc_ice_recovery_timeout_ms)) {
+        int v = webrtc_ice_recovery_timeout_ms->valueint;
+        if (v < 0) v = 0;
+        g_config.webrtc_ice_recovery_timeout_ms = v;
+        settings_changed = true;
+        log_info("Updated webrtc_ice_recovery_timeout_ms: %d", g_config.webrtc_ice_recovery_timeout_ms);
+    }
+
     cJSON *go2rtc_stun_enabled = cJSON_GetObjectItem(settings, "go2rtc_stun_enabled");
     if (go2rtc_stun_enabled && cJSON_IsBool(go2rtc_stun_enabled)) {
         g_config.go2rtc_stun_enabled = cJSON_IsTrue(go2rtc_stun_enabled);
@@ -2019,24 +2854,33 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
 
     cJSON *go2rtc_stun_server = cJSON_GetObjectItem(settings, "go2rtc_stun_server");
     if (go2rtc_stun_server && cJSON_IsString(go2rtc_stun_server)) {
-        strncpy(g_config.go2rtc_stun_server, go2rtc_stun_server->valuestring, sizeof(g_config.go2rtc_stun_server) - 1);
-        g_config.go2rtc_stun_server[sizeof(g_config.go2rtc_stun_server) - 1] = '\0';
+        safe_strcpy(g_config.go2rtc_stun_server, go2rtc_stun_server->valuestring, sizeof(g_config.go2rtc_stun_server), 0);
         settings_changed = true;
         log_info("Updated go2rtc_stun_server: %s", g_config.go2rtc_stun_server);
     }
 
     cJSON *go2rtc_external_ip = cJSON_GetObjectItem(settings, "go2rtc_external_ip");
     if (go2rtc_external_ip && cJSON_IsString(go2rtc_external_ip)) {
-        strncpy(g_config.go2rtc_external_ip, go2rtc_external_ip->valuestring, sizeof(g_config.go2rtc_external_ip) - 1);
-        g_config.go2rtc_external_ip[sizeof(g_config.go2rtc_external_ip) - 1] = '\0';
+        char candidates[GO2RTC_MAX_EXTERNAL_CANDIDATES][GO2RTC_CANDIDATE_SIZE];
+        if (strlen(go2rtc_external_ip->valuestring) >= sizeof(g_config.go2rtc_external_ip) ||
+            go2rtc_parse_external_candidates(go2rtc_external_ip->valuestring, 8555, candidates,
+                                             GO2RTC_MAX_EXTERNAL_CANDIDATES) < 0) {
+            log_warn("Rejected invalid go2rtc_external_ip setting");
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400,
+                "Invalid go2rtc_external_ip: expected up to 8 comma-separated IPs or hostnames "
+                "(optionally :port), '*' for auto-detect, or stun[:port]; "
+                "configure STUN servers in the STUN/ICE server settings");
+            return;
+        }
+        safe_strcpy(g_config.go2rtc_external_ip, go2rtc_external_ip->valuestring, sizeof(g_config.go2rtc_external_ip), 0);
         settings_changed = true;
         log_info("Updated go2rtc_external_ip: %s", g_config.go2rtc_external_ip);
     }
 
     cJSON *go2rtc_ice_servers = cJSON_GetObjectItem(settings, "go2rtc_ice_servers");
     if (go2rtc_ice_servers && cJSON_IsString(go2rtc_ice_servers)) {
-        strncpy(g_config.go2rtc_ice_servers, go2rtc_ice_servers->valuestring, sizeof(g_config.go2rtc_ice_servers) - 1);
-        g_config.go2rtc_ice_servers[sizeof(g_config.go2rtc_ice_servers) - 1] = '\0';
+        safe_strcpy(g_config.go2rtc_ice_servers, go2rtc_ice_servers->valuestring, sizeof(g_config.go2rtc_ice_servers), 0);
         settings_changed = true;
         log_info("Updated go2rtc_ice_servers: %s", g_config.go2rtc_ice_servers);
     }
@@ -2046,6 +2890,61 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         g_config.go2rtc_force_native_hls = cJSON_IsTrue(go2rtc_force_native_hls);
         settings_changed = true;
         log_info("Updated go2rtc_force_native_hls: %s", g_config.go2rtc_force_native_hls ? "true" : "false");
+    }
+
+    // go2rtc global config override (stored in system_settings).
+    // Cap at 64 KiB - 1 byte; this is large enough for ffmpeg templates and
+    // HomeKit blocks while still bounding the blob SQLite must page for the
+    // singleton settings row.
+    cJSON *go2rtc_config_override = cJSON_GetObjectItem(settings, "go2rtc_config_override");
+    if (go2rtc_config_override && cJSON_IsString(go2rtc_config_override)) {
+        size_t override_len = strlen(go2rtc_config_override->valuestring);
+        if (override_len >= 65536) {
+            log_error("go2rtc_config_override too long (%zu bytes, max 65535)", override_len);
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 413,
+                "go2rtc_config_override exceeds 65535 byte limit");
+            return;
+        }
+
+        /* Run the same validator the dedicated /api/settings/go2rtc/validate
+         * endpoint uses.  Reject invalid YAML and duplicate top-level keys
+         * with HTTP 400 carrying the structured result, so the UI can render
+         * the error inline.  When libyaml is unavailable (valid==-1), skip
+         * the gate — the runtime will still get the original parse error
+         * from go2rtc itself. */
+        yaml_validation_result_t vr;
+        yaml_validate_go2rtc_override(go2rtc_config_override->valuestring,
+                                       override_len, &vr);
+        if (vr.valid == 0) {
+            log_warn("Rejecting go2rtc_config_override: %s", vr.err_message);
+            cJSON *result = go2rtc_validation_result_to_json(&vr);
+            cJSON_Delete(settings);
+            if (!result) {
+                http_response_set_json_error(res, 500, "Out of memory");
+                return;
+            }
+            char *result_str = cJSON_PrintUnformatted(result);
+            cJSON_Delete(result);
+            if (!result_str) {
+                http_response_set_json_error(res, 500, "Out of memory");
+                return;
+            }
+            http_response_set_json(res, 400, result_str);
+            free(result_str);
+            return;
+        }
+
+        if (db_set_system_setting("go2rtc_config_override", go2rtc_config_override->valuestring) != 0) {
+            log_error("Failed to save go2rtc_config_override to system_settings");
+        } else {
+            log_info("Updated go2rtc_config_override (%zu bytes)", override_len);
+            go2rtc_config_changed = true;
+            go2rtc_becoming_enabled = g_config.go2rtc_enabled;
+            /* T4b — a successful save clears any active quarantine so the
+             * new value gets a clean shot at startup. */
+            go2rtc_process_clear_override_quarantine();
+        }
     }
 
     // MQTT enabled
@@ -2059,8 +2958,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // MQTT broker host
     cJSON *mqtt_broker_host = cJSON_GetObjectItem(settings, "mqtt_broker_host");
     if (mqtt_broker_host && cJSON_IsString(mqtt_broker_host)) {
-        strncpy(g_config.mqtt_broker_host, mqtt_broker_host->valuestring, sizeof(g_config.mqtt_broker_host) - 1);
-        g_config.mqtt_broker_host[sizeof(g_config.mqtt_broker_host) - 1] = '\0';
+        safe_strcpy(g_config.mqtt_broker_host, mqtt_broker_host->valuestring, sizeof(g_config.mqtt_broker_host), 0);
         settings_changed = true;
         log_info("Updated mqtt_broker_host: %s", g_config.mqtt_broker_host);
     }
@@ -2076,8 +2974,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // MQTT username
     cJSON *mqtt_username = cJSON_GetObjectItem(settings, "mqtt_username");
     if (mqtt_username && cJSON_IsString(mqtt_username)) {
-        strncpy(g_config.mqtt_username, mqtt_username->valuestring, sizeof(g_config.mqtt_username) - 1);
-        g_config.mqtt_username[sizeof(g_config.mqtt_username) - 1] = '\0';
+        safe_strcpy(g_config.mqtt_username, mqtt_username->valuestring, sizeof(g_config.mqtt_username), 0);
         settings_changed = true;
         log_info("Updated mqtt_username: %s", g_config.mqtt_username);
     }
@@ -2085,8 +2982,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // MQTT password (only update if not masked)
     cJSON *mqtt_password = cJSON_GetObjectItem(settings, "mqtt_password");
     if (mqtt_password && cJSON_IsString(mqtt_password) && strcmp(mqtt_password->valuestring, "********") != 0) {
-        strncpy(g_config.mqtt_password, mqtt_password->valuestring, sizeof(g_config.mqtt_password) - 1);
-        g_config.mqtt_password[sizeof(g_config.mqtt_password) - 1] = '\0';
+        safe_strcpy(g_config.mqtt_password, mqtt_password->valuestring, sizeof(g_config.mqtt_password), 0);
         settings_changed = true;
         log_info("Updated mqtt_password");
     }
@@ -2094,8 +2990,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // MQTT client ID
     cJSON *mqtt_client_id = cJSON_GetObjectItem(settings, "mqtt_client_id");
     if (mqtt_client_id && cJSON_IsString(mqtt_client_id)) {
-        strncpy(g_config.mqtt_client_id, mqtt_client_id->valuestring, sizeof(g_config.mqtt_client_id) - 1);
-        g_config.mqtt_client_id[sizeof(g_config.mqtt_client_id) - 1] = '\0';
+        safe_strcpy(g_config.mqtt_client_id, mqtt_client_id->valuestring, sizeof(g_config.mqtt_client_id), 0);
         settings_changed = true;
         log_info("Updated mqtt_client_id: %s", g_config.mqtt_client_id);
     }
@@ -2103,8 +2998,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // MQTT topic prefix
     cJSON *mqtt_topic_prefix = cJSON_GetObjectItem(settings, "mqtt_topic_prefix");
     if (mqtt_topic_prefix && cJSON_IsString(mqtt_topic_prefix)) {
-        strncpy(g_config.mqtt_topic_prefix, mqtt_topic_prefix->valuestring, sizeof(g_config.mqtt_topic_prefix) - 1);
-        g_config.mqtt_topic_prefix[sizeof(g_config.mqtt_topic_prefix) - 1] = '\0';
+        safe_strcpy(g_config.mqtt_topic_prefix, mqtt_topic_prefix->valuestring, sizeof(g_config.mqtt_topic_prefix), 0);
         settings_changed = true;
         log_info("Updated mqtt_topic_prefix: %s", g_config.mqtt_topic_prefix);
     }
@@ -2155,8 +3049,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // MQTT HA discovery prefix
     cJSON *mqtt_ha_discovery_prefix = cJSON_GetObjectItem(settings, "mqtt_ha_discovery_prefix");
     if (mqtt_ha_discovery_prefix && cJSON_IsString(mqtt_ha_discovery_prefix)) {
-        strncpy(g_config.mqtt_ha_discovery_prefix, mqtt_ha_discovery_prefix->valuestring, sizeof(g_config.mqtt_ha_discovery_prefix) - 1);
-        g_config.mqtt_ha_discovery_prefix[sizeof(g_config.mqtt_ha_discovery_prefix) - 1] = '\0';
+        safe_strcpy(g_config.mqtt_ha_discovery_prefix, mqtt_ha_discovery_prefix->valuestring, sizeof(g_config.mqtt_ha_discovery_prefix), 0);
         settings_changed = true;
         log_info("Updated mqtt_ha_discovery_prefix: %s", g_config.mqtt_ha_discovery_prefix);
     }
@@ -2209,10 +3102,8 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     cJSON *turn_server_url = cJSON_GetObjectItem(settings, "turn_server_url");
     if (turn_server_url && cJSON_IsString(turn_server_url)) {
         char old_turn_server_url[256];
-        strncpy(old_turn_server_url, g_config.turn_server_url, sizeof(old_turn_server_url) - 1);
-        old_turn_server_url[sizeof(old_turn_server_url) - 1] = '\0';
-        strncpy(g_config.turn_server_url, turn_server_url->valuestring, sizeof(g_config.turn_server_url) - 1);
-        g_config.turn_server_url[sizeof(g_config.turn_server_url) - 1] = '\0';
+        safe_strcpy(old_turn_server_url, g_config.turn_server_url, sizeof(old_turn_server_url), 0);
+        safe_strcpy(g_config.turn_server_url, turn_server_url->valuestring, sizeof(g_config.turn_server_url), 0);
         settings_changed = true;
         log_info("Updated turn_server_url: %s", g_config.turn_server_url);
         if (strcmp(old_turn_server_url, g_config.turn_server_url) != 0 && g_config.go2rtc_enabled && g_config.turn_enabled) {
@@ -2225,10 +3116,8 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     cJSON *turn_username = cJSON_GetObjectItem(settings, "turn_username");
     if (turn_username && cJSON_IsString(turn_username)) {
         char old_turn_username[128];
-        strncpy(old_turn_username, g_config.turn_username, sizeof(old_turn_username) - 1);
-        old_turn_username[sizeof(old_turn_username) - 1] = '\0';
-        strncpy(g_config.turn_username, turn_username->valuestring, sizeof(g_config.turn_username) - 1);
-        g_config.turn_username[sizeof(g_config.turn_username) - 1] = '\0';
+        safe_strcpy(old_turn_username, g_config.turn_username, sizeof(old_turn_username), 0);
+        safe_strcpy(g_config.turn_username, turn_username->valuestring, sizeof(g_config.turn_username), 0);
         settings_changed = true;
         log_info("Updated turn_username: %s", g_config.turn_username);
         if (strcmp(old_turn_username, g_config.turn_username) != 0 && g_config.go2rtc_enabled && g_config.turn_enabled) {
@@ -2243,10 +3132,8 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         // Only update if not the masked value
         if (strcmp(turn_password->valuestring, "********") != 0) {
             char old_turn_password[128];
-            strncpy(old_turn_password, g_config.turn_password, sizeof(old_turn_password) - 1);
-            old_turn_password[sizeof(old_turn_password) - 1] = '\0';
-            strncpy(g_config.turn_password, turn_password->valuestring, sizeof(g_config.turn_password) - 1);
-            g_config.turn_password[sizeof(g_config.turn_password) - 1] = '\0';
+            safe_strcpy(old_turn_password, g_config.turn_password, sizeof(old_turn_password), 0);
+            safe_strcpy(g_config.turn_password, turn_password->valuestring, sizeof(g_config.turn_password), 0);
             settings_changed = true;
             log_info("Updated turn_password");
             if (strcmp(old_turn_password, g_config.turn_password) != 0 && g_config.go2rtc_enabled && g_config.turn_enabled) {
@@ -2279,8 +3166,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     // ONVIF discovery network
     cJSON *onvif_discovery_network = cJSON_GetObjectItem(settings, "onvif_discovery_network");
     if (onvif_discovery_network && cJSON_IsString(onvif_discovery_network)) {
-        strncpy(g_config.onvif_discovery_network, onvif_discovery_network->valuestring, sizeof(g_config.onvif_discovery_network) - 1);
-        g_config.onvif_discovery_network[sizeof(g_config.onvif_discovery_network) - 1] = '\0';
+        safe_strcpy(g_config.onvif_discovery_network, onvif_discovery_network->valuestring, sizeof(g_config.onvif_discovery_network), 0);
         settings_changed = true;
         log_info("Updated onvif_discovery_network: %s", g_config.onvif_discovery_network);
     }
@@ -2335,6 +3221,29 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated db_backup_retention_count: %d", g_config.db_backup_retention_count);
     }
 
+    cJSON *db_backup_verify = cJSON_GetObjectItem(settings, "db_backup_verify");
+    if (db_backup_verify && cJSON_IsString(db_backup_verify)) {
+        const char *mode = db_backup_verify->valuestring;
+        int value;
+        if (strcasecmp(mode, "full") == 0) {
+            value = DB_BACKUP_VERIFY_FULL;
+        } else if (strcasecmp(mode, "quick") == 0) {
+            value = DB_BACKUP_VERIFY_QUICK;
+        } else if (strcasecmp(mode, "off") == 0) {
+            value = DB_BACKUP_VERIFY_OFF;
+        } else {
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400,
+                "Invalid db_backup_verify: expected \"full\", \"quick\" or \"off\"");
+            return;
+        }
+        if (value != g_config.db_backup_verify) {
+            g_config.db_backup_verify = value;
+            settings_changed = true;
+            log_info("Updated db_backup_verify: %s", mode);
+        }
+    }
+
     cJSON *db_post_backup_script = cJSON_GetObjectItem(settings, "db_post_backup_script");
     if (db_post_backup_script && cJSON_IsString(db_post_backup_script)) {
         const char *script_path = db_post_backup_script->valuestring;
@@ -2346,8 +3255,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             return;
         }
 
-        strncpy(g_config.db_post_backup_script, script_path, sizeof(g_config.db_post_backup_script) - 1);
-        g_config.db_post_backup_script[sizeof(g_config.db_post_backup_script) - 1] = '\0';
+        safe_strcpy(g_config.db_post_backup_script, script_path, sizeof(g_config.db_post_backup_script), 0);
         settings_changed = true;
         log_info("Updated db_post_backup_script: %s",
                  g_config.db_post_backup_script[0] ? g_config.db_post_backup_script : "(disabled)");
@@ -2359,19 +3267,18 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         strcmp(g_config.db_path, db_path->valuestring) != 0) {
         
         char old_db_path[MAX_PATH_LENGTH];
-        strncpy(old_db_path, g_config.db_path, sizeof(old_db_path) - 1);
-        old_db_path[sizeof(old_db_path) - 1] = '\0';
+        safe_strcpy(old_db_path, g_config.db_path, sizeof(old_db_path), 0);
         
         // Update the config with the new path
-        strncpy(g_config.db_path, db_path->valuestring, sizeof(g_config.db_path) - 1);
-        g_config.db_path[sizeof(g_config.db_path) - 1] = '\0';
+        safe_strcpy(g_config.db_path, db_path->valuestring, sizeof(g_config.db_path), 0);
         settings_changed = true;
         log_info("Database path changed from %s to %s", old_db_path, g_config.db_path);
         
         // First, stop all HLS streams explicitly to ensure they're properly shut down
         log_info("Stopping all HLS streams before changing database path...");
         
-        // Get a list of all active streams (heap-allocated; 256 * 256 B on stack is too large)
+        // Get a list of all active streams on the heap; MAX_STREAMS entries
+        // would make this unsafe on the stack.
         char (*active_streams)[MAX_STREAM_NAME] = calloc(g_config.max_streams, MAX_STREAM_NAME);
         if (!active_streams) {
             log_error("handle_post_settings: out of memory for active_streams");
@@ -2394,8 +3301,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
                 // Only add enabled streams to the active list
                 if (g_config.streams[i].enabled) {
                     // Copy the stream name for later use
-                    strncpy(active_streams[active_stream_count], g_config.streams[i].name, MAX_STREAM_NAME - 1);
-                    active_streams[active_stream_count][MAX_STREAM_NAME - 1] = '\0';
+                    safe_strcpy(active_streams[active_stream_count], g_config.streams[i].name, MAX_STREAM_NAME, 0);
                     log_info("Added active stream %d: %s", active_stream_count, active_streams[active_stream_count]);
                     active_stream_count++;
                     
@@ -2427,25 +3333,33 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         // We need to restart the database and stream manager
         log_info("Shutting down stream manager to change database path...");
         shutdown_stream_manager();
-        
+
+        // Persist any audit summaries buffered against the database we are
+        // about to close: audit_log_decision_modes_init() below reallocates
+        // the summary table from scratch on whichever database ends up live,
+        // and would otherwise silently drop pending counts.
+        audit_log_flush_summaries(false);
+
         log_info("Shutting down database...");
         shutdown_database();
-        
+
         log_info("Initializing database with new path: %s", g_config.db_path);
         if (init_database(g_config.db_path) != 0) {
             log_error("Failed to initialize database with new path, reverting to old path");
-            
+
             // Revert to the old path
-            strncpy(g_config.db_path, old_db_path, sizeof(g_config.db_path) - 1);
-            g_config.db_path[sizeof(g_config.db_path) - 1] = '\0';
-            
+            safe_strcpy(g_config.db_path, old_db_path, sizeof(g_config.db_path), 0);
+
             // Try to reinitialize with the old path
             if (init_database(g_config.db_path) != 0) {
                 log_error("Failed to reinitialize database with old path, database may be unavailable");
             } else {
                 log_info("Successfully reinitialized database with old path");
+                // Reload decision modes (and reallocate a fresh summary
+                // table) against the database that is actually live again.
+                audit_log_decision_modes_init();
             }
-            
+
             // Reinitialize stream manager
             if (init_stream_manager(g_config.max_streams) != 0) {
                 log_error("Failed to reinitialize stream manager");
@@ -2459,6 +3373,11 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             http_response_set_json_error(res, 500, "Failed to initialize database with new path");
             return;
         }
+
+        // Reload decision modes (and reallocate a fresh summary table) from
+        // the newly active database; the in-memory copies otherwise still
+        // belong to the database this handler just closed.
+        audit_log_decision_modes_init();
 
         log_info("Reinitializing stream manager...");
         if (init_stream_manager(g_config.max_streams) != 0) {
@@ -2736,25 +3655,47 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         log_info("Database path changed successfully");
     }
 
-    if (storage_manager_changed) {
-        if (set_max_storage_size(g_config.max_storage_size) != 0) {
-            log_warn("Failed to update storage manager max storage size");
-        } else {
-            log_info("Runtime max storage size updated to %" PRIu64, g_config.max_storage_size);
+        if (storage_manager_changed) {
+            if (set_max_storage_size(g_config.max_storage_size) != 0) {
+                log_warn("Failed to update storage manager max storage size");
+            } else {
+                log_info("Runtime max storage size updated to %" PRIu64, g_config.max_storage_size);
+            }
+
+            if (set_retention_days(g_config.retention_days) != 0) {
+                log_warn("Failed to update storage manager retention days");
+            } else {
+                log_info("Runtime retention days updated to %d", g_config.retention_days);
+            }
+
+            if (g_config.max_storage_size != old_max_storage_size ||
+                g_config.retention_days != old_retention_days) {
+                trigger_storage_cleanup(false);
+                log_info("Triggered storage cleanup after storage policy change");
+            }
         }
 
-        if (set_retention_days(g_config.retention_days) != 0) {
-            log_warn("Failed to update storage manager retention days");
-        } else {
-            log_info("Runtime retention days updated to %d", g_config.retention_days);
+        // Health settings are staged as one complete policy after every other
+        // request validation path above. Nothing active changes on a bad
+        // scalar, partial override, wrong unit, or invalid threshold order.
+        system_health_policy_t health_candidate;
+        system_health_policy_settings_t prior_health_settings = g_config.health;
+        char *health_canonical = NULL;
+        bool persist_health_overrides = false;
+        char health_error[SYSTEM_HEALTH_POLICY_ERROR_LENGTH];
+        int health_update = prepare_health_policy_update(
+            settings, &health_candidate, &health_canonical,
+            &persist_health_overrides, health_error);
+        if (health_update < 0) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(
+                res, health_update == -1 ? 400 : 500, health_error);
+            return;
         }
-
-        if (g_config.max_storage_size != old_max_storage_size ||
-            g_config.retention_days != old_retention_days) {
-            trigger_storage_cleanup(false);
-            log_info("Triggered storage cleanup after storage policy change");
+        if (health_update == 1) {
+            g_config.health = health_candidate.settings;
+            settings_changed = true;
         }
-    }
 
         // Save settings if changed
         if (settings_changed) {
@@ -2774,6 +3715,8 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             }
             
             if (save_result != 0) {
+                if (health_update == 1) g_config.health = prior_health_settings;
+                free(health_canonical);
                 log_error("Failed to save configuration, error code: %d", save_result);
                 cJSON_Delete(settings);
                 http_response_set_json_error(res, 500, "Failed to save configuration");
@@ -2782,69 +3725,117 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             
             log_info("Configuration saved successfully");
 
-            // Reload the configuration to ensure changes are applied
-            log_info("Reloading configuration after save");
-            if (reload_config(&g_config) != 0) {
-                log_warn("Failed to reload configuration after save, changes may not be applied until restart");
-            } else {
-                log_info("Configuration reloaded successfully");
-
-                // Verify the database path after reload
-                log_info("Database path after reload: %s", g_config.db_path);
-            }
-
-            // If go2rtc-related settings changed, spawn background thread
-            // to handle start/stop (avoids blocking the API response for 5-15+ seconds)
-            if (go2rtc_config_changed) {
-                go2rtc_settings_task_t *task = calloc(1, sizeof(go2rtc_settings_task_t));
-                if (task) {
-                    task->becoming_enabled = go2rtc_becoming_enabled;
-
-                    pthread_t thread_id;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-
-                    if (pthread_create(&thread_id, &attr,
-                                       (void *(*)(void *))go2rtc_settings_worker, task) != 0) {
-                        log_error("Failed to create go2rtc settings worker thread");
-                        free(task);
-                    } else {
-                        log_info("go2rtc settings change dispatched to background thread (becoming_%s)",
-                                 go2rtc_becoming_enabled ? "enabled" : "disabled");
+            if (health_update == 1) {
+                char *previous_overrides = NULL;
+                size_t previous_overrides_length = 0;
+                int previous_result = 1;
+                if (persist_health_overrides) {
+                    previous_result = db_get_system_setting_alloc(
+                        SYSTEM_HEALTH_OVERRIDES_SETTING_KEY,
+                        &previous_overrides, &previous_overrides_length);
+                    (void)previous_overrides_length;
+                    if (previous_result < 0 || db_set_system_setting(
+                            SYSTEM_HEALTH_OVERRIDES_SETTING_KEY,
+                            health_canonical) != 0) {
+                        free(previous_overrides);
+                        g_config.health = prior_health_settings;
+                        (void)save_config(&g_config, config_path);
+                        free(health_canonical);
+                        cJSON_Delete(settings);
+                        http_response_set_json_error(
+                            res, 500, "Failed to persist health overrides");
+                        return;
                     }
-                    pthread_attr_destroy(&attr);
-                } else {
-                    log_error("Failed to allocate go2rtc settings task");
                 }
-            }
-
-            // If MQTT-related settings changed, spawn background thread
-            // to handle cleanup + reinit (avoids blocking the API response)
-            if (mqtt_config_changed) {
-                mqtt_settings_task_t *task = calloc(1, sizeof(mqtt_settings_task_t));
-                if (task) {
-                    task->mqtt_now_enabled = g_config.mqtt_enabled;
-
-                    pthread_t thread_id;
-                    pthread_attr_t attr;
-                    pthread_attr_init(&attr);
-                    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-
-                    if (pthread_create(&thread_id, &attr,
-                                       (void *(*)(void *))mqtt_settings_worker, task) != 0) {
-                        log_error("Failed to create MQTT settings worker thread");
-                        free(task);
-                    } else {
-                        log_info("MQTT settings change dispatched to background thread");
+                if (system_health_policy_replace(&health_candidate,
+                                                 health_error) != 0) {
+                    if (persist_health_overrides) {
+                        db_set_system_setting(
+                            SYSTEM_HEALTH_OVERRIDES_SETTING_KEY,
+                            previous_result == 0 && previous_overrides
+                                ? previous_overrides
+                                : "{\"version\":1,\"conditions\":[]}");
                     }
-                    pthread_attr_destroy(&attr);
-                } else {
-                    log_error("Failed to allocate MQTT settings task");
+                    free(previous_overrides);
+                    g_config.health = prior_health_settings;
+                    (void)save_config(&g_config, config_path);
+                    free(health_canonical);
+                    cJSON_Delete(settings);
+                    http_response_set_json_error(
+                        res, 500, "Failed to activate health policy");
+                    return;
                 }
+                free(previous_overrides);
             }
+
+            // Do NOT re-read the config from disk here. Every setting above is
+            // already applied to g_config in place and persisted by
+            // save_config(), so reloading is redundant — and was dangerous: it
+            // ran load_default_config(), which free()s the global config.streams
+            // array on this libuv worker thread while the main thread is reading
+            // config.streams[...] (a use-after-free; ASan caught it in
+            // stop_detection_stream_reader). Settings that need more than an
+            // in-memory update (e.g. max_streams) already set restart_required
+            // and take effect on the next restart.
+
         } else {
             log_info("No settings changed");
+        }
+        free(health_canonical);
+
+        // Dispatch go2rtc and MQTT background workers outside settings_changed
+        // so that DB-backed overrides (go2rtc_config_override in system_settings)
+        // trigger a restart even when no g_config field changed.
+
+        // If go2rtc-related settings changed, spawn background thread
+        // to handle start/stop (avoids blocking the API response for 5-15+ seconds)
+        if (go2rtc_config_changed) {
+            go2rtc_settings_task_t *task = calloc(1, sizeof(go2rtc_settings_task_t));
+            if (task) {
+                task->becoming_enabled = go2rtc_becoming_enabled;
+
+                pthread_t thread_id;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+                if (pthread_create(&thread_id, &attr,
+                                   (void *(*)(void *))go2rtc_settings_worker, task) != 0) {
+                    log_error("Failed to create go2rtc settings worker thread");
+                    free(task);
+                } else {
+                    log_info("go2rtc settings change dispatched to background thread (becoming_%s)",
+                             go2rtc_becoming_enabled ? "enabled" : "disabled");
+                }
+                pthread_attr_destroy(&attr);
+            } else {
+                log_error("Failed to allocate go2rtc settings task");
+            }
+        }
+
+        // If MQTT-related settings changed, spawn background thread
+        // to handle cleanup + reinit (avoids blocking the API response)
+        if (mqtt_config_changed) {
+            mqtt_settings_task_t *task = calloc(1, sizeof(mqtt_settings_task_t));
+            if (task) {
+                task->mqtt_now_enabled = g_config.mqtt_enabled;
+
+                pthread_t thread_id;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+
+                if (pthread_create(&thread_id, &attr,
+                                   mqtt_settings_worker, task) != 0) {
+                    log_error("Failed to create MQTT settings worker thread");
+                    free(task);
+                } else {
+                    log_info("MQTT settings change dispatched to background thread");
+                }
+                pthread_attr_destroy(&attr);
+            } else {
+                log_error("Failed to allocate MQTT settings task");
+            }
         }
     
     // Clean up

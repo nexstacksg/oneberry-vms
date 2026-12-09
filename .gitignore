@@ -1,5 +1,6 @@
 # Build directories
 /build/
+/build-*/
 /bin/
 /lib/
 /obj/
@@ -9,6 +10,14 @@ light-object-detect/
 
 # Test Artifacts
 web/screenshots
+/Testing/
+*.gcno
+*.gcda
+*.gcov
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]
 
 # Generated files
 cmake-build-debug/
@@ -48,6 +57,10 @@ CMakeFiles/
 cmake_install.cmake
 Makefile
 *.cmake
+!cmake/toolchains/*.cmake
+!tests/unit/cmake/
+!tests/unit/cmake/system_health/
+!tests/unit/cmake/system_health/*.cmake
 !CMakeLists.txt
 
 # IDE files
@@ -111,3 +124,5 @@ lightnvr-buildroot/
 *.ico
 *.png
 lightnvr-provisioning-prd.docx.md
+.mcp.json
+*.patch

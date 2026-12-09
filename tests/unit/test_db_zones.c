@@ -15,6 +15,7 @@
 #include <sqlite3.h>
 
 #include "unity.h"
+#include "utils/strings.h"
 #include "database/db_core.h"
 #include "database/db_zones.h"
 #include "database/db_streams.h"
@@ -25,10 +26,10 @@ static detection_zone_t make_zone(const char *id, const char *stream,
                                   const char *name, bool enabled) {
     detection_zone_t z;
     memset(&z, 0, sizeof(z));
-    strncpy(z.id,          id,     sizeof(z.id)     - 1);
-    strncpy(z.stream_name, stream, sizeof(z.stream_name) - 1);
-    strncpy(z.name,        name,   sizeof(z.name)   - 1);
-    strncpy(z.color,       "#ff0000", sizeof(z.color) - 1);
+    safe_strcpy(z.id,          id,     sizeof(z.id),          0);
+    safe_strcpy(z.stream_name, stream, sizeof(z.stream_name), 0);
+    safe_strcpy(z.name,        name,   sizeof(z.name),        0);
+    safe_strcpy(z.color,       "#ff0000", sizeof(z.color), 0);
     z.enabled = enabled;
     /* Triangle polygon */
     z.polygon[0].x = 0.0f; z.polygon[0].y = 0.0f;
@@ -36,7 +37,7 @@ static detection_zone_t make_zone(const char *id, const char *stream,
     z.polygon[2].x = 0.5f; z.polygon[2].y = 1.0f;
     z.polygon_count = 3;
     z.min_confidence = 0.5f;
-    strncpy(z.filter_classes, "person,car", sizeof(z.filter_classes) - 1);
+    safe_strcpy(z.filter_classes, "person,car", sizeof(z.filter_classes), 0);
     return z;
 }
 
@@ -48,8 +49,8 @@ static void clear_zones(void) {
 static void ensure_test_stream(const char *stream_name) {
     stream_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    strncpy(cfg.name, stream_name, sizeof(cfg.name) - 1);
-    strncpy(cfg.url, "rtsp://localhost/test", sizeof(cfg.url) - 1);
+    safe_strcpy(cfg.name, stream_name, sizeof(cfg.name), 0);
+    safe_strcpy(cfg.url, "rtsp://localhost/test", sizeof(cfg.url), 0);
     cfg.enabled = true;
     cfg.width   = 1920;
     cfg.height  = 1080;
@@ -152,6 +153,48 @@ void test_get_zones_empty_stream(void) {
     TEST_ASSERT_EQUAL_INT(0, n);
 }
 
+void test_invalid_polygon_keeps_saved_zones(void) {
+    clear_zones();
+    ensure_test_stream("cam1");
+    detection_zone_t zones[2] = {make_zone("zone-a", "cam1", "A", true),
+                                 make_zone("zone-b", "cam1", "B", true)};
+    TEST_ASSERT_EQUAL_INT(0, save_detection_zones("cam1", zones, 1));
+
+    zones[1].polygon_count = MIN_ZONE_POINTS - 1;
+    TEST_ASSERT_EQUAL_INT(-1, save_detection_zones("cam1", zones, 2));
+    zones[1].polygon_count = MAX_ZONE_POINTS + 1;
+    TEST_ASSERT_EQUAL_INT(-1, save_detection_zones("cam1", zones, 2));
+
+    detection_zone_t out[4];
+    TEST_ASSERT_EQUAL_INT(1, get_detection_zones("cam1", out, 4));
+    TEST_ASSERT_EQUAL_STRING("zone-a", out[0].id);
+}
+
+
+void test_zone_count_limits_preserve_saved_zones(void) {
+    detection_zone_t zones[MAX_ZONES_PER_STREAM + 1];
+    for (int i = 0; i <= MAX_ZONES_PER_STREAM; ++i) {
+        char id[MAX_ZONE_ID];
+        snprintf(id, sizeof(id), "zone-%d", i);
+        zones[i] = make_zone(id, "cam1", id, true);
+    }
+    TEST_ASSERT_EQUAL_INT(0, save_detection_zones("cam1", zones, MAX_ZONES_PER_STREAM));
+    TEST_ASSERT_EQUAL_INT(-1, save_detection_zones("cam1", zones, MAX_ZONES_PER_STREAM + 1));
+    TEST_ASSERT_EQUAL_INT(-1, save_detection_zones("cam1", zones, -1));
+    detection_zone_t out[MAX_ZONES_PER_STREAM + 1];
+    TEST_ASSERT_EQUAL_INT(MAX_ZONES_PER_STREAM,
+        get_detection_zones("cam1", out, MAX_ZONES_PER_STREAM + 1));
+    for (int i = 0; i < MAX_ZONES_PER_STREAM; ++i) {
+        bool found = false;
+        for (int j = 0; j < MAX_ZONES_PER_STREAM; ++j) {
+            if (strcmp(zones[i].id, out[j].id) == 0) found = true;
+        }
+        TEST_ASSERT_TRUE(found);
+    }
+    TEST_ASSERT_EQUAL_INT(0, save_detection_zones("cam1", zones, 0));
+    TEST_ASSERT_EQUAL_INT(0, get_detection_zones("cam1", out, MAX_ZONES_PER_STREAM + 1));
+}
+
 int main(void) {
     unlink(TEST_DB_PATH);
     if (init_database(TEST_DB_PATH) != 0) {
@@ -159,6 +202,7 @@ int main(void) {
         return 1;
     }
     UNITY_BEGIN();
+    RUN_TEST(test_zone_count_limits_preserve_saved_zones);
     RUN_TEST(test_save_and_get_zones);
     RUN_TEST(test_polygon_points_preserved);
     RUN_TEST(test_multiple_zones_per_stream);
@@ -166,6 +210,7 @@ int main(void) {
     RUN_TEST(test_delete_detection_zone_single);
     RUN_TEST(test_update_zone_enabled);
     RUN_TEST(test_get_zones_empty_stream);
+    RUN_TEST(test_invalid_polygon_keeps_saved_zones);
     int result = UNITY_END();
     shutdown_database();
     unlink(TEST_DB_PATH);

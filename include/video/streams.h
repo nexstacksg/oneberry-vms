@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef STREAMS_H
 #define STREAMS_H
 
@@ -42,8 +49,9 @@ typedef struct {
 
 
 // Core streaming functions
-// Returns a borrowed pointer to an internal static config snapshot.
-// The caller must not free or retain this pointer beyond immediate use.
+/* Borrowed per-thread snapshot, valid until the next call on that thread or
+ * thread exit. The caller must not free it. Refresh failures may return an
+ * older snapshot; NULL means no usable snapshot is available. */
 config_t* get_streaming_config(void);
 void init_streaming_backend(void);
 void cleanup_streaming_backend(void);
@@ -68,10 +76,6 @@ hls_writer_t *get_stream_hls_writer(stream_handle_t stream);
 int stream_start_hls(const char *stream_name);
 int stream_stop_hls(const char *stream_name);
 int stream_restart_hls(const char *stream_name);
-
-// WebRTC functions (placeholders)
-void handle_webrtc_offer(const http_request_t *request, http_response_t *response);
-void handle_webrtc_ice(const http_request_t *request, http_response_t *response);
 
 // Recording functions
 void init_recordings_system(void);

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
@@ -14,8 +21,10 @@
 #include "database/db_core.h"
 #include "database/db_schema.h"
 #include "database/db_schema_cache.h"
+#include "database/db_camera_tags.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "utils/strings.h"
 
 /**
  * Serialize recording_schedule uint8_t[168] to comma-separated text string.
@@ -48,8 +57,7 @@ static void deserialize_recording_schedule(const char *text, uint8_t *schedule) 
         return;
     }
     char buf[RECORDING_SCHEDULE_TEXT_SIZE];
-    strncpy(buf, text, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
+    safe_strcpy(buf, text, sizeof(buf), 0);
 
     int idx = 0;
     char *saveptr = NULL;
@@ -64,6 +72,7 @@ static void deserialize_recording_schedule(const char *text, uint8_t *schedule) 
     }
 }
 
+/* Recording quality is "low" only when a secondary URL exists to record from. */
 static void normalize_recording_quality_value(const char *input,
                                               const char *secondary_url,
                                               char *output,
@@ -76,8 +85,78 @@ static void normalize_recording_quality_value(const char *input,
         return;
     }
 
-    strncpy(output, normalized, output_size - 1);
-    output[output_size - 1] = '\0';
+    safe_strcpy(output, normalized, output_size, 0);
+}
+
+/* Bind secondary_url and the normalized recording_quality at first, first + 1.
+ * quality_buf must outlive the statement step. */
+static void bind_secondary_stream_settings(sqlite3_stmt *stmt, int first,
+                                           const stream_config_t *stream,
+                                           char *quality_buf, size_t quality_buf_size) {
+    normalize_recording_quality_value(stream->recording_quality, stream->secondary_url,
+                                      quality_buf, quality_buf_size);
+    sqlite3_bind_text(stmt, first, stream->secondary_url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, first + 1, quality_buf, -1, SQLITE_TRANSIENT);
+}
+
+static const char *normalized_playback_transport(const char *value) {
+    return playback_transport_is_valid(value) ? value : "auto";
+}
+
+static int normalized_observation_max_age_days(int value) {
+    return value > 0 ? value : OBSERVATION_DEFAULT_MAX_AGE_DAYS;
+}
+
+static sqlite3_int64 normalized_observation_max_bytes(int64_t value) {
+    return value > 0 ? (sqlite3_int64)value : (sqlite3_int64)OBSERVATION_DEFAULT_MAX_BYTES;
+}
+
+/* Bind the four migration-0095 evidence columns starting at index first. */
+static void bind_observation_settings(sqlite3_stmt *stmt, int first,
+                                      const stream_config_t *stream) {
+    sqlite3_bind_int(stmt, first, stream->observation_evidence_enabled ? 1 : 0);
+    sqlite3_bind_text(stmt, first + 1, stream->observation_labels, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, first + 2,
+                     normalized_observation_max_age_days(stream->observation_max_age_days));
+    sqlite3_bind_int64(stmt, first + 3,
+                       normalized_observation_max_bytes(stream->observation_max_bytes));
+}
+
+/* Load the evidence columns starting at column first. */
+static void load_observation_settings(sqlite3_stmt *stmt, int first,
+                                      stream_config_t *stream) {
+    stream->observation_evidence_enabled = sqlite3_column_int(stmt, first) != 0;
+    const char *labels = (const char *)sqlite3_column_text(stmt, first + 1);
+    safe_strcpy(stream->observation_labels, labels ? labels : "",
+                sizeof(stream->observation_labels), 0);
+    stream->observation_max_age_days =
+        normalized_observation_max_age_days(sqlite3_column_int(stmt, first + 2));
+    stream->observation_max_bytes =
+        (int64_t)normalized_observation_max_bytes(sqlite3_column_int64(stmt, first + 3));
+}
+
+static const char *normalized_go2rtc_source_override(const char *value) {
+    return string_has_non_whitespace(value) ? value : "";
+}
+
+static bool stream_transaction_begin(sqlite3 *db, bool *owns_transaction) {
+    *owns_transaction = sqlite3_get_autocommit(db) != 0;
+    if (!*owns_transaction) return true;
+    return sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static bool stream_transaction_finish(sqlite3 *db, bool owns_transaction,
+                                      bool success) {
+    if (!owns_transaction) return success;
+    if (!success) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        return false;
+    }
+    if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK) {
+        return true;
+    }
+    sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    return false;
 }
 
 /**
@@ -138,7 +217,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
         }
 
         const char *update_sql = "UPDATE streams SET "
-                                "url = ?, secondary_url = ?, recording_quality = ?, enabled = ?, streaming_enabled = ?, width = ?, height = ?, "
+                                "url = ?, enabled = ?, streaming_enabled = ?, width = ?, height = ?, "
                                 "fps = ?, codec = ?, priority = ?, record = ?, segment_duration = ?, "
                                 "detection_based_recording = ?, detection_model = ?, detection_threshold = ?, "
                                 "detection_interval = ?, pre_detection_buffer = ?, post_detection_buffer = ?, "
@@ -149,7 +228,14 @@ uint64_t add_stream_config(const stream_config_t *stream) {
                                 "ptz_enabled = ?, ptz_max_x = ?, ptz_max_y = ?, ptz_max_z = ?, ptz_has_home = ?, "
                                 "onvif_username = ?, onvif_password = ?, onvif_profile = ?, onvif_port = ?, "
                                 "record_on_schedule = ?, recording_schedule = ?, tags = ?, admin_url = ?, "
-                                "privacy_mode = ?, motion_trigger_source = ? "
+                                "privacy_mode = ?, motion_trigger_source = ?, go2rtc_source_override = ?, "
+                                "sub_stream_url = ?, audio_voice_enhancement = ?, "
+                                "detection_url = ?, publish_url = ?, "
+                                "detection_record_on_schedule = ?, detection_recording_schedule = ?, "
+                                "playback_transport = ?, eptz_config = ?, "
+                                "observation_evidence_enabled = ?, observation_labels = ?, "
+                                "observation_max_age_days = ?, observation_max_bytes = ?, "
+                                "secondary_url = ?, recording_quality = ? "
                                 "WHERE id = ?;";
 
         rc = sqlite3_prepare_v2(db, update_sql, -1, &stmt, NULL);
@@ -159,84 +245,110 @@ uint64_t add_stream_config(const stream_config_t *stream) {
             return 0;
         }
 
-        int bind_idx = 1;
-
         // Bind parameters for basic stream settings
-        sqlite3_bind_text(stmt, bind_idx++, stream->url, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, bind_idx++, stream->secondary_url, -1, SQLITE_STATIC);
-        char normalized_recording_quality[sizeof(stream->recording_quality)];
-        normalize_recording_quality_value(stream->recording_quality,
-                                          stream->secondary_url,
-                                          normalized_recording_quality,
-                                          sizeof(normalized_recording_quality));
-        sqlite3_bind_text(stmt, bind_idx++, normalized_recording_quality, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_int(stmt, bind_idx++, stream->enabled ? 1 : 0);
-        sqlite3_bind_int(stmt, bind_idx++, stream->streaming_enabled ? 1 : 0);
-        sqlite3_bind_int(stmt, bind_idx++, stream->width);
-        sqlite3_bind_int(stmt, bind_idx++, stream->height);
-        sqlite3_bind_int(stmt, bind_idx++, stream->fps);
-        sqlite3_bind_text(stmt, bind_idx++, stream->codec, -1, SQLITE_STATIC);
-        sqlite3_bind_int(stmt, bind_idx++, stream->priority);
-        sqlite3_bind_int(stmt, bind_idx++, stream->record ? 1 : 0);
-        sqlite3_bind_int(stmt, bind_idx++, stream->segment_duration);
+        sqlite3_bind_text(stmt, 1, stream->url, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 2, stream->enabled ? 1 : 0);
+        sqlite3_bind_int(stmt, 3, stream->streaming_enabled ? 1 : 0);
+        sqlite3_bind_int(stmt, 4, stream->width);
+        sqlite3_bind_int(stmt, 5, stream->height);
+        sqlite3_bind_int(stmt, 6, stream->fps);
+        sqlite3_bind_text(stmt, 7, stream->codec, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 8, stream->priority);
+        sqlite3_bind_int(stmt, 9, stream->record ? 1 : 0);
+        sqlite3_bind_int(stmt, 10, stream->segment_duration);
 
         // Bind parameters for detection settings
-        sqlite3_bind_int(stmt, bind_idx++, stream->detection_based_recording ? 1 : 0);
-        sqlite3_bind_text(stmt, bind_idx++, stream->detection_model, -1, SQLITE_STATIC);
-        sqlite3_bind_double(stmt, bind_idx++, stream->detection_threshold);
-        sqlite3_bind_int(stmt, bind_idx++, stream->detection_interval);
-        sqlite3_bind_int(stmt, bind_idx++, stream->pre_detection_buffer);
-        sqlite3_bind_int(stmt, bind_idx++, stream->post_detection_buffer);
-        sqlite3_bind_text(stmt, bind_idx++, stream->detection_api_url, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 11, stream->detection_based_recording ? 1 : 0);
+        sqlite3_bind_text(stmt, 12, stream->detection_model, -1, SQLITE_STATIC);
+        sqlite3_bind_double(stmt, 13, stream->detection_threshold);
+        sqlite3_bind_int(stmt, 14, stream->detection_interval);
+        sqlite3_bind_int(stmt, 15, stream->pre_detection_buffer);
+        sqlite3_bind_int(stmt, 16, stream->post_detection_buffer);
+        sqlite3_bind_text(stmt, 17, stream->detection_api_url, -1, SQLITE_STATIC);
 
         // Bind detection object filter parameters
-        sqlite3_bind_text(stmt, bind_idx++, stream->detection_object_filter, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, bind_idx++, stream->detection_object_filter_list, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 18, stream->detection_object_filter, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 19, stream->detection_object_filter_list, -1, SQLITE_STATIC);
 
-        // Bind protocol, ONVIF, audio and backchannel parameters
-        sqlite3_bind_int(stmt, bind_idx++, (int)stream->protocol);
-        sqlite3_bind_int(stmt, bind_idx++, stream->is_onvif ? 1 : 0);
-        sqlite3_bind_int(stmt, bind_idx++, stream->record_audio ? 1 : 0);
-        sqlite3_bind_int(stmt, bind_idx++, stream->backchannel_enabled ? 1 : 0);
+        // Bind protocol parameter
+        sqlite3_bind_int(stmt, 20, (int)stream->protocol);
+
+        // Bind is_onvif parameter
+        sqlite3_bind_int(stmt, 21, stream->is_onvif ? 1 : 0);
+
+        // Bind record_audio parameter
+        sqlite3_bind_int(stmt, 22, stream->record_audio ? 1 : 0);
+
+        // Bind backchannel_enabled parameter
+        sqlite3_bind_int(stmt, 23, stream->backchannel_enabled ? 1 : 0);
 
         // Bind retention policy parameters
-        sqlite3_bind_int(stmt, bind_idx++, stream->retention_days);
-        sqlite3_bind_int(stmt, bind_idx++, stream->detection_retention_days);
-        sqlite3_bind_int(stmt, bind_idx++, stream->max_storage_mb);
+        sqlite3_bind_int(stmt, 24, stream->retention_days);
+        sqlite3_bind_int(stmt, 25, stream->detection_retention_days);
+        sqlite3_bind_int(stmt, 26, stream->max_storage_mb);
 
         // Bind tier multiplier parameters
-        sqlite3_bind_double(stmt, bind_idx++, stream->tier_critical_multiplier);
-        sqlite3_bind_double(stmt, bind_idx++, stream->tier_important_multiplier);
-        sqlite3_bind_double(stmt, bind_idx++, stream->tier_ephemeral_multiplier);
-        sqlite3_bind_int(stmt, bind_idx++, stream->storage_priority);
+        sqlite3_bind_double(stmt, 27, stream->tier_critical_multiplier);
+        sqlite3_bind_double(stmt, 28, stream->tier_important_multiplier);
+        sqlite3_bind_double(stmt, 29, stream->tier_ephemeral_multiplier);
+        sqlite3_bind_int(stmt, 30, stream->storage_priority);
 
         // Bind PTZ parameters
-        sqlite3_bind_int(stmt, bind_idx++, stream->ptz_enabled ? 1 : 0);
-        sqlite3_bind_int(stmt, bind_idx++, stream->ptz_max_x);
-        sqlite3_bind_int(stmt, bind_idx++, stream->ptz_max_y);
-        sqlite3_bind_int(stmt, bind_idx++, stream->ptz_max_z);
-        sqlite3_bind_int(stmt, bind_idx++, stream->ptz_has_home ? 1 : 0);
+        sqlite3_bind_int(stmt, 31, stream->ptz_enabled ? 1 : 0);
+        sqlite3_bind_int(stmt, 32, stream->ptz_max_x);
+        sqlite3_bind_int(stmt, 33, stream->ptz_max_y);
+        sqlite3_bind_int(stmt, 34, stream->ptz_max_z);
+        sqlite3_bind_int(stmt, 35, stream->ptz_has_home ? 1 : 0);
 
         // Bind ONVIF credentials
-        sqlite3_bind_text(stmt, bind_idx++, stream->onvif_username, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, bind_idx++, stream->onvif_password, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, bind_idx++, stream->onvif_profile, -1, SQLITE_STATIC);
-        sqlite3_bind_int(stmt, bind_idx++, stream->onvif_port);
+        sqlite3_bind_text(stmt, 36, stream->onvif_username, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 37, stream->onvif_password, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 38, stream->onvif_profile, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 39, stream->onvif_port);
 
         // Bind recording schedule parameters
-        sqlite3_bind_int(stmt, bind_idx++, stream->record_on_schedule ? 1 : 0);
+        sqlite3_bind_int(stmt, 40, stream->record_on_schedule ? 1 : 0);
         char schedule_buf[RECORDING_SCHEDULE_TEXT_SIZE];
         serialize_recording_schedule(stream->recording_schedule, schedule_buf, sizeof(schedule_buf));
-        sqlite3_bind_text(stmt, bind_idx++, schedule_buf, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 41, schedule_buf, -1, SQLITE_TRANSIENT);
 
         // Bind tags, admin URL, privacy_mode and motion_trigger_source parameters
-        sqlite3_bind_text(stmt, bind_idx++, stream->tags, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, bind_idx++, stream->admin_url, -1, SQLITE_STATIC);
-        sqlite3_bind_int(stmt, bind_idx++, stream->privacy_mode ? 1 : 0);
-        sqlite3_bind_text(stmt, bind_idx++, stream->motion_trigger_source, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 42, stream->tags, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 43, stream->admin_url, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 44, stream->privacy_mode ? 1 : 0);
+        sqlite3_bind_text(stmt, 45, stream->motion_trigger_source, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 46,
+                          normalized_go2rtc_source_override(stream->go2rtc_source_override),
+                          -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 47, stream->sub_stream_url, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 48, stream->audio_voice_enhancement ? 1 : 0);
+        sqlite3_bind_text(stmt, 49, stream->detection_url, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 50, stream->publish_url, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 51, stream->detection_record_on_schedule ? 1 : 0);
+        char detection_schedule_buf[RECORDING_SCHEDULE_TEXT_SIZE];
+        serialize_recording_schedule(stream->detection_recording_schedule,
+                                     detection_schedule_buf, sizeof(detection_schedule_buf));
+        sqlite3_bind_text(stmt, 52, detection_schedule_buf, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, 53,
+                          normalized_playback_transport(stream->playback_transport),
+                          -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 54, stream->eptz_config, -1, SQLITE_STATIC);
+        bind_observation_settings(stmt, 55, stream);
+        char reactivate_quality_buf[sizeof(stream->recording_quality)];
+        bind_secondary_stream_settings(stmt, 59, stream, reactivate_quality_buf,
+                                       sizeof(reactivate_quality_buf));
 
         // Bind ID parameter
-        sqlite3_bind_int64(stmt, bind_idx++, (sqlite3_int64)existing_id);
+        sqlite3_bind_int64(stmt, 61, (sqlite3_int64)existing_id);
+
+        bool owns_transaction = false;
+        if (!stream_transaction_begin(db, &owns_transaction)) {
+            log_error("Failed to begin reactivation transaction: %s",
+                      sqlite3_errmsg(db));
+            sqlite3_finalize(stmt);
+            pthread_mutex_unlock(db_mutex);
+            return 0;
+        }
 
         // Execute statement
         rc = sqlite3_step(stmt);
@@ -248,6 +360,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
                 sqlite3_finalize(stmt);
                 stmt = NULL;
             }
+            stream_transaction_finish(db, owns_transaction, false);
             pthread_mutex_unlock(db_mutex);
             return 0;
         }
@@ -256,6 +369,21 @@ uint64_t add_stream_config(const stream_config_t *stream) {
         if (stmt) {
             sqlite3_finalize(stmt);
             stmt = NULL;
+        }
+
+        if (db_camera_tags_sync_legacy_by_name_locked(
+                db, stream->name, stream->tags) != 0) {
+            log_error("Failed to sync normalized tags for reactivated stream %s",
+                      stream->name);
+            stream_transaction_finish(db, owns_transaction, false);
+            pthread_mutex_unlock(db_mutex);
+            return 0;
+        }
+        if (!stream_transaction_finish(db, owns_transaction, true)) {
+            log_error("Failed to commit reactivated stream %s: %s",
+                      stream->name, sqlite3_errmsg(db));
+            pthread_mutex_unlock(db_mutex);
+            return 0;
         }
 
         log_info("Updated disabled stream configuration: name=%s, enabled=%s, detection=%s, model=%s",
@@ -275,7 +403,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
     }
 
     // No disabled stream found, insert a new one
-    const char *sql = "INSERT INTO streams (name, url, secondary_url, recording_quality, enabled, streaming_enabled, width, height, fps, codec, priority, record, segment_duration, "
+    const char *sql = "INSERT INTO streams (name, url, enabled, streaming_enabled, width, height, fps, codec, priority, record, segment_duration, "
           "detection_based_recording, detection_model, detection_threshold, detection_interval, "
           "pre_detection_buffer, post_detection_buffer, detection_api_url, "
           "detection_object_filter, detection_object_filter_list, "
@@ -284,8 +412,19 @@ uint64_t add_stream_config(const stream_config_t *stream) {
           "tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
           "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, "
           "onvif_username, onvif_password, onvif_profile, onvif_port, "
-          "record_on_schedule, recording_schedule, tags, admin_url, privacy_mode, motion_trigger_source) "
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
+          "record_on_schedule, recording_schedule, tags, admin_url, privacy_mode, motion_trigger_source, "
+          "go2rtc_source_override, sub_stream_url, audio_voice_enhancement, detection_url, publish_url, "
+          "detection_record_on_schedule, detection_recording_schedule, playback_transport, eptz_config, "
+          "observation_evidence_enabled, observation_labels, observation_max_age_days, observation_max_bytes, "
+          "camera_uuid, location_uuid, secondary_url, recording_quality) "
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+          "?, ?, ?, ?, "
+          "lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || "
+          "substr(hex(randomblob(2)), 2) || '-' || "
+          "substr('89ab', (abs(random()) % 4) + 1, 1) || "
+          "substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))), "
+          "(SELECT uuid FROM camera_locations WHERE is_system = 1 LIMIT 1), "
+          "?, ?);";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -294,98 +433,115 @@ uint64_t add_stream_config(const stream_config_t *stream) {
         return 0;
     }
 
-    int insert_bind_idx = 1;
-
     // Bind parameters for basic stream settings
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->name, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->url, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->secondary_url, -1, SQLITE_STATIC);
-    char normalized_recording_quality_insert[sizeof(stream->recording_quality)];
-    normalize_recording_quality_value(stream->recording_quality,
-                                      stream->secondary_url,
-                                      normalized_recording_quality_insert,
-                                      sizeof(normalized_recording_quality_insert));
-    sqlite3_bind_text(stmt, insert_bind_idx++, normalized_recording_quality_insert, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->enabled ? 1 : 0);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->streaming_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->width);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->height);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->fps);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->codec, -1, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->priority);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->record ? 1 : 0);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->segment_duration);
+    sqlite3_bind_text(stmt, 1, stream->name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, stream->url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 3, stream->enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 4, stream->streaming_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 5, stream->width);
+    sqlite3_bind_int(stmt, 6, stream->height);
+    sqlite3_bind_int(stmt, 7, stream->fps);
+    sqlite3_bind_text(stmt, 8, stream->codec, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 9, stream->priority);
+    sqlite3_bind_int(stmt, 10, stream->record ? 1 : 0);
+    sqlite3_bind_int(stmt, 11, stream->segment_duration);
 
     // Bind parameters for detection settings
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->detection_based_recording ? 1 : 0);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->detection_model, -1, SQLITE_STATIC);
-    sqlite3_bind_double(stmt, insert_bind_idx++, stream->detection_threshold);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->detection_interval);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->pre_detection_buffer);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->post_detection_buffer);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->detection_api_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 12, stream->detection_based_recording ? 1 : 0);
+    sqlite3_bind_text(stmt, 13, stream->detection_model, -1, SQLITE_STATIC);
+    sqlite3_bind_double(stmt, 14, stream->detection_threshold);
+    sqlite3_bind_int(stmt, 15, stream->detection_interval);
+    sqlite3_bind_int(stmt, 16, stream->pre_detection_buffer);
+    sqlite3_bind_int(stmt, 17, stream->post_detection_buffer);
+    sqlite3_bind_text(stmt, 18, stream->detection_api_url, -1, SQLITE_STATIC);
 
     // Bind detection object filter parameters
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->detection_object_filter, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->detection_object_filter_list, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 19, stream->detection_object_filter, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 20, stream->detection_object_filter_list, -1, SQLITE_STATIC);
 
-    // Bind protocol, ONVIF, audio and backchannel parameters
-    sqlite3_bind_int(stmt, insert_bind_idx++, (int)stream->protocol);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->is_onvif ? 1 : 0);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->record_audio ? 1 : 0);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->backchannel_enabled ? 1 : 0);
+    // Bind protocol parameter
+    sqlite3_bind_int(stmt, 21, (int)stream->protocol);
+
+    // Bind is_onvif parameter
+    sqlite3_bind_int(stmt, 22, stream->is_onvif ? 1 : 0);
+
+    // Bind record_audio parameter
+    sqlite3_bind_int(stmt, 23, stream->record_audio ? 1 : 0);
+
+    // Bind backchannel_enabled parameter
+    sqlite3_bind_int(stmt, 24, stream->backchannel_enabled ? 1 : 0);
 
     // Bind retention policy parameters
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->retention_days);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->detection_retention_days);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->max_storage_mb);
+    sqlite3_bind_int(stmt, 25, stream->retention_days);
+    sqlite3_bind_int(stmt, 26, stream->detection_retention_days);
+    sqlite3_bind_int(stmt, 27, stream->max_storage_mb);
 
     // Bind tier multiplier parameters
-    sqlite3_bind_double(stmt, insert_bind_idx++, stream->tier_critical_multiplier);
-    sqlite3_bind_double(stmt, insert_bind_idx++, stream->tier_important_multiplier);
-    sqlite3_bind_double(stmt, insert_bind_idx++, stream->tier_ephemeral_multiplier);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->storage_priority);
+    sqlite3_bind_double(stmt, 28, stream->tier_critical_multiplier);
+    sqlite3_bind_double(stmt, 29, stream->tier_important_multiplier);
+    sqlite3_bind_double(stmt, 30, stream->tier_ephemeral_multiplier);
+    sqlite3_bind_int(stmt, 31, stream->storage_priority);
 
     // Bind PTZ parameters
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->ptz_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->ptz_max_x);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->ptz_max_y);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->ptz_max_z);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->ptz_has_home ? 1 : 0);
+    sqlite3_bind_int(stmt, 32, stream->ptz_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 33, stream->ptz_max_x);
+    sqlite3_bind_int(stmt, 34, stream->ptz_max_y);
+    sqlite3_bind_int(stmt, 35, stream->ptz_max_z);
+    sqlite3_bind_int(stmt, 36, stream->ptz_has_home ? 1 : 0);
 
     // Bind ONVIF credentials
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->onvif_username, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->onvif_password, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->onvif_profile, -1, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->onvif_port);
+    sqlite3_bind_text(stmt, 37, stream->onvif_username, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 38, stream->onvif_password, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 39, stream->onvif_profile, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 40, stream->onvif_port);
 
     // Bind recording schedule parameters
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->record_on_schedule ? 1 : 0);
+    sqlite3_bind_int(stmt, 41, stream->record_on_schedule ? 1 : 0);
     char insert_schedule_buf[RECORDING_SCHEDULE_TEXT_SIZE];
     serialize_recording_schedule(stream->recording_schedule, insert_schedule_buf, sizeof(insert_schedule_buf));
-    sqlite3_bind_text(stmt, insert_bind_idx++, insert_schedule_buf, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 42, insert_schedule_buf, -1, SQLITE_TRANSIENT);
 
-    // Bind tags, admin URL, privacy_mode, and motion_trigger_source parameters
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->tags, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->admin_url, -1, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, insert_bind_idx++, stream->privacy_mode ? 1 : 0);
-    sqlite3_bind_text(stmt, insert_bind_idx++, stream->motion_trigger_source, -1, SQLITE_STATIC);
+    // Bind tags, admin URL, privacy_mode, motion_trigger_source, go2rtc override, and sub-stream parameters
+    sqlite3_bind_text(stmt, 43, stream->tags, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 44, stream->admin_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 45, stream->privacy_mode ? 1 : 0);
+    sqlite3_bind_text(stmt, 46, stream->motion_trigger_source, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 47,
+                      normalized_go2rtc_source_override(stream->go2rtc_source_override),
+                      -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 48, stream->sub_stream_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 49, stream->audio_voice_enhancement ? 1 : 0);
+    sqlite3_bind_text(stmt, 50, stream->detection_url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 51, stream->publish_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 52, stream->detection_record_on_schedule ? 1 : 0);
+    char insert_detection_schedule_buf[RECORDING_SCHEDULE_TEXT_SIZE];
+    serialize_recording_schedule(stream->detection_recording_schedule,
+                                 insert_detection_schedule_buf, sizeof(insert_detection_schedule_buf));
+    sqlite3_bind_text(stmt, 53, insert_detection_schedule_buf, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 54,
+                      normalized_playback_transport(stream->playback_transport),
+                      -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 55, stream->eptz_config, -1, SQLITE_STATIC);
+    bind_observation_settings(stmt, 56, stream);
+    char insert_quality_buf[sizeof(stream->recording_quality)];
+    bind_secondary_stream_settings(stmt, 60, stream, insert_quality_buf,
+                                   sizeof(insert_quality_buf));
+
+    bool owns_transaction = false;
+    if (!stream_transaction_begin(db, &owns_transaction)) {
+        log_error("Failed to begin stream insert transaction: %s",
+                  sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        pthread_mutex_unlock(db_mutex);
+        return 0;
+    }
 
     // Execute statement
     rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
         log_error("Failed to add stream configuration: %s", sqlite3_errmsg(db));
-        // Continue to finalize the statement
     } else {
         stream_id = (uint64_t)sqlite3_last_insert_rowid(db);
-        log_debug("Added stream configuration with ID %llu", (unsigned long long)stream_id);
-
-        // Log the addition
-        log_info("Added stream configuration: name=%s, enabled=%s, detection=%s, model=%s",
-                stream->name,
-                stream->enabled ? "true" : "false",
-                stream->detection_based_recording ? "true" : "false",
-                stream->detection_model);
     }
 
     // Finalize the prepared statement
@@ -393,13 +549,68 @@ uint64_t add_stream_config(const stream_config_t *stream) {
         sqlite3_finalize(stmt);
         stmt = NULL;
     }
+    bool success = stream_id != 0;
+    if (success && db_camera_tags_sync_legacy_by_name_locked(
+            db, stream->name, stream->tags) != 0) {
+        log_error("Failed to sync normalized tags for new stream %s",
+                  stream->name);
+        success = false;
+    }
+    if (!stream_transaction_finish(db, owns_transaction, success)) {
+        stream_id = 0;
+    }
+    if (stream_id != 0) {
+        log_debug("Added stream configuration with ID %llu",
+                  (unsigned long long)stream_id);
+        log_info("Added stream configuration: name=%s, enabled=%s, detection=%s, model=%s",
+                 stream->name,
+                 stream->enabled ? "true" : "false",
+                 stream->detection_based_recording ? "true" : "false",
+                 stream->detection_model);
+    }
     pthread_mutex_unlock(db_mutex);
 
     return stream_id;
 }
 
 /**
+ * Set a stream's privacy mode. This is the only writer of privacy_mode for an
+ * existing stream; update_stream_config() leaves it untouched.
+ *
+ * @return 0 on success, -1 on error or if the stream does not exist
+ */
+int set_stream_privacy_mode(const char *name, bool privacy_mode) {
+    sqlite3 *db = get_db_handle();
+    pthread_mutex_t *db_mutex = get_db_mutex();
+
+    if (!db || !name) {
+        return -1;
+    }
+
+    pthread_mutex_lock(db_mutex);
+    sqlite3_stmt *stmt = NULL;
+    int result = -1;
+    if (sqlite3_prepare_v2(db, "UPDATE streams SET privacy_mode = ? WHERE name = ?;",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(stmt, 1, privacy_mode ? 1 : 0);
+        sqlite3_bind_text(stmt, 2, name, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_DONE) {
+            result = sqlite3_changes(db) > 0 ? 0 : -1;
+        } else {
+            log_error("Failed to set privacy mode for stream %s: %s", name, sqlite3_errmsg(db));
+        }
+    } else {
+        log_error("Failed to prepare privacy mode update: %s", sqlite3_errmsg(db));
+    }
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(db_mutex);
+    return result;
+}
+
+/**
  * Update a stream configuration in the database
+ *
+ * Note: does not write privacy_mode; use set_stream_privacy_mode().
  *
  * @param name Stream name to update
  * @param stream Updated stream configuration
@@ -427,9 +638,14 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
     // Schema migrations should have already been run during database initialization
     // No need to check for columns here anymore
 
-    // Now update the stream with all fields including detection settings, protocol, is_onvif, record_audio, backchannel_enabled, retention settings, PTZ, ONVIF credentials, recording schedule, tags, and privacy_mode
+    // Now update the stream with all fields including detection settings, protocol, is_onvif, record_audio, backchannel_enabled, retention settings, PTZ, ONVIF credentials, recording schedule, and tags.
+    // privacy_mode is deliberately NOT written here: it is owned by
+    // set_stream_privacy_mode(). Callers pass in-memory or earlier-loaded
+    // configs whose privacy_mode can be stale, and writing it back would
+    // silently turn privacy mode off. Parameter 45 is bound to NULL so the
+    // COALESCE keeps the stored value (and the parameter numbering is unchanged).
     const char *sql = "UPDATE streams SET "
-                      "name = ?, url = ?, secondary_url = ?, recording_quality = ?, enabled = ?, streaming_enabled = ?, width = ?, height = ?, "
+                      "name = ?, url = ?, enabled = ?, streaming_enabled = ?, width = ?, height = ?, "
                       "fps = ?, codec = ?, priority = ?, record = ?, segment_duration = ?, "
                       "detection_based_recording = ?, detection_model = ?, detection_threshold = ?, "
                       "detection_interval = ?, pre_detection_buffer = ?, post_detection_buffer = ?, "
@@ -439,8 +655,15 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
                       "tier_critical_multiplier = ?, tier_important_multiplier = ?, tier_ephemeral_multiplier = ?, storage_priority = ?, "
                       "ptz_enabled = ?, ptz_max_x = ?, ptz_max_y = ?, ptz_max_z = ?, ptz_has_home = ?, "
                       "onvif_username = ?, onvif_password = ?, onvif_profile = ?, onvif_port = ?, "
-                      "record_on_schedule = ?, recording_schedule = ?, tags = ?, admin_url = ?, privacy_mode = ?, "
-                      "motion_trigger_source = ? "
+                      "record_on_schedule = ?, recording_schedule = ?, tags = ?, admin_url = ?, privacy_mode = COALESCE(?, privacy_mode), "
+                      "motion_trigger_source = ?, go2rtc_source_override = ?, "
+                      "sub_stream_url = ?, audio_voice_enhancement = ?, "
+                      "detection_url = ?, publish_url = ?, "
+                      "detection_record_on_schedule = ?, detection_recording_schedule = ?, "
+                      "playback_transport = ?, eptz_config = ?, "
+                      "observation_evidence_enabled = ?, observation_labels = ?, "
+                      "observation_max_age_days = ?, observation_max_bytes = ?, "
+                      "secondary_url = ?, recording_quality = ? "
                       "WHERE name = ?;";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -450,85 +673,111 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
         return -1;
     }
 
-    int update_bind_idx = 1;
-
     // Bind parameters for basic stream settings
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->name, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->url, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->secondary_url, -1, SQLITE_STATIC);
-    char normalized_recording_quality_update[sizeof(stream->recording_quality)];
-    normalize_recording_quality_value(stream->recording_quality,
-                                      stream->secondary_url,
-                                      normalized_recording_quality_update,
-                                      sizeof(normalized_recording_quality_update));
-    sqlite3_bind_text(stmt, update_bind_idx++, normalized_recording_quality_update, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->enabled ? 1 : 0);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->streaming_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->width);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->height);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->fps);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->codec, -1, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->priority);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->record ? 1 : 0);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->segment_duration);
+    sqlite3_bind_text(stmt, 1, stream->name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, stream->url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 3, stream->enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 4, stream->streaming_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 5, stream->width);
+    sqlite3_bind_int(stmt, 6, stream->height);
+    sqlite3_bind_int(stmt, 7, stream->fps);
+    sqlite3_bind_text(stmt, 8, stream->codec, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 9, stream->priority);
+    sqlite3_bind_int(stmt, 10, stream->record ? 1 : 0);
+    sqlite3_bind_int(stmt, 11, stream->segment_duration);
 
     // Bind parameters for detection settings
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->detection_based_recording ? 1 : 0);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->detection_model, -1, SQLITE_STATIC);
-    sqlite3_bind_double(stmt, update_bind_idx++, stream->detection_threshold);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->detection_interval);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->pre_detection_buffer);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->post_detection_buffer);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->detection_api_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 12, stream->detection_based_recording ? 1 : 0);
+    sqlite3_bind_text(stmt, 13, stream->detection_model, -1, SQLITE_STATIC);
+    sqlite3_bind_double(stmt, 14, stream->detection_threshold);
+    sqlite3_bind_int(stmt, 15, stream->detection_interval);
+    sqlite3_bind_int(stmt, 16, stream->pre_detection_buffer);
+    sqlite3_bind_int(stmt, 17, stream->post_detection_buffer);
+    sqlite3_bind_text(stmt, 18, stream->detection_api_url, -1, SQLITE_STATIC);
 
     // Bind detection object filter parameters
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->detection_object_filter, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->detection_object_filter_list, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 19, stream->detection_object_filter, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 20, stream->detection_object_filter_list, -1, SQLITE_STATIC);
 
-    // Bind protocol, ONVIF, audio and backchannel parameters
-    sqlite3_bind_int(stmt, update_bind_idx++, (int)stream->protocol);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->is_onvif ? 1 : 0);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->record_audio ? 1 : 0);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->backchannel_enabled ? 1 : 0);
+    // Bind protocol parameter
+    sqlite3_bind_int(stmt, 21, (int)stream->protocol);
+
+    // Bind is_onvif parameter
+    sqlite3_bind_int(stmt, 22, stream->is_onvif ? 1 : 0);
+
+    // Bind record_audio parameter
+    sqlite3_bind_int(stmt, 23, stream->record_audio ? 1 : 0);
+
+    // Bind backchannel_enabled parameter
+    sqlite3_bind_int(stmt, 24, stream->backchannel_enabled ? 1 : 0);
 
     // Bind retention policy parameters
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->retention_days);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->detection_retention_days);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->max_storage_mb);
+    sqlite3_bind_int(stmt, 25, stream->retention_days);
+    sqlite3_bind_int(stmt, 26, stream->detection_retention_days);
+    sqlite3_bind_int(stmt, 27, stream->max_storage_mb);
 
     // Bind tier multiplier parameters
-    sqlite3_bind_double(stmt, update_bind_idx++, stream->tier_critical_multiplier);
-    sqlite3_bind_double(stmt, update_bind_idx++, stream->tier_important_multiplier);
-    sqlite3_bind_double(stmt, update_bind_idx++, stream->tier_ephemeral_multiplier);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->storage_priority);
+    sqlite3_bind_double(stmt, 28, stream->tier_critical_multiplier);
+    sqlite3_bind_double(stmt, 29, stream->tier_important_multiplier);
+    sqlite3_bind_double(stmt, 30, stream->tier_ephemeral_multiplier);
+    sqlite3_bind_int(stmt, 31, stream->storage_priority);
 
     // Bind PTZ parameters
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->ptz_enabled ? 1 : 0);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->ptz_max_x);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->ptz_max_y);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->ptz_max_z);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->ptz_has_home ? 1 : 0);
+    sqlite3_bind_int(stmt, 32, stream->ptz_enabled ? 1 : 0);
+    sqlite3_bind_int(stmt, 33, stream->ptz_max_x);
+    sqlite3_bind_int(stmt, 34, stream->ptz_max_y);
+    sqlite3_bind_int(stmt, 35, stream->ptz_max_z);
+    sqlite3_bind_int(stmt, 36, stream->ptz_has_home ? 1 : 0);
 
     // Bind ONVIF credentials
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->onvif_username, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->onvif_password, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->onvif_profile, -1, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->onvif_port);
+    sqlite3_bind_text(stmt, 37, stream->onvif_username, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 38, stream->onvif_password, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 39, stream->onvif_profile, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 40, stream->onvif_port);
 
     // Bind recording schedule parameters
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->record_on_schedule ? 1 : 0);
+    sqlite3_bind_int(stmt, 41, stream->record_on_schedule ? 1 : 0);
     char update_schedule_buf[RECORDING_SCHEDULE_TEXT_SIZE];
     serialize_recording_schedule(stream->recording_schedule, update_schedule_buf, sizeof(update_schedule_buf));
-    sqlite3_bind_text(stmt, update_bind_idx++, update_schedule_buf, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 42, update_schedule_buf, -1, SQLITE_TRANSIENT);
 
-    // Bind tags, admin URL, privacy_mode, and motion_trigger_source parameters
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->tags, -1, SQLITE_STATIC);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->admin_url, -1, SQLITE_STATIC);
-    sqlite3_bind_int(stmt, update_bind_idx++, stream->privacy_mode ? 1 : 0);
-    sqlite3_bind_text(stmt, update_bind_idx++, stream->motion_trigger_source, -1, SQLITE_STATIC);
+    // Bind tags, admin URL, privacy_mode, motion_trigger_source, go2rtc override, and sub-stream parameters
+    sqlite3_bind_text(stmt, 43, stream->tags, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 44, stream->admin_url, -1, SQLITE_STATIC);
+    sqlite3_bind_null(stmt, 45);  // privacy_mode: keep stored value (see SQL comment)
+    sqlite3_bind_text(stmt, 46, stream->motion_trigger_source, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 47,
+                      normalized_go2rtc_source_override(stream->go2rtc_source_override),
+                      -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 48, stream->sub_stream_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 49, stream->audio_voice_enhancement ? 1 : 0);
+    sqlite3_bind_text(stmt, 50, stream->detection_url, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 51, stream->publish_url, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 52, stream->detection_record_on_schedule ? 1 : 0);
+    char update_detection_schedule_buf[RECORDING_SCHEDULE_TEXT_SIZE];
+    serialize_recording_schedule(stream->detection_recording_schedule,
+                                 update_detection_schedule_buf, sizeof(update_detection_schedule_buf));
+    sqlite3_bind_text(stmt, 53, update_detection_schedule_buf, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 54,
+                      normalized_playback_transport(stream->playback_transport),
+                      -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 55, stream->eptz_config, -1, SQLITE_STATIC);
+    bind_observation_settings(stmt, 56, stream);
+    char update_quality_buf[sizeof(stream->recording_quality)];
+    bind_secondary_stream_settings(stmt, 60, stream, update_quality_buf,
+                                   sizeof(update_quality_buf));
 
     // Bind the WHERE clause parameter
-    sqlite3_bind_text(stmt, update_bind_idx++, name, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 62, name, -1, SQLITE_STATIC);
+
+    bool owns_transaction = false;
+    if (!stream_transaction_begin(db, &owns_transaction)) {
+        log_error("Failed to begin stream update transaction: %s",
+                  sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        pthread_mutex_unlock(db_mutex);
+        return -1;
+    }
 
     // Execute statement
     rc = sqlite3_step(stmt);
@@ -540,6 +789,7 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
             sqlite3_finalize(stmt);
             stmt = NULL;
         }
+        stream_transaction_finish(db, owns_transaction, false);
         pthread_mutex_unlock(db_mutex);
         return -1;
     }
@@ -548,6 +798,20 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
     if (stmt) {
         sqlite3_finalize(stmt);
         stmt = NULL;
+    }
+
+    if (db_camera_tags_sync_legacy_by_name_locked(
+            db, stream->name, stream->tags) != 0) {
+        log_error("Failed to sync normalized tags for stream %s", name);
+        stream_transaction_finish(db, owns_transaction, false);
+        pthread_mutex_unlock(db_mutex);
+        return -1;
+    }
+    if (!stream_transaction_finish(db, owns_transaction, true)) {
+        log_error("Failed to commit stream update for %s: %s", name,
+                  sqlite3_errmsg(db));
+        pthread_mutex_unlock(db_mutex);
+        return -1;
     }
 
     // Log the update
@@ -604,7 +868,7 @@ int update_stream_video_params(const char *stream_name, int width, int height, i
             old_fps    = sqlite3_column_int(stmt, 2);
             const char *c = (const char *)sqlite3_column_text(stmt, 3);
             if (c) {
-                strncpy(old_codec, c, sizeof(old_codec) - 1);
+                safe_strcpy(old_codec, c, sizeof(old_codec), 0);
             }
         }
         sqlite3_finalize(stmt);
@@ -806,7 +1070,10 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         "tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
         "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, "
         "onvif_username, onvif_password, onvif_profile, onvif_port, "
-        "record_on_schedule, recording_schedule, tags, admin_url, privacy_mode, motion_trigger_source "
+        "record_on_schedule, recording_schedule, tags, admin_url, privacy_mode, motion_trigger_source, "
+        "go2rtc_source_override, sub_stream_url, audio_voice_enhancement, detection_url, publish_url, "
+        "detection_record_on_schedule, detection_recording_schedule, camera_uuid, location_uuid, playback_transport, eptz_config, "
+        "observation_evidence_enabled, observation_labels, observation_max_age_days, observation_max_bytes "
         "FROM streams WHERE name = ?;";
 
     // Column index constants for readability
@@ -822,7 +1089,11 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         COL_PTZ_ENABLED, COL_PTZ_MAX_X, COL_PTZ_MAX_Y, COL_PTZ_MAX_Z, COL_PTZ_HAS_HOME,
         COL_ONVIF_USERNAME, COL_ONVIF_PASSWORD, COL_ONVIF_PROFILE, COL_ONVIF_PORT,
         COL_RECORD_ON_SCHEDULE, COL_RECORDING_SCHEDULE, COL_TAGS, COL_ADMIN_URL, COL_PRIVACY_MODE,
-        COL_MOTION_TRIGGER_SOURCE
+        COL_MOTION_TRIGGER_SOURCE, COL_GO2RTC_SOURCE_OVERRIDE, COL_SUB_STREAM_URL,
+        COL_AUDIO_VOICE_ENHANCEMENT, COL_DETECTION_URL, COL_PUBLISH_URL,
+        COL_DETECTION_RECORD_ON_SCHEDULE, COL_DETECTION_RECORDING_SCHEDULE,
+        COL_CAMERA_UUID, COL_LOCATION_UUID, COL_PLAYBACK_TRANSPORT, COL_EPTZ_CONFIG,
+        COL_OBSERVATION_EVIDENCE_ENABLED
     };
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -837,17 +1108,28 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
     if (sqlite3_step(stmt) == SQLITE_ROW) {
         memset(stream, 0, sizeof(stream_config_t));
 
+        const char *camera_uuid =
+            (const char *)sqlite3_column_text(stmt, COL_CAMERA_UUID);
+        if (camera_uuid) {
+            safe_strcpy(stream->camera_uuid, camera_uuid,
+                        sizeof(stream->camera_uuid), 0);
+        }
+        const char *location_uuid =
+            (const char *)sqlite3_column_text(stmt, COL_LOCATION_UUID);
+        if (location_uuid) {
+            safe_strcpy(stream->location_uuid, location_uuid,
+                        sizeof(stream->location_uuid), 0);
+        }
+
         // Basic stream settings
         const char *stream_name = (const char *)sqlite3_column_text(stmt, COL_NAME);
         if (stream_name) {
-            strncpy(stream->name, stream_name, MAX_STREAM_NAME - 1);
-            stream->name[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(stream->name, stream_name, MAX_STREAM_NAME, 0);
         }
 
         const char *url = (const char *)sqlite3_column_text(stmt, COL_URL);
         if (url) {
-            strncpy(stream->url, url, MAX_URL_LENGTH - 1);
-            stream->url[MAX_URL_LENGTH - 1] = '\0';
+            safe_strcpy(stream->url, url, MAX_URL_LENGTH, 0);
         }
 
         const char *secondary_url = (const char *)sqlite3_column_text(stmt, COL_SECONDARY_URL);
@@ -870,8 +1152,7 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
 
         const char *codec = (const char *)sqlite3_column_text(stmt, COL_CODEC);
         if (codec) {
-            strncpy(stream->codec, codec, sizeof(stream->codec) - 1);
-            stream->codec[sizeof(stream->codec) - 1] = '\0';
+            safe_strcpy(stream->codec, codec, sizeof(stream->codec), 0);
         }
 
         stream->priority = sqlite3_column_int(stmt, COL_PRIORITY);
@@ -883,8 +1164,7 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
 
         const char *detection_model = (const char *)sqlite3_column_text(stmt, COL_DETECTION_MODEL);
         if (detection_model) {
-            strncpy(stream->detection_model, detection_model, MAX_PATH_LENGTH - 1);
-            stream->detection_model[MAX_PATH_LENGTH - 1] = '\0';
+            safe_strcpy(stream->detection_model, detection_model, MAX_PATH_LENGTH, 0);
         }
 
         stream->detection_threshold = (sqlite3_column_type(stmt, COL_DETECTION_THRESHOLD) != SQLITE_NULL)
@@ -898,23 +1178,20 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
 
         const char *detection_api_url = (const char *)sqlite3_column_text(stmt, COL_DETECTION_API_URL);
         if (detection_api_url) {
-            strncpy(stream->detection_api_url, detection_api_url, MAX_URL_LENGTH - 1);
-            stream->detection_api_url[MAX_URL_LENGTH - 1] = '\0';
+            safe_strcpy(stream->detection_api_url, detection_api_url, MAX_URL_LENGTH, 0);
         }
 
         // Detection object filter settings
         const char *detection_object_filter = (const char *)sqlite3_column_text(stmt, COL_DETECTION_OBJECT_FILTER);
         if (detection_object_filter) {
-            strncpy(stream->detection_object_filter, detection_object_filter, sizeof(stream->detection_object_filter) - 1);
-            stream->detection_object_filter[sizeof(stream->detection_object_filter) - 1] = '\0';
+            safe_strcpy(stream->detection_object_filter, detection_object_filter, sizeof(stream->detection_object_filter), 0);
         } else {
-            strncpy(stream->detection_object_filter, "none", sizeof(stream->detection_object_filter) - 1);
+            safe_strcpy(stream->detection_object_filter, "none", sizeof(stream->detection_object_filter), 0);
         }
 
         const char *detection_object_filter_list = (const char *)sqlite3_column_text(stmt, COL_DETECTION_OBJECT_FILTER_LIST);
         if (detection_object_filter_list) {
-            strncpy(stream->detection_object_filter_list, detection_object_filter_list, sizeof(stream->detection_object_filter_list) - 1);
-            stream->detection_object_filter_list[sizeof(stream->detection_object_filter_list) - 1] = '\0';
+            safe_strcpy(stream->detection_object_filter_list, detection_object_filter_list, sizeof(stream->detection_object_filter_list), 0);
         }
 
         // Protocol and ONVIF
@@ -955,20 +1232,17 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         // ONVIF credentials
         const char *onvif_username = (const char *)sqlite3_column_text(stmt, COL_ONVIF_USERNAME);
         if (onvif_username) {
-            strncpy(stream->onvif_username, onvif_username, sizeof(stream->onvif_username) - 1);
-            stream->onvif_username[sizeof(stream->onvif_username) - 1] = '\0';
+            safe_strcpy(stream->onvif_username, onvif_username, sizeof(stream->onvif_username), 0);
         }
 
         const char *onvif_password = (const char *)sqlite3_column_text(stmt, COL_ONVIF_PASSWORD);
         if (onvif_password) {
-            strncpy(stream->onvif_password, onvif_password, sizeof(stream->onvif_password) - 1);
-            stream->onvif_password[sizeof(stream->onvif_password) - 1] = '\0';
+            safe_strcpy(stream->onvif_password, onvif_password, sizeof(stream->onvif_password), 0);
         }
 
         const char *onvif_profile = (const char *)sqlite3_column_text(stmt, COL_ONVIF_PROFILE);
         if (onvif_profile) {
-            strncpy(stream->onvif_profile, onvif_profile, sizeof(stream->onvif_profile) - 1);
-            stream->onvif_profile[sizeof(stream->onvif_profile) - 1] = '\0';
+            safe_strcpy(stream->onvif_profile, onvif_profile, sizeof(stream->onvif_profile), 0);
         }
 
         stream->onvif_port = (sqlite3_column_type(stmt, COL_ONVIF_PORT) != SQLITE_NULL)
@@ -982,16 +1256,14 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         // Tags
         const char *tags_val = (const char *)sqlite3_column_text(stmt, COL_TAGS);
         if (tags_val) {
-            strncpy(stream->tags, tags_val, sizeof(stream->tags) - 1);
-            stream->tags[sizeof(stream->tags) - 1] = '\0';
+            safe_strcpy(stream->tags, tags_val, sizeof(stream->tags), 0);
         } else {
             stream->tags[0] = '\0';
         }
 
         const char *admin_url = (const char *)sqlite3_column_text(stmt, COL_ADMIN_URL);
         if (admin_url) {
-            strncpy(stream->admin_url, admin_url, sizeof(stream->admin_url) - 1);
-            stream->admin_url[sizeof(stream->admin_url) - 1] = '\0';
+            safe_strcpy(stream->admin_url, admin_url, sizeof(stream->admin_url), 0);
         } else {
             stream->admin_url[0] = '\0';
         }
@@ -1002,11 +1274,64 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         // Cross-stream motion trigger source
         const char *motion_trigger_source = (const char *)sqlite3_column_text(stmt, COL_MOTION_TRIGGER_SOURCE);
         if (motion_trigger_source) {
-            strncpy(stream->motion_trigger_source, motion_trigger_source, sizeof(stream->motion_trigger_source) - 1);
-            stream->motion_trigger_source[sizeof(stream->motion_trigger_source) - 1] = '\0';
+            safe_strcpy(stream->motion_trigger_source, motion_trigger_source, sizeof(stream->motion_trigger_source), 0);
         } else {
             stream->motion_trigger_source[0] = '\0';
         }
+
+        // go2rtc source override
+        const char *go2rtc_source_override = (const char *)sqlite3_column_text(stmt, COL_GO2RTC_SOURCE_OVERRIDE);
+        if (string_has_non_whitespace(go2rtc_source_override)) {
+            safe_strcpy(stream->go2rtc_source_override, go2rtc_source_override, sizeof(stream->go2rtc_source_override), 0);
+        } else {
+            stream->go2rtc_source_override[0] = '\0';
+        }
+
+        // Sub-stream URL
+        const char *sub_stream_url_val = (const char *)sqlite3_column_text(stmt, COL_SUB_STREAM_URL);
+        if (sub_stream_url_val) {
+            safe_strcpy(stream->sub_stream_url, sub_stream_url_val, sizeof(stream->sub_stream_url), 0);
+        } else {
+            stream->sub_stream_url[0] = '\0';
+        }
+
+        // Audio voice-enhancement opt-in (discussion #395)
+        stream->audio_voice_enhancement = sqlite3_column_int(stmt, COL_AUDIO_VOICE_ENHANCEMENT) != 0;
+
+        // Secondary detection stream URL
+        const char *detection_url_val = (const char *)sqlite3_column_text(stmt, COL_DETECTION_URL);
+        if (detection_url_val) {
+            safe_strcpy(stream->detection_url, detection_url_val, sizeof(stream->detection_url), 0);
+        } else {
+            stream->detection_url[0] = '\0';
+        }
+
+        // RTMP/RTMPS publish (restream) destination URL
+        const char *publish_url_val = (const char *)sqlite3_column_text(stmt, COL_PUBLISH_URL);
+        if (publish_url_val) {
+            safe_strcpy(stream->publish_url, publish_url_val, sizeof(stream->publish_url), 0);
+        } else {
+            stream->publish_url[0] = '\0';
+        }
+
+        stream->detection_record_on_schedule =
+            sqlite3_column_int(stmt, COL_DETECTION_RECORD_ON_SCHEDULE) != 0;
+        const char *detection_schedule_text =
+            (const char *)sqlite3_column_text(stmt, COL_DETECTION_RECORDING_SCHEDULE);
+        deserialize_recording_schedule(detection_schedule_text,
+                                       stream->detection_recording_schedule);
+
+        const char *playback_transport =
+            (const char *)sqlite3_column_text(stmt, COL_PLAYBACK_TRANSPORT);
+        safe_strcpy(stream->playback_transport,
+                    normalized_playback_transport(playback_transport),
+                    sizeof(stream->playback_transport), 0);
+
+        const char *eptz_config =
+            (const char *)sqlite3_column_text(stmt, COL_EPTZ_CONFIG);
+        safe_strcpy(stream->eptz_config, eptz_config ? eptz_config : "",
+                    sizeof(stream->eptz_config), 0);
+        load_observation_settings(stmt, COL_OBSERVATION_EVIDENCE_ENABLED, stream);
 
         result = 0;
     }
@@ -1022,19 +1347,64 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
 }
 
 /**
+ * Get a stream configuration by immutable camera UUID.
+ */
+int get_stream_config_by_uuid(const char *camera_uuid, stream_config_t *stream) {
+    sqlite3 *db = get_db_handle();
+    pthread_mutex_t *db_mutex = get_db_mutex();
+    sqlite3_stmt *stmt = NULL;
+    char stream_name[MAX_STREAM_NAME] = {0};
+
+    if (!db) {
+        log_error("Database not initialized");
+        return -1;
+    }
+    if (!camera_uuid || strlen(camera_uuid) != CAMERA_UUID_STRING_SIZE - 1 ||
+        !stream) {
+        log_error("Valid camera UUID and stream configuration pointer are required");
+        return -1;
+    }
+
+    pthread_mutex_lock(db_mutex);
+
+    int rc = sqlite3_prepare_v2(
+        db, "SELECT name FROM streams WHERE camera_uuid = ?;", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, camera_uuid, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *name = (const char *)sqlite3_column_text(stmt, 0);
+            if (name) {
+                safe_strcpy(stream_name, name, sizeof(stream_name), 0);
+            }
+        }
+    } else {
+        log_error("Failed to prepare camera UUID lookup: %s", sqlite3_errmsg(db));
+    }
+
+    if (stmt) {
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(db_mutex);
+
+    if (stream_name[0] == '\0') {
+        return -1;
+    }
+    return get_stream_config_by_name(stream_name, stream);
+}
+
+/**
  * Get all stream configurations from the database
  *
  * @param streams Array to fill with stream configurations
  * @param max_count Maximum number of streams to return
  * @return Number of streams found, or -1 on error
  */
-int get_all_stream_configs(stream_config_t *streams, int max_count) {
+static int get_all_stream_configs_on_connection(sqlite3 *db,
+                                                stream_config_t *streams,
+                                                int max_count) {
     int rc;
     sqlite3_stmt *stmt;
     int count = 0;
-
-    sqlite3 *db = get_db_handle();
-    pthread_mutex_t *db_mutex = get_db_mutex();
 
     if (!db) {
         log_error("Database not initialized");
@@ -1045,8 +1415,6 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         log_error("Invalid parameters for get_all_stream_configs");
         return -1;
     }
-
-    pthread_mutex_lock(db_mutex);
 
     // After migrations, all columns are guaranteed to exist
     const char *sql =
@@ -1059,7 +1427,10 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         "tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
         "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, "
         "onvif_username, onvif_password, onvif_profile, onvif_port, "
-        "record_on_schedule, recording_schedule, tags, admin_url, privacy_mode, motion_trigger_source "
+        "record_on_schedule, recording_schedule, tags, admin_url, privacy_mode, motion_trigger_source, "
+        "go2rtc_source_override, sub_stream_url, audio_voice_enhancement, detection_url, publish_url, "
+        "detection_record_on_schedule, detection_recording_schedule, camera_uuid, location_uuid, playback_transport, eptz_config, "
+        "observation_evidence_enabled, observation_labels, observation_max_age_days, observation_max_bytes "
         "FROM streams ORDER BY name;";
 
     // Column index constants (same as get_stream_config_by_name)
@@ -1075,31 +1446,45 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         COL_PTZ_ENABLED, COL_PTZ_MAX_X, COL_PTZ_MAX_Y, COL_PTZ_MAX_Z, COL_PTZ_HAS_HOME,
         COL_ONVIF_USERNAME, COL_ONVIF_PASSWORD, COL_ONVIF_PROFILE, COL_ONVIF_PORT,
         COL_RECORD_ON_SCHEDULE, COL_RECORDING_SCHEDULE, COL_TAGS, COL_ADMIN_URL, COL_PRIVACY_MODE,
-        COL_MOTION_TRIGGER_SOURCE
+        COL_MOTION_TRIGGER_SOURCE, COL_GO2RTC_SOURCE_OVERRIDE, COL_SUB_STREAM_URL,
+        COL_AUDIO_VOICE_ENHANCEMENT, COL_DETECTION_URL, COL_PUBLISH_URL,
+        COL_DETECTION_RECORD_ON_SCHEDULE, COL_DETECTION_RECORDING_SCHEDULE,
+        COL_CAMERA_UUID, COL_LOCATION_UUID, COL_PLAYBACK_TRANSPORT, COL_EPTZ_CONFIG,
+        COL_OBSERVATION_EVIDENCE_ENABLED
     };
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
-        pthread_mutex_unlock(db_mutex);
         return -1;
     }
 
-    while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
+    while (count < max_count && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
         stream_config_t *s = &streams[count];
         memset(s, 0, sizeof(stream_config_t));
+
+        const char *camera_uuid =
+            (const char *)sqlite3_column_text(stmt, COL_CAMERA_UUID);
+        if (camera_uuid) {
+            safe_strcpy(s->camera_uuid, camera_uuid,
+                        sizeof(s->camera_uuid), 0);
+        }
+        const char *location_uuid =
+            (const char *)sqlite3_column_text(stmt, COL_LOCATION_UUID);
+        if (location_uuid) {
+            safe_strcpy(s->location_uuid, location_uuid,
+                        sizeof(s->location_uuid), 0);
+        }
 
         // Basic settings
         const char *name = (const char *)sqlite3_column_text(stmt, COL_NAME);
         if (name) {
-            strncpy(s->name, name, MAX_STREAM_NAME - 1);
-            s->name[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(s->name, name, MAX_STREAM_NAME, 0);
         }
 
         const char *url = (const char *)sqlite3_column_text(stmt, COL_URL);
         if (url) {
-            strncpy(s->url, url, MAX_URL_LENGTH - 1);
-            s->url[MAX_URL_LENGTH - 1] = '\0';
+            safe_strcpy(s->url, url, MAX_URL_LENGTH, 0);
         }
 
         const char *secondary_url = (const char *)sqlite3_column_text(stmt, COL_SECONDARY_URL);
@@ -1122,8 +1507,7 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
 
         const char *codec = (const char *)sqlite3_column_text(stmt, COL_CODEC);
         if (codec) {
-            strncpy(s->codec, codec, sizeof(s->codec) - 1);
-            s->codec[sizeof(s->codec) - 1] = '\0';
+            safe_strcpy(s->codec, codec, sizeof(s->codec), 0);
         }
 
         s->priority = sqlite3_column_int(stmt, COL_PRIORITY);
@@ -1135,8 +1519,7 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
 
         const char *detection_model = (const char *)sqlite3_column_text(stmt, COL_DETECTION_MODEL);
         if (detection_model) {
-            strncpy(s->detection_model, detection_model, MAX_PATH_LENGTH - 1);
-            s->detection_model[MAX_PATH_LENGTH - 1] = '\0';
+            safe_strcpy(s->detection_model, detection_model, MAX_PATH_LENGTH, 0);
         }
 
         s->detection_threshold = (sqlite3_column_type(stmt, COL_DETECTION_THRESHOLD) != SQLITE_NULL)
@@ -1150,23 +1533,20 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
 
         const char *detection_api_url = (const char *)sqlite3_column_text(stmt, COL_DETECTION_API_URL);
         if (detection_api_url) {
-            strncpy(s->detection_api_url, detection_api_url, MAX_URL_LENGTH - 1);
-            s->detection_api_url[MAX_URL_LENGTH - 1] = '\0';
+            safe_strcpy(s->detection_api_url, detection_api_url, MAX_URL_LENGTH, 0);
         }
 
         // Detection object filter settings
         const char *detection_object_filter = (const char *)sqlite3_column_text(stmt, COL_DETECTION_OBJECT_FILTER);
         if (detection_object_filter) {
-            strncpy(s->detection_object_filter, detection_object_filter, sizeof(s->detection_object_filter) - 1);
-            s->detection_object_filter[sizeof(s->detection_object_filter) - 1] = '\0';
+            safe_strcpy(s->detection_object_filter, detection_object_filter, sizeof(s->detection_object_filter), 0);
         } else {
-            strncpy(s->detection_object_filter, "none", sizeof(s->detection_object_filter) - 1);
+            safe_strcpy(s->detection_object_filter, "none", sizeof(s->detection_object_filter), 0);
         }
 
         const char *detection_object_filter_list = (const char *)sqlite3_column_text(stmt, COL_DETECTION_OBJECT_FILTER_LIST);
         if (detection_object_filter_list) {
-            strncpy(s->detection_object_filter_list, detection_object_filter_list, sizeof(s->detection_object_filter_list) - 1);
-            s->detection_object_filter_list[sizeof(s->detection_object_filter_list) - 1] = '\0';
+            safe_strcpy(s->detection_object_filter_list, detection_object_filter_list, sizeof(s->detection_object_filter_list), 0);
         }
 
         // Protocol and ONVIF
@@ -1207,20 +1587,17 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         // ONVIF credentials and settings
         const char *onvif_username = (const char *)sqlite3_column_text(stmt, COL_ONVIF_USERNAME);
         if (onvif_username) {
-            strncpy(s->onvif_username, onvif_username, sizeof(s->onvif_username) - 1);
-            s->onvif_username[sizeof(s->onvif_username) - 1] = '\0';
+            safe_strcpy(s->onvif_username, onvif_username, sizeof(s->onvif_username), 0);
         }
 
         const char *onvif_password = (const char *)sqlite3_column_text(stmt, COL_ONVIF_PASSWORD);
         if (onvif_password) {
-            strncpy(s->onvif_password, onvif_password, sizeof(s->onvif_password) - 1);
-            s->onvif_password[sizeof(s->onvif_password) - 1] = '\0';
+            safe_strcpy(s->onvif_password, onvif_password, sizeof(s->onvif_password), 0);
         }
 
         const char *onvif_profile = (const char *)sqlite3_column_text(stmt, COL_ONVIF_PROFILE);
         if (onvif_profile) {
-            strncpy(s->onvif_profile, onvif_profile, sizeof(s->onvif_profile) - 1);
-            s->onvif_profile[sizeof(s->onvif_profile) - 1] = '\0';
+            safe_strcpy(s->onvif_profile, onvif_profile, sizeof(s->onvif_profile), 0);
         }
 
         s->onvif_port = (sqlite3_column_type(stmt, COL_ONVIF_PORT) != SQLITE_NULL)
@@ -1234,16 +1611,14 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         // Tags
         const char *tags_val = (const char *)sqlite3_column_text(stmt, COL_TAGS);
         if (tags_val) {
-            strncpy(s->tags, tags_val, sizeof(s->tags) - 1);
-            s->tags[sizeof(s->tags) - 1] = '\0';
+            safe_strcpy(s->tags, tags_val, sizeof(s->tags), 0);
         } else {
             s->tags[0] = '\0';
         }
 
         const char *admin_url = (const char *)sqlite3_column_text(stmt, COL_ADMIN_URL);
         if (admin_url) {
-            strncpy(s->admin_url, admin_url, sizeof(s->admin_url) - 1);
-            s->admin_url[sizeof(s->admin_url) - 1] = '\0';
+            safe_strcpy(s->admin_url, admin_url, sizeof(s->admin_url), 0);
         } else {
             s->admin_url[0] = '\0';
         }
@@ -1254,11 +1629,64 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         // Cross-stream motion trigger source
         const char *motion_trigger_src = (const char *)sqlite3_column_text(stmt, COL_MOTION_TRIGGER_SOURCE);
         if (motion_trigger_src) {
-            strncpy(s->motion_trigger_source, motion_trigger_src, sizeof(s->motion_trigger_source) - 1);
-            s->motion_trigger_source[sizeof(s->motion_trigger_source) - 1] = '\0';
+            safe_strcpy(s->motion_trigger_source, motion_trigger_src, sizeof(s->motion_trigger_source), 0);
         } else {
             s->motion_trigger_source[0] = '\0';
         }
+
+        // go2rtc source override
+        const char *go2rtc_src_override = (const char *)sqlite3_column_text(stmt, COL_GO2RTC_SOURCE_OVERRIDE);
+        if (string_has_non_whitespace(go2rtc_src_override)) {
+            safe_strcpy(s->go2rtc_source_override, go2rtc_src_override, sizeof(s->go2rtc_source_override), 0);
+        } else {
+            s->go2rtc_source_override[0] = '\0';
+        }
+
+        // Sub-stream URL
+        const char *sub_url = (const char *)sqlite3_column_text(stmt, COL_SUB_STREAM_URL);
+        if (sub_url) {
+            safe_strcpy(s->sub_stream_url, sub_url, sizeof(s->sub_stream_url), 0);
+        } else {
+            s->sub_stream_url[0] = '\0';
+        }
+
+        // Audio voice-enhancement opt-in (discussion #395)
+        s->audio_voice_enhancement = sqlite3_column_int(stmt, COL_AUDIO_VOICE_ENHANCEMENT) != 0;
+
+        // Secondary detection stream URL
+        const char *det_url = (const char *)sqlite3_column_text(stmt, COL_DETECTION_URL);
+        if (det_url) {
+            safe_strcpy(s->detection_url, det_url, sizeof(s->detection_url), 0);
+        } else {
+            s->detection_url[0] = '\0';
+        }
+
+        // RTMP/RTMPS publish (restream) destination URL
+        const char *pub_url = (const char *)sqlite3_column_text(stmt, COL_PUBLISH_URL);
+        if (pub_url) {
+            safe_strcpy(s->publish_url, pub_url, sizeof(s->publish_url), 0);
+        } else {
+            s->publish_url[0] = '\0';
+        }
+
+        s->detection_record_on_schedule =
+            sqlite3_column_int(stmt, COL_DETECTION_RECORD_ON_SCHEDULE) != 0;
+        const char *detection_schedule_text =
+            (const char *)sqlite3_column_text(stmt, COL_DETECTION_RECORDING_SCHEDULE);
+        deserialize_recording_schedule(detection_schedule_text,
+                                       s->detection_recording_schedule);
+
+        const char *playback_transport =
+            (const char *)sqlite3_column_text(stmt, COL_PLAYBACK_TRANSPORT);
+        safe_strcpy(s->playback_transport,
+                    normalized_playback_transport(playback_transport),
+                    sizeof(s->playback_transport), 0);
+
+        const char *eptz_config =
+            (const char *)sqlite3_column_text(stmt, COL_EPTZ_CONFIG);
+        safe_strcpy(s->eptz_config, eptz_config ? eptz_config : "",
+                    sizeof(s->eptz_config), 0);
+        load_observation_settings(stmt, COL_OBSERVATION_EVIDENCE_ENABLED, s);
 
         count++;
     }
@@ -1268,8 +1696,29 @@ int get_all_stream_configs(stream_config_t *streams, int max_count) {
         sqlite3_finalize(stmt);
         stmt = NULL;
     }
-    pthread_mutex_unlock(db_mutex);
+    if (rc != SQLITE_DONE && count < max_count) {
+        log_error("Failed to read stream configurations: %s", sqlite3_errmsg(db));
+        return -1;
+    }
 
+    return count;
+}
+
+int get_all_stream_configs(stream_config_t *streams, int max_count) {
+    pthread_mutex_t *mutex = get_db_mutex();
+    pthread_mutex_lock(mutex);
+    int count = get_all_stream_configs_on_connection(get_db_handle(), streams, max_count);
+    pthread_mutex_unlock(mutex);
+    return count;
+}
+
+int get_all_stream_configs_readonly(stream_config_t *streams, int max_count) {
+    if (!streams || max_count <= 0) return -1;
+    sqlite3 *connection = NULL;
+    if (db_open_readonly_connection(&connection) != 0) return -1;
+    sqlite3_busy_timeout(connection, 1000);
+    int count = get_all_stream_configs_on_connection(connection, streams, max_count);
+    db_close_readonly_connection(connection);
     return count;
 }
 
@@ -1553,13 +2002,12 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
 }
 
 /**
- * Get all stream names for retention policy processing
+ * Run a single-column name query and copy each row into `names`.
  *
- * @param names Array of stream name buffers (each should be MAX_STREAM_NAME chars)
- * @param max_count Maximum number of stream names to return
- * @return Number of streams found, or -1 on error
+ * Shared by the stream-name listings below; `caller` only labels log lines.
  */
-int get_all_stream_names(char names[][MAX_STREAM_NAME], int max_count) {
+static int collect_stream_names(const char *sql, const char *caller,
+                                char names[][MAX_STREAM_NAME], int max_count) {
     int rc;
     sqlite3_stmt *stmt;
     int count = 0;
@@ -1573,17 +2021,15 @@ int get_all_stream_names(char names[][MAX_STREAM_NAME], int max_count) {
     }
 
     if (!names || max_count <= 0) {
-        log_error("Invalid parameters for get_all_stream_names");
+        log_error("Invalid parameters for %s", caller);
         return -1;
     }
 
     pthread_mutex_lock(db_mutex);
 
-    const char *sql = "SELECT name FROM streams WHERE enabled = 1 ORDER BY name;";
-
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
-        log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
+        log_error("Failed to prepare statement for %s: %s", caller, sqlite3_errmsg(db));
         pthread_mutex_unlock(db_mutex);
         return -1;
     }
@@ -1591,8 +2037,7 @@ int get_all_stream_names(char names[][MAX_STREAM_NAME], int max_count) {
     while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
         const char *name = (const char *)sqlite3_column_text(stmt, 0);
         if (name) {
-            strncpy(names[count], name, MAX_STREAM_NAME-1);
-            names[count][MAX_STREAM_NAME-1] = '\0';
+            safe_strcpy(names[count], name, MAX_STREAM_NAME, 0);
             count++;
         }
     }
@@ -1601,6 +2046,56 @@ int get_all_stream_names(char names[][MAX_STREAM_NAME], int max_count) {
     pthread_mutex_unlock(db_mutex);
 
     return count;
+}
+
+/**
+ * Get all enabled stream names
+ *
+ * @param names Array of stream name buffers (each should be MAX_STREAM_NAME chars)
+ * @param max_count Maximum number of stream names to return
+ * @return Number of streams found, or -1 on error
+ */
+int get_all_stream_names(char names[][MAX_STREAM_NAME], int max_count) {
+    return collect_stream_names(
+        "SELECT name FROM streams WHERE enabled = 1 ORDER BY name;",
+        "get_all_stream_names", names, max_count);
+}
+
+/**
+ * Get every configured stream name, enabled or not, for retention processing
+ *
+ * Enabled streams are listed first (each group sorted by name) so a cleanup
+ * pass working under a time budget reaches the live cameras before it works
+ * through a backlog on disabled ones.
+ *
+ * @param names Array of stream name buffers (each should be MAX_STREAM_NAME chars)
+ * @param max_count Maximum number of stream names to return
+ * @return Number of streams found, or -1 on error
+ */
+int get_all_stream_names_including_disabled(char names[][MAX_STREAM_NAME], int max_count) {
+    return collect_stream_names(
+        "SELECT name FROM streams ORDER BY enabled DESC, name;",
+        "get_all_stream_names_including_disabled", names, max_count);
+}
+
+/**
+ * Get stream names that still own rows in `recordings` but no longer have a
+ * row in `streams` (cameras that were permanently deleted)
+ *
+ * @param names Array of stream name buffers (each should be MAX_STREAM_NAME chars)
+ * @param max_count Maximum number of stream names to return
+ * @return Number of orphaned stream names found (sorted by name), or -1 on error
+ */
+int get_orphaned_recording_stream_names(char names[][MAX_STREAM_NAME], int max_count) {
+    // The DISTINCT runs first over the covering stream_name index, so the
+    // existence probe against `streams` costs one lookup per camera rather
+    // than one per recording row (about 20 ms at 500k rows).
+    return collect_stream_names(
+        "SELECT stream_name FROM (SELECT DISTINCT stream_name FROM recordings) r "
+        "WHERE stream_name IS NOT NULL AND stream_name != '' "
+        "AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.name = r.stream_name) "
+        "ORDER BY stream_name;",
+        "get_orphaned_recording_stream_names", names, max_count);
 }
 
 /**

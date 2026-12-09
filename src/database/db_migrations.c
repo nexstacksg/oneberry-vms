@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file db_migrations.c
  * @brief Database migration runner for lightNVR
@@ -8,6 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <limits.h>
 
 #include "database/db_migrations.h"
 #include "database/sqlite_migrate.h"
@@ -71,7 +79,7 @@ static const char *find_migrations_dir(void) {
     }
 
     // Try relative to executable
-    char exe_path[256];
+    char exe_path[PATH_MAX];
     ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
     if (len > 0) {
         exe_path[len] = '\0';
@@ -79,7 +87,7 @@ static const char *find_migrations_dir(void) {
         char *last_slash = strrchr(exe_path, '/');
         if (last_slash) {
             *last_slash = '\0';
-            static char migrations_path[512] = {0};
+            static char migrations_path[PATH_MAX];
             snprintf(migrations_path, sizeof(migrations_path),
                      "%s/../share/lightnvr/migrations", exe_path);
             if (access(migrations_path, R_OK) == 0) {
@@ -226,6 +234,88 @@ static int migrate_from_legacy_schema(sqlite3 *db, int legacy_version) {
     return 0;
 }
 
+static bool fork_schema_has(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        found = (sqlite3_step(stmt) == SQLITE_ROW);
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+/**
+ * Oneberry's own migrations were first numbered 0040 to 0045. Upstream LightNVR later used 0040, 0041, 0042
+ * and 0045 for other changes, so ours now live at 9001-9006. A database created before the renumbering has
+ * the old numbers recorded with our meaning: upstream's migrations of the same
+ * number would be skipped as "already applied" and ours would run a second
+ * time. Move those records to the new numbers.
+ *
+ * A record is only moved when the schema shows it was ours (our column or
+ * table is there and upstream's is not), so this does nothing on a database
+ * that was never run by the old numbering.
+ */
+static int renumber_fork_migrations(sqlite3 *db) {
+    static const struct {
+        const char *old_version;
+        const char *new_version;
+        const char *ours_present;    // returns a row when our change is in the schema (NULL: no check)
+        const char *theirs_present;  // returns a row when upstream's change of that number is
+    } moves[] = {
+        { "0040", "9001",
+          "SELECT 1 FROM pragma_table_info('streams') WHERE name = 'secondary_url';",
+          "SELECT 1 FROM pragma_table_info('streams') WHERE name = 'go2rtc_source_override';" },
+        { "0041", "9006",
+          "SELECT 1 FROM pragma_table_info('streams') WHERE name = 'recording_quality';",
+          "SELECT 1 FROM pragma_table_info('streams') WHERE name = 'audio_voice_enhancement';" },
+        { "0042", "9002",
+          "SELECT 1 FROM pragma_table_info('recordings') WHERE name = 'container';",
+          "SELECT 1 FROM pragma_table_info('streams') WHERE name = 'detection_url';" },
+        { "0043", "9003", NULL, NULL },  // upstream has no 0043
+        { "0044", "9004",
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cloud_uploads';",
+          NULL },                         // upstream has no 0044
+        { "0045", "9005",
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nas_backups';",
+          "SELECT 1 FROM pragma_table_info('streams') WHERE name = 'detection_record_on_schedule';" },
+    };
+
+    if (!has_new_migrations_table(db)) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < sizeof(moves) / sizeof(moves[0]); i++) {
+        if (moves[i].ours_present && !fork_schema_has(db, moves[i].ours_present)) {
+            continue;
+        }
+        if (moves[i].theirs_present && fork_schema_has(db, moves[i].theirs_present)) {
+            continue;
+        }
+
+        char *sql = sqlite3_mprintf(
+            "UPDATE schema_migrations SET version = %Q WHERE version = %Q "
+            "AND NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = %Q);",
+            moves[i].new_version, moves[i].old_version, moves[i].new_version);
+        if (!sql) {
+            return -1;
+        }
+        char *err = NULL;
+        int rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+        sqlite3_free(sql);
+        if (rc != SQLITE_OK) {
+            log_error("Failed to renumber migration %s to %s: %s",
+                      moves[i].old_version, moves[i].new_version, err ? err : "unknown error");
+            sqlite3_free(err);
+            return -1;
+        }
+        if (sqlite3_changes(db) > 0) {
+            log_info("Renumbered migration record %s to %s", moves[i].old_version, moves[i].new_version);
+        }
+    }
+
+    return 0;
+}
+
 int run_database_migrations(void) {
     sqlite3 *db = get_db_handle();
     if (!db) {
@@ -243,6 +333,11 @@ int run_database_migrations(void) {
                 return -1;
             }
         }
+    }
+
+    if (renumber_fork_migrations(db) != 0) {
+        log_error("Failed to renumber Oneberry migration records");
+        return -1;
     }
 
     const char *migrations_dir = find_migrations_dir();

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * Header file for MP4 writer
  */
@@ -6,10 +13,15 @@
 #define MP4_WRITER_H
 
 #include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <libavformat/avformat.h>
 #include <pthread.h>
 #include "core/config.h"  // For MAX_PATH_LENGTH and MAX_STREAM_NAME
 #include "video/mp4_writer_thread.h"
+#include "storage/storage_placement.h"
 
 /**
  * MP4 writer structure
@@ -30,7 +42,11 @@ typedef struct {
 struct mp4_writer {
     char output_path[MAX_PATH_LENGTH];
     char stream_name[MAX_STREAM_NAME];
+    char camera_uuid[CAMERA_UUID_STRING_SIZE];
     AVFormatContext *output_ctx;
+    // Detection clips reserve their file before publishing a catalog row.
+    // Transferred to output_ctx->pb at initialization, or closed on abandonment.
+    AVIOContext *reserved_output;
     int video_stream_idx;
     int has_audio;            // Flag indicating if audio is enabled
     int64_t first_dts;        // First video DTS
@@ -39,13 +55,14 @@ struct mp4_writer {
     AVRational time_base;     // Video stream timebase
     int is_initialized;
     time_t creation_time;
-    time_t last_packet_time;  // Time when the last packet was written
+    atomic_int_fast64_t last_packet_time;  // Cross-thread packet/activity heartbeat
     mp4_audio_state_t audio;  // Audio state - completely separate from video
     pthread_mutex_t mutex;    // Mutex to protect video state
     uint64_t current_recording_id; // ID of the current recording in the database
+    storage_placement_t placement; // Target identity chosen for this segment
 
     // Segment-related fields
-    int segment_duration;     // Duration of each segment in seconds
+    atomic_int segment_duration; // Duration of each segment in seconds
     time_t last_rotation_time;// Time of the last rotation
     int waiting_for_keyframe; // Flag indicating if we're waiting for a keyframe to rotate
     int is_rotating;          // Flag indicating if rotation is in progress
@@ -53,12 +70,38 @@ struct mp4_writer {
 
     // Recording trigger type
     char trigger_type[16];    // 'scheduled', 'detection', 'motion', 'manual'
+    int schedule_restricted;  // Whether this recording mode is weekly-schedule gated
+
+    // Set to true once update_recording_start_time() has been called after the
+    // pre-event buffer was flushed.  Prevents a second correction on rotation.
+    bool start_time_corrected;
 
     // RTSP thread context
+    // Protects publication, inspection, and teardown of thread_ctx. A stop
+    // holds this through join so another stopper waits for worker exit.
+    pthread_mutex_t thread_mutex;
     mp4_writer_thread_t *thread_ctx;  // Changed from void* to proper type
+    bool thread_closing;              // Close has begun; reject new readers
 
     // Shutdown coordination
     int shutdown_component_id; // ID assigned by the shutdown coordinator
+
+    // Pre-buffer duration carried in from the detection thread; used by the DTS
+    // gap detector in mp4_segment_recorder_write_packet() to set its threshold
+    // (3 × pre_buffer_seconds). 0 means "use fallback (60s)".
+    int pre_buffer_seconds;
+
+    // Pending audio codec parameters set by udt_start_recording() before the first
+    // packet arrives.  mp4_writer_initialize() consumes this to declare the audio
+    // stream BEFORE avformat_write_header() is called — the only legal window for
+    // adding streams to an MP4 container.  The params reflect the actual output
+    // codec: AAC (transcoded from PCM) or the original MP4-compatible codec
+    // (e.g. native AAC, MP3).  NULL after consumption or on error.
+    AVCodecParameters *pending_audio_codecpar;
+    // Time base of the input audio stream, stored alongside pending_audio_codecpar.
+    // Used by mp4_writer_initialize() instead of reconstructing from sample_rate,
+    // which may be 0 for some pass-through codecs.
+    AVRational pending_audio_time_base;
 };
 
 /**
@@ -82,7 +125,14 @@ mp4_writer_t *mp4_writer_create(const char *output_path, const char *stream_name
 int mp4_writer_write_packet(mp4_writer_t *writer, const AVPacket *pkt, const AVStream *input_stream);
 
 /**
- * Safely add audio stream to MP4 writer
+ * Safely add an audio stream to the MP4 writer.
+ *
+ * Initialization/lifecycle restriction:
+ * This must be called during writer setup, before the container header is
+ * written (avformat_write_header()) and before packet writing begins.
+ * Calling this after header writing has started is invalid for MP4 muxing;
+ * in that case this function returns a negative error and does not add or
+ * modify the output audio stream configuration.
  *
  * @param writer The MP4 writer instance
  * @param codec_params Codec parameters for the audio stream
@@ -97,7 +147,19 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
  *
  * @param writer The MP4 writer instance
  */
+// The caller must own the writer and prevent new API calls once close begins.
+// A concurrent stop already in progress is joined before resources are freed.
 void mp4_writer_close(mp4_writer_t *writer);
+
+/**
+ * Return the actual encoded duration of an MP4 file in seconds by reading
+ * its container metadata.  Used after a file has been finalized to get a more
+ * accurate duration than (end_time - start_time) wall-clock subtraction.
+ *
+ * @param path  Full path to the closed MP4 file
+ * @return      Duration in seconds (>= 0), or -1 on error
+ */
+double get_mp4_file_duration_seconds(const char *path);
 
 /**
  * Enable or disable audio recording
@@ -115,7 +177,7 @@ void mp4_writer_set_audio(mp4_writer_t *writer, int enable);
  */
 void mp4_writer_set_segment_duration(mp4_writer_t *writer, int segment_duration);
 
-// Rotation is now handled entirely by the writer thread in mp4_writer_rtsp.c
+// Rotation is now handled entirely by the writer thread in src/video/mp4_writer_thread.c
 
 /**
  * Start a recording thread that reads from the RTSP stream and writes to the MP4 file

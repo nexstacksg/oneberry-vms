@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * MP4 Writer Implementation
  *
@@ -26,6 +33,7 @@
 #include <libavutil/avutil.h>
 #include <libavutil/time.h>
 
+#include "core/config.h"
 #include "core/logger.h"
 #include "core/shutdown_coordinator.h"
 #include "video/mp4_writer.h"
@@ -46,9 +54,10 @@ void mp4_writer_set_audio(mp4_writer_t *writer, int enable) {
         return;
     }
 
-    writer->has_audio = enable ? 1 : 0;
+    int effective_enable = enable && !g_config.audio_disabled;
+    writer->has_audio = effective_enable ? 1 : 0;
     log_info("%s audio recording for stream %s",
-            enable ? "Enabled" : "Disabled", writer->stream_name);
+            effective_enable ? "Enabled" : "Disabled", writer->stream_name);
 }
 
 /**
@@ -141,7 +150,8 @@ int mp4_writer_write_packet(mp4_writer_t *writer, const AVPacket *in_pkt, const 
     writer->last_packet_time = time(NULL);
 
     // If this is an audio packet and audio is disabled, silently drop it
-    if (input_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && !writer->has_audio) {
+    if (input_stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+        (g_config.audio_disabled || !writer->has_audio)) {
         // Just return success without doing anything
         return 0;
     }
@@ -167,19 +177,15 @@ int mp4_writer_write_packet(mp4_writer_t *writer, const AVPacket *in_pkt, const 
                 log_error("Failed to transcode PCM audio packet for %s (codec_id=%d)",
                          writer->stream_name, input_stream->codecpar->codec_id);
                 av_packet_free(&transcoded_pkt);
-                return 0; // Return success but don't write the packet
+                return ret;
             }
 
-            if (transcoded_pkt->size <= 0) {
-                // No output packet was generated, this is normal for some frames
-                av_packet_free(&transcoded_pkt);
-                return 0; // Return success but don't write the packet
+            while (ret >= 0 && transcoded_pkt->size > 0) {
+                ret = mp4_segment_recorder_write_packet(writer, transcoded_pkt, input_stream);
+                if (ret < 0) break;
+                ret = transcode_audio_packet(writer->stream_name, NULL,
+                                             transcoded_pkt, input_stream);
             }
-
-            // Write the transcoded packet
-            ret = mp4_segment_recorder_write_packet(writer, transcoded_pkt, input_stream);
-
-            // Free the transcoded packet
             av_packet_free(&transcoded_pkt);
 
             return ret;

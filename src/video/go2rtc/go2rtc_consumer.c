@@ -1,7 +1,20 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file go2rtc_consumer.c
  * @brief Implementation of the go2rtc consumer module for recording and HLS streaming
  */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <curl/curl.h>
 
 #include "video/go2rtc/go2rtc_consumer.h"
 #include "video/go2rtc/go2rtc_api.h"
@@ -9,12 +22,7 @@
 #include "core/logger.h"
 #include "core/config.h"
 #include "core/url_utils.h"
-
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include <curl/curl.h>
+#include "utils/strings.h"
 
 // Buffer sizes
 #define URL_BUFFER_SIZE 2048
@@ -76,11 +84,9 @@ static consumer_state_t *add_consumer(consumer_state_t *consumers, const char *s
     // Find an empty slot
     for (int i = 0; i < MAX_CONSUMERS; i++) {
         if (!consumers[i].is_active) {
-            strncpy(consumers[i].stream_id, stream_id, MAX_STREAM_NAME - 1);
-            consumers[i].stream_id[MAX_STREAM_NAME - 1] = '\0';
+            safe_strcpy(consumers[i].stream_id, stream_id, MAX_STREAM_NAME, 0);
             
-            strncpy(consumers[i].output_path, output_path, MAX_PATH_LENGTH - 1);
-            consumers[i].output_path[MAX_PATH_LENGTH - 1] = '\0';
+            safe_strcpy(consumers[i].output_path, output_path, MAX_PATH_LENGTH, 0);
             
             consumers[i].segment_duration = segment_duration;
             consumers[i].is_active = true;
@@ -153,7 +159,7 @@ static bool add_go2rtc_recording_consumer(const char *stream_id, const char *out
     // Format the URL for the API endpoint
     int api_port = go2rtc_stream_get_api_port();
     if (api_port == 0) api_port = 1984;
-    snprintf(url, sizeof(url), "http://localhost:%d" GO2RTC_BASE_PATH "/api/stream/%s-recording", api_port, encoded_id);
+    snprintf(url, sizeof(url), "http://localhost:%d%s/api/stream/%s-recording", api_port, go2rtc_api_get_base_path(), encoded_id);
 
     log_info("Adding recording consumer for stream %s with URL: %s", stream_id, url);
     log_info("JSON payload: %s", json_payload);
@@ -232,7 +238,7 @@ static bool remove_go2rtc_consumer(const char *stream_id, const char *consumer_t
         // Use the same endpoint format as when we created the stream
         int api_port = go2rtc_stream_get_api_port();
         if (api_port == 0) api_port = 1984;
-        snprintf(url, sizeof(url), "http://localhost:%d" GO2RTC_BASE_PATH "/api/stream/%s-recording", api_port, stream_id);
+        snprintf(url, sizeof(url), "http://localhost:%d%s/api/stream/%s-recording", api_port, go2rtc_api_get_base_path(), stream_id);
     } else {
         // For HLS, we don't need to remove anything as we're using direct access
         log_info("No need to remove HLS consumer for stream %s", stream_id);
@@ -279,9 +285,12 @@ bool go2rtc_consumer_init(void) {
         return true;
     }
     
-    // Initialize consumer state arrays
-    memset(g_recording_consumers, 0, sizeof(g_recording_consumers));
-    memset(g_hls_consumers, 0, sizeof(g_hls_consumers));
+    // Initialize consumer state arrays. Bounded to the configured slot count
+    // so an instance running few streams does not fault in the whole ceiling.
+    const size_t consumer_slots =
+        (size_t)configured_stream_slots() * sizeof(g_recording_consumers[0]);
+    memset(g_recording_consumers, 0, consumer_slots);
+    memset(g_hls_consumers, 0, consumer_slots);
     
     g_initialized = true;
     log_info("go2rtc consumer module initialized");

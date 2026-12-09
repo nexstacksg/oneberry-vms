@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include "core/url_utils.h"
 
 #include <curl/curl.h>
@@ -6,6 +13,64 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+static bool url_has_controls(const char *url) {
+    if (!url) return true;
+    for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
+        if (*p <= 0x20 || *p == 0x7f) return true;
+    return false;
+}
+
+bool url_is_http_endpoint(const char *url) {
+    if (url_has_controls(url)) return false;
+    CURLU *parsed = curl_url();
+    if (!parsed) return false;
+    char *scheme = NULL, *host = NULL;
+    bool valid = curl_url_set(parsed, CURLUPART_URL, url, CURLU_DISALLOW_USER) == CURLUE_OK &&
+        curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK &&
+        (!strcasecmp(scheme, "http") || !strcasecmp(scheme, "https")) &&
+        curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK && host[0];
+    curl_free(scheme);
+    curl_free(host);
+    curl_url_cleanup(parsed);
+    return valid;
+}
+
+int url_rtsp_endpoint(const char *url, char *host, size_t host_size, int *port) {
+    if (!host || !host_size || !port) return -1;
+    host[0] = '\0';
+    *port = 0;
+    if (url_has_controls(url)) return -1;
+    CURLU *parsed = curl_url();
+    if (!parsed) return -1;
+    char *scheme = NULL, *hostname = NULL, *port_text = NULL;
+    int result = -1;
+    if (curl_url_set(parsed, CURLUPART_URL, url, CURLU_NON_SUPPORT_SCHEME) != CURLUE_OK ||
+        curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) != CURLUE_OK ||
+        strcasecmp(scheme, "rtsp") ||
+        curl_url_get(parsed, CURLUPART_HOST, &hostname, 0) != CURLUE_OK) goto done;
+    CURLUcode rc = curl_url_get(parsed, CURLUPART_PORT, &port_text, 0);
+    if (rc != CURLUE_OK && rc != CURLUE_NO_PORT) goto done;
+    long number = port_text ? strtol(port_text, NULL, 10) : 554;
+    if (number < 1 || number > 65535) goto done;
+    const char *start = hostname;
+    size_t length = strlen(hostname);
+    if (length > 2 && hostname[0] == '[' && hostname[length - 1] == ']') {
+        ++start;
+        length -= 2;
+    }
+    if (!length || length >= host_size) goto done;
+    memcpy(host, start, length);
+    host[length] = '\0';
+    *port = (int)number;
+    result = 0;
+done:
+    curl_free(scheme);
+    curl_free(hostname);
+    curl_free(port_text);
+    curl_url_cleanup(parsed);
+    return result;
+}
 
 static int copy_string(const char *src, char *dst, size_t dst_size) {
     if (!src || !dst || dst_size == 0) {
@@ -34,13 +99,10 @@ static int split_url_base(const char *url, char **base_url, const char **suffix)
     const char *fragment = strchr(url, '#');
     size_t base_len = fragment ? (size_t)(fragment - url) : strlen(url);
 
-    char *base = malloc(base_len + 1);
+    char *base = strndup(url, base_len);
     if (!base) {
         return -1;
     }
-
-    memcpy(base, url, base_len);
-    base[base_len] = '\0';
 
     *base_url = base;
     if (suffix) {
@@ -410,10 +472,16 @@ int url_build_onvif_service_url(const char *url, int onvif_port,
     }
 
     /* Set service path; use "/" as a placeholder when none was requested
-     * (the trailing slash is stripped below). */
+     * (the trailing slash is stripped below).
+     * A non-empty service_path must start with '/'; otherwise reject it. */
     {
-        const char *path =
-            (service_path && service_path[0] == '/') ? service_path : "/";
+        const char *path = "/";
+        if (service_path && service_path[0] != '\0') {
+            if (service_path[0] != '/') {
+                goto cleanup;
+            }
+            path = service_path;
+        }
         if (curl_url_set(handle, CURLUPART_PATH, path, 0) != CURLUE_OK) {
             goto cleanup;
         }
@@ -469,7 +537,10 @@ int url_redact_for_logging(const char *url, char *out_url, size_t out_size) {
         return -1;
     }
 
-    if (url_strip_credentials(url, out_url, out_size) == 0) {
+    if (!url_has_controls(url) && url_strip_credentials(url, out_url, out_size) == 0) {
+        /* Query strings and go2rtc fragment options may carry bearer secrets. */
+        char *private_suffix = strpbrk(out_url, "?#");
+        if (private_suffix) *private_suffix = '\0';
         return 0;
     }
 
@@ -599,4 +670,71 @@ void simple_url_escape(const char *input, char *output, size_t output_size) {
     } else {
         output[output_size - 1] = '\0';
     }
+}
+
+static bool is_publish_url_separator(char c) {
+    return c == ',' || isspace((unsigned char)c);
+}
+
+const char *publish_url_next(const char *cursor, char *out, size_t out_size) {
+    if (!cursor || !out || out_size == 0) {
+        return NULL;
+    }
+
+    while (*cursor && is_publish_url_separator(*cursor)) {
+        cursor++;
+    }
+    if (*cursor == '\0') {
+        out[0] = '\0';
+        return NULL;
+    }
+
+    size_t len = 0;
+    while (cursor[len] && !is_publish_url_separator(cursor[len])) {
+        len++;
+    }
+
+    size_t copy = len < out_size - 1 ? len : out_size - 1;
+    memcpy(out, cursor, copy);
+    out[copy] = '\0';
+    return cursor + len;
+}
+
+bool publish_url_list_is_valid(const char *list) {
+    if (!list) {
+        return true;
+    }
+
+    const char *cursor = list;
+    while (*cursor) {
+        while (*cursor && is_publish_url_separator(*cursor)) {
+            cursor++;
+        }
+        if (*cursor == '\0') {
+            break;
+        }
+
+        const char *start = cursor;
+        while (*cursor && !is_publish_url_separator(*cursor)) {
+            unsigned char c = (unsigned char)*cursor;
+            // Reject control characters, DEL, non-ASCII and YAML quoting
+            // characters: destinations are written into go2rtc.yaml.
+            if (c < 0x21 || c > 0x7e || c == '"' || c == '\'' || c == '\\') {
+                return false;
+            }
+            cursor++;
+        }
+
+        size_t len = (size_t)(cursor - start);
+        if (len >= PUBLISH_URL_MAX_LENGTH) {
+            return false;
+        }
+        if (!(len > 7 && strncasecmp(start, "rtmp://", 7) == 0) &&
+            !(len > 8 && strncasecmp(start, "rtmps://", 8) == 0)) {
+            return false;
+        }
+    }
+
+    // A list made only of separators (e.g. "  ,  ") counts as empty.
+    return true;
 }

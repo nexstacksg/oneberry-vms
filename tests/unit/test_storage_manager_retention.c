@@ -14,10 +14,13 @@
 #include <unistd.h>
 
 #include "unity.h"
+#include "core/path_utils.h"
 #include "database/db_core.h"
 #include "database/db_recordings.h"
 #include "database/db_streams.h"
 #include "storage/storage_manager.h"
+#include "utils/strings.h"
+#include "video/recording_path.h"
 
 #define TEST_DB_PATH "/tmp/lightnvr_unit_storage_manager_retention.db"
 
@@ -59,7 +62,7 @@ static void create_mp4_dir(void) {
     TEST_ASSERT_TRUE(root_len + 5 <= sizeof(dir));
     memcpy(dir, g_storage_root, root_len);
     memcpy(dir + root_len, "/mp4", 5);
-    TEST_ASSERT_TRUE(mkdir(dir, 0755) == 0 || access(dir, F_OK) == 0);
+    TEST_ASSERT_EQUAL_INT(0, ensure_dir(dir));
 }
 
 static void create_file(const char *path, size_t size) {
@@ -72,9 +75,9 @@ static void create_file(const char *path, size_t size) {
 static stream_config_t make_stream(const char *name) {
     stream_config_t s;
     memset(&s, 0, sizeof(s));
-    strncpy(s.name, name, sizeof(s.name) - 1);
-    strncpy(s.url, "rtsp://camera/stream", sizeof(s.url) - 1);
-    strncpy(s.codec, "h264", sizeof(s.codec) - 1);
+    safe_strcpy(s.name, name, sizeof(s.name), 0);
+    safe_strcpy(s.url, "rtsp://camera/stream", sizeof(s.url), 0);
+    safe_strcpy(s.codec, "h264", sizeof(s.codec), 0);
     s.enabled = true;
     s.streaming_enabled = true;
     s.record = true;
@@ -92,13 +95,26 @@ static void add_stream_with_quota(const char *name, int max_storage_mb) {
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config(name, &cfg));
 }
 
+/* Configure a stream with an explicit tri-state retention policy
+ * (-1 inherit global, 0 unlimited, >0 days) and no quota. */
+static void add_stream_with_retention(const char *name, bool enabled,
+                                      int retention_days, int detection_retention_days) {
+    stream_config_t s = make_stream(name);
+    s.enabled = enabled;
+    TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&s));
+    stream_retention_config_t cfg = {.retention_days = retention_days,
+                                     .detection_retention_days = detection_retention_days,
+                                     .max_storage_mb = 0};
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config(name, &cfg));
+}
+
 static recording_metadata_t make_recording(const char *stream, const char *path, time_t start, uint64_t size_bytes) {
     recording_metadata_t m;
     memset(&m, 0, sizeof(m));
-    strncpy(m.stream_name, stream, sizeof(m.stream_name) - 1);
-    strncpy(m.file_path, path, sizeof(m.file_path) - 1);
-    strncpy(m.codec, "h264", sizeof(m.codec) - 1);
-    strncpy(m.trigger_type, "scheduled", sizeof(m.trigger_type) - 1);
+    safe_strcpy(m.stream_name, stream, sizeof(m.stream_name), 0);
+    safe_strcpy(m.file_path, path, sizeof(m.file_path), 0);
+    safe_strcpy(m.codec, "h264", sizeof(m.codec), 0);
+    safe_strcpy(m.trigger_type, "scheduled", sizeof(m.trigger_type), 0);
     m.start_time = start;
     m.end_time = start + 60;
     m.size_bytes = size_bytes;
@@ -110,6 +126,30 @@ static recording_metadata_t make_recording(const char *stream, const char *path,
     m.retention_tier = RETENTION_TIER_STANDARD;
     m.disk_pressure_eligible = true;
     return m;
+}
+
+/* Create a small file under <root>/mp4/<file> plus its recordings row for
+ * `stream`, started `age_seconds` ago. Returns the row id. */
+static uint64_t add_recording_aged(const char *stream, const char *file, time_t age_seconds,
+                                   char *path_out, size_t path_size) {
+    mp4_path(path_out, path_size, file);
+    create_file(path_out, 1024);
+    recording_metadata_t rec = make_recording(stream, path_out, time(NULL) - age_seconds, 1024);
+    uint64_t id = add_recording_metadata(&rec);
+    TEST_ASSERT_NOT_EQUAL(0, id);
+    return id;
+}
+
+static void assert_recording_deleted(const char *path) {
+    recording_metadata_t meta;
+    TEST_ASSERT_EQUAL_INT(-1, access(path, F_OK));
+    TEST_ASSERT_NOT_EQUAL(0, get_recording_metadata_by_path(path, &meta));
+}
+
+static void assert_recording_kept(const char *path) {
+    recording_metadata_t meta;
+    TEST_ASSERT_EQUAL_INT(0, access(path, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_path(path, &meta));
 }
 
 static int count_recordings(void) {
@@ -125,6 +165,12 @@ void setUp(void) {
     clear_tables();
     strcpy(g_storage_root, "/tmp/lightnvr_storage_manager_retentionXXXXXX");
     TEST_ASSERT_NOT_NULL(mkdtemp(g_storage_root));
+    /* Mirrors a real single-target deployment, where [storage] path in
+     * lightnvr.ini (g_config.storage_path) is the same root passed to
+     * init_storage_manager() below. delete_recording_file_and_metadata()
+     * locates the transcode cache via g_config.storage_path, so tests
+     * exercising that need the two to agree, same as production. */
+    safe_strcpy(g_config.storage_path, g_storage_root, sizeof(g_config.storage_path), 0);
     TEST_ASSERT_EQUAL_INT(0, init_storage_manager(g_storage_root, 0));
     TEST_ASSERT_EQUAL_INT(0, set_retention_days(0));
     TEST_ASSERT_EQUAL_INT(0, set_max_storage_size(0));
@@ -180,7 +226,7 @@ void test_apply_retention_policy_preserves_metadata_when_file_delete_fails(void)
     create_mp4_dir();
     add_stream_with_quota("blocked_cam", 1);
     mp4_path(blocked_path, sizeof(blocked_path), "quota-blocked.mp4");
-    TEST_ASSERT_EQUAL_INT(0, mkdir(blocked_path, 0755));
+    TEST_ASSERT_EQUAL_INT(0, ensure_dir(blocked_path));
 
     rec = make_recording("blocked_cam", blocked_path, now - 300, 2 * 1024 * 1024);
     TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&rec));
@@ -197,7 +243,8 @@ void test_apply_retention_policy_skips_orphan_cleanup_when_ratio_is_too_high(voi
     add_stream_with_quota("orphan_cam", 0);
 
     for (int i = 0; i < 10; i++) {
-        char path[PATH_MAX], name[32];
+        char path[PATH_MAX];
+        char name[32];
         recording_metadata_t rec;
         snprintf(name, sizeof(name), "high-ratio-%02d.mp4", i);
         mp4_path(path, sizeof(path), name);
@@ -212,12 +259,14 @@ void test_apply_retention_policy_skips_orphan_cleanup_when_ratio_is_too_high(voi
 
 void test_apply_retention_policy_cleans_low_ratio_orphans_when_storage_is_healthy(void) {
     time_t now = time(NULL);
-    char missing_path[PATH_MAX] = "", existing_path[PATH_MAX] = "";
+    char missing_path[PATH_MAX] = "";
+    char existing_path[PATH_MAX] = "";
     create_mp4_dir();
     add_stream_with_quota("healthy_cam", 0);
 
     for (int i = 0; i < 10; i++) {
-        char path[PATH_MAX], name[32];
+        char path[PATH_MAX];
+        char name[32];
         recording_metadata_t rec;
         snprintf(name, sizeof(name), "low-ratio-%02d.mp4", i);
         mp4_path(path, sizeof(path), name);
@@ -281,7 +330,8 @@ void test_apply_retention_policy_skips_orphans_when_mp4_storage_is_inaccessible(
     add_stream_with_quota("offline_cam", 0);
 
     for (int i = 0; i < 10; i++) {
-        char path[PATH_MAX], name[32];
+        char path[PATH_MAX];
+        char name[32];
         recording_metadata_t rec;
         snprintf(name, sizeof(name), "offline-%02d.mp4", i);
         mp4_path(path, sizeof(path), name);
@@ -291,6 +341,136 @@ void test_apply_retention_policy_skips_orphans_when_mp4_storage_is_inaccessible(
 
     TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
     TEST_ASSERT_EQUAL_INT(10, count_recordings());
+}
+
+void test_apply_retention_policy_removes_transcode_cache_alongside_recording(void) {
+    /* On-demand HEVC->H.264 playback caches (transcoded/<id>.mp4) must
+     * never outlive the recording they were derived from, or they'd
+     * silently accumulate disk use retention no longer accounts for. */
+    time_t now = time(NULL);
+    char delete_path[PATH_MAX], keep_path[PATH_MAX];
+    char transcoded_dir[PATH_MAX];
+    char delete_cache_path[PATH_MAX], keep_cache_path[PATH_MAX];
+    recording_metadata_t delete_rec, keep_rec;
+
+    create_mp4_dir();
+    add_stream_with_quota("cached_cam", 1);
+    mp4_path(delete_path, sizeof(delete_path), "delete-oldest.mp4");
+    mp4_path(keep_path, sizeof(keep_path), "keep-newest.mp4");
+    create_file(delete_path, 1024 * 1024);
+    create_file(keep_path, 1024 * 1024);
+
+    delete_rec = make_recording("cached_cam", delete_path, now - 200, 1024 * 1024);
+    keep_rec = make_recording("cached_cam", keep_path, now - 100, 1024 * 1024);
+    uint64_t delete_id = add_recording_metadata(&delete_rec);
+    uint64_t keep_id = add_recording_metadata(&keep_rec);
+    TEST_ASSERT_NOT_EQUAL(0, delete_id);
+    TEST_ASSERT_NOT_EQUAL(0, keep_id);
+
+    snprintf(transcoded_dir, sizeof(transcoded_dir), "%s/transcoded", g_storage_root);
+    TEST_ASSERT_EQUAL_INT(0, ensure_dir(transcoded_dir));
+    TEST_ASSERT_EQUAL_INT(0, build_recording_transcode_cache_path(
+        g_storage_root, delete_id, delete_cache_path, sizeof(delete_cache_path)));
+    TEST_ASSERT_EQUAL_INT(0, build_recording_transcode_cache_path(
+        g_storage_root, keep_id, keep_cache_path, sizeof(keep_cache_path)));
+    create_file(delete_cache_path, 512 * 1024);
+    create_file(keep_cache_path, 512 * 1024);
+
+    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
+    TEST_ASSERT_EQUAL_INT(-1, access(delete_path, F_OK));
+    TEST_ASSERT_EQUAL_INT(-1, access(delete_cache_path, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, access(keep_path, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, access(keep_cache_path, F_OK));
+}
+
+void test_apply_retention_policy_expires_disabled_stream_recordings(void) {
+    /* A disabled camera's footage still occupies the volume and must age
+     * out on the same rules as an enabled one. The age-based passes used
+     * to iterate enabled streams only, so a camera "deleted" from the UI
+     * (which merely disables it) kept every recording until disk pressure
+     * reached it. Protected rows stay exempt exactly as before. */
+    const time_t expired = 20 * 86400;
+    const time_t fresh = 3600;
+    char enabled_old[PATH_MAX], enabled_new[PATH_MAX];
+    char disabled_old[PATH_MAX], disabled_new[PATH_MAX], disabled_protected[PATH_MAX];
+
+    create_mp4_dir();
+    TEST_ASSERT_EQUAL_INT(0, set_retention_days(14));
+    add_stream_with_retention("enabled_cam", true, -1, -1);
+    add_stream_with_retention("disabled_cam", false, -1, -1);
+
+    add_recording_aged("enabled_cam", "enabled-old.mp4", expired, enabled_old, sizeof(enabled_old));
+    add_recording_aged("enabled_cam", "enabled-new.mp4", fresh, enabled_new, sizeof(enabled_new));
+    add_recording_aged("disabled_cam", "disabled-old.mp4", expired, disabled_old, sizeof(disabled_old));
+    add_recording_aged("disabled_cam", "disabled-new.mp4", fresh, disabled_new, sizeof(disabled_new));
+    uint64_t protected_id = add_recording_aged("disabled_cam", "disabled-protected.mp4", expired,
+                                               disabled_protected, sizeof(disabled_protected));
+    TEST_ASSERT_EQUAL_INT(0, set_recording_protected(protected_id, true));
+
+    TEST_ASSERT_EQUAL_INT(2, apply_retention_policy());
+
+    assert_recording_deleted(enabled_old);
+    assert_recording_deleted(disabled_old);
+    assert_recording_kept(enabled_new);
+    assert_recording_kept(disabled_new);
+    assert_recording_kept(disabled_protected);
+    TEST_ASSERT_EQUAL_INT(3, count_recordings());
+}
+
+void test_apply_retention_policy_honours_disabled_stream_explicit_retention(void) {
+    /* Per-stream retention resolves identically for a disabled stream:
+     * 0 is explicitly unlimited and beats the global value, a positive
+     * value overrides the global value in both directions. */
+    char unlimited_old[PATH_MAX], short_old[PATH_MAX], short_new[PATH_MAX];
+
+    create_mp4_dir();
+    TEST_ASSERT_EQUAL_INT(0, set_retention_days(14));
+    add_stream_with_retention("disabled_unlimited", false, 0, 0);
+    add_stream_with_retention("disabled_short", false, 3, 3);
+
+    add_recording_aged("disabled_unlimited", "unlimited-old.mp4", 400 * 86400,
+                       unlimited_old, sizeof(unlimited_old));
+    /* Older than the 3-day override but younger than the 14-day global. */
+    add_recording_aged("disabled_short", "short-old.mp4", 5 * 86400, short_old, sizeof(short_old));
+    add_recording_aged("disabled_short", "short-new.mp4", 1 * 86400, short_new, sizeof(short_new));
+
+    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
+
+    assert_recording_kept(unlimited_old);
+    assert_recording_deleted(short_old);
+    assert_recording_kept(short_new);
+}
+
+void test_cleanup_pace_sleeps_at_least_as_long_as_the_database_work(void) {
+    // Floor: a trivially fast deletion still yields a hand-off window.
+    TEST_ASSERT_EQUAL_UINT(5000, storage_cleanup_pace_delay_us(0));
+    TEST_ASSERT_EQUAL_UINT(5000, storage_cleanup_pace_delay_us(1200));
+    // Proportional: roughly a 50% duty cycle in the normal range.
+    TEST_ASSERT_EQUAL_UINT(40000, storage_cleanup_pace_delay_us(40000));
+    // Ceiling: a slow volume must not stall the cycle indefinitely.
+    TEST_ASSERT_EQUAL_UINT(250000, storage_cleanup_pace_delay_us(3000000));
+    TEST_ASSERT_EQUAL_UINT(5000, storage_cleanup_pace_delay_us(-5));
+}
+
+void test_apply_retention_policy_expires_recordings_of_deleted_streams(void) {
+    /* A permanently deleted camera leaves its rows behind with no streams
+     * row to carry a policy; they follow the global retention. With global
+     * retention off (0) they are left alone. */
+    char ghost_old[PATH_MAX], ghost_new[PATH_MAX];
+
+    create_mp4_dir();
+    add_recording_aged("ghost_cam", "ghost-old.mp4", 20 * 86400, ghost_old, sizeof(ghost_old));
+    add_recording_aged("ghost_cam", "ghost-new.mp4", 3600, ghost_new, sizeof(ghost_new));
+
+    TEST_ASSERT_EQUAL_INT(0, set_retention_days(0));
+    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
+    assert_recording_kept(ghost_old);
+    assert_recording_kept(ghost_new);
+
+    TEST_ASSERT_EQUAL_INT(0, set_retention_days(14));
+    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
+    assert_recording_deleted(ghost_old);
+    assert_recording_kept(ghost_new);
 }
 
 int main(void) {
@@ -304,6 +484,11 @@ int main(void) {
     RUN_TEST(test_apply_retention_policy_cleans_low_ratio_orphans_when_storage_is_healthy);
     RUN_TEST(test_apply_retention_policy_enforces_global_max_size_oldest_first);
     RUN_TEST(test_apply_retention_policy_skips_orphans_when_mp4_storage_is_inaccessible);
+    RUN_TEST(test_apply_retention_policy_removes_transcode_cache_alongside_recording);
+    RUN_TEST(test_apply_retention_policy_expires_disabled_stream_recordings);
+    RUN_TEST(test_apply_retention_policy_honours_disabled_stream_explicit_retention);
+    RUN_TEST(test_apply_retention_policy_expires_recordings_of_deleted_streams);
+    RUN_TEST(test_cleanup_pace_sleeps_at_least_as_long_as_the_database_work);
     int result = UNITY_END();
 
     shutdown_database();

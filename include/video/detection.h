@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef DETECTION_H
 #define DETECTION_H
 
@@ -8,7 +15,10 @@
 #include "video/onvif_detection.h"
 
 /**
- * Initialize the detection system
+ * Initialize the detection system.
+ * Initializes detection model, motion detection, api detection, onvif
+ * detection, and unified detection thread systems.
+ * Called by init_detection_integration(). 
  * 
  * @return 0 on success, non-zero on failure
  */

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef MEMORY_UTILS_H
 #define MEMORY_UTILS_H
 
@@ -6,6 +13,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <sys/types.h>
 
 /**
  * Safe memory allocation that checks for allocation failures
@@ -41,34 +49,6 @@ void *safe_calloc(size_t nmemb, size_t size);
 void safe_free(void *ptr);
 
 /**
- * Safe string duplication
- *
- * @param str String to duplicate
- * @return Pointer to duplicated string or NULL on failure
- */
-char *safe_strdup(const char *str);
-
-/**
- * Safe string copy with size checking
- *
- * @param dest Destination buffer
- * @param src Source string
- * @param size Size of destination buffer
- * @return 0 on success, -1 on failure
- */
-int safe_strcpy(char *dest, const char *src, size_t size);
-
-/**
- * Safe string concatenation with size checking
- *
- * @param dest Destination buffer
- * @param src Source string
- * @param size Size of destination buffer
- * @return 0 on success, -1 on failure
- */
-int safe_strcat(char *dest, const char *src, size_t size);
-
-/**
  * Secure memory clearing function that won't be optimized away
  *
  * @param ptr Pointer to memory to clear
@@ -97,5 +77,20 @@ size_t get_total_memory_allocated(void);
  * @return Peak memory allocated in bytes
  */
 size_t get_peak_memory_allocated(void);
+
+/**
+ * Return whether a sequential writer has advanced far enough to flush and
+ * release another range from the filesystem page cache.
+ */
+bool file_cache_release_due(off_t released_through, off_t current_position,
+                            off_t interval_bytes);
+
+/**
+ * Persist an fd's dirty data and ask the kernel to evict the specified range
+ * from the filesystem page cache. A length of zero means through end-of-file.
+ *
+ * @return 0 on success, otherwise a positive errno-style error code.
+ */
+int file_cache_flush_and_release(int fd, off_t offset, off_t length);
 
 #endif /* MEMORY_UTILS_H */

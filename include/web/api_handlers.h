@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file api_handlers.h
  * @brief API handlers for the web server
@@ -64,6 +71,9 @@ void handle_delete_live_layout_background(const http_request_t *req, http_respon
  */
 void handle_get_settings(const http_request_t *req, http_response_t *res);
 
+/** Return the non-sensitive browser playback/runtime configuration. */
+void handle_get_client_config(const http_request_t *req, http_response_t *res);
+
 /**
  * @brief Handler for POST /api/settings
  */
@@ -73,6 +83,13 @@ void handle_post_settings(const http_request_t *req, http_response_t *res);
  * @brief Handler for GET /api/system/info
  */
 void handle_get_system_info(const http_request_t *req, http_response_t *res);
+
+/** @brief Admin-only operational health; separate from /api/health liveness. */
+void handle_get_system_health(const http_request_t *req, http_response_t *res);
+
+/** @brief Admin-only cursor-paginated operational incident history. */
+void handle_get_system_health_incidents(const http_request_t *req,
+                                        http_response_t *res);
 
 /**
  * @brief Handler for GET /api/system/logs

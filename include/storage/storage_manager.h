@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef LIGHTNVR_STORAGE_MANAGER_H
 #define LIGHTNVR_STORAGE_MANAGER_H
 
@@ -5,9 +12,11 @@
 #include <stdbool.h>
 #include <time.h>
 
+#include "core/config.h"
+
 // Recording file information structure
 typedef struct {
-    char path[256];
+    char path[MAX_PATH_LENGTH];
     char stream_name[64];
     time_t start_time;
     time_t end_time;
@@ -62,6 +71,23 @@ typedef struct {
     int last_cleanup_deleted;    // Number of recordings deleted in last cleanup
     uint64_t last_cleanup_freed; // Bytes freed in last cleanup
 } storage_health_t;
+
+/** Target-local pressure state. Watermarks are percentages used. */
+typedef enum {
+    STORAGE_TARGET_PRESSURE_UNAVAILABLE = 0,
+    STORAGE_TARGET_PRESSURE_NORMAL,
+    STORAGE_TARGET_PRESSURE_HIGH,
+    STORAGE_TARGET_PRESSURE_RESERVE
+} storage_target_pressure_t;
+
+typedef struct {
+    storage_target_pressure_t initial_pressure;
+    uint64_t target_free_bytes;
+    uint64_t available_bytes_before;
+    uint64_t available_bytes_after;
+    int deleted_recordings;
+    uint64_t freed_bytes;
+} storage_target_cleanup_result_t;
 
 /**
  * Initialize the storage manager
@@ -145,6 +171,12 @@ int delete_recording(const char *path);
  * @return Number of recordings deleted, or -1 on error
  */
 int apply_retention_policy(void);
+
+/**
+ * Sleep length in microseconds that maintenance takes after a unit of
+ * database work which held the writer mutex for elapsed_us. Exposed for tests.
+ */
+unsigned storage_cleanup_pace_delay_us(long elapsed_us);
 
 /**
  * Set maximum storage size
@@ -240,6 +272,111 @@ disk_pressure_level_t get_disk_pressure_level(void);
  * @param force_aggressive If true, perform aggressive cleanup regardless of pressure
  */
 void trigger_storage_cleanup(bool force_aggressive);
+
+/**
+ * Emergency startup reclaim.
+ *
+ * If the recordings volume is critically low on free space, delete the oldest
+ * recording files directly from the filesystem (no database dependency) so the
+ * database can be opened/restored and the service can resume. This is the fix
+ * for the "full disk -> corrupt DB -> restore can't write -> crash loop" trap:
+ * call it BEFORE init_database(), using the loaded config (g_config is not yet
+ * populated at that point).
+ *
+ * Safe to call before the storage manager or database are initialized.
+ *
+ * @param recordings_root Path to the recordings root (config.storage_path)
+ * @param cfg             Loaded configuration (for thresholds); may be NULL
+ * @return bytes freed
+ */
+uint64_t storage_startup_reclaim_if_full(const char *recordings_root, const config_t *cfg);
+
+/**
+ * Reconcile recordings left in an incomplete state by an unclean shutdown.
+ *
+ * For each is_complete=0 row older than a safety window: finalize it from the
+ * on-disk file with a separate playback-check result, or prune a missing/empty
+ * file when its storage location is available. Surviving files stay visible
+ * under normal retention and protection rules even when playback is unavailable.
+ * This compatibility/manual entry retains the age exclusion. Production
+ * startup uses storage_reconcile_startup_recordings with a boundary captured
+ * before any writer starts, so recent crash rows are not left in progress.
+ *
+ * @return number of rows reconciled (finalized + pruned)
+ */
+int storage_reconcile_incomplete_recordings(void);
+
+/* Reconcile only rows at/below a boundary captured before writer startup.
+ * Caller must not capture the boundary inside a running background scan.
+ * Zero means no preexisting rows. Returns -1 on allocation/query failure. */
+int storage_reconcile_startup_recordings(uint64_t maximum_id);
+
+/**
+ * Whether the recorder should pause writing new segments due to disk pressure.
+ * Returns true at EMERGENCY pressure so recorders can apply backpressure instead
+ * of spinning on ENOSPC while the cleanup thread races to free space.
+ */
+bool storage_should_pause_recording(void);
+
+/**
+ * Enforce one configured target's high/low watermark hysteresis. Only rows
+ * assigned to storage_target_uuid are considered for deletion.
+ *
+ * @return 0 when evaluated, 1 when no cleanup was needed, or -1 on error
+ */
+int storage_cleanup_target_pressure(
+    const char *storage_target_uuid, storage_target_cleanup_result_t *result);
+
+/**
+ * Report whether two paths resolve to the same mounted filesystem.
+ *
+ * Deleting a file only relieves pressure on the filesystem that holds it, so
+ * the pressure paths use this to check that the recordings they are about to
+ * evict live on the volume whose free space they measured. Returns false when
+ * either path cannot be stat'd, which callers treat as "do not delete".
+ *
+ * @param first First absolute path
+ * @param second Second absolute path
+ * @return true when both exist and share a device
+ */
+bool storage_paths_share_filesystem(const char *first, const char *second);
+
+static inline storage_target_pressure_t storage_target_pressure_evaluate(
+    uint64_t capacity_bytes, uint64_t available_bytes,
+    uint64_t reserve_bytes, double high_watermark_pct) {
+    if (capacity_bytes == 0 || available_bytes > capacity_bytes) {
+        return STORAGE_TARGET_PRESSURE_UNAVAILABLE;
+    }
+    if (available_bytes <= reserve_bytes) {
+        return STORAGE_TARGET_PRESSURE_RESERVE;
+    }
+    double used_pct = 100.0 *
+        (double)(capacity_bytes - available_bytes) / (double)capacity_bytes;
+    return used_pct >= high_watermark_pct
+        ? STORAGE_TARGET_PRESSURE_HIGH : STORAGE_TARGET_PRESSURE_NORMAL;
+}
+
+static inline uint64_t storage_target_cleanup_goal_bytes(
+    uint64_t capacity_bytes, uint64_t reserve_bytes,
+    double low_watermark_pct) {
+    if (capacity_bytes == 0) return reserve_bytes;
+    double free_pct = 100.0 - low_watermark_pct;
+    if (free_pct < 0.0) free_pct = 0.0;
+    if (free_pct > 100.0) free_pct = 100.0;
+    uint64_t watermark_goal =
+        (uint64_t)((double)capacity_bytes * free_pct / 100.0);
+    return reserve_bytes > watermark_goal ? reserve_bytes : watermark_goal;
+}
+
+static inline const char *storage_target_pressure_name(
+    storage_target_pressure_t pressure) {
+    switch (pressure) {
+        case STORAGE_TARGET_PRESSURE_NORMAL: return "normal";
+        case STORAGE_TARGET_PRESSURE_HIGH: return "high";
+        case STORAGE_TARGET_PRESSURE_RESERVE: return "reserve";
+        default: return "unavailable";
+    }
+}
 
 /**
  * Get human-readable string for a disk pressure level.

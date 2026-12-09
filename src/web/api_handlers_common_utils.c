@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
@@ -37,6 +44,7 @@ char* create_json_string(const config_t *config) {
     cJSON_AddNumberToObject(json, "retention", config->retention_days);
     cJSON_AddBoolToObject(json, "auto_delete", config->auto_delete_oldest);
     cJSON_AddNumberToObject(json, "web_port", config->web_port);
+    cJSON_AddStringToObject(json, "web_bind_ip", config->web_bind_ip);
     cJSON_AddBoolToObject(json, "auth_enabled", config->web_auth_enabled);
     cJSON_AddStringToObject(json, "username", config->web_username);
     cJSON_AddStringToObject(json, "password", "********"); // Don't include actual password

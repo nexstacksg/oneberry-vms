@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file api_handlers_recordings_backend_agnostic.c
  * @brief Backend-agnostic handlers for recording operations (get, delete, batch delete)
@@ -7,6 +14,8 @@
 #define _GNU_SOURCE
 
 #include <stdio.h>
+#include <ctype.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -16,18 +25,45 @@
 #include <cjson/cJSON.h>
 
 #include "web/request_response.h"
+#include "web/recording_id.h"
 #include "web/httpd_utils.h"
+#include "web/audit_log.h"
 #include "web/batch_delete_progress.h"
 #define LOG_COMPONENT "RecordingsAPI"
 #include "core/logger.h"
 #include "core/config.h"
+#include "core/camera_collection_filter.h"
 #include "core/shutdown_coordinator.h"
 #include "database/database_manager.h"
 #include "database/db_recordings.h"
+#include "database/db_fleet_query.h"
+#include "storage/storage_deletion.h"
+#include "web/recording_source.h"
 #include "database/db_detections.h"
 #include "database/db_auth.h"
+#include "utils/strings.h"
 #include "web/api_handlers_recordings_thumbnail.h"
 #include "storage/storage_manager_streams_cache.h"
+
+static void audit_recording_delete_operation(
+    const http_request_t *req, const user_t *user,
+    const fleet_camera_t *camera, uint64_t recording_id,
+    const char *outcome, const char *reason, const char *file_cleanup) {
+    char recording_uuid[32];
+    snprintf(recording_uuid, sizeof(recording_uuid), "%llu",
+             (unsigned long long)recording_id);
+    cJSON *details = cJSON_CreateObject();
+    if (details) {
+        cJSON_AddStringToObject(details, "camera_uuid", camera->camera_uuid);
+        cJSON_AddStringToObject(details, "reason", reason);
+        if (file_cleanup) {
+            cJSON_AddStringToObject(details, "file_cleanup", file_cleanup);
+        }
+    }
+    audit_log_operation(req, user, "recording.delete", "recording",
+                        recording_uuid, "delete_recording", outcome, details);
+    cJSON_Delete(details);
+}
 
 /**
  * @brief Backend-agnostic handler for GET /api/recordings/:id
@@ -49,15 +85,18 @@ void handle_get_recording(const http_request_t *req, http_response_t *res) {
         http_response_set_json_error(res, 400, "Invalid request path");
         return;
     }
-    
-    // Convert ID to integer
-    uint64_t id = strtoull(id_str, NULL, 10);
-    if (id == 0) {
+
+    // Check the raw path too: a decoded NUL can hide a suffix from validation.
+    const char *encoded_nul = strstr(req->path, "%00");
+    const char *query = strchr(req->path, '?');
+    uint64_t id;
+    if ((encoded_nul && (!query || encoded_nul < query)) ||
+        !recording_id_parse_decimal(id_str, &id)) {
         log_error("Invalid recording ID: %s", id_str);
         http_response_set_json_error(res, 400, "Invalid recording ID");
         return;
     }
-    
+
     log_debug("Handling GET /api/recordings/%llu request", (unsigned long long)id);
     
     // Get recording from database
@@ -65,6 +104,15 @@ void handle_get_recording(const http_request_t *req, http_response_t *res) {
     if (get_recording_metadata_by_id(id, &recording) != 0) {
         log_error("Recording not found: %llu", (unsigned long long)id);
         http_response_set_json_error(res, 404, "Recording not found");
+        return;
+    }
+
+    user_t user;
+    fleet_camera_t camera;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_camera_identity_action_with_context(
+            req, res, AUTHZ_RECORDINGS_REPLAY, recording.camera_uuid,
+            recording.stream_name, &user, &camera, &evaluation)) {
         return;
     }
     
@@ -76,6 +124,12 @@ void handle_get_recording(const http_request_t *req, http_response_t *res) {
         return;
     }
     
+    // A segment that is still recording has no committed end_time yet; use
+    // "now" as its effective end for display and detection checks (#482).
+    const bool in_progress = !recording.is_complete;
+    const time_t effective_end =
+        (in_progress && recording.end_time <= 0) ? time(NULL) : recording.end_time;
+
     // Format timestamps as ISO 8601 UTC (compatible with all browsers including Safari)
     char start_time_str[32] = {0};
     char end_time_str[32] = {0};
@@ -87,13 +141,16 @@ void handle_get_recording(const http_request_t *req, http_response_t *res) {
         strftime(start_time_str, sizeof(start_time_str), "%Y-%m-%dT%H:%M:%SZ", tm_info);
     }
 
-    tm_info = gmtime_r(&recording.end_time, &tm_info_buf);
-    if (tm_info) {
-        strftime(end_time_str, sizeof(end_time_str), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+    if (!in_progress) {
+        tm_info = gmtime_r(&recording.end_time, &tm_info_buf);
+        if (tm_info) {
+            strftime(end_time_str, sizeof(end_time_str), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+        }
     }
-    
+
     // Calculate duration in seconds
-    int duration = (int)difftime(recording.end_time, recording.start_time);
+    int duration = (int)difftime(effective_end, recording.start_time);
+    if (duration < 0) duration = 0;
     
     // Format file size for display
     char size_str[32] = {0};
@@ -110,41 +167,51 @@ void handle_get_recording(const http_request_t *req, http_response_t *res) {
     // Add recording properties
     cJSON_AddNumberToObject(recording_obj, "id", (double)recording.id);
     cJSON_AddStringToObject(recording_obj, "stream", recording.stream_name);
+    if (recording.camera_uuid[0] != '\0') {
+        cJSON_AddStringToObject(recording_obj, "camera_uuid",
+                                recording.camera_uuid);
+    } else {
+        cJSON_AddNullToObject(recording_obj, "camera_uuid");
+    }
     cJSON_AddStringToObject(recording_obj, "file_path", recording.file_path);
     cJSON_AddStringToObject(recording_obj, "start_time", start_time_str);
-    cJSON_AddStringToObject(recording_obj, "end_time", end_time_str);
+    if (in_progress) {
+        cJSON_AddNullToObject(recording_obj, "end_time");
+        cJSON_AddNullToObject(recording_obj, "end_time_unix");
+    } else {
+        cJSON_AddStringToObject(recording_obj, "end_time", end_time_str);
+        cJSON_AddNumberToObject(recording_obj, "end_time_unix", (double)recording.end_time);
+    }
     cJSON_AddNumberToObject(recording_obj, "start_time_unix", (double)recording.start_time);
-    cJSON_AddNumberToObject(recording_obj, "end_time_unix", (double)recording.end_time);
+    cJSON_AddBoolToObject(recording_obj, "in_progress", in_progress);
+        cJSON_AddStringToObject(recording_obj, "playback_issue", recording.playback_issue);
     cJSON_AddNumberToObject(recording_obj, "duration", duration);
     cJSON_AddStringToObject(recording_obj, "size", size_str);
     cJSON_AddStringToObject(recording_obj, "capture_method",
-                            recording.trigger_type[0] ? recording.trigger_type : "scheduled");
+                            recording_capture_method(&recording));
+    if (recording.schedule_restricted < 0) {
+        cJSON_AddNullToObject(recording_obj, "schedule_restricted");
+    } else {
+        cJSON_AddBoolToObject(recording_obj, "schedule_restricted",
+                              recording.schedule_restricted != 0);
+    }
 
     // Check if recording has detections and get detection labels summary
     bool has_detection_flag = (strcmp(recording.trigger_type, "detection") == 0);
-    detection_label_summary_t labels[MAX_DETECTION_LABELS];
-    int label_count = 0;
-
-    if (recording.start_time > 0 && recording.end_time > 0) {
-        // Get detection labels summary for this recording's time range
-        label_count = get_detection_labels_summary(recording.stream_name,
-                                                   recording.start_time,
-                                                   recording.end_time,
-                                                   labels, MAX_DETECTION_LABELS);
-        if (label_count > 0) {
-            has_detection_flag = true;
-        } else if (!has_detection_flag) {
-            // Fall back to simple check if get_detection_labels_summary returned 0
-            int det_result = has_detections_in_time_range(recording.stream_name,
-                                                          recording.start_time,
-                                                          recording.end_time);
-            if (det_result > 0) {
-                has_detection_flag = true;
-            }
-        }
+    recording_detection_summary_t summary = {0};
+    recording_metadata_t observed = recording;
+    observed.end_time = effective_end;
+    if (get_recording_detection_summaries_for_cameras(&observed, 1, &summary) != 0) {
+        cJSON_Delete(recording_obj);
+        http_response_set_json_error(res, 500, "Failed to get recording detections");
+        return;
     }
+    detection_label_summary_t *labels = summary.labels;
+    int label_count = summary.label_count;
+    has_detection_flag = has_detection_flag || summary.has_detection;
     cJSON_AddBoolToObject(recording_obj, "has_detection", has_detection_flag);
     cJSON_AddBoolToObject(recording_obj, "protected", recording.protected);
+    recording_source_add_status(recording_obj, recording.id);
 
     // Add detection labels array if there are any detections
     if (label_count > 0) {
@@ -181,33 +248,11 @@ void handle_get_recording(const http_request_t *req, http_response_t *res) {
 }
 
 /**
- * @brief Check if the user has permission to delete recordings
- */
-static int check_delete_permission(const http_request_t *req) {
-    user_t user;
-
-    // Get the authenticated user
-    if (!httpd_get_authenticated_user(req, &user)) {
-        return 0; // Not authenticated
-    }
-
-    // Only admin and regular users can delete recordings, viewers cannot
-    return (user.role == USER_ROLE_ADMIN || user.role == USER_ROLE_USER);
-}
-
-/**
  * @brief Backend-agnostic handler for DELETE /api/recordings/:id
  *
  * Deletes a single recording from the database and filesystem.
  */
 void handle_delete_recording(const http_request_t *req, http_response_t *res) {
-    // Check authentication and permissions
-    if (!check_delete_permission(req)) {
-        log_error("Permission denied for DELETE /api/recordings/:id");
-        http_response_set_json_error(res, 403, "Permission denied: Only admin and regular users can delete recordings");
-        return;
-    }
-
     // Extract recording ID from URL
     char id_str[32];
     if (http_request_extract_path_param(req, "/api/recordings/", id_str, sizeof(id_str)) != 0) {
@@ -216,9 +261,12 @@ void handle_delete_recording(const http_request_t *req, http_response_t *res) {
         return;
     }
 
-    // Convert ID to integer
-    uint64_t id = strtoull(id_str, NULL, 10);
-    if (id == 0) {
+    // Check the raw path too: a decoded NUL can hide a suffix from validation.
+    const char *encoded_nul = strstr(req->path, "%00");
+    const char *query = strchr(req->path, '?');
+    uint64_t id;
+    if ((encoded_nul && (!query || encoded_nul < query)) ||
+        !recording_id_parse_decimal(id_str, &id)) {
         log_error("Invalid recording ID: %s", id_str);
         http_response_set_json_error(res, 400, "Invalid recording ID");
         return;
@@ -235,47 +283,39 @@ void handle_delete_recording(const http_request_t *req, http_response_t *res) {
         http_response_set_json_error(res, 404, "Recording not found");
         return;
     }
-
-    // Save file path before deleting from database
-    char file_path_copy[256];
-    strncpy(file_path_copy, recording.file_path, sizeof(file_path_copy) - 1);
-    file_path_copy[sizeof(file_path_copy) - 1] = '\0';
-
-    // Delete from database FIRST
-    if (delete_recording_metadata(id) != 0) {
-        log_error("Failed to delete recording from database: %llu", (unsigned long long)id);
-        http_response_set_json_error(res, 500, "Failed to delete recording from database");
+    user_t user;
+    fleet_camera_t camera;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_camera_identity_action_with_context(
+            req, res, AUTHZ_RECORDING_DELETE, recording.camera_uuid, recording.stream_name, &user,
+            &camera, &evaluation)) {
         return;
     }
 
-    log_info("Deleted recording from database: %llu", (unsigned long long)id);
-
-    // Then delete the file from disk.
-    // Attempt unlink directly instead of stat-then-unlink to avoid TOCTOU (#38).
-    if (unlink(file_path_copy) != 0) {
-        if (errno == ENOENT) {
-            log_warn("Recording file does not exist: %s (already deleted or never created)", file_path_copy);
-            // This is acceptable - DB entry is removed
-        } else {
-            log_warn("Failed to delete recording file: %s (error: %s)",
-                    file_path_copy, strerror(errno));
-            // File deletion failed but DB entry is already removed
-            // This is acceptable - orphaned files can be cleaned up later
-        }
-    } else {
-        log_info("Deleted recording file: %s", file_path_copy);
+    int deletion = storage_recording_delete(id, "manual deletion", NULL);
+    if (deletion < 0) {
+        audit_recording_delete_operation(req, &user, &camera, id, "error", "deletion_blocked", "unchanged");
+        http_response_set_json_error(res, deletion == -2 ? 409 : 500,
+            deletion == -2 ? "Recording is protected, still recording, or has an active transfer" : "Failed to queue recording deletion");
+        return;
     }
+    const char *file_cleanup = deletion == 0 ? "deleted" : "pending";
 
     // Delete associated thumbnails
     delete_recording_thumbnails(id);
 
     // Update stream storage cache so System page stats reflect the deletion immediately.
-    update_stream_storage_cache_remove_recording(recording.stream_name, recording.size_bytes);
+    if (deletion == 0) update_stream_storage_cache_remove_recording(recording.stream_name, recording.size_bytes);
+
+    audit_recording_delete_operation(req, &user, &camera, id, "success",
+                                     deletion == 0 ? "completed" : "deletion_pending", file_cleanup);
 
     // Send success response
-    http_response_set_json(res, 200, "{\"success\":true,\"message\":\"Recording deleted successfully\"}");
+    http_response_set_json(res, deletion == 0 ? 200 : 202, deletion == 0
+        ? "{\"success\":true,\"message\":\"Recording deleted successfully\"}"
+        : "{\"success\":true,\"status\":\"deletion_pending\",\"message\":\"Recording deletion queued\"}");
 
-    log_info("Successfully deleted recording: %llu", (unsigned long long)id);
+    log_info("Accepted recording deletion: %llu", (unsigned long long)id);
 }
 
 /**
@@ -284,7 +324,56 @@ void handle_delete_recording(const http_request_t *req, http_response_t *res) {
 typedef struct {
     char job_id[64];
     cJSON *json;  // Parsed JSON request (will be freed by thread)
+    int preflight_error_count;
+    time_t start_time;
+    time_t end_time;
+    /* Server-captured identities, never accepted from client JSON. */
+    int camera_scope_count;
+    char camera_scope[MAX_STREAMS][CAMERA_UUID_STRING_SIZE];
+    int64_t owner_user_id;
+    char owner_username[64];
+    char owner_auth_method[USER_AUTH_METHOD_MAX];
+    char owner_api_token_uuid[USER_API_TOKEN_UUID_MAX];
+    char audit_request_id[REQUEST_ID_MAX];
+    char audit_client_ip[64];
 } batch_delete_thread_data_t;
+
+static void audit_batch_delete_job(const batch_delete_thread_data_t *data,
+                                   const char *outcome, const char *reason,
+                                   int total_count, int success_count,
+                                   int error_count) {
+    if (!data) return;
+    user_t user = {0};
+    user.id = data->owner_user_id;
+    safe_strcpy(user.username, data->owner_username, sizeof(user.username), 0);
+    safe_strcpy(user.authentication_method, data->owner_auth_method,
+                sizeof(user.authentication_method), 0);
+    if (data->owner_api_token_uuid[0]) {
+        user.authenticated_via_scoped_token = true;
+        safe_strcpy(user.api_token_uuid, data->owner_api_token_uuid,
+                    sizeof(user.api_token_uuid), 0);
+    }
+    http_request_t request = {0};
+    request.method = HTTP_METHOD_POST;
+    safe_strcpy(request.method_str, "POST", sizeof(request.method_str), 0);
+    safe_strcpy(request.path, "/api/recordings/batch-delete",
+                sizeof(request.path), 0);
+    safe_strcpy(request.uri, request.path, sizeof(request.uri), 0);
+    safe_strcpy(request.client_ip, data->audit_client_ip,
+                sizeof(request.client_ip), 0);
+    safe_strcpy(request.request_id, data->audit_request_id,
+                sizeof(request.request_id), 0);
+    cJSON *details = cJSON_CreateObject();
+    if (details) {
+        cJSON_AddStringToObject(details, "reason", reason);
+        cJSON_AddNumberToObject(details, "total_count", total_count);
+        cJSON_AddNumberToObject(details, "success_count", success_count);
+        cJSON_AddNumberToObject(details, "error_count", error_count);
+    }
+    audit_log_operation(&request, &user, "recording.delete", "delete_job",
+                        data->job_id, "batch_delete", outcome, details);
+    cJSON_Delete(details);
+}
 
 /**
  * @brief Thread function to perform batch delete with progress updates
@@ -305,27 +394,29 @@ static void *batch_delete_worker_thread(void *arg) {
     // Check if we're deleting by IDs or by filter
     cJSON *ids_array = cJSON_GetObjectItem(json, "ids");
     cJSON *filter = cJSON_GetObjectItem(json, "filter");
+    int pending_count = 0;
 
     if (ids_array && cJSON_IsArray(ids_array)) {
         // Delete by IDs
         int array_size = cJSON_GetArraySize(ids_array);
+        int total_count = array_size + data->preflight_error_count;
 
         // Update progress to running
-        batch_delete_progress_update(job_id, 0, 0, 0, "Starting batch delete operation...");
+        batch_delete_progress_update(job_id, data->preflight_error_count, 0,
+                                     data->preflight_error_count, "Starting batch delete operation...");
 
         // Process each ID
         int success_count = 0;
-        int error_count = 0;
+        int error_count = data->preflight_error_count;
 
         for (int i = 0; i < array_size; i++) {
             cJSON *id_item = cJSON_GetArrayItem(ids_array, i);
-            if (!id_item || !cJSON_IsNumber(id_item)) {
+            uint64_t id;
+            if (!recording_id_parse_json(id_item, &id)) {
                 log_warn("Invalid ID at index %d", i);
                 error_count++;
                 continue;
             }
-
-            uint64_t id = (uint64_t)id_item->valuedouble;
 
             // Get recording from database
             recording_metadata_t recording;
@@ -333,59 +424,46 @@ static void *batch_delete_worker_thread(void *arg) {
                 log_warn("Recording not found: %llu", (unsigned long long)id);
                 error_count++;
             } else {
-                // Save file path before deleting from database
-                char file_path_copy[256];
-                strncpy(file_path_copy, recording.file_path, sizeof(file_path_copy) - 1);
-                file_path_copy[sizeof(file_path_copy) - 1] = '\0';
 
                 // Delete from database FIRST
-                if (delete_recording_metadata(id) != 0) {
+                int deletion = storage_recording_delete(id, "batch deletion", NULL);
+            if (deletion < 0) {
                     log_error("Failed to delete recording from database: %llu", (unsigned long long)id);
                     error_count++;
                 } else {
-                    // Then delete the file from disk.
-                    // Attempt unlink directly instead of stat-then-unlink to avoid TOCTOU (#38).
-                    if (unlink(file_path_copy) != 0) {
-                        if (errno == ENOENT) {
-                            log_warn("Recording file does not exist: %s (already deleted or never created)",
-                                    file_path_copy);
-                        } else {
-                            log_warn("Failed to delete recording file: %s (error: %s)",
-                                    file_path_copy, strerror(errno));
-                        }
-                    } else {
-                        log_info("Deleted recording file: %s", file_path_copy);
-                    }
-
                     // Delete associated thumbnails
                     delete_recording_thumbnails(id);
 
                     // Update stream storage cache so System page stats stay current.
-                    update_stream_storage_cache_remove_recording(recording.stream_name,
+                    if (deletion == 0) update_stream_storage_cache_remove_recording(recording.stream_name,
                                                                  recording.size_bytes);
 
                     success_count++;
-                    log_info("Successfully deleted recording: %llu", (unsigned long long)id);
+                if (deletion == 1) pending_count++;
+                    log_info("Accepted recording deletion: %llu", (unsigned long long)id);
                 }
             }
 
             // Update progress every 10 recordings or on last recording
             if ((i + 1) % 10 == 0 || (i + 1) == array_size) {
                 char status_msg[256];
-                snprintf(status_msg, sizeof(status_msg), "Deleting recordings... %d/%d", i + 1, array_size);
-                batch_delete_progress_update(job_id, i + 1, success_count, error_count, status_msg);
+                snprintf(status_msg, sizeof(status_msg), "Deleting recordings... %d/%d", i + 1 + data->preflight_error_count, total_count);
+                batch_delete_progress_update(job_id, i + 1 + data->preflight_error_count, success_count, error_count, status_msg);
             }
         }
 
         // Mark as complete
-        batch_delete_progress_complete(job_id, success_count, error_count);
+        batch_delete_progress_complete_with_pending(job_id, success_count, error_count, pending_count);
+        audit_batch_delete_job(
+            data, error_count == 0 ? "success" : "failure",
+            error_count == 0 ? "deletions_accepted" : "partial_failure", total_count,
+            success_count, error_count);
         log_info("Batch delete job completed: %s (succeeded: %d, failed: %d)", job_id, success_count, error_count);
 
     } else if (filter && cJSON_IsObject(filter)) {
         // Delete by filter
-        time_t start_time = 0;
-        time_t end_time = 0;
-        char stream_name[256] = {0};
+        time_t start_time = data->start_time;
+        time_t end_time = data->end_time;
         int has_detection = 0;
         char detection_label[256] = {0};
         char tag_filter[512] = {0};
@@ -394,58 +472,27 @@ static void *batch_delete_worker_thread(void *arg) {
         int protected_filter = -1;
 
         // Extract filter parameters
-        cJSON *start = cJSON_GetObjectItem(filter, "start");
-        cJSON *end = cJSON_GetObjectItem(filter, "end");
-        cJSON *stream = cJSON_GetObjectItem(filter, "stream_name");
-        if (!stream) {
-            stream = cJSON_GetObjectItem(filter, "stream");
-        }
+
         cJSON *detection = cJSON_GetObjectItem(filter, "detection");
         cJSON *detection_label_item = cJSON_GetObjectItem(filter, "detection_label");
         cJSON *tag_item = cJSON_GetObjectItem(filter, "tag");
         cJSON *capture_method_item = cJSON_GetObjectItem(filter, "capture_method");
         cJSON *protected_item = cJSON_GetObjectItem(filter, "protected");
 
-        if (start && cJSON_IsString(start)) {
-            struct tm tm = {0};
-            if (strptime(start->valuestring, "%Y-%m-%dT%H:%M:%S", &tm) != NULL ||
-                strptime(start->valuestring, "%Y-%m-%dT%H:%M:%S.000Z", &tm) != NULL ||
-                strptime(start->valuestring, "%Y-%m-%dT%H:%M:%S.000", &tm) != NULL ||
-                strptime(start->valuestring, "%Y-%m-%dT%H:%M:%SZ", &tm) != NULL) {
-                tm.tm_isdst = 0;
-                start_time = timegm(&tm);
-            }
-        }
-
-        if (end && cJSON_IsString(end)) {
-            struct tm tm = {0};
-            if (strptime(end->valuestring, "%Y-%m-%dT%H:%M:%S", &tm) != NULL ||
-                strptime(end->valuestring, "%Y-%m-%dT%H:%M:%S.000Z", &tm) != NULL ||
-                strptime(end->valuestring, "%Y-%m-%dT%H:%M:%S.000", &tm) != NULL ||
-                strptime(end->valuestring, "%Y-%m-%dT%H:%M:%SZ", &tm) != NULL) {
-                tm.tm_isdst = 0;
-                end_time = timegm(&tm);
-            }
-        }
-
-        if (stream && cJSON_IsString(stream)) {
-            strncpy(stream_name, stream->valuestring, sizeof(stream_name) - 1);
-        }
-
         if (detection && cJSON_IsNumber(detection)) {
             has_detection = detection->valueint;
         }
 
         if (detection_label_item && cJSON_IsString(detection_label_item)) {
-            strncpy(detection_label, detection_label_item->valuestring, sizeof(detection_label) - 1);
+            safe_strcpy(detection_label, detection_label_item->valuestring, sizeof(detection_label), 0);
         }
 
         if (tag_item && cJSON_IsString(tag_item)) {
-            strncpy(tag_filter, tag_item->valuestring, sizeof(tag_filter) - 1);
+            safe_strcpy(tag_filter, tag_item->valuestring, sizeof(tag_filter), 0);
         }
 
         if (capture_method_item && cJSON_IsString(capture_method_item)) {
-            strncpy(capture_method_filter, capture_method_item->valuestring, sizeof(capture_method_filter) - 1);
+            safe_strcpy(capture_method_filter, capture_method_item->valuestring, sizeof(capture_method_filter), 0);
         }
 
         if (detection_label[0] != '\0') {
@@ -459,18 +506,31 @@ static void *batch_delete_worker_thread(void *arg) {
             log_info("Batch delete: protected_filter=%d", protected_filter);
         }
 
-        // Get total count
-        int total_count = get_recording_count(start_time, end_time,
-                                            stream_name[0] != '\0' ? stream_name : NULL,
+        const char *camera_scope[MAX_STREAMS];
+        for (int i = 0; i < data->camera_scope_count; i++) camera_scope[i] = data->camera_scope[i];
+
+        // Get total count.  Batch delete must never match a segment that is
+        // still being written, so in-progress rows are excluded here (#482).
+        int total_count = get_recording_count_for_cameras(start_time, end_time,
+                                            NULL,
                                             has_detection,
                                             detection_label[0] != '\0' ? detection_label : NULL,
                                             protected_filter,
-                                            NULL, 0,
+                                            camera_scope, data->camera_scope_count,
                                             tag_filter[0] != '\0' ? tag_filter : NULL,
-                                            capture_method_filter[0] != '\0' ? capture_method_filter : NULL);
+                                            capture_method_filter[0] != '\0' ? capture_method_filter : NULL,
+                                            false);
 
-        if (total_count <= 0) {
+        if (total_count < 0) {
+            batch_delete_progress_error(job_id, "Failed to count recordings");
+            audit_batch_delete_job(data, "error", "query_failed", 0, 0, 0);
+            cJSON_Delete(json);
+            free(data);
+            return NULL;
+        }
+        if (total_count == 0) {
             batch_delete_progress_complete(job_id, 0, 0);
+            audit_batch_delete_job(data, "success", "no_matches", 0, 0, 0);
             cJSON_Delete(json);
             free(data);
             return NULL;
@@ -487,25 +547,37 @@ static void *batch_delete_worker_thread(void *arg) {
         if (!recordings) {
             log_error("Failed to allocate memory for recordings");
             batch_delete_progress_error(job_id, "Failed to allocate memory");
+            audit_batch_delete_job(data, "error", "allocation_failed",
+                                   total_count, 0, 0);
             cJSON_Delete(json);
             free(data);
             return NULL;
         }
 
         // Get all recordings
-        int count = get_recording_metadata_paginated(start_time, end_time,
-                                                  stream_name[0] != '\0' ? stream_name : NULL,
+        int count = get_recording_metadata_paginated_for_cameras(start_time, end_time,
+                                                  NULL,
                                                   has_detection,
                                                   detection_label[0] != '\0' ? detection_label : NULL,
                                                   protected_filter, "id", "asc",
                                                   recordings, total_count, 0,
-                                                  NULL, 0,
+                                                  camera_scope, data->camera_scope_count,
                                                   tag_filter[0] != '\0' ? tag_filter : NULL,
-                                                  capture_method_filter[0] != '\0' ? capture_method_filter : NULL);
+                                                  capture_method_filter[0] != '\0' ? capture_method_filter : NULL,
+                                                  false);
 
-        if (count <= 0) {
+        if (count < 0) {
+            free(recordings);
+            batch_delete_progress_error(job_id, "Failed to load recordings");
+            audit_batch_delete_job(data, "error", "query_failed", total_count, 0, 0);
+            cJSON_Delete(json);
+            free(data);
+            return NULL;
+        }
+        if (count == 0) {
             free(recordings);
             batch_delete_progress_complete(job_id, 0, 0);
+            audit_batch_delete_job(data, "success", "no_matches", 0, 0, 0);
             cJSON_Delete(json);
             free(data);
             return NULL;
@@ -518,39 +590,23 @@ static void *batch_delete_worker_thread(void *arg) {
         for (int i = 0; i < count; i++) {
             uint64_t id = recordings[i].id;
 
-            // Save file path before deleting from database
-            char file_path_copy[256];
-            strncpy(file_path_copy, recordings[i].file_path, sizeof(file_path_copy) - 1);
-            file_path_copy[sizeof(file_path_copy) - 1] = '\0';
 
             // Delete from database FIRST
-            if (delete_recording_metadata(id) != 0) {
+            int deletion = storage_recording_delete(id, "batch deletion", NULL);
+            if (deletion < 0) {
                 log_error("Failed to delete recording from database: %llu", (unsigned long long)id);
                 error_count++;
             } else {
-                // Then delete the file from disk.
-                // Attempt unlink directly instead of stat-then-unlink to avoid TOCTOU (#38).
-                if (unlink(file_path_copy) != 0) {
-                    if (errno == ENOENT) {
-                        log_warn("Recording file does not exist: %s (already deleted or never created)",
-                                file_path_copy);
-                    } else {
-                        log_warn("Failed to delete recording file: %s (error: %s)",
-                                file_path_copy, strerror(errno));
-                    }
-                } else {
-                    log_info("Deleted recording file: %s", file_path_copy);
-                }
-
                 // Delete associated thumbnails
                 delete_recording_thumbnails(id);
 
                 // Update stream storage cache so System page stats stay current.
-                update_stream_storage_cache_remove_recording(recordings[i].stream_name,
+                if (deletion == 0) update_stream_storage_cache_remove_recording(recordings[i].stream_name,
                                                              recordings[i].size_bytes);
 
                 success_count++;
-                log_info("Successfully deleted recording: %llu", (unsigned long long)id);
+                if (deletion == 1) pending_count++;
+                log_info("Accepted recording deletion: %llu", (unsigned long long)id);
             }
 
             // Update progress every 10 recordings or on last recording
@@ -562,11 +618,16 @@ static void *batch_delete_worker_thread(void *arg) {
         }
 
         free(recordings);
-        batch_delete_progress_complete(job_id, success_count, error_count);
+        batch_delete_progress_complete_with_pending(job_id, success_count, error_count, pending_count);
+        audit_batch_delete_job(
+            data, error_count == 0 ? "success" : "failure",
+            error_count == 0 ? "deletions_accepted" : "partial_failure", count,
+            success_count, error_count);
         log_info("Batch delete job completed: %s (succeeded: %d, failed: %d)", job_id, success_count, error_count);
     } else {
         log_error("Invalid request format");
         batch_delete_progress_error(job_id, "Invalid request format");
+        audit_batch_delete_job(data, "failure", "invalid_request", 0, 0, 0);
     }
 
     // Cleanup
@@ -574,6 +635,211 @@ static void *batch_delete_worker_thread(void *arg) {
     free(data);
 
     return NULL;
+}
+
+static int authorize_batch_delete_ids(const user_t *user, cJSON *json,
+                                      int *failure_count,
+                                      http_response_t *res) {
+    cJSON *ids = cJSON_GetObjectItemCaseSensitive(json, "ids");
+    cJSON *authorized = cJSON_CreateArray();
+    if (!authorized) {
+        http_response_set_json_error(res, 500, "Failed to authorize batch");
+        return 0;
+    }
+
+    *failure_count = 0;
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, ids) {
+        uint64_t id;
+        if (!recording_id_parse_json(item, &id)) {
+            (*failure_count)++;
+            continue;
+        }
+        recording_metadata_t recording;
+        if (get_recording_metadata_by_id(id, &recording) != 0) {
+            (*failure_count)++;
+            continue;
+        }
+        authorization_evaluation_t evaluation;
+        int result = httpd_evaluate_camera_identity_action(
+            user, AUTHZ_RECORDING_DELETE, recording.camera_uuid, recording.stream_name, &evaluation);
+        if (result < 0) {
+            cJSON_Delete(authorized);
+            http_response_set_json_error(
+                res, 500, "Authorization policy evaluation failed");
+            return 0;
+        }
+        if (result > 0 || evaluation.decision != AUTHZ_DECISION_ALLOW) {
+            cJSON_Delete(authorized);
+            http_response_set_json_error(res, 403, "Forbidden");
+            return 0;
+        }
+        cJSON *copy = cJSON_Duplicate(item, true);
+        if (!copy || !cJSON_AddItemToArray(authorized, copy)) {
+            cJSON_Delete(copy);
+            cJSON_Delete(authorized);
+            http_response_set_json_error(res, 500, "Failed to authorize batch");
+            return 0;
+        }
+    }
+
+    cJSON_DeleteItemFromObjectCaseSensitive(json, "ids");
+    cJSON_AddItemToObject(json, "ids", authorized);
+    return 1;
+}
+
+/* Missing bounds are unbounded. Supplied bounds must never silently become zero. */
+static bool parse_delete_time_bound(const cJSON *item, time_t *value) {
+    *value = 0;
+    if (!item) return true;
+    if (!cJSON_IsString(item) || !item->valuestring) return false;
+    const char *text = item->valuestring;
+    size_t length = strlen(text);
+    if (length < 19 || length > 64) return false;
+    for (size_t i = 0; i < 19; i++) {
+        char separator = i == 4 || i == 7 ? '-' : i == 10 ? 'T' : i == 13 || i == 16 ? ':' : 0;
+        if (separator ? text[i] != separator : text[i] < '0' || text[i] > '9') return false;
+    }
+    struct tm parsed = {0};
+    char *end = strptime(text, "%Y-%m-%dT%H:%M:%S", &parsed);
+    if (!end) return false;
+    if (*end == '.') {
+        end++;
+        if (*end < '0' || *end > '9') return false;
+        while (*end >= '0' && *end <= '9') end++;
+    }
+    if (*end == 'Z') end++;
+    if (*end) return false;
+    struct tm original = parsed;
+    time_t result = timegm(&parsed);
+    struct tm normalized;
+    if (result <= 0 || !gmtime_r(&result, &normalized) ||
+        normalized.tm_year != original.tm_year || normalized.tm_mon != original.tm_mon ||
+        normalized.tm_mday != original.tm_mday || normalized.tm_hour != original.tm_hour ||
+        normalized.tm_min != original.tm_min || normalized.tm_sec != original.tm_sec) return false;
+    *value = result;
+    return true;
+}
+
+/* Validate every supplied selector before an ignored field can widen deletion. */
+static bool validate_batch_delete_filter(const cJSON *filter) {
+    static const struct { const char *name; size_t max_length; bool numeric; } fields[] = {
+        {"start", 64, false}, {"end", 64, false},
+        {"stream", 255, false}, {"stream_name", 255, false},
+        {"collection_uuid", CAMERA_UUID_STRING_SIZE - 1, false},
+        {"detection", 0, true}, {"protected", 0, true},
+        {"detection_label", 255, false}, {"tag", 511, false}, {"capture_method", 127, false},
+    };
+    const cJSON *item;
+    cJSON_ArrayForEach(item, filter) {
+        if (!item->string) return false;
+        size_t field = 0;
+        for (; field < sizeof(fields) / sizeof(fields[0]); field++) {
+            // Date bounds retain the case-insensitive spelling accepted historically.
+            if ((field < 2 ? strcasecmp(item->string, fields[field].name)
+                           : strcmp(item->string, fields[field].name)) == 0) break;
+        }
+        if (field == sizeof(fields) / sizeof(fields[0])) return false;
+        for (const cJSON *prior = filter->child; prior != item; prior = prior->next) {
+            if (strcasecmp(prior->string, item->string) == 0) return false;
+        }
+        if (fields[field].numeric) {
+            if (!cJSON_IsNumber(item) ||
+                (item->valuedouble != -1 && item->valuedouble != 0 && item->valuedouble != 1)) return false;
+        } else {
+            if (!cJSON_IsString(item) || !item->valuestring ||
+                strlen(item->valuestring) > fields[field].max_length) return false;
+            bool has_value = false;
+            for (const unsigned char *p = (const unsigned char *)item->valuestring; *p; p++) {
+                if (*p != ',' && !isspace(*p)) has_value = true;
+            }
+            if (!has_value) return false;
+        }
+    }
+    // These are aliases, not two independent selectors; never silently prefer one.
+    return !(cJSON_HasObjectItem(filter, "stream") && cJSON_HasObjectItem(filter, "stream_name"));
+}
+
+static int authorize_batch_delete_filter(const user_t *user,
+    const cJSON *filter, http_response_t *res,
+    char camera_scope[][CAMERA_UUID_STRING_SIZE], int *scope_count) {
+    *scope_count = 0;
+    cJSON *stream = cJSON_GetObjectItemCaseSensitive(filter, "stream_name");
+    if (!stream) stream = cJSON_GetObjectItemCaseSensitive(filter, "stream");
+    bool has_stream = cJSON_IsString(stream) && stream->valuestring[0];
+    if (!has_stream) {
+        /* Open-ended jobs still require all-fleet authority, but their
+         * membership is frozen before dispatch rather than re-resolved later. */
+        authorization_evaluation_t evaluation;
+        if (authorization_evaluate(user, AUTHZ_RECORDING_DELETE, NULL, &evaluation) != 0) {
+            http_response_set_json_error(res, 500, "Authorization policy evaluation failed");
+            return 0;
+        }
+        if (evaluation.decision != AUTHZ_DECISION_ALLOW) {
+            http_response_set_json_error(res, 403, "Forbidden");
+            return 0;
+        }
+    }
+    char names[256] = {0};
+    if (has_stream && strlen(stream->valuestring) >= sizeof(names)) {
+        http_response_set_json_error(res, 400, "Stream filter is too long");
+        return 0;
+    }
+    if (has_stream) safe_strcpy(names, stream->valuestring, sizeof(names), 0);
+    fleet_camera_t *cameras = NULL;
+    int count = 0;
+    if (db_fleet_camera_load_readonly(&cameras, &count) != 0 || count > MAX_STREAMS ||
+        authorization_filter_cameras(user, AUTHZ_RECORDING_DELETE, cameras, &count) != 0) {
+        free(cameras);
+        http_response_set_json_error(res, 500, "Authorization policy evaluation failed");
+        return 0;
+    }
+    bool selected[MAX_STREAMS] = {false};
+    if (has_stream) {
+        char *saveptr = NULL;
+        bool any_name = false;
+        for (char *name = strtok_r(names, ",", &saveptr); name; name = strtok_r(NULL, ",", &saveptr)) {
+            name = trim_ascii_whitespace(name);
+            bool found = false;
+            for (int i = 0; i < count; i++) {
+                if (strcmp(name, cameras[i].name) == 0) { selected[i] = true; found = true; }
+            }
+            if (!found) {
+                free(cameras);
+                http_response_set_json_error(res, 403, "Forbidden");
+                return 0;
+            }
+            any_name = true;
+        }
+        if (!any_name) {
+            free(cameras);
+            http_response_set_json_error(res, 400, "Invalid stream filter");
+            return 0;
+        }
+    } else {
+        for (int i = 0; i < count; i++) selected[i] = true;
+    }
+    camera_collection_filter_t collection = {0};
+    cJSON *collection_item = cJSON_GetObjectItemCaseSensitive(filter, "collection_uuid");
+    bool has_collection = cJSON_IsString(collection_item) && collection_item->valuestring[0];
+    if (has_collection) {
+        camera_collection_filter_result_t result = camera_collection_filter_load(collection_item->valuestring, user, &collection);
+        if (result != CAMERA_COLLECTION_FILTER_OK) {
+            free(cameras);
+            camera_collection_filter_free(&collection);
+            http_response_set_json_error(res, result == CAMERA_COLLECTION_FILTER_NOT_FOUND ? 404 : 500,
+                result == CAMERA_COLLECTION_FILTER_NOT_FOUND ? "Collection not found" : "Failed to load collection members");
+            return 0;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (selected[i] && (!has_collection || camera_collection_filter_matches(&collection, &cameras[i]))) {
+            safe_strcpy(camera_scope[(*scope_count)++], cameras[i].camera_uuid, CAMERA_UUID_STRING_SIZE, 0);
+        }
+    }
+    camera_collection_filter_free(&collection);
+    free(cameras);
+    return 1;
 }
 
 /**
@@ -584,10 +850,9 @@ static void *batch_delete_worker_thread(void *arg) {
 void handle_batch_delete_recordings(const http_request_t *req, http_response_t *res) {
     log_info("Handling POST /api/recordings/batch-delete request");
 
-    // Check authentication and permissions
-    if (!check_delete_permission(req)) {
-        log_error("Permission denied for batch delete");
-        http_response_set_json_error(res, 403, "Permission denied: Only admin and regular users can delete recordings");
+    user_t user;
+    if (!httpd_check_action_access(req, &user)) {
+        http_response_set_json_error(res, 401, "Unauthorized");
         return;
     }
 
@@ -606,6 +871,10 @@ void handle_batch_delete_recordings(const http_request_t *req, http_response_t *
     // Determine total count for job creation
     int total_count = 0;
 
+    int preflight_error_count = 0;
+    time_t start_time = 0, end_time = 0;
+    char camera_scope[MAX_STREAMS][CAMERA_UUID_STRING_SIZE] = {{0}};
+    int camera_scope_count = 0;
     if (ids_array && cJSON_IsArray(ids_array)) {
         // Delete by IDs
         total_count = cJSON_GetArraySize(ids_array);
@@ -615,9 +884,32 @@ void handle_batch_delete_recordings(const http_request_t *req, http_response_t *
             http_response_set_json_error(res, 400, "Empty 'ids' array");
             return;
         }
+        if (!authorize_batch_delete_ids(&user, json,
+                                        &preflight_error_count, res)) {
+            cJSON_Delete(json);
+            return;
+        }
     } else if (filter && cJSON_IsObject(filter)) {
         // Delete by filter - total count will be determined by worker thread
         total_count = 0;
+
+        if (!validate_batch_delete_filter(filter)) {
+            cJSON_Delete(json);
+            http_response_set_json_error(res, 400, "Unknown, duplicate, or invalid deletion filter field");
+            return;
+        }
+        if (!authorize_batch_delete_filter(&user, filter, res, camera_scope, &camera_scope_count)) {
+            cJSON_Delete(json);
+            return;
+        }
+        // cJSON_GetObjectItem is case-insensitive; duplicate date aliases were rejected above.
+        if (!parse_delete_time_bound(cJSON_GetObjectItem(filter, "start"), &start_time) ||
+            !parse_delete_time_bound(cJSON_GetObjectItem(filter, "end"), &end_time) ||
+            (start_time && end_time && start_time > end_time)) {
+            cJSON_Delete(json);
+            http_response_set_json_error(res, 400, "Invalid deletion date range");
+            return;
+        }
     } else {
         log_error("Request must contain either 'ids' array or 'filter' object");
         cJSON_Delete(json);
@@ -627,7 +919,10 @@ void handle_batch_delete_recordings(const http_request_t *req, http_response_t *
 
     // Create a batch delete job
     char job_id[64];
-    if (batch_delete_progress_create_job(total_count, job_id) != 0) {
+    const char *owner_token_uuid = user.authenticated_via_scoped_token
+        ? user.api_token_uuid : NULL;
+    if (batch_delete_progress_create_job_for_principal(
+            total_count, user.id, owner_token_uuid, job_id) != 0) {
         log_error("Failed to create batch delete job");
         cJSON_Delete(json);
         http_response_set_json_error(res, 500, "Failed to create batch delete job");
@@ -646,9 +941,31 @@ void handle_batch_delete_recordings(const http_request_t *req, http_response_t *
         return;
     }
 
-    strncpy(thread_data->job_id, job_id, sizeof(thread_data->job_id) - 1);
-    thread_data->job_id[sizeof(thread_data->job_id) - 1] = '\0';
+    memset(thread_data, 0, sizeof(*thread_data));
+    safe_strcpy(thread_data->job_id, job_id, sizeof(thread_data->job_id), 0);
     thread_data->json = json;  // Transfer ownership to thread
+    thread_data->preflight_error_count = preflight_error_count;
+    thread_data->start_time = start_time;
+    thread_data->end_time = end_time;
+    thread_data->camera_scope_count = camera_scope_count;
+    memcpy(thread_data->camera_scope, camera_scope, sizeof(camera_scope));
+    thread_data->owner_user_id = user.id;
+    safe_strcpy(thread_data->owner_username, user.username,
+                sizeof(thread_data->owner_username), 0);
+    safe_strcpy(thread_data->owner_auth_method, user.authentication_method,
+                sizeof(thread_data->owner_auth_method), 0);
+    if (user.authenticated_via_scoped_token) {
+        safe_strcpy(thread_data->owner_api_token_uuid, user.api_token_uuid,
+                    sizeof(thread_data->owner_api_token_uuid), 0);
+    }
+    safe_strcpy(thread_data->audit_request_id, req->request_id,
+                sizeof(thread_data->audit_request_id), 0);
+    if (httpd_get_effective_client_ip(req, thread_data->audit_client_ip,
+                                      sizeof(thread_data->audit_client_ip)) !=
+        0) {
+        safe_strcpy(thread_data->audit_client_ip, req->client_ip,
+                    sizeof(thread_data->audit_client_ip), 0);
+    }
 
     // Spawn worker thread
     pthread_t thread;
@@ -659,6 +976,8 @@ void handle_batch_delete_recordings(const http_request_t *req, http_response_t *
     if (pthread_create(&thread, &attr, batch_delete_worker_thread, thread_data) != 0) {
         log_error("Failed to create worker thread");
         batch_delete_progress_error(job_id, "Failed to create worker thread");
+        audit_batch_delete_job(thread_data, "error", "worker_start_failed",
+                               total_count, 0, preflight_error_count);
         cJSON_Delete(json);
         free(thread_data);
         pthread_attr_destroy(&attr);
@@ -697,6 +1016,12 @@ void handle_batch_delete_recordings(const http_request_t *req, http_response_t *
 void handle_batch_delete_progress(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/recordings/batch-delete/progress request");
 
+    user_t user;
+    if (!httpd_check_action_access(req, &user)) {
+        http_response_set_json_error(res, 401, "Unauthorized");
+        return;
+    }
+
     // Extract job ID from URL
     // URL format: /api/recordings/batch-delete/progress/:job_id
     char job_id[64] = {0};
@@ -712,6 +1037,13 @@ void handle_batch_delete_progress(const http_request_t *req, http_response_t *re
     batch_delete_progress_t progress;
     if (batch_delete_progress_get(job_id, &progress) != 0) {
         log_error("Job not found: %s", job_id);
+        http_response_set_json_error(res, 404, "Job not found");
+        return;
+    }
+    const char *request_token_uuid = user.authenticated_via_scoped_token
+        ? user.api_token_uuid : "";
+    if (progress.owner_user_id != user.id ||
+        strcmp(progress.owner_api_token_uuid, request_token_uuid) != 0) {
         http_response_set_json_error(res, 404, "Job not found");
         return;
     }
@@ -750,6 +1082,7 @@ void handle_batch_delete_progress(const http_request_t *req, http_response_t *re
     cJSON_AddNumberToObject(response, "total", progress.total);
     cJSON_AddNumberToObject(response, "current", progress.current);
     cJSON_AddNumberToObject(response, "succeeded", progress.succeeded);
+    cJSON_AddNumberToObject(response, "pending_deletions", progress.pending_deletions);
     cJSON_AddNumberToObject(response, "failed", progress.failed);
     cJSON_AddStringToObject(response, "status_message", progress.status_message);
 
@@ -777,4 +1110,3 @@ void handle_batch_delete_progress(const http_request_t *req, http_response_t *re
     free(json_str);
     cJSON_Delete(response);
 }
-

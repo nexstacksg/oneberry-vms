@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
@@ -16,11 +23,15 @@
 #include <netdb.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <netinet/in.h>
+#include <netpacket/packet.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sqlite3.h>
 #include <curl/curl.h>
 #include <uv.h>
@@ -33,18 +44,27 @@
 #include <libswresample/swresample.h>
 
 #include "web/api_handlers.h"
+#include "web/api_handlers_health.h"
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
+#include "web/audit_log.h"
 #define LOG_COMPONENT "SystemAPI"
 #include "core/logger.h"
+#include "core/observation_diagnostics.h"
 #include "core/config.h"
+#include "core/path_utils.h"
 #include "core/version.h"
 #include "core/shutdown_coordinator.h"
+#include "utils/strings.h"
 #include "video/stream_manager.h"
+#ifdef HAVE_LITERT
+#include "video/detection/litert_engine.h"
+#endif
 #include "database/db_streams.h"
 #include "database/db_recordings.h"
 #include "storage/storage_manager_streams.h"
 #include "storage/storage_manager_streams_cache.h"
+#include "telemetry/system_health.h"
 
 #ifdef USE_GO2RTC
 #include "video/go2rtc/go2rtc_api.h"
@@ -56,6 +76,111 @@ extern bool get_go2rtc_memory_usage(unsigned long long *memory_usage);
 // External declarations
 extern bool daemon_mode;
 
+#define SYSTEM_RECORDING_AGGREGATE_TTL_SECONDS 30
+#define SYSTEM_INFO_RESPONSE_TTL_SECONDS 15
+
+typedef struct {
+    pthread_mutex_t mutex;
+    time_t refreshed_at;
+    int count;
+    int64_t bytes;
+} system_recording_aggregate_cache_t;
+
+static system_recording_aggregate_cache_t recording_aggregate_cache = {
+    .mutex = PTHREAD_MUTEX_INITIALIZER,
+    .refreshed_at = 0,
+    .count = 0,
+    .bytes = 0,
+};
+
+static pthread_mutex_t system_info_response_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char *system_info_response_json = NULL;
+static time_t system_info_response_refreshed_at = 0;
+static uint64_t system_info_response_snapshot_sequence = 0;
+
+static const system_health_observation_t *find_health_observation(
+    const system_health_snapshot_t *snapshot, const char *metric,
+    const char *resource) {
+    if (!snapshot || !metric) return NULL;
+    for (size_t index = 0; index < snapshot->observation_count; ++index) {
+        const system_health_observation_t *item = &snapshot->observations[index];
+        if (strcmp(item->metric, metric) == 0 &&
+            (!resource || strcmp(item->resource_id, resource) == 0))
+            return item;
+    }
+    return NULL;
+}
+
+static const system_health_observation_t *find_effective_health_observation(
+    const system_health_snapshot_t *snapshot, const char *container_metric,
+    const char *host_metric) {
+    // Prefer the container-scoped observation only when it actually has a
+    // value -- not merely when one exists. linux_cgroup.c's collector picks
+    // CONTAINER vs. HOST scope for a whole batch of metrics (cpu, memory,
+    // pids) based on whether *any* of them has a real, finite limit; systemd
+    // gives every unit a default (non-"max") TasksMax=, so a completely
+    // unconstrained host (no CPUQuota=/MemoryMax=) still gets bumped to
+    // CONTAINER scope purely because of that unrelated pids limit. Its
+    // cpu.usage_ratio/memory.limit_bytes/etc. observations still get
+    // emitted under "container.*" in that case, just marked unavailable
+    // (unsupported/unlimited) -- and since find_health_observation() matches
+    // on existence, not availability, this lookup used to latch onto that
+    // permanently-unavailable container observation and never fall back to
+    // the perfectly good host.cpu.busy_ratio/host.memory.* figures at all.
+    const system_health_observation_t *container_item = find_health_observation(
+        snapshot, container_metric, NULL);
+    if (container_item &&
+        container_item->capability == SYSTEM_HEALTH_CAPABILITY_AVAILABLE)
+        return container_item;
+    const system_health_observation_t *host_item = find_health_observation(
+        snapshot, host_metric, NULL);
+    return host_item ? host_item : container_item;
+}
+
+static bool health_observation_value(
+    const system_health_observation_t *observation, double *value) {
+    if (!observation || !observation->value_valid ||
+        observation->capability != SYSTEM_HEALTH_CAPABILITY_AVAILABLE)
+        return false;
+    *value = observation->value;
+    return true;
+}
+
+static void add_health_number(cJSON *object, const char *name,
+                              const system_health_observation_t *observation,
+                              double scale) {
+    double value;
+    if (health_observation_value(observation, &value))
+        cJSON_AddNumberToObject(object, name, value * scale);
+    else
+        cJSON_AddNullToObject(object, name);
+}
+
+static const char *health_capability(
+    const system_health_observation_t *observation) {
+    return observation
+        ? system_health_capability_name(observation->capability) : "error";
+}
+
+static void get_cached_recording_aggregates(int *count, int64_t *bytes) {
+    time_t now = time(NULL);
+    pthread_mutex_lock(&recording_aggregate_cache.mutex);
+    if (recording_aggregate_cache.refreshed_at == 0 ||
+        now - recording_aggregate_cache.refreshed_at >=
+            SYSTEM_RECORDING_AGGREGATE_TTL_SECONDS) {
+        int refreshed_count = get_recording_count(
+            0, 0, NULL, 0, NULL, -1, NULL, 0, NULL, NULL, false);
+        int64_t refreshed_bytes = get_stream_storage_bytes(NULL);
+        if (refreshed_count >= 0) recording_aggregate_cache.count = refreshed_count;
+        if (refreshed_bytes >= 0) recording_aggregate_cache.bytes = refreshed_bytes;
+        recording_aggregate_cache.refreshed_at = now;
+    }
+    *count = recording_aggregate_cache.count;
+    *bytes = recording_aggregate_cache.bytes;
+    pthread_mutex_unlock(&recording_aggregate_cache.mutex);
+}
+
+// Copies the src string after removing whitespace and single- or double-quotes.
 static void trim_copy_value(char *dest, size_t dest_size, const char *src) {
     if (!dest || dest_size == 0) {
         return;
@@ -66,26 +191,30 @@ static void trim_copy_value(char *dest, size_t dest_size, const char *src) {
         return;
     }
 
-    while (*src && isspace((unsigned char)*src)) {
-        src++;
+    const char *start = ltrim_pos(src);
+    if (*start == '\0') {
+        return;
+    }
+    // rtrim_pos returns an exclusive end pointer (one past last non-whitespace).
+    const char *end = rtrim_pos(src, 0);
+
+    if (end <= start) {
+        return;
     }
 
-    size_t len = strlen(src);
-    while (len > 0 && isspace((unsigned char)src[len - 1])) {
-        len--;
+    if ((end - start) >= 2 &&
+        ((*start == '"' && *(end - 1) == '"') ||
+         (*start == '\'' && *(end - 1) == '\''))) {
+        start++;
+        end--;
     }
 
-    if (len >= 2 && ((src[0] == '"' && src[len - 1] == '"') ||
-                     (src[0] == '\'' && src[len - 1] == '\''))) {
-        src++;
-        len -= 2;
-    }
-
+    size_t len = (size_t)(end - start);
     if (len >= dest_size) {
         len = dest_size - 1;
     }
 
-    memcpy(dest, src, len);
+    memcpy(dest, start, len);
     dest[len] = '\0';
 }
 
@@ -150,6 +279,102 @@ static void format_triplet_version(unsigned version_int, char *buffer, size_t bu
              AV_VERSION_MICRO(version_int));
 }
 
+#define SYSTEM_INFO_MAX_INTERFACES 64
+
+typedef struct {
+    char name[IFNAMSIZ];
+    char ipv4[INET_ADDRSTRLEN];
+    char ipv6[INET6_ADDRSTRLEN];
+    char mac[18];
+    bool ipv6_link_local;
+    unsigned int flags;
+} system_info_interface_t;
+
+static system_info_interface_t *find_or_add_interface(
+    system_info_interface_t *list, size_t *count, const char *name) {
+    for (size_t i = 0; i < *count; ++i) {
+        if (strcmp(list[i].name, name) == 0) return &list[i];
+    }
+    if (*count >= SYSTEM_INFO_MAX_INTERFACES) return NULL;
+    system_info_interface_t *entry = &list[(*count)++];
+    memset(entry, 0, sizeof(*entry));
+    safe_strcpy(entry->name, name, sizeof(entry->name), 0);
+    return entry;
+}
+
+/* Host interface list for the admin-only System page. The health snapshot
+ * only carries hashed interface IDs and carrier state, so read names,
+ * addresses and MACs directly. Loopback is omitted, as are interfaces that
+ * are administratively down with no address (e.g. unused sit0/ip6tnl0). */
+static void add_network_interfaces_json(cJSON *interfaces) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) {
+        log_warn("getifaddrs failed: %s", strerror(errno));
+        return;
+    }
+
+    system_info_interface_t list[SYSTEM_INFO_MAX_INTERFACES];
+    size_t count = 0;
+    for (const struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        system_info_interface_t *entry =
+            find_or_add_interface(list, &count, ifa->ifa_name);
+        if (!entry) continue;
+        entry->flags |= ifa->ifa_flags;
+        if (!ifa->ifa_addr) continue;
+
+        int family = ifa->ifa_addr->sa_family;
+        if (family == AF_INET && !entry->ipv4[0]) {
+            const struct sockaddr_in *in = (const struct sockaddr_in *)ifa->ifa_addr;
+            inet_ntop(AF_INET, &in->sin_addr, entry->ipv4, sizeof(entry->ipv4));
+        } else if (family == AF_INET6) {
+            const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+            bool link_local = IN6_IS_ADDR_LINKLOCAL(&in6->sin6_addr);
+            // Prefer the first routable address over link-local fe80::/10
+            if (!entry->ipv6[0] || (entry->ipv6_link_local && !link_local)) {
+                inet_ntop(AF_INET6, &in6->sin6_addr, entry->ipv6, sizeof(entry->ipv6));
+                entry->ipv6_link_local = link_local;
+            }
+        } else if (family == AF_PACKET) {
+            const struct sockaddr_ll *ll = (const struct sockaddr_ll *)ifa->ifa_addr;
+            bool nonzero = false;
+            for (int i = 0; i < ll->sll_halen && i < 6; ++i) {
+                if (ll->sll_addr[i]) nonzero = true;
+            }
+            if (ll->sll_halen == 6 && nonzero) {
+                snprintf(entry->mac, sizeof(entry->mac),
+                         "%02x:%02x:%02x:%02x:%02x:%02x",
+                         ll->sll_addr[0], ll->sll_addr[1], ll->sll_addr[2],
+                         ll->sll_addr[3], ll->sll_addr[4], ll->sll_addr[5]);
+            }
+        }
+    }
+    freeifaddrs(ifaddr);
+
+    for (size_t i = 0; i < count; ++i) {
+        const system_info_interface_t *entry = &list[i];
+        bool has_ipv6 = entry->ipv6[0] && !entry->ipv6_link_local;
+        const char *address = entry->ipv4[0] ? entry->ipv4
+                            : has_ipv6 ? entry->ipv6 : NULL;
+        if (!(entry->flags & IFF_UP) && !address) continue;
+
+        cJSON *iface = cJSON_CreateObject();
+        if (!iface) continue;
+        cJSON_AddStringToObject(iface, "name", entry->name);
+        if (address)
+            cJSON_AddStringToObject(iface, "address", address);
+        else
+            cJSON_AddNullToObject(iface, "address");
+        if (entry->ipv4[0] && has_ipv6)
+            cJSON_AddStringToObject(iface, "ipv6", entry->ipv6);
+        cJSON_AddStringToObject(iface, "mac", entry->mac[0] ? entry->mac : "Unavailable");
+        // IFF_RUNNING reflects operational state (carrier), not just admin-up
+        cJSON_AddBoolToObject(iface, "up", (entry->flags & IFF_RUNNING) != 0);
+        cJSON_AddStringToObject(iface, "capability", "available");
+        cJSON_AddItemToArray(interfaces, iface);
+    }
+}
+
 static void add_versions_to_json(cJSON *info) {
     if (!info) {
         return;
@@ -180,15 +405,15 @@ static void add_versions_to_json(cJSON *info) {
         char os_version[256] = {0};
 
         if (read_os_release_value("PRETTY_NAME", pretty_name, sizeof(pretty_name))) {
-            snprintf(os_version, sizeof(os_version), "%s", pretty_name);
+            safe_strcpy(os_version, pretty_name, sizeof(os_version), 0);
         } else if (read_os_release_value("NAME", name, sizeof(name))) {
             if (read_os_release_value("VERSION_ID", version_id, sizeof(version_id))) {
                 snprintf(os_version, sizeof(os_version), "%s %s", name, version_id);
             } else {
-                snprintf(os_version, sizeof(os_version), "%s", name);
+                safe_strcpy(os_version, name, sizeof(os_version), 0);
             }
         } else {
-            snprintf(os_version, sizeof(os_version), "%s", system_info.sysname);
+            safe_strcpy(os_version, system_info.sysname, sizeof(os_version), 0);
         }
 
         snprintf(details, sizeof(details), "%s %s • %s",
@@ -224,7 +449,7 @@ static void add_versions_to_json(cJSON *info) {
             snprintf(curl_details, sizeof(curl_details), "%s • zlib %s",
                      curl_info->ssl_version, curl_info->libz_version);
         } else if (curl_info->ssl_version) {
-            snprintf(curl_details, sizeof(curl_details), "%s", curl_info->ssl_version);
+            safe_strcpy(curl_details, curl_info->ssl_version, sizeof(curl_details), 0);
         } else if (curl_info->libz_version) {
             snprintf(curl_details, sizeof(curl_details), "zlib %s", curl_info->libz_version);
         }
@@ -232,7 +457,16 @@ static void add_versions_to_json(cJSON *info) {
     }
 
     char mbedtls_version[64] = {0};
+#if defined(MBEDTLS_VERSION_C)
+    // Runtime query reports the version of the library actually linked
     mbedtls_version_get_string_full(mbedtls_version);
+#elif defined(MBEDTLS_VERSION_STRING_FULL)
+    // MBEDTLS_VERSION_C may be disabled in trimmed builds (e.g. buildroot
+    // cross-compiles); fall back to the compile-time version string
+    safe_strcpy(mbedtls_version, MBEDTLS_VERSION_STRING_FULL, sizeof(mbedtls_version), 0);
+#else
+    safe_strcpy(mbedtls_version, "Unknown", sizeof(mbedtls_version), 0);
+#endif
     add_version_entry(items, "mbedTLS", "Library", mbedtls_version, NULL);
 
     add_version_entry(items, "libuv", "Library", uv_version_string(), NULL);
@@ -241,6 +475,9 @@ static void add_versions_to_json(cJSON *info) {
     snprintf(llhttp_version, sizeof(llhttp_version), "%d.%d.%d",
              LLHTTP_VERSION_MAJOR, LLHTTP_VERSION_MINOR, LLHTTP_VERSION_PATCH);
     add_version_entry(items, "llhttp", "Library", llhttp_version, NULL);
+
+    add_version_entry(items, "FFmpeg", "Library", av_version_info(),
+                      "Linked FFmpeg runtime");
 
     char version_buf[32] = {0};
     format_triplet_version(avformat_version(), version_buf, sizeof(version_buf));
@@ -262,11 +499,22 @@ static void add_versions_to_json(cJSON *info) {
     cJSON_AddItemToObject(info, "versions", versions);
 }
 
+// Match argv[0], not arbitrary arguments containing the detector name.
+// /proc/PID/comm truncates names to 15 bytes, so it cannot identify this name.
+static bool is_detector_command(const char *cmdline, size_t bytes) {
+    if (!cmdline || !memchr(cmdline, '\0', bytes)) {
+        return false; // Empty reads or a truncated executable path.
+    }
+    const char *name = strrchr(cmdline, '/');
+    return strcmp(name ? name + 1 : cmdline, "light-object-detect") == 0;
+}
+
 /**
  * @brief Get memory usage of light-object-detect process
  *
  * @param memory_usage Pointer to store memory usage in bytes
- * @return true if successful, false otherwise (process not running)
+ * @return true when memory usage is known, including zero when the optional
+ *         detector is not running; false when usage could not be inspected
  */
 static bool get_detector_memory_usage(unsigned long long *memory_usage) {
     if (!memory_usage) {
@@ -298,16 +546,11 @@ static bool get_detector_memory_usage(unsigned long long *memory_usage) {
         FILE *cf = fopen(cmdline_path, "r");
         if (!cf) continue;
 
-        char cmdline[512] = {0};
-        size_t bytes = fread(cmdline, 1, sizeof(cmdline) - 1, cf);
+        char cmdline[PATH_MAX];
+        size_t bytes = fread(cmdline, 1, sizeof(cmdline), cf);
         fclose(cf);
 
-        // cmdline fields are NUL-separated — replace with spaces for strstr
-        for (size_t i = 0; i < bytes; i++) {
-            if (cmdline[i] == '\0') cmdline[i] = ' ';
-        }
-
-        if (strstr(cmdline, "light-object-detect")) {
+        if (is_detector_command(cmdline, bytes)) {
             pid = candidate;
             break;
         }
@@ -315,8 +558,11 @@ static bool get_detector_memory_usage(unsigned long long *memory_usage) {
     closedir(proc_dir);
 
     if (pid <= 0) {
-        log_debug("No light-object-detect process found");
-        return false;
+        /* Object detection is optional.  An absent detector has a known RSS
+         * contribution of zero; reporting it as unavailable makes the System
+         * page imply that a healthy LightNVR installation is incomplete. */
+        log_debug("No light-object-detect process found; memory usage is zero");
+        return true;
     }
 
     // Get memory usage from /proc/{pid}/status
@@ -373,44 +619,6 @@ static bool read_ull_from_file(const char *path, unsigned long long *out) {
     }
     fclose(fp);
     return ok;
-}
-
-/**
- * Read a memory value from /proc/meminfo. Values are returned in bytes.
- */
-static bool read_meminfo_bytes(const char *key, unsigned long long *out) {
-    if (!key || !out) {
-        return false;
-    }
-
-    FILE *fp = fopen("/proc/meminfo", "r");
-    if (!fp) {
-        return false;
-    }
-
-    char line[256];
-    size_t key_len = strlen(key);
-    bool found = false;
-
-    while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, key, key_len) == 0 && line[key_len] == ':') {
-            char *ptr = line + key_len + 1;
-            while (*ptr == ' ' || *ptr == '\t') {
-                ptr++;
-            }
-
-            char *endptr;
-            unsigned long long value_kb = strtoull(ptr, &endptr, 10);
-            if (endptr != ptr) {
-                *out = value_kb * 1024ULL;
-                found = true;
-            }
-            break;
-        }
-    }
-
-    fclose(fp);
-    return found;
 }
 
 /**
@@ -496,300 +704,44 @@ static int get_effective_cpu_cores(int *out_millicores) {
 }
 
 /**
- * Get the effective memory limit for this process (in bytes).
- *
- * Checks cgroup v2 (memory.max) then cgroup v1 (memory.limit_in_bytes).
- * Falls back to sysinfo() totalram when not cgroup-constrained.
- */
-static unsigned long long get_effective_memory_total(void) {
-    // Host fallback
-    struct sysinfo si;
-    unsigned long long host_total = 0;
-    if (sysinfo(&si) == 0) {
-        host_total = (unsigned long long)si.totalram * si.mem_unit;
-    }
-
-    // ── cgroup v2: /sys/fs/cgroup/memory.max  ("max" or a number)
-    FILE *fp = fopen("/sys/fs/cgroup/memory.max", "r");
-    if (fp) {
-        char buf[64] = {0};
-        if (fgets(buf, sizeof(buf), fp)) {
-            fclose(fp);
-            if (strncmp(buf, "max", 3) != 0) {
-                unsigned long long limit = strtoull(buf, NULL, 10);
-                if (limit > 0 && limit < host_total) {
-                    log_debug("cgroup v2 memory.max: %llu bytes", limit);
-                    return limit;
-                }
-            }
-            // "max" or value >= host_total means effectively unlimited
-            log_debug("cgroup v2 memory.max: unlimited");
-            return host_total;
-        }
-        fclose(fp);
-    }
-
-    // ── cgroup v1: /sys/fs/cgroup/memory/memory.limit_in_bytes
-    unsigned long long limit = 0;
-    if (read_ull_from_file("/sys/fs/cgroup/memory/memory.limit_in_bytes", &limit)) {
-        // Very large values (~PAGE_COUNTER_MAX) mean unlimited
-        if (limit > 0 && limit < host_total) {
-            log_debug("cgroup v1 memory.limit_in_bytes: %llu bytes", limit);
-            return limit;
-        }
-    }
-
-    log_debug("No cgroup memory limit detected, using host total: %llu bytes", host_total);
-    return host_total;
-}
-
-/**
- * Get the current memory usage for the cgroup (in bytes).
- *
- * In a container the cgroup tracks memory for all processes in the pod,
- * which is more useful than a single process's VmRSS.
- * Falls back to sysinfo() used-ram on bare metal.
- */
-static unsigned long long get_effective_memory_used(void) {
-    // ── cgroup v2: /sys/fs/cgroup/memory.current
-    unsigned long long used = 0;
-    if (read_ull_from_file("/sys/fs/cgroup/memory.current", &used) && used > 0) {
-        log_debug("cgroup v2 memory.current: %llu bytes", used);
-        return used;
-    }
-
-    // ── cgroup v1: /sys/fs/cgroup/memory/memory.usage_in_bytes
-    if (read_ull_from_file("/sys/fs/cgroup/memory/memory.usage_in_bytes", &used) && used > 0) {
-        log_debug("cgroup v1 memory.usage_in_bytes: %llu bytes", used);
-        return used;
-    }
-
-    // Fall back to host-wide calculation
-    unsigned long long mem_total = 0;
-    unsigned long long mem_available = 0;
-    if (read_meminfo_bytes("MemTotal", &mem_total) &&
-        read_meminfo_bytes("MemAvailable", &mem_available) &&
-        mem_total > mem_available) {
-        return mem_total - mem_available;
-    }
-
-    struct sysinfo si;
-    if (sysinfo(&si) == 0) {
-        used = ((unsigned long long)si.totalram - (unsigned long long)si.freeram) * si.mem_unit;
-    }
-    return used;
-}
-
-/**
- * Return true if a real CPU limit is set in cgroups (i.e. we are in a
- * constrained container), false if unlimited / bare-metal.
- */
-static bool has_cgroup_cpu_limit(void) {
-    // cgroup v2: /sys/fs/cgroup/cpu.max  – "max <period>" means unlimited
-    FILE *fp = fopen("/sys/fs/cgroup/cpu.max", "r");
-    if (fp) {
-        char quota_str[64] = {0};
-        char cpu_max_line[128] = {0};
-        bool parsed = false;
-        if (fgets(cpu_max_line, sizeof(cpu_max_line), fp)) {
-            const char *p = cpu_max_line;
-            while (*p == ' ' || *p == '\t') p++;
-            const char *tok_end = p;
-            while (*tok_end && *tok_end != ' ' && *tok_end != '\t' && *tok_end != '\n') tok_end++;
-            size_t tok_len = (size_t)(tok_end - p);
-            if (tok_len > 0 && tok_len < sizeof(quota_str)) {
-                memcpy(quota_str, p, tok_len);
-                quota_str[tok_len] = '\0';
-                parsed = true;
-            }
-        }
-        fclose(fp);
-        if (parsed) {
-            return (strcmp(quota_str, "max") != 0);
-        }
-    }
-    // cgroup v1: quota == -1 means unlimited
-    unsigned long long quota = 0;
-    if (read_ull_from_file("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", &quota)) {
-        return ((long long)quota > 0);
-    }
-    return false;
-}
-
-/**
- * Get container-scoped CPU usage percentage.
- *
- * Only uses cgroup cpu.stat / cpuacct.usage when an actual CPU limit is set
- * (i.e. inside a container with resource constraints).  On bare metal the
- * root cgroup tracks all cores combined, which would produce values like
- * 800% on an 8-core box — so we skip straight to /proc/stat there.
- *
- * Returns a value 0.0 – 100.0.
- */
-static double get_effective_cpu_usage(void) {
-    // Only use cgroup-scoped CPU accounting when a real limit is set;
-    // otherwise the root cgroup aggregates all cores and the percentage
-    // is meaningless (e.g. 234% on a bare-metal 8-core machine).
-    if (has_cgroup_cpu_limit()) {
-        // ── cgroup v2: /sys/fs/cgroup/cpu.stat  → usage_usec
-        FILE *fp = fopen("/sys/fs/cgroup/cpu.stat", "r");
-        if (fp) {
-            char line[128];
-            unsigned long long usage1 = 0;
-            while (fgets(line, sizeof(line), fp)) {
-                if (strncmp(line, "usage_usec", 10) == 0) {
-                    const char *ptr = line + 10;
-                    while (*ptr == ' ') ptr++;
-                    char *endptr;
-                    usage1 = strtoull(ptr, &endptr, 10);
-                    break;
-                }
-            }
-            fclose(fp);
-
-            if (usage1 > 0) {
-                // Sleep briefly and sample again
-                usleep(100000); // 100 ms
-                fp = fopen("/sys/fs/cgroup/cpu.stat", "r");
-                if (fp) {
-                    unsigned long long usage2 = 0;
-                    while (fgets(line, sizeof(line), fp)) {
-                        if (strncmp(line, "usage_usec", 10) == 0) {
-                            const char *ptr2 = line + 10;
-                            while (*ptr2 == ' ') ptr2++;
-                            char *endptr2;
-                            usage2 = strtoull(ptr2, &endptr2, 10);
-                            break;
-                        }
-                    }
-                    fclose(fp);
-                    if (usage2 > usage1) {
-                        // delta in microseconds over 100ms (100000 us)
-                        double delta_us = (double)(usage2 - usage1);
-                        double pct = (delta_us / 100000.0) * 100.0;
-                        log_debug("cgroup v2 cpu usage: %.1f%%", pct);
-                        return pct;
-                    }
-                }
-            }
-        }
-
-        // ── cgroup v1: /sys/fs/cgroup/cpuacct/cpuacct.usage (nanoseconds)
-        unsigned long long ns1 = 0;
-        if (read_ull_from_file("/sys/fs/cgroup/cpuacct/cpuacct.usage", &ns1) && ns1 > 0) {
-            usleep(100000);
-            unsigned long long ns2 = 0;
-            if (read_ull_from_file("/sys/fs/cgroup/cpuacct/cpuacct.usage", &ns2) && ns2 > ns1) {
-                double delta_ns = (double)(ns2 - ns1);
-                double pct = (delta_ns / 100000000.0) * 100.0; // 100ms = 1e8 ns
-                log_debug("cgroup v1 cpu usage: %.1f%%", pct);
-                return pct;
-            }
-        }
-    }
-
-    // ── Bare-metal / no CPU limit: /proc/stat  (gives proper 0–100%)
-    double cpu_usage = 0.0;
-    FILE *fp = fopen("/proc/stat", "r");
-    if (fp) {
-        char stat_line[256] = {0};
-        while (fgets(stat_line, sizeof(stat_line), fp)) {
-            if (strncmp(stat_line, "cpu ", 4) == 0) {
-                unsigned long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0;
-                char *p = stat_line + 4;
-                char *ep;
-                int fields = 0;
-                unsigned long *targets[] = {&user, &nice, &sys, &idle, &iowait, &irq, &softirq};
-                for (int i = 0; i < 7; i++) {
-                    while (*p == ' ') p++;
-                    *targets[i] = strtoul(p, &ep, 10);
-                    if (ep == p) break;
-                    p = ep;
-                    fields++;
-                }
-                if (fields == 7) {
-                    unsigned long total = user + nice + sys + idle + iowait + irq + softirq;
-                    unsigned long active = user + nice + sys + irq + softirq;
-                    cpu_usage = (double)active / (double)total * 100.0;
-                }
-                break;
-            }
-        }
-        fclose(fp);
-    }
-    return cpu_usage;
-}
-
-/**
- * @brief Recursively sum the size of all regular files under a directory.
- *
- * Uses opendir/readdir/lstat exclusively — no shell is invoked, so the path
- * is never interpreted by a shell (prevents command injection).
- * Symbolic links are skipped to prevent directory-loop attacks.
- *
- * @param path   Absolute path of the directory to traverse
- * @param depth  Current recursion depth (caller should pass 0)
- * @return Total size in bytes of all regular files found
- */
-static unsigned long long sum_directory_size(const char *path, int depth) {
-    if (depth > 64) return 0; /* guard against unexpectedly deep trees */
-
-    DIR *dir = opendir(path);
-    if (!dir) return 0;
-
-    unsigned long long total = 0;
-    const struct dirent *entry;
-    char child[4096];
-    struct stat st;
-
-    while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
-            continue;
-
-        int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
-        if (n < 0 || n >= (int)sizeof(child))
-            continue; /* path too long — skip */
-
-        if (lstat(child, &st) != 0)
-            continue;
-
-        if (S_ISREG(st.st_mode)) {
-            total += (unsigned long long)st.st_size;
-        } else if (S_ISDIR(st.st_mode)) {
-            total += sum_directory_size(child, depth + 1);
-        }
-        /* skip symlinks, device nodes, pipes, etc. */
-    }
-
-    closedir(dir);
-    return total;
-}
-
-/**
- * @brief Get the total byte size of all regular files under a directory.
- *
- * Safe replacement for: popen("du -sb <path> ...", "r")
- *
- * @param path  Absolute path to the directory
- * @return Total size in bytes, or 0 if the path is not a valid directory
- */
-static unsigned long long get_directory_size(const char *path) {
-    struct stat st;
-    if (!path || lstat(path, &st) != 0 || !S_ISDIR(st.st_mode))
-        return 0;
-    return sum_directory_size(path, 0);
-}
-
-/**
  * @brief Direct handler for GET /api/system/info
  */
 void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/system/info request");
 
     // System info is sensitive — require admin privileges
-    if (!httpd_check_admin_privileges(req, res)) {
+    if (!httpd_authorize_global_action(req, res, AUTHZ_SYSTEM_ADMIN)) {
         return;  // Error response already set
     }
+
+    system_health_snapshot_t health_snapshot;
+    memset(&health_snapshot, 0, sizeof(health_snapshot));
+    bool health_snapshot_available =
+        system_health_snapshot_copy(&health_snapshot);
+    uint64_t health_sequence = health_snapshot_available
+        ? health_snapshot.sequence : 0U;
+
+    pthread_mutex_lock(&system_info_response_mutex);
+    time_t response_now = time(NULL);
+    if (system_info_response_json &&
+        system_info_response_snapshot_sequence == health_sequence &&
+        response_now - system_info_response_refreshed_at <
+            SYSTEM_INFO_RESPONSE_TTL_SECONDS) {
+        char *cached_json = strdup(system_info_response_json);
+        pthread_mutex_unlock(&system_info_response_mutex);
+        if (cached_json) {
+            http_response_set_json(res, 200, cached_json);
+            free(cached_json);
+            return;
+        }
+    } else {
+        pthread_mutex_unlock(&system_info_response_mutex);
+    }
+
+    int cached_recording_count = 0;
+    int64_t cached_recording_bytes = 0;
+    get_cached_recording_aggregates(&cached_recording_count,
+                                    &cached_recording_bytes);
 
     // Create JSON object
     cJSON *info = cJSON_CreateObject();
@@ -813,68 +765,120 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
         if (cpu) {
             cJSON_AddStringToObject(cpu, "model", system_info.machine);
 
-            // Get CPU cores (cgroup-aware: prefers container limit)
-            int millicores = 0;
-            int cores = get_effective_cpu_cores(&millicores);
+            // Prefer the effective quota already captured in this generation.
+            const system_health_observation_t *cpu_quota =
+                find_health_observation(&health_snapshot,
+                                        "container.cpu.quota_cores", NULL);
+            double quota_value = 0.0;
+            int cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+            if (health_observation_value(cpu_quota, &quota_value) &&
+                quota_value > 0.0) {
+                cores = (int)quota_value;
+                if ((double)cores < quota_value) cores++;
+                if (cores < 1) cores = 1;
+            }
             cJSON_AddNumberToObject(cpu, "cores", cores);
 
-            // Calculate CPU usage (cgroup-aware: prefers container-scoped stats)
-            double cpu_usage = get_effective_cpu_usage();
-            cJSON_AddNumberToObject(cpu, "usage", cpu_usage);
+            // Reuse the sampler's completed CPU delta. HTTP never establishes
+            // or advances the CPU baseline.
+            const system_health_observation_t *cpu_usage =
+                find_effective_health_observation(
+                    &health_snapshot, "container.cpu.usage_ratio",
+                    "host.cpu.busy_ratio");
+            add_health_number(cpu, "usage", cpu_usage, 100.0);
+            cJSON_AddStringToObject(cpu, "usageCapability",
+                                    health_capability(cpu_usage));
 
             // Add CPU object to info
             cJSON_AddItemToObject(info, "cpu", cpu);
         }
     }
 
-    // Get system-wide memory information first (cgroup-aware)
-    unsigned long long system_total = get_effective_memory_total();
-    unsigned long long system_used  = get_effective_memory_used();
-    unsigned long long system_free  = (system_total > system_used) ? (system_total - system_used) : 0;
+    // Select one effective memory scope from the same immutable snapshot used
+    // by the evaluator.
+    const system_health_observation_t *memory_total =
+        find_effective_health_observation(
+            &health_snapshot, "container.memory.limit_bytes",
+            "host.memory.total_bytes");
+    const system_health_observation_t *memory_free =
+        find_effective_health_observation(
+            &health_snapshot, "container.memory.available_bytes",
+            "host.memory.available_bytes");
+    const system_health_observation_t *memory_current =
+        find_health_observation(&health_snapshot,
+                                "container.memory.current_bytes", NULL);
+    double system_total_value = 0.0;
+    double system_free_value = 0.0;
+    double system_used_value = 0.0;
+    bool system_total_valid =
+        health_observation_value(memory_total, &system_total_value);
+    bool system_free_valid =
+        health_observation_value(memory_free, &system_free_value);
+    bool system_used_valid =
+        health_observation_value(memory_current, &system_used_value);
+    if (!system_used_valid && system_total_valid && system_free_valid) {
+        system_used_value = system_total_value > system_free_value
+            ? system_total_value - system_free_value : 0.0;
+        system_used_valid = true;
+    }
+    unsigned long long system_total = system_total_valid
+        ? (unsigned long long)system_total_value : 0U;
 
     // Get memory information for the LightNVR process
+    // Compute the in-process LiteRT engine footprint once. It lives inside this
+    // process, so it is subtracted from the lightnvr process figure below and
+    // reported separately as detectorMemory — otherwise the UI, which sums the
+    // process and detector figures, would double-count it.
+    unsigned long long litert_used = 0;
+#ifdef HAVE_LITERT
+    litert_used = (unsigned long long)litert_engine_registry_memory_bytes();
+#endif
+
+    // No resource filter: linux_process.c's collector stamps these
+    // observations with resource_id "lightnvr" (see prepare_observation()),
+    // not "process" -- passing "process" here made this lookup never match
+    // anything, unconditionally reporting process memory/thread count as
+    // unavailable. api_handlers_metrics.c looks up the same two metrics
+    // correctly with no resource filter at all (find_observation(..., NULL))
+    // -- matched that established, correct pattern instead of trying to
+    // guess the right resource string.
+    const system_health_observation_t *process_rss = find_health_observation(
+        &health_snapshot, "process.rss_bytes", NULL);
+    const system_health_observation_t *process_thread_observation =
+        find_health_observation(&health_snapshot, "process.threads", NULL);
+    double process_rss_value = 0.0;
+    double process_threads_value = 0.0;
+    bool process_rss_valid =
+        health_observation_value(process_rss, &process_rss_value);
+    bool process_threads_valid = health_observation_value(
+        process_thread_observation, &process_threads_value);
+
     cJSON *memory = cJSON_CreateObject();
-    unsigned long process_threads = 0;
     if (memory) {
-        // Get process memory usage and thread count using /proc/self/status
-        FILE *fp = fopen("/proc/self/status", "r");
-        unsigned long vm_rss = 0;
-
-        if (fp) {
-            char line[256];
-            while (fgets(line, sizeof(line), fp)) {
-                if (strncmp(line, "VmRSS:", 6) == 0) {
-                    // VmRSS is in kB - actual physical memory used
-                    char *endptr;
-                    vm_rss = strtoul(line + 6, &endptr, 10);
-                } else if (strncmp(line, "Threads:", 8) == 0) {
-                    char *endptr;
-                    process_threads = strtoul(line + 8, &endptr, 10);
-                }
-            }
-            fclose(fp);
-        }
-
-        // Convert kB to bytes
-        unsigned long long used = vm_rss * 1024;
-
-        // Use the system total memory as the total for LightNVR as well
-        // This makes it simpler to understand the memory usage
-        unsigned long long total = system_total;
-
-        // Calculate free as the difference between total and used
-        unsigned long long free = (total > used) ? (total - used) : 0;
-
-        cJSON_AddNumberToObject(memory, "total", (double)total);
-        cJSON_AddNumberToObject(memory, "used", (double)used);
-        cJSON_AddNumberToObject(memory, "free", (double)free);
+        double used = process_rss_value > (double)litert_used
+            ? process_rss_value - (double)litert_used : 0.0;
+        add_health_number(memory, "total", memory_total, 1.0);
+        if (process_rss_valid)
+            cJSON_AddNumberToObject(memory, "used", used);
+        else
+            cJSON_AddNullToObject(memory, "used");
+        if (system_total_valid && process_rss_valid)
+            cJSON_AddNumberToObject(memory, "free",
+                system_total_value > used ? system_total_value - used : 0.0);
+        else
+            cJSON_AddNullToObject(memory, "free");
+        cJSON_AddStringToObject(memory, "capability",
+                                health_capability(process_rss));
 
         // Add memory object to info
         cJSON_AddItemToObject(info, "memory", memory);
     }
 
     // Add process thread count and web thread pool size
-    cJSON_AddNumberToObject(info, "threads", (double)process_threads);
+    if (process_threads_valid)
+        cJSON_AddNumberToObject(info, "threads", process_threads_value);
+    else
+        cJSON_AddNullToObject(info, "threads");
     cJSON_AddNumberToObject(info, "webThreadPoolSize", (double)g_config.web_thread_pool_size);
 
     // Get memory information for the go2rtc process
@@ -883,21 +887,25 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
         unsigned long long go2rtc_used = 0;
 
         // Try to get go2rtc memory usage
-        if (get_go2rtc_memory_usage(&go2rtc_used)) {
+        bool go2rtc_memory_valid = get_go2rtc_memory_usage(&go2rtc_used);
+        if (go2rtc_memory_valid) {
             log_debug("go2rtc memory usage: %llu bytes", go2rtc_used);
         } else {
-            log_warn("Failed to get go2rtc memory usage, using 0");
+            log_warn("Failed to get go2rtc memory usage");
         }
 
-        // Use the system total memory as the total for go2rtc as well
-        unsigned long long total = system_total;
-
-        // Calculate free as the difference between total and used
-        unsigned long long free = (total > go2rtc_used) ? (total - go2rtc_used) : 0;
-
-        cJSON_AddNumberToObject(go2rtc_memory, "total", (double)total);
-        cJSON_AddNumberToObject(go2rtc_memory, "used", (double)go2rtc_used);
-        cJSON_AddNumberToObject(go2rtc_memory, "free", (double)free);
+        add_health_number(go2rtc_memory, "total", memory_total, 1.0);
+        if (go2rtc_memory_valid)
+            cJSON_AddNumberToObject(go2rtc_memory, "used",
+                                    (double)go2rtc_used);
+        else
+            cJSON_AddNullToObject(go2rtc_memory, "used");
+        if (go2rtc_memory_valid && system_total_valid)
+            cJSON_AddNumberToObject(go2rtc_memory, "free",
+                system_total > go2rtc_used ? (double)(system_total - go2rtc_used)
+                                           : 0.0);
+        else
+            cJSON_AddNullToObject(go2rtc_memory, "free");
 
         // Add go2rtc memory object to info
         cJSON_AddItemToObject(info, "go2rtcMemory", go2rtc_memory);
@@ -908,22 +916,37 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     if (detector_memory) {
         unsigned long long detector_used = 0;
 
-        // Try to get light-object-detect memory usage (returns false if not running)
-        if (get_detector_memory_usage(&detector_used)) {
+        // An optional detector that is not running contributes a known zero.
+        // False is reserved for failures that prevent memory inspection.
+        bool detector_memory_valid = get_detector_memory_usage(&detector_used);
+        if (detector_memory_valid) {
             log_debug("light-object-detect memory usage: %llu bytes", detector_used);
         } else {
-            log_debug("light-object-detect not running or memory unavailable, using 0");
+            log_debug("light-object-detect not running or memory unavailable");
         }
 
-        // Use the system total memory as the total for detector as well
-        unsigned long long total = system_total;
+        // Add the in-process LiteRT engine footprint (computed above and
+        // subtracted from the lightnvr process figure, so process + detector
+        // sum correctly). Detection runs inside this process now, so there is
+        // no separate detector process to scan for the LiteRT backend.
+        if (litert_used > 0) {
+            detector_used += litert_used;
+            detector_memory_valid = true;
+            log_debug("in-process LiteRT engine memory: %llu bytes", litert_used);
+        }
 
-        // Calculate free as the difference between total and used
-        unsigned long long free = (total > detector_used) ? (total - detector_used) : 0;
-
-        cJSON_AddNumberToObject(detector_memory, "total", (double)total);
-        cJSON_AddNumberToObject(detector_memory, "used", (double)detector_used);
-        cJSON_AddNumberToObject(detector_memory, "free", (double)free);
+        add_health_number(detector_memory, "total", memory_total, 1.0);
+        if (detector_memory_valid)
+            cJSON_AddNumberToObject(detector_memory, "used",
+                                    (double)detector_used);
+        else
+            cJSON_AddNullToObject(detector_memory, "used");
+        if (detector_memory_valid && system_total_valid)
+            cJSON_AddNumberToObject(detector_memory, "free",
+                system_total > detector_used ? (double)(system_total - detector_used)
+                                             : 0.0);
+        else
+            cJSON_AddNullToObject(detector_memory, "free");
 
         // Add detector memory object to info
         cJSON_AddItemToObject(info, "detectorMemory", detector_memory);
@@ -932,128 +955,79 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     // Get system-wide memory information
     cJSON *system_memory = cJSON_CreateObject();
     if (system_memory) {
-        cJSON_AddNumberToObject(system_memory, "total", (double)system_total);
-        cJSON_AddNumberToObject(system_memory, "used", (double)system_used);
-        cJSON_AddNumberToObject(system_memory, "free", (double)system_free);
+        add_health_number(system_memory, "total", memory_total, 1.0);
+        if (system_used_valid)
+            cJSON_AddNumberToObject(system_memory, "used", system_used_value);
+        else
+            cJSON_AddNullToObject(system_memory, "used");
+        add_health_number(system_memory, "free", memory_free, 1.0);
+        cJSON_AddStringToObject(system_memory, "capability",
+            system_total_valid && system_free_valid ? "available" :
+            health_capability(!system_total_valid ? memory_total : memory_free));
 
         // Add system memory object to info
         cJSON_AddItemToObject(info, "systemMemory", system_memory);
     }
 
-    // Get uptime of the LightNVR process
-    // Use /proc/self/stat to get process start time
-    FILE *stat_file = fopen("/proc/self/stat", "r");
-    if (stat_file) {
-        unsigned long long starttime = 0;
-        bool stat_ok = false;
+    /* The System page describes this LightNVR instance, so its uptime follows
+     * the process/container lifecycle. Host uptime remains available through
+     * the system-health API and Prometheus metrics. Using the host observation
+     * here made freshly deployed pods appear as old as their Kubernetes node. */
+    cJSON_AddNumberToObject(info, "uptime", get_process_uptime_seconds());
+    cJSON_AddStringToObject(
+        info, "uptimeCapability",
+        system_health_capability_name(SYSTEM_HEALTH_CAPABILITY_AVAILABLE));
 
-        // /proc/self/stat format: pid (comm) state ppid pgrp session tty_nr tpgid
-        //   flags minflt cminflt majflt cmajflt utime stime cutime cstime
-        //   priority nice num_threads itrealvalue starttime ...
-        // comm may contain spaces but is always enclosed in '( )'.
-        // Find the last ')' to handle that correctly.
-        char stat_line[1024] = {0};
-        if (fgets(stat_line, sizeof(stat_line), stat_file)) {
-            char *paren_end = strrchr(stat_line, ')');
-            if (paren_end) {
-                char *p = paren_end + 1;
-                // Skip the state field (single non-space char after whitespace)
-                while (*p == ' ') p++;
-                if (*p && *p != '\n') p++; // skip state
-                // Parse fields after state; starttime is the 19th (index 18):
-                // ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt
-                // utime stime cutime cstime priority nice num_threads itrealvalue starttime
-                for (int i = 0; i < 19; i++) {
-                    while (*p == ' ') p++;
-                    if (!*p || *p == '\n') break;
-                    char *ep;
-                    unsigned long long val = strtoull(p, &ep, 10);
-                    if (ep == p) break;
-                    if (i == 18) { starttime = val; stat_ok = true; }
-                    p = ep;
-                }
-            }
-        }
-        fclose(stat_file);
-
-        // Get system uptime
-        FILE *uptime_file = fopen("/proc/uptime", "r");
-        double system_uptime = 0;
-        if (uptime_file) {
-            char uptime_buf[64] = {0};
-            if (fgets(uptime_buf, sizeof(uptime_buf), uptime_file)) {
-                char *ep;
-                system_uptime = strtod(uptime_buf, &ep);
-                if (ep == uptime_buf) system_uptime = 0;
-            }
-            fclose(uptime_file);
-        }
-
-        // Calculate process uptime in seconds only when starttime was read
-        // starttime is in clock ticks since system boot
-        // Convert to seconds by dividing by sysconf(_SC_CLK_TCK)
-        if (stat_ok) {
-            long clock_ticks = sysconf(_SC_CLK_TCK);
-            double process_uptime = system_uptime - ((double)starttime / (double)clock_ticks);
-
-            // Add process uptime to info
-            cJSON_AddNumberToObject(info, "uptime", process_uptime);
-        } else {
-            // Fallback to system uptime if stat fields couldn't be read
-            cJSON_AddNumberToObject(info, "uptime", system_uptime);
-        }
-    } else {
-        // Fallback to system uptime if process uptime can't be determined
-        struct sysinfo sys_info;
-        if (sysinfo(&sys_info) == 0) {
-            cJSON_AddNumberToObject(info, "uptime", (double)sys_info.uptime);
-        }
+    // Filesystem capacity comes from the completed sampler generation. The
+    // recording DB byte count retains the legacy meaning of disk.used.
+    const system_health_observation_t *recording_total =
+        find_health_observation(&health_snapshot, "filesystem.capacity_bytes",
+                                "recording");
+    const system_health_observation_t *recording_free =
+        find_health_observation(&health_snapshot, "filesystem.available_bytes",
+                                "recording");
+    if (!recording_total)
+        recording_total = find_health_observation(
+            &health_snapshot, "filesystem.capacity_bytes", "root");
+    if (!recording_free)
+        recording_free = find_health_observation(
+            &health_snapshot, "filesystem.available_bytes", "root");
+    cJSON *disk = cJSON_CreateObject();
+    if (disk) {
+        add_health_number(disk, "total", recording_total, 1.0);
+        cJSON_AddNumberToObject(disk, "used", (double)cached_recording_bytes);
+        add_health_number(disk, "free", recording_free, 1.0);
+        cJSON_AddStringToObject(disk, "capability",
+            health_capability(recording_total ? recording_total : recording_free));
+        cJSON_AddItemToObject(info, "disk", disk);
     }
 
-    // Get disk information for the configured storage path
-    struct statvfs disk_info;
-    if (statvfs(g_config.storage_path, &disk_info) == 0) {
-        // Create disk object for LightNVR storage
-        cJSON *disk = cJSON_CreateObject();
-        if (disk) {
-            // Calculate disk values in bytes for consistency
-            unsigned long long total = disk_info.f_blocks * disk_info.f_frsize;
-            unsigned long long free = disk_info.f_bfree * disk_info.f_frsize;
-
-            // Get actual usage of the storage directory using native filesystem
-            // traversal — avoids passing storage_path to a shell command.
-            unsigned long long used = get_directory_size(g_config.storage_path);
-            if (used == 0) {
-                // Fallback to statvfs estimation when directory traversal returns nothing
-                used = (disk_info.f_blocks - disk_info.f_bfree) * disk_info.f_frsize;
-            }
-
-            cJSON_AddNumberToObject(disk, "total", (double)total);
-            cJSON_AddNumberToObject(disk, "used", (double)used);
-            cJSON_AddNumberToObject(disk, "free", (double)free);
-
-            // Add disk object to info
-            cJSON_AddItemToObject(info, "disk", disk);
-        }
-
-        // Create system-wide disk object
-        cJSON *system_disk = cJSON_CreateObject();
-        if (system_disk) {
-            // Get system-wide disk information
-            struct statvfs root_disk_info;
-            if (statvfs("/", &root_disk_info) == 0) {
-                unsigned long long total = root_disk_info.f_blocks * root_disk_info.f_frsize;
-                unsigned long long free = root_disk_info.f_bfree * root_disk_info.f_frsize;
-                unsigned long long used = total - free;
-
-                cJSON_AddNumberToObject(system_disk, "total", (double)total);
-                cJSON_AddNumberToObject(system_disk, "used", (double)used);
-                cJSON_AddNumberToObject(system_disk, "free", (double)free);
-            }
-
-            // Add system disk object to info
-            cJSON_AddItemToObject(info, "systemDisk", system_disk);
-        }
+    const system_health_observation_t *root_total =
+        find_health_observation(&health_snapshot, "filesystem.capacity_bytes",
+                                "root");
+    const system_health_observation_t *root_free =
+        find_health_observation(&health_snapshot, "filesystem.available_bytes",
+                                "root");
+    double root_total_value = 0.0;
+    double root_free_value = 0.0;
+    bool root_total_valid = health_observation_value(root_total,
+                                                      &root_total_value);
+    bool root_free_valid = health_observation_value(root_free,
+                                                     &root_free_value);
+    cJSON *system_disk = cJSON_CreateObject();
+    if (system_disk) {
+        add_health_number(system_disk, "total", root_total, 1.0);
+        if (root_total_valid && root_free_valid)
+            cJSON_AddNumberToObject(system_disk, "used",
+                root_total_value > root_free_value
+                    ? root_total_value - root_free_value : 0.0);
+        else
+            cJSON_AddNullToObject(system_disk, "used");
+        add_health_number(system_disk, "free", root_free, 1.0);
+        cJSON_AddStringToObject(system_disk, "capability",
+            root_total_valid && root_free_valid ? "available" :
+            health_capability(!root_total_valid ? root_total : root_free));
+        cJSON_AddItemToObject(info, "systemDisk", system_disk);
     }
 
     // Add global storage policy settings so the frontend can display effective retention per stream
@@ -1062,205 +1036,15 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     // Add runtime software/library versions for vulnerability auditing and support
     add_versions_to_json(info);
 
-    // Create network object
     cJSON *network = cJSON_CreateObject();
-    if (network) {
-        // Create interfaces array
-        cJSON *interfaces = cJSON_CreateArray();
-        if (interfaces) {
-            // Get network interfaces with IP addresses using getifaddrs
-            struct ifaddrs *ifaddr, *ifa;
-
-            if (getifaddrs(&ifaddr) == 0) {
-                // Walk through linked list, maintaining head pointer so we can free list later
-                for (ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
-                    if (ifa->ifa_addr == NULL)
-                        continue;
-
-                    int family = ifa->ifa_addr->sa_family;
-
-                    // Skip loopback interface
-                    if (strcmp(ifa->ifa_name, "lo") == 0)
-                        continue;
-
-                    // Check if this is an IPv4 address
-                    if (family == AF_INET) {
-                        // Get IP address
-                        char host[NI_MAXHOST];
-                        int s = getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in),
-                                           host, NI_MAXHOST, NULL, 0, NI_NUMERICHOST);
-                        if (s == 0) {
-                            // Check if we already have this interface in our array
-                            bool found = false;
-                            cJSON *existing_iface = NULL;
-
-                            for (int i = 0; i < cJSON_GetArraySize(interfaces); i++) {
-                                existing_iface = cJSON_GetArrayItem(interfaces, i);
-                                const cJSON *name_obj = cJSON_GetObjectItem(existing_iface, "name");
-                                if (name_obj && name_obj->valuestring && strcmp(name_obj->valuestring, ifa->ifa_name) == 0) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-
-                            if (!found) {
-                                // Create new interface object
-                                cJSON *iface = cJSON_CreateObject();
-                                if (iface) {
-                                    cJSON_AddStringToObject(iface, "name", ifa->ifa_name);
-                                    cJSON_AddStringToObject(iface, "address", host);
-
-                                    // Get MAC address (simplified)
-                                    char mac[128] = "Unknown";
-                                    char mac_path[256];
-                                    snprintf(mac_path, sizeof(mac_path), "/sys/class/net/%s/address", ifa->ifa_name);
-                                    FILE *mac_file = fopen(mac_path, "r");
-                                    if (mac_file) {
-                                        if (fgets(mac, sizeof(mac), mac_file)) {
-                                            // Remove newline (strcspn result is bounded by strlen, safe)
-                                            mac[strcspn(mac, "\n")] = 0; // NOLINT(clang-analyzer-security.ArrayBound)
-                                        }
-                                        fclose(mac_file);
-                                    }
-
-                                    cJSON_AddStringToObject(iface, "mac", mac);
-                                    cJSON_AddBoolToObject(iface, "up", (ifa->ifa_flags & IFF_UP) != 0);
-
-                                    cJSON_AddItemToArray(interfaces, iface);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                freeifaddrs(ifaddr);
-            } else {
-                // Fallback to /proc/net/dev if getifaddrs fails
-                FILE *fp = fopen("/proc/net/dev", "r");
-                if (fp) {
-                    char line[256];
-                    // Skip two header lines; abort if either fails (empty/truncated file)
-                    bool headers_read = fgets(line, sizeof(line), fp) != NULL &&
-                                        fgets(line, sizeof(line), fp) != NULL;
-
-                    // Read interfaces
-                    while (headers_read && fgets(line, sizeof(line), fp)) {
-                        char *name = strtok(line, ":");
-                        if (name) {
-                            // Trim whitespace
-                            while (*name == ' ') name++;
-
-                            // Skip loopback
-                            if (strcmp(name, "lo") != 0) {
-                                // Validate the interface name and copy only allowed characters
-                                // into a fixed IFNAMSIZ buffer (safe_name).  POSIX names are at
-                                // most IFNAMSIZ-1 chars and may only contain [a-zA-Z0-9._-].
-                                // Reject empty, oversized, or ".." containing names to prevent
-                                // path traversal in /sys/class/net/<name>/... paths.
-                                char safe_name[IFNAMSIZ] = {0};
-                                size_t iface_len = strlen(name);
-                                bool name_safe = (iface_len > 0 && iface_len < IFNAMSIZ);
-                                if (name_safe) {
-                                    for (size_t ni = 0; ni < iface_len; ni++) {
-                                        if (!isalnum((unsigned char)name[ni]) &&
-                                            name[ni] != '_' && name[ni] != '-' && name[ni] != '.') {
-                                            name_safe = false;
-                                            break;
-                                        }
-                                        safe_name[ni] = name[ni];
-                                    }
-                                    if (name_safe && strstr(safe_name, "..") != NULL) {
-                                        name_safe = false;
-                                    }
-                                }
-                                if (!name_safe) {
-                                    continue; /* skip interfaces with unsafe names */
-                                }
-                                cJSON *iface = cJSON_CreateObject();
-                                if (iface) {
-                                    cJSON_AddStringToObject(iface, "name", name);
-
-                                    // Try to get IPv4 address using ioctl (no shell needed)
-                                    char ip_addr[INET_ADDRSTRLEN] = "Unknown";
-                                    int ioc_sock = socket(AF_INET, SOCK_DGRAM, 0);
-                                    if (ioc_sock >= 0) {
-                                        struct ifreq ifr;
-                                        memset(&ifr, 0, sizeof(ifr));
-                                        strncpy(ifr.ifr_name, safe_name, IFNAMSIZ - 1);
-                                        if (ioctl(ioc_sock, SIOCGIFADDR, &ifr) == 0) {
-                                            struct sockaddr_in *sin =
-                                                (struct sockaddr_in *)&ifr.ifr_addr;
-                                            if (inet_ntop(AF_INET, &sin->sin_addr,
-                                                          ip_addr, sizeof(ip_addr)) == NULL) {
-                                                strncpy(ip_addr, "Unknown", sizeof(ip_addr) - 1);
-                                            }
-                                        }
-                                        close(ioc_sock);
-                                    }
-
-                                    cJSON_AddStringToObject(iface, "address", ip_addr);
-
-                                    // Get MAC address
-                                    char mac[128] = "Unknown";
-                                    char mac_path[256];
-                                    snprintf(mac_path, sizeof(mac_path), "/sys/class/net/%s/address", safe_name);
-                                    // Resolve the path to prevent path traversal via symlinks
-                                    char resolved_mac_path[PATH_MAX];
-                                    FILE *mac_file = NULL;
-                                    if (realpath(mac_path, resolved_mac_path) != NULL &&
-                                        strncmp(resolved_mac_path, "/sys/", 5) == 0) {
-                                        mac_file = fopen(resolved_mac_path, "r");
-                                    }
-                                    if (mac_file) {
-                                        if (fgets(mac, sizeof(mac), mac_file)) {
-                                            // Remove newline (strcspn result is bounded by strlen, safe)
-                                            mac[strcspn(mac, "\n")] = 0; // NOLINT(clang-analyzer-security.ArrayBound)
-                                        }
-                                        fclose(mac_file);
-                                    }
-
-                                    cJSON_AddStringToObject(iface, "mac", mac);
-
-                                    // Check if interface is up
-                                    char flags_path[256];
-                                    snprintf(flags_path, sizeof(flags_path), "/sys/class/net/%s/flags", safe_name);
-                                    // Resolve the path to prevent path traversal via symlinks
-                                    char resolved_flags_path[PATH_MAX];
-                                    FILE *flags_file = NULL;
-                                    if (realpath(flags_path, resolved_flags_path) != NULL &&
-                                        strncmp(resolved_flags_path, "/sys/", 5) == 0) {
-                                        flags_file = fopen(resolved_flags_path, "r");
-                                    }
-                                    bool is_up = false;
-                                    if (flags_file) {
-                                        char flags_buf[32] = {0};
-                                        if (fgets(flags_buf, sizeof(flags_buf), flags_file)) {
-                                            char *flags_ep;
-                                            unsigned long flags_val = strtoul(flags_buf, &flags_ep, 16);
-                                            if (flags_ep != flags_buf) {
-                                                is_up = ((unsigned int)flags_val & 1U) != 0; // IFF_UP is 0x1
-                                            }
-                                        }
-                                        fclose(flags_file);
-                                    }
-
-                                    cJSON_AddBoolToObject(iface, "up", is_up);
-
-                                    cJSON_AddItemToArray(interfaces, iface);
-                                }
-                            }
-                        }
-                    }
-                    fclose(fp);
-                }
-            }
-
-            // Add interfaces array to network object
-            cJSON_AddItemToObject(network, "interfaces", interfaces);
-        }
-
-        // Add network object to info
+    cJSON *interfaces = cJSON_CreateArray();
+    if (network && interfaces) {
+        add_network_interfaces_json(interfaces);
+        cJSON_AddItemToObject(network, "interfaces", interfaces);
         cJSON_AddItemToObject(info, "network", network);
+    } else {
+        cJSON_Delete(network);
+        cJSON_Delete(interfaces);
     }
 
     // Create streams object
@@ -1287,40 +1071,14 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     cJSON *recordings = cJSON_CreateObject();
     if (recordings) {
         // Get recordings count from database using the db_recordings function
-        int recording_count = 0;
+        int recording_count = cached_recording_count;
 
-        // Use the get_recording_count function from db_recordings.h
-        // Parameters: start_time, end_time, stream_name, has_detection
-        // Pass 0 for start_time and end_time to get all recordings
-        // Pass NULL for stream_name to get recordings from all streams
-        // Pass 0 for has_detection to get all recordings regardless of detection status
-        recording_count = get_recording_count(0, 0, NULL, 0, NULL, -1, NULL, 0, NULL, NULL);
-        if (recording_count < 0) {
-            recording_count = 0; // Reset if query fails
-            log_error("Failed to get recording count from database");
-        }
-
-        // Get recordings size from storage directory
-        unsigned long long recording_size = 0;
-
-        // Compute recordings directory size using native filesystem traversal.
-        // storage_path is NEVER passed to a shell command (prevents injection).
-        char recordings_dir[512];
-        snprintf(recordings_dir, sizeof(recordings_dir), "%s", g_config.storage_path);
-        /* strip any trailing slash so lstat/opendir work consistently */
-        size_t rd_len = strlen(recordings_dir);
-        if (rd_len > 1 && recordings_dir[rd_len - 1] == '/')
-            recordings_dir[rd_len - 1] = '\0';
-
-        struct stat st;
-        if (stat(recordings_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
-            recording_size = get_directory_size(recordings_dir);
-            if (recording_size > 0) {
-                log_debug("Recordings size from directory traversal: %llu bytes", recording_size);
-            } else {
-                log_debug("No recordings found or directory is empty: %s", recordings_dir);
-            }
-        }
+        // Recordings size comes from the DB (SUM of completed recording sizes).
+        // Avoids a full filesystem walk that could take many minutes on HDD
+        // deployments with hundreds of thousands of segments (#368).
+        int64_t recording_size_db = cached_recording_bytes;
+        unsigned long long recording_size =
+            (recording_size_db > 0) ? (unsigned long long)recording_size_db : 0;
 
         cJSON_AddNumberToObject(recordings, "count", recording_count);
         cJSON_AddNumberToObject(recordings, "size", (double)recording_size);
@@ -1332,6 +1090,15 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     // Add stream storage usage information with caching
     add_cached_stream_storage_usage_to_json(info, 0);
 
+    // INT_01 L10: observation pipeline diagnostics (contract section 15).
+    // Read-only; never starts the evidence worker.
+    observation_diagnostics_t observation_diagnostics;
+    if (observation_diagnostics_collect(&observation_diagnostics, 0) == 0) {
+        cJSON *pipeline = observation_diagnostics_to_json(&observation_diagnostics);
+        if (pipeline) cJSON_AddItemToObject(info, "observation_pipeline", pipeline);
+        observation_diagnostics_free(&observation_diagnostics);
+    }
+
     // Convert to string
     char *json_str = cJSON_PrintUnformatted(info);
     if (!json_str) {
@@ -1342,6 +1109,15 @@ void handle_get_system_info(const http_request_t *req, http_response_t *res) {
     }
 
     // Send response
+    pthread_mutex_lock(&system_info_response_mutex);
+    char *cached_copy = strdup(json_str);
+    if (cached_copy) {
+        free(system_info_response_json);
+        system_info_response_json = cached_copy;
+        system_info_response_refreshed_at = time(NULL);
+        system_info_response_snapshot_sequence = health_sequence;
+    }
+    pthread_mutex_unlock(&system_info_response_mutex);
     http_response_set_json(res, 200, json_str);
 
     // Clean up
@@ -1361,7 +1137,10 @@ void handle_post_system_restart(const http_request_t *req, http_response_t *res)
     log_info("Handling POST /api/system/restart request");
 
     // Restart is a destructive admin operation — require admin privileges
-    if (!httpd_check_admin_privileges(req, res)) {
+    user_t audit_user;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_action(req, res, AUTHZ_SYSTEM_ADMIN, NULL,
+                                &audit_user, &evaluation)) {
         return;  // Error response already set
     }
 
@@ -1370,6 +1149,8 @@ void handle_post_system_restart(const http_request_t *req, http_response_t *res)
     if (!success) {
         log_error("Failed to create success JSON object");
         http_response_set_json_error(res, 500, "Failed to create success JSON");
+        audit_log_operation(req, &audit_user, "system.admin", "system", NULL,
+                            "system.restart", "error", NULL);
         return;
     }
 
@@ -1382,6 +1163,8 @@ void handle_post_system_restart(const http_request_t *req, http_response_t *res)
         log_error("Failed to convert success JSON to string");
         cJSON_Delete(success);
         http_response_set_json_error(res, 500, "Failed to convert success JSON to string");
+        audit_log_operation(req, &audit_user, "system.admin", "system", NULL,
+                            "system.restart", "error", NULL);
         return;
     }
 
@@ -1394,6 +1177,11 @@ void handle_post_system_restart(const http_request_t *req, http_response_t *res)
 
     // Log restart
     log_info("System restart requested via API");
+
+    /* Persist the outcome before stopping the process; cleanup can otherwise
+     * race the append and lose the operator-attributed restart event. */
+    audit_log_operation(req, &audit_user, "system.admin", "system", NULL,
+                        "system.restart", "success", NULL);
 
     // Request restart - this sets restart_requested flag and running to false
     // After cleanup, main() will re-exec the program
@@ -1409,7 +1197,10 @@ void handle_post_system_shutdown(const http_request_t *req, http_response_t *res
     log_info("Handling POST /api/system/shutdown request");
 
     // Shutdown is a destructive admin operation — require admin privileges
-    if (!httpd_check_admin_privileges(req, res)) {
+    user_t audit_user;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_action(req, res, AUTHZ_SYSTEM_ADMIN, NULL,
+                                &audit_user, &evaluation)) {
         return;  // Error response already set
     }
 
@@ -1418,6 +1209,8 @@ void handle_post_system_shutdown(const http_request_t *req, http_response_t *res
     if (!success) {
         log_error("Failed to create success JSON object");
         http_response_set_json_error(res, 500, "Failed to create success JSON");
+        audit_log_operation(req, &audit_user, "system.admin", "system", NULL,
+                            "system.shutdown", "error", NULL);
         return;
     }
 
@@ -1430,6 +1223,8 @@ void handle_post_system_shutdown(const http_request_t *req, http_response_t *res
         log_error("Failed to convert success JSON to string");
         cJSON_Delete(success);
         http_response_set_json_error(res, 500, "Failed to convert success JSON to string");
+        audit_log_operation(req, &audit_user, "system.admin", "system", NULL,
+                            "system.shutdown", "error", NULL);
         return;
     }
 
@@ -1443,6 +1238,9 @@ void handle_post_system_shutdown(const http_request_t *req, http_response_t *res
     // Log shutdown
     log_info("System shutdown requested via API");
 
+    audit_log_operation(req, &audit_user, "system.admin", "system", NULL,
+                        "system.shutdown", "success", NULL);
+
     // Include shutdown coordinator header
     #include "core/shutdown_coordinator.h"
 
@@ -1450,14 +1248,28 @@ void handle_post_system_shutdown(const http_request_t *req, http_response_t *res
     log_info("Initiating shutdown through coordinator");
     initiate_shutdown();
 
-    // Schedule shutdown with a more robust approach for MIPS systems
-    extern volatile bool running;
+    extern _Atomic bool running;
     running = false;
+    // Let a long-running background operation (e.g. a scheduled DB backup)
+    // abort promptly instead of silently blocking this shutdown until it
+    // finishes -- mirrors request_restart()'s identical call for the
+    // restart path (main.c); see shutdown_coordinator.c's header comment
+    // for why this is a separate, lighter-weight flag from
+    // initiate_shutdown() above.
+    request_background_abort();
 
-    // Set an alarm to force exit if normal shutdown doesn't work
-    // This is especially important for Linux 4.4 embedded MIPS systems
-    log_info("Setting up fallback exit timer for Linux 4.4 compatibility");
-    alarm(15); // Force exit after 15 seconds if normal shutdown fails
+    // Deliberately no local alarm()-based force-exit timer here (this used
+    // to set one, framed as "more robust for Linux 4.4 embedded MIPS
+    // systems"): alarm() is a single process-wide timer, and it would race
+    // with the many short-lived, save/restore-disposition alarm() calls
+    // hls_unified_thread.c/hls_writer.c make elsewhere in the process --
+    // whichever fires first silently cancels whatever time was left on the
+    // other, since alarm() has no pause/resume. main()'s
+    // shutdown_watchdog_thread (a plain thread polling `running`, immune to
+    // that collision) already force-kills the process group process-wide if
+    // shutdown doesn't complete in time, covering this endpoint too -- see
+    // its comment in main.c for the full story, including the live gdb
+    // trace that first caught this exact collision on the restart path.
 
     // NOTE: We previously sent SIGTERM to self here, but this was causing system-wide shutdown
     // instead of just application shutdown. This has been removed to fix that issue.
@@ -1473,7 +1285,10 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
     log_info("Handling POST /api/system/backup request");
 
     // Backup is an admin operation — require admin privileges
-    if (!httpd_check_admin_privileges(req, res)) {
+    user_t audit_user;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_action(req, res, AUTHZ_SYSTEM_ADMIN, NULL,
+                                &audit_user, &evaluation)) {
         return;  // Error response already set
     }
 
@@ -1493,7 +1308,13 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
     snprintf(backup_path, sizeof(backup_path), "%s/backups", g_config.web_root);
 
     // Create backups directory if it doesn't exist
-    mkdir(backup_path, 0755);
+    if (ensure_dir(backup_path)) {
+        log_error("Failed to create backup directory %s: %s", backup_path, strerror(errno));
+        http_response_set_json_error(res, 500, "Failed to create backup directory");
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
+        return;
+    }
 
     // Append filename to path
     snprintf(backup_path, sizeof(backup_path), "%s/backups/%s", g_config.web_root, backup_filename);
@@ -1502,6 +1323,8 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
     int backup_fd = open(backup_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (backup_fd < 0) {
         log_error("Failed to create backup file: %s", strerror(errno));
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
 
         // Create error response using cJSON
         cJSON *error = cJSON_CreateObject();
@@ -1541,6 +1364,8 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
         log_error("Failed to open backup file stream: %s", strerror(errno));
         close(backup_fd);
         http_response_set_json_error(res, 500, "Failed to open backup file stream");
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
         return;
     }
 
@@ -1550,6 +1375,8 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
         log_error("Failed to create backup JSON object");
         fclose(backup_file);
         http_response_set_json_error(res, 500, "Failed to create backup JSON");
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
         return;
     }
 
@@ -1564,11 +1391,14 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
         cJSON_Delete(backup);
         fclose(backup_file);
         http_response_set_json_error(res, 500, "Failed to create config JSON");
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
         return;
     }
 
     // Add config properties
     cJSON_AddNumberToObject(config, "web_port", g_config.web_port);
+    cJSON_AddStringToObject(config, "web_bind_ip", g_config.web_bind_ip);
     cJSON_AddStringToObject(config, "web_root", g_config.web_root);
     cJSON_AddStringToObject(config, "log_file", g_config.log_file);
     cJSON_AddStringToObject(config, "pid_file", g_config.pid_file);
@@ -1585,6 +1415,8 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
         cJSON_Delete(backup);
         fclose(backup_file);
         http_response_set_json_error(res, 500, "Failed to create streams JSON");
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
         return;
     }
 
@@ -1597,6 +1429,10 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
                 continue;
             }
 
+            cJSON_AddStringToObject(stream, "camera_uuid",
+                                    g_config.streams[i].camera_uuid);
+            cJSON_AddStringToObject(stream, "location_uuid",
+                                    g_config.streams[i].location_uuid);
             cJSON_AddStringToObject(stream, "name", g_config.streams[i].name);
             cJSON_AddStringToObject(stream, "url", g_config.streams[i].url);
             cJSON_AddBoolToObject(stream, "enabled", g_config.streams[i].enabled);
@@ -1630,16 +1466,29 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
         cJSON_Delete(backup);
         fclose(backup_file);
         http_response_set_json_error(res, 500, "Failed to convert backup JSON to string");
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
         return;
     }
 
     // Write to file
-    fprintf(backup_file, "%s", json_str);
+    int write_result = fputs(json_str, backup_file);
 
     // Clean up
     free(json_str);
     cJSON_Delete(backup);
-    fclose(backup_file);
+    int close_result = fclose(backup_file);
+
+    if (write_result == EOF || close_result != 0) {
+        log_error("Failed to finish backup file: %s", strerror(errno));
+        audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                            "backup.create", "failure", NULL);
+        http_response_set_json_error(res, 500, "Failed to write backup file");
+        return;
+    }
+
+    audit_log_operation(req, &audit_user, "system.admin", "backup", NULL,
+                        "backup.create", "success", NULL);
 
     log_info("Configuration backup created: %s", backup_path);
 
@@ -1684,6 +1533,8 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
  */
 void handle_get_system_status(const http_request_t *req, http_response_t *res) {
     log_info("Handling GET /api/system/status request");
+
+    if (!httpd_authorize_global_action(req, res, AUTHZ_SYSTEM_ADMIN)) return;
 
     // Create status response using cJSON
     cJSON *status = cJSON_CreateObject();

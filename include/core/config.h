@@ -1,21 +1,70 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #ifndef LIGHTNVR_CONFIG_H
 #define LIGHTNVR_CONFIG_H
 
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "telemetry/system_health_policy.h"
+
+// Wire formats supported by the external detection API client (api_detection.c).
+#define API_DETECTION_FORMAT_MAX 32
+#define API_DETECTION_BACKEND_MAX 32
+#define API_DETECTION_DETECTOR_NAME_MAX 64
+#define API_DETECTION_FORMAT_NAME_LIGHT_OBJECT_DETECT "light-object-detect"
+#define API_DETECTION_FORMAT_NAME_DOODS2 "doods2"
+
+typedef enum {
+    API_DETECTION_FORMAT_LIGHT_OBJECT_DETECT = 0, // multipart "file" upload + query params
+    API_DETECTION_FORMAT_DOODS2 = 1,              // JSON body with base64 "data"
+} api_detection_format_t;
+
+
 // Maximum length for path strings
 #define MAX_PATH_LENGTH 512
 // Maximum length for stream names
 #define MAX_STREAM_NAME 256
+// Canonical UUID string plus null terminator
+#define CAMERA_UUID_STRING_SIZE 37
 // Maximum length for URLs
 #define MAX_URL_LENGTH 512
 // Maximum number of cameras. Recording, HLS, motion-recording, detection and
 // packet-buffer state live in fixed arrays of this size and are indexed by a
 // stream slot, so the stream config capacity is capped here (see
 // ensure_stream_config_capacity) and adding a camera beyond it is refused.
-#define MAX_STREAMS 1024
+// g_config.max_streams is the number of slots currently in use; it starts at
+// DEFAULT_MAX_STREAMS (or [streams] max_streams) and grows as cameras are added.
+#ifndef LIGHTNVR_MAX_STREAMS
+#define LIGHTNVR_MAX_STREAMS 1024
+#endif
+#define MAX_STREAMS LIGHTNVR_MAX_STREAMS
+#define DEFAULT_MAX_STREAMS ((MAX_STREAMS < 128) ? MAX_STREAMS : 128)
 #define WEB_TRUSTED_PROXY_CIDRS_MAX 1024
+
+// Consistency check run against an existing database at startup.
+//
+// FULL is `PRAGMA integrity_check`, which cross-verifies every index against
+// its table. QUICK is `PRAGMA quick_check`, which performs page-level
+// structural validation without the index cross-check. Both scan the database
+// before the HTTP listener binds, so they are opt-in boot diagnostics rather
+// than the default; run integrity checks during a maintenance window instead.
+#define DB_STARTUP_CHECK_OFF   0
+#define DB_STARTUP_CHECK_QUICK 1
+#define DB_STARTUP_CHECK_FULL  2
+
+/* Verification applied to the destination file after a database backup copy.
+ * full  = PRAGMA integrity_check (default; also cross-checks every index)
+ * quick = PRAGMA quick_check (page-level structure only, far less seeking)
+ * off   = no post-copy scan */
+#define DB_BACKUP_VERIFY_OFF   0
+#define DB_BACKUP_VERIFY_QUICK 1
+#define DB_BACKUP_VERIFY_FULL  2
 
 // Stream protocol enum
 typedef enum {
@@ -23,12 +72,24 @@ typedef enum {
     STREAM_PROTOCOL_UDP = 1
 } stream_protocol_t;
 
+#define PLAYBACK_TRANSPORT_MAX 24
+#define EPTZ_CONFIG_MAX 1024
+// <= 16 labels of <= 31 bytes, comma separated (contract section 13).
+#define OBSERVATION_LABELS_MAX 512
+#define OBSERVATION_DEFAULT_MAX_AGE_DAYS 7
+#define OBSERVATION_DEFAULT_MAX_BYTES 2147483648LL
+
+/** Return true when value is one of the persisted playback transport values. */
+bool playback_transport_is_valid(const char *value);
+
 // Stream configuration structure
 // Cameras per Live View layout: Nx Witness allows 64 by default
 #define LIVE_LAYOUT_MAX_ITEMS_DEFAULT 64
 #define LIVE_LAYOUT_MAX_ITEMS_LIMIT 144
 
 typedef struct {
+    char camera_uuid[CAMERA_UUID_STRING_SIZE]; // Immutable fleet identity
+    char location_uuid[CAMERA_UUID_STRING_SIZE]; // Primary physical location
     char name[MAX_STREAM_NAME];
     char url[MAX_URL_LENGTH];
     char secondary_url[MAX_URL_LENGTH]; // Optional secondary/substream/fallback RTSP URL
@@ -50,10 +111,10 @@ typedef struct {
     char detection_api_url[MAX_URL_LENGTH]; // Per-stream detection API URL override (empty = use global)
     char detection_object_filter[16];  // Filter mode: "include", "exclude", or "none"
     char detection_object_filter_list[256];  // Comma-separated list of object classes (e.g., "person,car,bicycle")
-    char buffer_strategy[32];  // Pre-detection buffer strategy: "auto", "go2rtc", "hls_segment", "memory_packet", "mmap_hybrid"
     bool streaming_enabled; // Whether HLS streaming is enabled for this stream
     stream_protocol_t protocol; // Stream protocol (TCP, UDP, or ONVIF)
     bool record_audio; // Whether to record audio with video
+    bool audio_voice_enhancement; // Apply voice-enhancement filter chain to recordings (discussion #395). Opt-in, defaults off.
 
     // ONVIF specific fields
     char onvif_username[64];
@@ -67,8 +128,8 @@ typedef struct {
     bool backchannel_enabled; // Whether two-way audio is enabled for this stream
 
     // Per-stream retention policy settings
-    int retention_days;              // Regular recordings retention (0 = use global)
-    int detection_retention_days;    // Detection recordings retention (0 = use global)
+    int retention_days;              // -1 = use global, 0 = unlimited, >0 = days
+    int detection_retention_days;    // -1 = use global, 0 = unlimited, >0 = days
     int max_storage_mb;              // Storage quota in MB (0 = unlimited)
 
     // Tiered retention multipliers (applied to base retention_days)
@@ -87,6 +148,8 @@ typedef struct {
     // Recording schedule configuration
     bool record_on_schedule;         // When true, only record during scheduled hours
     uint8_t recording_schedule[168]; // 7 days x 24 hours: [day*24+hour] = 1 to record, 0 to skip
+    bool detection_record_on_schedule;         // Gate detection-triggered recordings independently
+    uint8_t detection_recording_schedule[168]; // 7 days x 24 hours; defaults to all enabled
 
     // Camera tags (comma-separated, e.g. "outdoor,critical,entrance")
     // Replaces the former single group_name field — supports multi-label filtering and RBAC
@@ -106,10 +169,56 @@ typedef struct {
     // Useful for dual-lens cameras where one lens provides ONVIF events and
     // the other (e.g. PTZ) does not expose its own motion events.
     char motion_trigger_source[MAX_STREAM_NAME];
+
+    // go2rtc source override: when non-empty, written directly into go2rtc.yaml
+    // streams section instead of auto-constructing the source URL.
+    // Supports single URLs or multi-source YAML lists (e.g. "- rtsp://cam/main\n- ffmpeg:cam#video=h264").
+    //
+    // T11: raised from 2048 → 8192 so longer ffmpeg-style command lines fit.
+    // The struct is no longer stack-allocated as a fixed-size array anywhere
+    // in production code (T11b heap-converted the two mqtt_client.c arrays);
+    // sizeof(stream_config_t) post-bump is still ~12 KB, well under the
+    // 16 KB sentinel guarded by test_stream_config_t_size_under_16k.
+    char go2rtc_source_override[8192];
+
+    // Sub-stream URL: optional low-resolution stream for dashboard grid view.
+    // When non-empty, registered with go2rtc as "{name}_sub" and used by the
+    // frontend in grid view while the main URL is used for fullscreen/recording.
+    char sub_stream_url[MAX_URL_LENGTH];
+
+    // Detection stream URL: optional secondary stream used exclusively for
+    // object detection (e.g. an MJPEG sub-stream).  When non-empty the UDT
+    // opens this URL in a dedicated background thread and runs the configured
+    // detection model against its frames; the main stream is used only for
+    // buffering and recording.  MJPEG is ideal here because every frame is a
+    // full keyframe, eliminating the large inter-frame gap that limits detection
+    // accuracy on the main H.264/H.265 RTSP stream.
+    char detection_url[MAX_URL_LENGTH];
+    char publish_url[MAX_URL_LENGTH];        // RTMP/RTMPS restream (publish) destination, e.g. YouTube Live ingest URL
+    char playback_transport[PLAYBACK_TRANSPORT_MAX]; // auto, *_only, or an ordered fallback pair
+    // Versioned JSON for browser-side fisheye dewarping. Empty disables ePTZ.
+    // The source stream and recordings always remain untouched.
+    char eptz_config[EPTZ_CONFIG_MAX];
+
+    // INT_01 per-camera observation evidence (migration 0095, contract
+    // section 13). Off by default; an empty label list means every object
+    // label. Values <= 0 for the budgets are saved as the defaults.
+    bool observation_evidence_enabled;
+    char observation_labels[OBSERVATION_LABELS_MAX];
+    int observation_max_age_days;      // media max age (default 7)
+    int64_t observation_max_bytes;     // media byte budget (default 2 GiB)
 } stream_config_t;
 
 // Size of recording schedule text buffer: 168 values + 167 commas + null terminator
 #define RECORDING_SCHEDULE_TEXT_SIZE 512
+
+// In-process LiteRT (TFLite) detection engine — runtime knobs only.
+// Per-model state (model_path, labels) is configured per-stream, not here.
+typedef struct {
+    bool enabled;       // Master toggle (default: false)
+    int  num_threads;   // Interpreter::SetNumThreads, clamped 1..16 (default: 1)
+    char delegate[16];  // "xnnpack" | "gpu" | "none" (default: "xnnpack")
+} detection_engine_config_t;
 
 // Main configuration structure
 typedef struct {
@@ -129,13 +238,33 @@ typedef struct {
     uint64_t max_storage_size; // in bytes
     int retention_days;
     bool auto_delete_oldest;
+    // MP4 "faststart": after a segment closes, rewrite it with the moov atom
+    // moved to the front. That re-reads and re-writes the whole segment, which
+    // roughly triples the I/O on network storage (NFS/SMB) or a slow HDD.
+    // Players that use HTTP range requests play either layout, so a site
+    // recording to a NAS may turn it off. Default true (historical behaviour).
+    // Access through config_get/set_mp4_faststart(), including persistence.
+    bool mp4_faststart;
+
+    // Capacity-based retention (bounds usage by disk size, not just by time).
+    // The cleanup thread keeps at least storage_min_free_pct of the volume free
+    // by evicting the oldest eligible recordings, regardless of retention_days.
+    // This makes the disk self-bounding: "keep as many days as physically fit."
+    int storage_min_free_pct;          // Target free-space headroom to maintain (default 10). 0 disables.
+    // Configurable disk-pressure thresholds (percent of free space remaining).
+    // Defaults mirror the historical hardcoded 20/10/5 values.
+    double storage_pressure_warning_pct;   // Enter WARNING below this % free (default 20)
+    double storage_pressure_critical_pct;  // Enter CRITICAL below this % free (default 10)
+    double storage_pressure_emergency_pct; // Enter EMERGENCY below this % free (default 5)
 
     // Thumbnail/grid view settings
     bool generate_thumbnails;        // Enable grid view with thumbnail previews on recordings page
+    int thumbnails_per_recording;    // 1 = single mount-time thumb only (CPU-save, #364); 3 = start+middle+end with hover cycling
 
     // New recording format options
     bool record_mp4_directly;        // Record directly to MP4 alongside HLS
-    char mp4_storage_path[256];      // Path for MP4 recordings storage
+    char mp4_storage_path[MAX_PATH_LENGTH];      // Path for MP4 recordings storage
+    char mp4_directory_format[32];   // flat, year_month, or year_month_day
     int mp4_segment_duration;        // Duration of each MP4 segment in seconds
     int mp4_retention_days;          // Number of days to keep MP4 recordings
     
@@ -145,27 +274,40 @@ typedef struct {
     // API detection settings
     char api_detection_url[MAX_URL_LENGTH]; // URL for the detection API
     char api_detection_backend[32];        // Backend to use: onnx, tflite, opencv (default: onnx)
+    char api_detection_format[API_DETECTION_FORMAT_MAX];   // Wire format: light-object-detect (default) or doods2
+    char api_detection_detector_name[API_DETECTION_DETECTOR_NAME_MAX]; // DOODS2 detector_name (default: "default")
 
     // Global detection defaults (used when per-stream settings are not specified)
     int default_detection_threshold;       // Default confidence threshold for detection (0-100)
     int default_pre_detection_buffer;      // Default seconds to keep before detection (0-60)
     int default_post_detection_buffer;     // Default seconds to keep after detection (0-300)
-    char default_buffer_strategy[32];      // Default buffer strategy: auto, go2rtc, hls_segment, memory_packet, mmap_hybrid
+    char default_playback_transport[PLAYBACK_TRANSPORT_MAX]; // Default for newly-created streams
+    int detection_grace_period;            // Seconds after last detection before entering post-buffer (default: 2)
 
     // Database settings
     char db_path[MAX_PATH_LENGTH];
     int db_backup_interval_minutes;        // Periodic backup cadence in minutes (0 = disabled)
     int db_backup_retention_count;         // Number of timestamped backups to retain (0 = latest .bak only)
     char db_post_backup_script[MAX_PATH_LENGTH]; // Optional executable path run after a verified backup
+    int db_startup_check;                  // Boot consistency check: see DB_STARTUP_CHECK_*
+    int db_backup_verify;                  // Post-copy backup verification: see DB_BACKUP_VERIFY_*
     
     // Web server settings
     int web_thread_pool_size; // libuv UV_THREADPOOL_SIZE (default: 2x CPU cores, requires restart)
     int web_port;
+    char web_bind_ip[32];
     char web_root[MAX_PATH_LENGTH];
+    bool web_ssl_enabled;                    // Serve HTTPS directly (requires an ENABLE_SSL build)
+    char web_ssl_cert_path[MAX_PATH_LENGTH]; // PEM certificate chain, leaf first
+    char web_ssl_key_path[MAX_PATH_LENGTH];  // PEM private key (unencrypted)
     bool web_auth_enabled;
     char web_username[32];
     char web_password[32]; // Stored as hash in actual implementation
-    bool webrtc_disabled;  // Whether WebRTC is disabled (use HLS only)
+    bool audio_disabled;   // Instance policy: no audio playback, recording, or talk
+    bool auto_disabled;    // Hide Auto view and select an explicit transport
+    bool webrtc_disabled;  // Hide WebRTC view on the dashboard (#397)
+    bool hls_disabled;     // Hide HLS view on the dashboard (#397)
+    bool mse_disabled;     // Hide MSE view on the dashboard (#397)
     int auth_timeout_hours; // Session idle timeout in hours (default: 24)
     int auth_absolute_timeout_hours; // Absolute session lifetime in hours (default: 168)
     int trusted_device_days; // Remember-device lifetime in days (default: 30, 0 disables)
@@ -196,7 +338,9 @@ typedef struct {
     int live_layout_max_items;          // Most cameras one Live View layout can hold (Nx Witness default 64)
     
     // Stream settings
-    int max_streams;            // Current allocated stream config slots. Grows with database/runtime needs.
+    int max_streams;            // Stream config slots in use (default DEFAULT_MAX_STREAMS, max MAX_STREAMS). Grows with database/runtime needs.
+    int stream_slots_allocated; // Entries allocated in streams; 0 means exactly max_streams. Arrays made by
+                                // load_default_config() hold MAX_STREAMS entries so growing never moves the memory.
     stream_config_t *streams;   // Dynamically allocated array of max_streams entries
     
     // Memory optimization
@@ -225,9 +369,14 @@ typedef struct {
     int go2rtc_webrtc_listen_port;        // WebRTC listen port (default: 8555)
     bool go2rtc_stun_enabled;             // Enable STUN servers (default: true)
     char go2rtc_stun_server[256];         // Primary STUN server (default: stun.l.google.com:19302)
-    char go2rtc_external_ip[64];          // Optional: External IP for NAT (empty = auto-detect)
+    char go2rtc_external_ip[256];         // Optional: WebRTC candidate list (IPs/hosts, comma-separated; empty = auto-detect)
     char go2rtc_ice_servers[512];         // Optional: Custom ICE servers (comma-separated)
     char go2rtc_webrtc_transport[8];      // WebRTC media transport: "tcp", "udp" or "" (both, default)
+
+    // Browser-side WebRTC live-view timeouts (milliseconds). Exposed to the web
+    // client via /api/settings so Docker users can tune them without rebuilding.
+    int webrtc_connection_timeout_ms;     // Overall connect timeout before "Connection timeout" (default: 30000)
+    int webrtc_ice_recovery_timeout_ms;   // Grace window after ICE disconnect before "connection lost" (default: 5000)
 
     // TURN server settings for WebRTC relay (exposed to browser)
     bool turn_enabled;                    // Enable TURN relay (default: false)
@@ -252,6 +401,14 @@ typedef struct {
     bool mqtt_ha_discovery;               // Enable HA MQTT auto-discovery (default: false)
     char mqtt_ha_discovery_prefix[128];   // HA discovery topic prefix (default: "homeassistant")
     int mqtt_ha_snapshot_interval;        // Snapshot publish interval in seconds (default: 30, 0=disabled)
+
+    // Host and hardware health. Structured condition overrides live in the
+    // system_settings table; only these non-sensitive scalars are in the INI.
+    system_health_policy_settings_t health;
+
+    // In-process LiteRT (TFLite) detection engine.
+    // Runtime knobs only; per-model state (path, labels) lives elsewhere.
+    detection_engine_config_t detection_engine;
 } config_t;
 
 /**
@@ -279,15 +436,6 @@ int ensure_stream_config_capacity(config_t *config, int min_streams);
 bool camera_limit_reached(void);
 
 /**
- * Reload configuration from disk
- * This is used to refresh the global config after settings changes
- * 
- * @param config Pointer to config structure to fill
- * @return 0 on success, non-zero on failure
- */
-int reload_config(config_t *config);
-
-/**
  * Save configuration to specified file
  * 
  * @param config Pointer to config structure to save
@@ -302,6 +450,36 @@ int save_config(const config_t *config, const char *path);
  * @param config Pointer to config structure to fill with defaults
  */
 void load_default_config(config_t *config);
+
+/** Thread-safe access to the live MP4 faststart option. Muxers read it once
+ *  when opening an output; an open output keeps its original muxer flags. */
+bool config_get_mp4_faststart(const config_t *config);
+void config_set_mp4_faststart(config_t *config, bool enabled);
+
+/** Deep-copy configuration from source into an initialized (or zero-initialized)
+ *  destination. The destination receives an independent streams allocation and
+ *  owns it; the caller must free destination-owned resources when no longer
+ *  needed. On allocation failure, the destination is left unchanged. Callers
+ *  are responsible for external synchronization if source or destination may
+ *  be accessed concurrently. */
+bool config_copy(config_t *destination, const config_t *source);
+
+/* Reset all allocated stream slots to the same defaults used at startup. */
+int config_reset_stream_slots(config_t *config);
+
+/**
+ * Set the detection grace period, clamped to its valid range (0..60 s).
+ * Shared by the config-file loader and the settings API so the range lives
+ * in one place.
+ */
+void config_set_detection_grace_period(config_t *config, int seconds);
+
+/** Set the LiteRT interpreter thread count, clamped to 1..16. */
+void config_set_detection_engine_threads(config_t *config, int threads);
+
+/** Set the LiteRT delegate if it is one of "xnnpack"/"gpu"/"none"; returns
+ *  true if accepted, false (leaving the config unchanged) otherwise. */
+bool config_set_detection_engine_delegate(config_t *config, const char *delegate);
 
 /**
  * Validate and normalize configuration values
@@ -329,10 +507,11 @@ int load_stream_configs(config_t *config);
 /**
  * Save stream configurations to database
  * 
- * @param config Pointer to config structure containing stream configurations to save
+ * @param config Pointer to config structure containing stream configurations to
+ *               save. Database-owned fields may be hydrated in place.
  * @return Number of stream configurations saved, or -1 on error
  */
-int save_stream_configs(const config_t *config);
+int save_stream_configs(config_t *config);
 
 /**
  * Set a custom configuration file path
@@ -360,10 +539,40 @@ const char* get_loaded_config_path(void);
 extern config_t g_config;
 
 /**
- * Get a pointer to the global streaming configuration
- * 
- * @return Pointer to the global configuration
+ * @brief Number of per-stream slots this instance can actually use.
+ *
+ * The static per-stream arrays are sized at the MAX_STREAMS compile-time
+ * ceiling, but only the first g_config.max_streams entries are ever indexed.
+ * Use this to bound whole-array clears: touching a page of BSS makes it
+ * resident even when the value written is zero, so clearing all MAX_STREAMS
+ * entries would fault in the entire array on an instance configured for far
+ * fewer streams.
+ *
+ * Falls back to the full ceiling when the configuration has not been loaded
+ * yet or holds an out-of-range value, so callers keep the conservative
+ * clear-everything behaviour rather than silently skipping a reset.
  */
-config_t* get_streaming_config(void);
+static inline int configured_stream_slots(void) {
+    int slots = g_config.max_streams;
+    if (slots <= 0 || slots > MAX_STREAMS) return MAX_STREAMS;
+    return slots;
+}
+
+/**
+ * Canonical name for an API detection wire format.
+ */
+const char *api_detection_format_name(api_detection_format_t format);
+
+/**
+ * Parse a format name (case-insensitive; accepts "light-object-detect"/"lod"
+ * and "doods2"/"doods"). Returns false for unknown names, leaving *out untouched.
+ */
+bool api_detection_format_parse(const char *name, api_detection_format_t *out);
+
+/**
+ * Store the canonical name of a parsed format in config->api_detection_format.
+ * Returns false (and leaves the config untouched) for unknown names.
+ */
+bool config_set_api_detection_format(config_t *config, const char *name);
 
 #endif /* LIGHTNVR_CONFIG_H */

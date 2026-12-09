@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file libuv_connection.h
  * @brief libuv connection management and async file serving
@@ -14,6 +21,7 @@
 #include <llhttp.h>
 #include <uv.h>
 #include "web/libuv_server.h"
+#include "web/libuv_tls.h"
 
 // Default buffer sizes (use size_t casts to avoid implicit widening warnings)
 #define LIBUV_RECV_BUFFER_INITIAL   ((size_t)4096)
@@ -48,6 +56,8 @@ typedef struct file_serve_ctx {
     
     // Response state
     bool headers_sent;                  // Headers already sent
+    bool head_response_managed;         // HEAD write owns connection completion
+    bool manage_connection_on_close;    // File callback owns final response action
     bool write_error;                   // Set when a chunk write fails; forces CLOSE in on_file_close
     char content_type[128];             // MIME type
     char extra_headers[512];            // Additional headers (CORS, Cache-Control, etc.)

@@ -37,6 +37,7 @@ sudo apt-get install -y \
     libavformat-dev \
     libavutil-dev \
     libswscale-dev \
+    libavfilter-dev \
     libuv1-dev \
     libcurl4-openssl-dev \
     libssl-dev
@@ -171,7 +172,21 @@ If you still experience issues:
 
 If you experience frequent video timeouts in the live stream:
 
-1. **Adjust HLS.js buffer settings** in `web/js/components/preact/HLSVideoCell.jsx`:
+**WebRTC live view ("Connection timeout. Check network/firewall settings." or "WebRTC connection lost. Please retry.")** — these timeouts are runtime-configurable and **do not require a rebuild** (works with the stock Docker image). Set them in `lightnvr.ini` under the `[go2rtc]` section, or via environment variables, then restart LightNVR:
+
+```ini
+[go2rtc]
+; Overall time to establish the WebRTC connection before giving up (default 30000, min 1000)
+webrtc_connection_timeout_ms = 45000
+; Grace window after an ICE disconnect before showing "connection lost" (default 5000)
+webrtc_ice_recovery_timeout_ms = 8000
+```
+
+Environment-variable equivalents (useful for Docker): `LIGHTNVR_WEBRTC_CONNECTION_TIMEOUT_MS` and `LIGHTNVR_WEBRTC_ICE_RECOVERY_TIMEOUT_MS`. They apply only while the ini file leaves the setting at its default; see [configuration overrides](DOCKER.md#configuration-overrides). The web client reads these from the authenticated `/api/client-config` bootstrap endpoint, so a plain container restart applies them.
+
+**HLS live view** — the following buffer/timeout tuning currently still requires a source rebuild:
+
+1. **Adjust HLS.js buffer settings** in `web/js/components/preact/HLSVideoCell.tsx`:
    ```javascript
    const hls = new Hls({
        maxBufferLength: 60,            // Increase for more buffering (default: 30)
@@ -194,35 +209,17 @@ If you experience frequent video timeouts in the live stream:
 
 ### Stale Stream Data in Live View
 
-If you notice the live stream showing outdated video (stale data):
+If a live tile keeps showing old video:
 
-1. **Prevent browser caching**:
-   - Add cache control headers to HLS responses in `src/web/api_handlers_streaming.c`:
-     ```c
-     set_response_header(response, "Cache-Control", "no-cache, no-store, must-revalidate");
-     set_response_header(response, "Pragma", "no-cache");
-     set_response_header(response, "Expires", "0");
-     ```
-
-2. **Add cache-busting to HLS URLs** in `web/js/components/video.js`:
-   ```javascript
-   const timestamp = Date.now();
-   const hlsStreamUrl = `/api/streaming/${encodeURIComponent(stream.name)}/hls/index.m3u8?_t=${timestamp}`;
-   ```
-
-3. **Implement periodic stream refresh**:
-   ```javascript
-   const refreshInterval = 60000; // 60 seconds
-   const refreshTimer = setInterval(() => {
-       if (videoCell && videoCell.hlsPlayer) {
-           const newTimestamp = Date.now();
-           const newUrl = `/api/streaming/${encodeURIComponent(stream.name)}/hls/index.m3u8?_t=${newTimestamp}`;
-           videoCell.hlsPlayer.loadSource(newUrl);
-       }
-   }, refreshInterval);
-   ```
-
-4. **Manual refresh**: If you still see stale data, refreshing the browser page will force a complete reload of the stream.
+1. HLS playlists are already served with `Cache-Control: no-cache, no-store`, and the
+   player starts a new go2rtc session when playback stalls, so a stale tile usually means
+   the camera itself stopped sending. Check the stream's status on the **Streams** page
+   and the LightNVR log for reconnect messages.
+2. If something between the browser and LightNVR caches responses (a CDN, or a reverse
+   proxy with caching enabled), exclude `/hls/` and `/go2rtc/` from caching; see
+   [Reverse Proxy & HTTPS](REVERSE_PROXY.md).
+3. Switch the tile to WebRTC or MSE, which have no playlist to go stale.
+4. Reload the page to force a fresh session for every tile.
 
 ## Recording Problems
 
@@ -311,24 +308,31 @@ If you can't access the web interface:
 
 If you're having trouble with authentication:
 
-1. Reset the username and password in the configuration file:
+Users are stored in the database, not the config file. Editing `password` in
+`lightnvr.ini` has no effect on an account that already exists — that setting is read only
+when the admin account is first created.
+
+1. Stop the service:
    ```bash
-   sudo nano /etc/lightnvr/lightnvr.ini
+   sudo systemctl stop lightnvr
    ```
 
-   Update these lines in the `[web]` section:
-   ```ini
-   [web]
-   auth_enabled = true
-   username = admin
-   ; Remove or comment out the password line to have it auto-generated on next restart
-   ; password =
+2. Delete the admin account row:
+   ```bash
+   sqlite3 /var/lib/lightnvr/data/database/lightnvr.db \
+     "DELETE FROM users WHERE username = 'admin';"
    ```
 
-2. Restart the service:
+3. Restart. The account is recreated by the same rules as a first run — with the
+   `[web] password` from `lightnvr.ini` if one is set, otherwise as `admin` / `admin`:
    ```bash
-   sudo systemctl restart lightnvr
+   sudo systemctl start lightnvr
    ```
+
+4. Log back in. If the fallback `admin` password was used, complete the mandatory
+   password-change screen and then sign in with the new password. If `[web] password` was
+   supplied before the account was recreated, that operator-selected credential skips the
+   first-login gate.
 
 ## Performance Optimization
 

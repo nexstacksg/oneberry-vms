@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * @file api_handlers_health.h
  * @brief Health check API handlers for the web server
@@ -47,6 +54,14 @@ int get_failed_health_checks(void);
 void reset_health_metrics(void);
 
 /**
+ * @brief Return LightNVR process uptime in seconds.
+ *
+ * Uses the startup timestamp shared with the health endpoint and clamps wall
+ * clock adjustments so callers never receive a negative duration.
+ */
+double get_process_uptime_seconds(void);
+
+/**
  * @brief Check if the server needs to be restarted
  *
  * @return true if server needs restart, false otherwise
@@ -69,6 +84,11 @@ void reset_server_restart_flag(void);
  * @param thread_id The thread ID of the web server thread
  */
 void set_web_server_thread_id(pthread_t thread_id);
+
+/**
+ * @brief Mark the registered web server event-loop thread as stopped
+ */
+void mark_web_server_thread_stopped(void);
 
 /**
  * @brief Backend-agnostic handler for GET /api/health

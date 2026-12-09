@@ -1,8 +1,20 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "utils/memory.h"
 #include "core/logger.h"
@@ -61,53 +73,6 @@ void safe_free(void *ptr) {
     }
 }
 
-// Safe string duplication
-char *safe_strdup(const char *str) {
-    if (!str) {
-        return NULL;
-    }
-
-    char *ptr = strdup(str);
-    if (!ptr) {
-        log_error("String duplication failed for length %zu", strlen(str));
-    }
-
-    return ptr;
-}
-
-// Safe string copy
-int safe_strcpy(char *dest, const char *src, size_t size) {
-    if (!dest || !src || size == 0) {
-        return -1;
-    }
-
-    size_t src_len = strlen(src);
-    if (src_len >= size) {
-        // Not enough space, truncate but still null-terminate
-        memcpy(dest, src, size - 1);
-        dest[size - 1] = '\0';
-        return -1;
-    }
-
-    memcpy(dest, src, src_len + 1); // Include null terminator
-    return 0;
-}
-
-// Safe string concatenation
-int safe_strcat(char *dest, const char *src, size_t size) {
-    if (!dest || !src || size == 0) {
-        return -1;
-    }
-
-    size_t dest_len = strlen(dest);
-    if (dest_len >= size) {
-        // Destination already fills the buffer
-        return -1;
-    }
-
-    return safe_strcpy(dest + dest_len, src, size - dest_len);
-}
-
 // Secure memory clearing that won't be optimized away
 void secure_zero_memory(void *ptr, size_t size) {
     if (!ptr || size == 0) {
@@ -147,4 +112,34 @@ size_t get_total_memory_allocated(void) {
 // Get peak memory allocated
 size_t get_peak_memory_allocated(void) {
     return peak_memory_allocated;
+}
+
+bool file_cache_release_due(off_t released_through, off_t current_position,
+                            off_t interval_bytes) {
+    if (released_through < 0 || current_position < released_through ||
+        interval_bytes <= 0) {
+        return false;
+    }
+
+    return current_position - released_through >= interval_bytes;
+}
+
+int file_cache_flush_and_release(int fd, off_t offset, off_t length) {
+    if (fd < 0 || offset < 0 || length < 0) {
+        return EINVAL;
+    }
+
+    /* POSIX_FADV_DONTNEED is only reliable for clean pages. Persist the file
+     * first so a memory-limited recorder can actually reclaim the range. */
+    if (fdatasync(fd) != 0) {
+        return errno;
+    }
+
+#ifdef POSIX_FADV_DONTNEED
+    return posix_fadvise(fd, offset, length, POSIX_FADV_DONTNEED);
+#else
+    (void)offset;
+    (void)length;
+    return ENOTSUP;
+#endif
 }

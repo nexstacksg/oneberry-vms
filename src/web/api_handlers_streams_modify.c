@@ -1,51 +1,92 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
+#include <stdint.h>
 
 #include "web/api_handlers.h"
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
+#include "web/stream_observation_settings.h"
 #define LOG_COMPONENT "StreamsAPI"
 #include "core/logger.h"
 #include "core/config.h"
+#include "core/path_utils.h"
 #include "core/url_utils.h"
+#include "utils/strings.h"
 #include "video/stream_manager.h"
 #include "video/streams.h"
 #include "video/stream_state.h"
 #include "video/detection_stream.h"
 #include "video/unified_detection_thread.h"
 #include "database/database_manager.h"
+#include "database/db_auth.h"
+#include "database/db_fleet_query.h"
 #include "video/hls/hls_directory.h"
 #include "video/hls/hls_api.h"
 #include "video/onvif_device_management.h"
 #include "video/go2rtc/go2rtc_stream.h"
 #include "video/go2rtc/go2rtc_integration.h"
 #include "video/go2rtc/go2rtc_api.h"
+#include "video/go2rtc/go2rtc_lifecycle.h"
 #include "video/mp4_recording.h"
 #include "storage/storage_manager.h"
 #include "database/db_auth.h"
 #include "database/db_streams.h"
 #include "database/db_system_settings.h"
 #include "web/api_handlers_camera_display.h"
+#include "utils/yaml_validate.h"
+
+static pthread_mutex_t g_put_stream_update_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bool check_stream_write_access(const http_request_t *req,
+                                      http_response_t *res,
+                                      stream_config_t *config) {
+    if (!config) return httpd_authorize_global_action(req, res, AUTHZ_CAMERA_CONFIGURE) != 0;
+    user_t user;
+    fleet_camera_t camera;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_stream_action_with_context(req, res, AUTHZ_CAMERA_CONFIGURE,
+            config->name, &user, &camera, &evaluation)) return false;
+    /* Bind asynchronous work to the identity actually authorized, not a name
+     * which can be reused before the worker is scheduled. */
+    safe_strcpy(config->camera_uuid, camera.camera_uuid, sizeof(config->camera_uuid), 0);
+    return true;
+}
+
+static bool stream_task_identity_matches(const char *name, const char *camera_uuid) {
+    fleet_camera_t current;
+    return camera_uuid[0] && db_fleet_camera_find_by_name_readonly(name, &current) == 0 &&
+           strcmp(camera_uuid, current.camera_uuid) == 0;
+}
 
 
 /**
  * @brief Structure for PUT stream update task
  */
 typedef struct {
-    stream_handle_t stream;                    // Stream handle
     stream_config_t config;                    // Updated stream configuration
-    char stream_id[MAX_STREAM_NAME];          // Decoded stream ID
+    char stream_id[MAX_STREAM_NAME];          // Decoded stream ID (durable key for worker-time lookup)
     char original_url[MAX_URL_LENGTH];         // Original URL before update
     char original_secondary_url[MAX_URL_LENGTH]; // Original secondary URL before update
     stream_protocol_t original_protocol;       // Original protocol before update
     bool original_record_audio;                // Original record_audio before update
+    bool original_backchannel_enabled;         // Original backchannel_enabled before update
+    bool original_enabled;                     // Original enabled flag before update
     bool config_changed;                       // Whether config changed
     bool requires_restart;                     // Whether restart is required
     bool is_running;                           // Whether stream was running
@@ -57,12 +98,16 @@ typedef struct {
     bool has_detection_model;                  // Whether detection_model was provided
     bool has_detection_threshold;              // Whether detection_threshold was provided
     bool has_detection_interval;               // Whether detection_interval was provided
+    bool has_detection_url;                    // Whether detection_url was provided
     bool has_record;                           // Whether record flag was provided
     bool has_streaming_enabled;                // Whether streaming_enabled flag was provided
     bool non_dynamic_config_changed;           // Whether non-dynamic fields changed
     bool credentials_changed;                  // Whether ONVIF credentials changed
     bool recording_quality_changed;            // Whether recording source quality changed
     bool retention_policy_changed;             // Whether retention/quota policy changed
+    bool go2rtc_override_changed;              // Whether go2rtc_source_override changed
+    bool sub_stream_changed;                   // Whether sub_stream_url changed
+    bool publish_changed;                      // Whether publish_url (RTMP restream) changed
 } put_stream_task_t;
 
 static void add_storage_capacity_warning(cJSON *response) {
@@ -144,18 +189,15 @@ static void normalize_stream_url_credentials(stream_config_t *config) {
                                 extracted_username, sizeof(extracted_username),
                                 extracted_password, sizeof(extracted_password)) == 0) {
         if (config->onvif_username[0] == '\0' && extracted_username[0] != '\0') {
-            strncpy(config->onvif_username, extracted_username, sizeof(config->onvif_username) - 1);
-            config->onvif_username[sizeof(config->onvif_username) - 1] = '\0';
+            safe_strcpy(config->onvif_username, extracted_username, sizeof(config->onvif_username), 0);
         }
         if (config->onvif_password[0] == '\0' && extracted_password[0] != '\0') {
-            strncpy(config->onvif_password, extracted_password, sizeof(config->onvif_password) - 1);
-            config->onvif_password[sizeof(config->onvif_password) - 1] = '\0';
+            safe_strcpy(config->onvif_password, extracted_password, sizeof(config->onvif_password), 0);
         }
     }
 
     if (url_strip_credentials(config->url, stripped_url, sizeof(stripped_url)) == 0) {
-        strncpy(config->url, stripped_url, sizeof(config->url) - 1);
-        config->url[sizeof(config->url) - 1] = '\0';
+        safe_strcpy(config->url, stripped_url, sizeof(config->url), 0);
     }
 
     if (config->secondary_url[0] != '\0' &&
@@ -176,8 +218,7 @@ static int build_onvif_test_url(const stream_config_t *config, char *out_url, si
 
 static void redact_url_for_log(const char *url, char *out_url, size_t out_size) {
     if (url_redact_for_logging(url, out_url, out_size) != 0) {
-        strncpy(out_url, "[invalid-url]", out_size - 1);
-        out_url[out_size - 1] = '\0';
+        safe_strcpy(out_url, "[invalid-url]", out_size, 0);
     }
 }
 
@@ -222,14 +263,28 @@ static bool normalize_stream_recording_quality(stream_config_t *config) {
  *
  * This function performs the actual stream update work in a background thread.
  */
-static void put_stream_worker(put_stream_task_t *task) {
-    if (!task) {
-        log_error("Invalid PUT stream task");
+static void put_stream_worker_locked(put_stream_task_t *task) {
+    log_set_thread_context("StreamAPI", task->stream_id);
+    log_info("Processing PUT /api/streams/%s in worker thread", task->stream_id);
+
+    // Resolve the stream handle at worker time from the durable name key; the
+    // stream may have been deleted while this task was queued.
+    stream_handle_t stream = get_stream_by_name(task->stream_id);
+    if (!stream) {
+        log_warn("Stream %s no longer exists, dropping queued PUT update", task->stream_id);
+        put_stream_task_free(task);
         return;
     }
 
-    log_set_thread_context("StreamAPI", task->stream_id);
-    log_info("Processing PUT /api/streams/%s in worker thread", task->stream_id);
+    if (!stream_task_identity_matches(task->stream_id, task->config.camera_uuid)) {
+        log_warn("Camera identity changed; dropping queued PUT for %s", task->stream_id);
+        put_stream_task_free(task);
+        return;
+    }
+
+    // Note: update_stream_config() never writes privacy_mode (owned by the
+    // set_privacy_mode toggle), so a toggle made while this task was queued
+    // is preserved.
 
     // Update stream configuration in database first
     if (update_stream_config(task->stream_id, &task->config) != 0) {
@@ -258,13 +313,19 @@ static void put_stream_worker(put_stream_task_t *task) {
 
     // Force update of stream configuration in memory to ensure it matches the database
     stream_config_t updated_config;
-    if (get_stream_config(task->stream, &updated_config) != 0) {
+    if (get_stream_config(stream, &updated_config) != 0) {
         log_error("Failed to refresh stream configuration from database for stream %s", task->config.name);
         put_stream_task_free(task);
         return;
     }
 
-    if (set_stream_detection_params(task->stream,
+    // INT_01 L6: a running detector caches the evidence settings; refresh them
+    // so the change applies without a restart. -1 = no detector running.
+    (void)unified_detection_set_observation_settings(task->stream_id,
+                                                     updated_config.observation_evidence_enabled,
+                                                     updated_config.observation_labels);
+
+    if (set_stream_detection_params(stream,
                                    task->config.detection_interval,
                                    task->config.detection_threshold,
                                    task->config.pre_detection_buffer,
@@ -272,7 +333,7 @@ static void put_stream_worker(put_stream_task_t *task) {
         log_warn("Failed to update detection parameters for stream %s", task->config.name);
     }
 
-    if (set_stream_detection_recording(task->stream,
+    if (set_stream_detection_recording(stream,
                                       task->config.detection_based_recording,
                                       task->config.detection_model) != 0) {
         log_warn("Failed to update detection recording for stream %s", task->config.name);
@@ -282,7 +343,7 @@ static void put_stream_worker(put_stream_task_t *task) {
     // we need to restart the stream to apply the new detection settings
     if (task->config_changed &&
         (task->has_detection_based_recording || task->has_detection_model ||
-         task->has_detection_threshold || task->has_detection_interval) &&
+         task->has_detection_threshold || task->has_detection_interval || task->has_detection_url) &&
         task->is_running && !task->requires_restart) {
         log_info("Detection settings changed for stream %s, marking for restart to apply changes", task->config.name);
         task->requires_restart = true;
@@ -294,13 +355,13 @@ static void put_stream_worker(put_stream_task_t *task) {
                 task->config.name,
                 task->config.record,
                 task->config.record ? "enabled" : "disabled");
-        if (set_stream_recording(task->stream, task->config.record) != 0) {
+        if (set_stream_recording(stream, task->config.record) != 0) {
             log_warn("Failed to update recording setting for stream %s", task->config.name);
         }
     }
 
     if (task->has_streaming_enabled) {
-        if (set_stream_streaming_enabled(task->stream, task->config.streaming_enabled) != 0) {
+        if (set_stream_streaming_enabled(stream, task->config.streaming_enabled) != 0) {
             log_warn("Failed to update streaming setting for stream %s", task->config.name);
         }
     }
@@ -333,7 +394,8 @@ static void put_stream_worker(put_stream_task_t *task) {
     }
     // If detection was disabled and now enabled, start the detection thread
     else if (!detection_was_enabled && detection_now_enabled) {
-        if (task->config.detection_model[0] != '\0' && task->config.enabled) {
+        if (task->config.enabled &&
+            is_detection_recording_scheduled(&task->config)) {
             // If continuous recording is also enabled, run detection in annotation-only mode
             bool annotation_only = task->config.record;
             log_info("Detection enabled for stream %s, starting unified detection thread with model %s (annotation_only=%s)",
@@ -356,18 +418,20 @@ static void put_stream_worker(put_stream_task_t *task) {
                 log_info("Successfully started unified detection thread for stream %s", task->config.name);
             }
         } else {
-            log_warn("Detection enabled for stream %s but no model specified or stream disabled", task->config.name);
+            log_info("Detection enabled for stream %s but inactive due to stream state or schedule",
+                     task->config.name);
         }
     }
     // If detection settings changed but detection was already enabled, restart the thread
-    else if (detection_now_enabled && (task->has_detection_model || task->has_detection_threshold || task->has_detection_interval)) {
+    else if (detection_now_enabled && (task->has_detection_model || task->has_detection_threshold || task->has_detection_interval || task->has_detection_url)) {
         log_info("Detection settings changed for stream %s, restarting unified detection thread", task->config.name);
 
         if (stop_unified_detection_thread(task->config.name) != 0) {
             log_warn("Failed to stop existing unified detection thread for stream %s", task->config.name);
         }
 
-        if (task->config.detection_model[0] != '\0' && task->config.enabled) {
+        if (task->config.enabled &&
+            is_detection_recording_scheduled(&task->config)) {
             // If continuous recording is also enabled, run detection in annotation-only mode
             bool annotation_only = task->config.record;
             if (start_unified_detection_thread(task->config.name,
@@ -386,7 +450,7 @@ static void put_stream_worker(put_stream_task_t *task) {
     log_info("Updated stream configuration in memory for stream %s", task->config.name);
 
     // Verify the update by reading back the configuration
-    if (get_stream_config(task->stream, &updated_config) == 0) {
+    if (get_stream_config(stream, &updated_config) == 0) {
         log_info("Detection settings after update - Model: %s, Threshold: %.2f, Interval: %d, Pre-buffer: %d, Post-buffer: %d",
                  updated_config.detection_model, updated_config.detection_threshold, updated_config.detection_interval,
                  updated_config.pre_detection_buffer, updated_config.post_detection_buffer);
@@ -395,14 +459,18 @@ static void put_stream_worker(put_stream_task_t *task) {
     // Restart stream if configuration changed and either:
     // 1. Critical parameters requiring restart were changed (URL, protocol, record_audio)
     // 2. The stream is currently running AND non-dynamic parameters changed
+    // 3. The stream was just enabled (it is not running, so (2) can't start it)
     // Note: record and streaming_enabled can be toggled dynamically without restart
     // Note: retention and PTZ settings are metadata only and don't require restart
 
+    bool enabled_changed_to_true = (!task->original_enabled && task->config.enabled);
+
     bool stream_restart_requested =
-        task->config_changed && (task->requires_restart || (task->is_running && task->non_dynamic_config_changed));
+        task->config_changed && (enabled_changed_to_true || task->requires_restart || (task->is_running && task->non_dynamic_config_changed));
     if (stream_restart_requested) {
-        log_info("Restarting stream %s (requires_restart=%s, is_running=%s, non_dynamic_changed=%s)",
+        log_info("Restarting stream %s (enabled_now=%s, requires_restart=%s, is_running=%s, non_dynamic_changed=%s)",
                 task->config.name,
+                enabled_changed_to_true ? "true" : "false",
                 task->requires_restart ? "true" : "false",
                 task->is_running ? "true" : "false",
                 task->non_dynamic_config_changed ? "true" : "false");
@@ -411,6 +479,7 @@ static void put_stream_worker(put_stream_task_t *task) {
         bool secondary_url_changed = strcmp(task->original_secondary_url, task->config.secondary_url) != 0;
         bool protocol_changed = task->original_protocol != task->config.protocol;
         bool record_audio_changed = task->original_record_audio != task->config.record_audio;
+        bool backchannel_changed = task->original_backchannel_enabled != task->config.backchannel_enabled;
 
         // First clear HLS segments if URL changed
         if (url_changed || secondary_url_changed) {
@@ -424,13 +493,13 @@ static void put_stream_worker(put_stream_task_t *task) {
         if (task->is_running) {
             log_info("Stopping stream %s for restart", task->config.name);
 
-            if (stop_stream(task->stream) != 0) {
+            if (stop_stream(stream) != 0) {
                 log_error("Failed to stop stream: %s", task->stream_id);
             }
 
             // Wait for stream to stop with increased timeout for critical parameter changes
             int timeout = task->requires_restart ? 50 : 30;
-            while (get_stream_status(task->stream) != STREAM_STATUS_STOPPED && timeout > 0) {
+            while (get_stream_status(stream) != STREAM_STATUS_STOPPED && timeout > 0) {
                 usleep(100000); // 100ms
                 timeout--;
             }
@@ -440,9 +509,15 @@ static void put_stream_worker(put_stream_task_t *task) {
             }
         }
 
-        // If URL, protocol, record_audio, or credentials changed, update go2rtc stream registration
-        if ((url_changed || secondary_url_changed || protocol_changed || record_audio_changed || task->credentials_changed)) {
-            log_info("URL, secondary URL, protocol, record_audio, or credentials changed for stream %s, updating go2rtc registration", task->config.name);
+        // If URL, secondary URL, protocol, record_audio, backchannel, or credentials changed, update the dynamic
+        // go2rtc API registration. Streams with a source override are YAML-backed;
+        // those changes are applied by the go2rtc process restart below instead.
+        bool go2rtc_reloaded = false;
+        if (!task->go2rtc_override_changed &&
+            task->config.go2rtc_source_override[0] == '\0' &&
+            (url_changed || secondary_url_changed || protocol_changed || record_audio_changed || backchannel_changed || task->credentials_changed)) {
+            go2rtc_reloaded = true;
+            log_info("URL, secondary URL, protocol, record_audio, backchannel, or credentials changed for stream %s, updating go2rtc registration", task->config.name);
 
             if (go2rtc_integration_reload_stream_config(task->config.name, task->config.url,
                                                         task->config.secondary_url,
@@ -460,10 +535,55 @@ static void put_stream_worker(put_stream_task_t *task) {
             usleep(500000); // 500ms
         }
 
+        // If go2rtc_source_override changed, regenerate config and fully re-register.
+        // The override is baked into go2rtc.yaml, so the running process must be
+        // restarted to load it. Removing/re-adding the stream through the API
+        // would either ignore the override or overwrite it with the normal URL.
+        if (task->go2rtc_override_changed) {
+            log_info("go2rtc source override changed for stream %s, restarting go2rtc to load generated YAML", task->config.name);
+            if (go2rtc_integration_restart_process()) {
+                log_info("Successfully restarted go2rtc after source override change for stream %s", task->config.name);
+            } else {
+                log_error("Failed to restart go2rtc after source override change for stream %s", task->config.name);
+            }
+            usleep(500000);
+        }
+
+        // If sub-stream URL changed, register or unregister the {name}_sub stream
+        if (task->sub_stream_changed && !task->go2rtc_override_changed) {
+            char sub_name[MAX_STREAM_NAME + 8];
+            snprintf(sub_name, sizeof(sub_name), "%s_sub", task->config.name);
+            // Always remove old sub-stream first
+            go2rtc_api_remove_stream(sub_name);
+            // Re-register if new sub-stream URL is set
+            if (task->config.sub_stream_url[0] != '\0') {
+                log_info("Registering updated sub-stream %s with go2rtc", sub_name);
+                go2rtc_stream_register_substream(sub_name, task->config.sub_stream_url,
+                                       task->config.onvif_username[0] != '\0' ? task->config.onvif_username : NULL,
+                                       task->config.onvif_password[0] != '\0' ? task->config.onvif_password : NULL,
+                                       task->config.protocol);
+            } else {
+                log_info("Sub-stream %s removed from go2rtc", sub_name);
+            }
+            usleep(500000);
+        }
+
+        // A stream that was just enabled is not registered with go2rtc yet
+        // (disabled streams are skipped at startup), so register it before
+        // starting. Override-backed streams were handled by the restart above.
+        if (enabled_changed_to_true && !go2rtc_reloaded && !task->go2rtc_override_changed) {
+            if (go2rtc_integration_reload_stream(task->config.name)) {
+                log_info("Registered newly enabled stream %s with go2rtc", task->config.name);
+            } else {
+                log_warn("Failed to register newly enabled stream %s with go2rtc (go2rtc may not be ready)",
+                         task->config.name);
+            }
+        }
+
         // Start stream if enabled (AFTER go2rtc has been updated)
         if (task->config.enabled) {
             log_info("Starting stream %s after configuration update", task->config.name);
-            if (start_stream(task->stream) != 0) {
+            if (start_stream(stream) != 0) {
                 log_error("Failed to restart stream: %s", task->stream_id);
             }
 
@@ -504,10 +624,44 @@ static void put_stream_worker(put_stream_task_t *task) {
                  task->config.name);
     }
 
+    // If the RTMP publish (restream) URL changed, regenerate go2rtc.yaml (which
+    // carries the publish: block) and restart go2rtc so it starts/stops the
+    // RTMP push. This is independent of the stream restart decision above: a
+    // restream edit must apply even when the stream is not running, and it does
+    // not need the recording pipeline restarted. Skip if an override change
+    // already restarted go2rtc (which regenerated the publish block too).
+    if (task->config_changed && task->publish_changed && !task->go2rtc_override_changed) {
+        log_info("Publish URL changed for stream %s, restarting go2rtc to apply restream config", task->config.name);
+        if (go2rtc_integration_restart_process()) {
+            log_info("Successfully restarted go2rtc after publish URL change for stream %s", task->config.name);
+        } else {
+            log_error("Failed to restart go2rtc after publish URL change for stream %s", task->config.name);
+        }
+    }
+
     log_info("Successfully completed stream update for: %s", task->stream_id);
 
     // Clean up
     put_stream_task_free(task);
+}
+
+/**
+ * @brief Thread entry for PUT stream update.
+ *
+ * Applies are serialized so two queued updates never interleave their
+ * DB write / stop / go2rtc reload / start sequences.
+ */
+static void *put_stream_worker(void *arg) {
+    put_stream_task_t *task = (put_stream_task_t *)arg;
+    if (!task) {
+        log_error("Invalid PUT stream task");
+        return NULL;
+    }
+
+    pthread_mutex_lock(&g_put_stream_update_mutex);
+    put_stream_worker_locked(task);  // frees task on every path
+    pthread_mutex_unlock(&g_put_stream_update_mutex);
+    return NULL;
 }
 
 /**
@@ -516,6 +670,139 @@ static void put_stream_worker(put_stream_task_t *task) {
  * This function is called by the multithreading system.
  */
 // put_stream_handler removed - work done via update_stream_task_func
+
+/* Validate a non-blank go2rtc_source_override shared by POST and PUT.
+ * Single-line values are URLs and are not YAML-checked; values containing a
+ * newline are treated as YAML and validated so malformed lists are rejected
+ * with line/column info instead of failing later inside go2rtc.
+ * On failure the error response is set on `res` and false is returned; the
+ * caller still owns (and must free) the request JSON that `src` points into. */
+static bool validate_go2rtc_source_override(const char *src, size_t max_size,
+                                            http_response_t *res) {
+    size_t src_len = strlen(src);
+
+    if (src_len >= max_size) {
+        log_error("go2rtc_source_override too long (%zu bytes, max %zu)",
+                  src_len, max_size - 1);
+        http_response_set_json_error(res, 413,
+            "go2rtc_source_override exceeds size limit");
+        return false;
+    }
+
+    if (strchr(src, '\n') == NULL) {
+        return true;
+    }
+
+    char err[256] = {0};
+    if (yaml_validate_str(src, src_len, err, sizeof(err)) >= 0) {
+        return true;
+    }
+
+    log_warn("Rejecting go2rtc_source_override: %s", err);
+    /* Structured 400 carrying the validator's line/column message. */
+    cJSON *response = cJSON_CreateObject();
+    if (response) {
+        cJSON_AddBoolToObject(response, "valid", false);
+        cJSON *errobj = cJSON_CreateObject();
+        if (errobj) {
+            cJSON_AddStringToObject(errobj, "message", err);
+            cJSON_AddItemToObject(response, "error", errobj);
+        }
+        char *body = cJSON_PrintUnformatted(response);
+        cJSON_Delete(response);
+        if (body) {
+            http_response_set_json(res, 400, body);
+            free(body);
+            return false;
+        }
+    }
+    http_response_set_json_error(res, 400,
+        "go2rtc_source_override is not valid YAML");
+    return false;
+}
+
+/* detection_url is user-supplied and passed to avformat_open_input in the
+ * detection stream thread. Restrict the scheme to network protocols so
+ * file://, concat:, subfile:, etc. can't be used to coerce server-side reads.
+ * An empty string is allowed (means "fall back to main stream"). */
+static bool is_allowed_detection_url(const char *u) {
+    if (!u || u[0] == '\0') return true;
+    static const char *const prefixes[] = {
+        "http://", "https://", "rtsp://", "rtsps://", NULL
+    };
+    for (size_t i = 0; prefixes[i] != NULL; i++) {
+        if (strncasecmp(u, prefixes[i], strlen(prefixes[i])) == 0) return true;
+    }
+    return false;
+}
+
+/* publish_url is a list of restream (publish) destinations handed to go2rtc's
+ * RTMP publisher. Every destination must be rtmp/rtmps so it can't be abused
+ * to write to arbitrary local URLs, and must be free of characters that could
+ * break out of go2rtc.yaml. An empty string means "no restreaming". */
+static bool is_allowed_publish_url(const char *u) {
+    return publish_url_list_is_valid(u);
+}
+
+static bool eptz_number_in_range(cJSON *root, const char *name,
+                                 double minimum, double maximum) {
+    cJSON *value = cJSON_GetObjectItemCaseSensitive(root, name);
+    return cJSON_IsNumber(value) && value->valuedouble >= minimum &&
+           value->valuedouble <= maximum;
+}
+
+/* Validate the version-1 browser dewarping document before it reaches the DB.
+ * Empty is the canonical disabled value. Keeping this document opaque to the
+ * recorder lets later projection versions evolve without touching media code. */
+static bool copy_valid_eptz_config(cJSON *value, char *destination,
+                                   size_t destination_size,
+                                   char *error, size_t error_size) {
+    if (!value || !destination || destination_size == 0) return false;
+    if (!cJSON_IsString(value) || !value->valuestring) {
+        snprintf(error, error_size, "eptz_config must be a JSON string");
+        return false;
+    }
+
+    const char *text = value->valuestring;
+    if (text[0] == '\0') {
+        destination[0] = '\0';
+        return true;
+    }
+    if (strlen(text) >= destination_size) {
+        snprintf(error, error_size, "eptz_config exceeds size limit");
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(text);
+    cJSON *version = root
+        ? cJSON_GetObjectItemCaseSensitive(root, "version") : NULL;
+    cJSON *projection = root
+        ? cJSON_GetObjectItemCaseSensitive(root, "projection") : NULL;
+    cJSON *mount = root
+        ? cJSON_GetObjectItemCaseSensitive(root, "mount") : NULL;
+    bool valid = cJSON_IsObject(root) && cJSON_IsNumber(version) &&
+        version->valuedouble == 1.0 && cJSON_IsString(projection) &&
+        strcmp(projection->valuestring, "equidistant") == 0 &&
+        cJSON_IsString(mount) && strcmp(mount->valuestring, "ceiling") == 0 &&
+        eptz_number_in_range(root, "centerX", 0.0, 1.0) &&
+        eptz_number_in_range(root, "centerY", 0.0, 1.0) &&
+        eptz_number_in_range(root, "radius", 0.05, 1.0) &&
+        eptz_number_in_range(root, "fov", 160.0, 360.0) &&
+        eptz_number_in_range(root, "rotation", -360.0, 360.0) &&
+        eptz_number_in_range(root, "defaultYaw", -360.0, 360.0) &&
+        eptz_number_in_range(root, "defaultTilt", -90.0, 30.0) &&
+        eptz_number_in_range(root, "defaultViewFov", 20.0, 120.0);
+    cJSON_Delete(root);
+
+    if (!valid) {
+        snprintf(error, error_size,
+                 "eptz_config is not a supported version-1 equidistant ceiling configuration");
+        return false;
+    }
+
+    safe_strcpy(destination, text, destination_size, 0);
+    return true;
+}
 
 /**
  * @brief Direct handler for POST /api/streams
@@ -571,9 +858,7 @@ static bool find_camera_with_same_source(const stream_config_t *config, char *ex
 void handle_post_stream(const http_request_t *req, http_response_t *res) {
     log_info("Handling POST /api/streams request");
 
-    // Stream creation is an admin-only action. Non-admin users can view and
-    // manage existing streams they are allowed to edit, but they cannot add new ones.
-    if (!httpd_check_admin_privileges(req, res)) {
+    if (!check_stream_write_access(req, res, NULL)) {
         return;
     }
 
@@ -611,19 +896,40 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     }
 
     // Copy trimmed name (skip leading whitespace, then strip trailing whitespace)
-    strncpy(config.name, name_str, sizeof(config.name) - 1);
-    config.name[sizeof(config.name) - 1] = '\0';
+    safe_strcpy(config.name, name_str, sizeof(config.name), 0);
     size_t name_len = strlen(config.name);
     while (name_len > 0 && (config.name[name_len - 1] == ' ' || config.name[name_len - 1] == '\t')) {
         config.name[--name_len] = '\0';
     }
-    strncpy(config.url, url->valuestring, sizeof(config.url) - 1);
-    config.url[sizeof(config.url) - 1] = '\0';
+
+    // Upstream only accepts letters, digits, '.', '-' and '_' here (issue #396).
+    // Oneberry cameras are named with spaces and other characters ("Back Area");
+    // the go2rtc helpers escape names themselves (see CLAUDE.md), so only what
+    // breaks paths, JSON or the "<name>__low" / "<name>__h264" stream ids is
+    // refused, as in handle_post_stream_rename().
+    if (config.name[0] == '\0' || config.name[0] == '.' ||
+        strpbrk(config.name, "\"\\/") || strstr(config.name, "__low") ||
+        strstr(config.name, "__h264")) {
+        log_error("Invalid stream name: '%s'", config.name);
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400,
+            "Stream name is empty, starts with '.', or contains \", \\, /, __low or __h264");
+        return;
+    }
+    for (const unsigned char *c = (const unsigned char *)config.name; *c; c++) {
+        if (*c < 0x20 || *c == 0x7f) {
+            log_error("Invalid stream name: control character");
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400, "Stream name contains a control character");
+            return;
+        }
+    }
+
+    safe_strcpy(config.url, url->valuestring, sizeof(config.url), 0);
 
     cJSON *secondary_url = cJSON_GetObjectItem(stream_json, "secondary_url");
     if (secondary_url && cJSON_IsString(secondary_url)) {
-        strncpy(config.secondary_url, secondary_url->valuestring, sizeof(config.secondary_url) - 1);
-        config.secondary_url[sizeof(config.secondary_url) - 1] = '\0';
+        safe_strcpy(config.secondary_url, secondary_url->valuestring, sizeof(config.secondary_url), 0);
     }
 
     // Optional fields with defaults
@@ -635,9 +941,8 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     config.codec[0] = '\0'; // Auto-detected from stream
     config.priority = 5;
     config.record = true;
-    config.segment_duration = 60;
-    strncpy(config.recording_quality, "high", sizeof(config.recording_quality) - 1);
-    config.recording_quality[sizeof(config.recording_quality) - 1] = '\0';
+    config.segment_duration = 30;
+    safe_strcpy(config.recording_quality, "high", sizeof(config.recording_quality), 0);
     config.detection_based_recording = false;
     config.detection_interval = 10;
     config.detection_threshold = 0.5f;
@@ -647,6 +952,13 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     config.record_audio = false; // Default to false for new streams; users can enable if the camera has audio
     config.retention_days = 1;
     config.detection_retention_days = 1;
+    safe_strcpy(config.playback_transport,
+                playback_transport_is_valid(g_config.default_playback_transport)
+                    ? g_config.default_playback_transport : "auto",
+                sizeof(config.playback_transport), 0);
+    memset(config.recording_schedule, 1, sizeof(config.recording_schedule));
+    memset(config.detection_recording_schedule, 1,
+           sizeof(config.detection_recording_schedule));
 
     // Override with provided values
     cJSON *enabled = cJSON_GetObjectItem(stream_json, "enabled");
@@ -659,6 +971,8 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         config.streaming_enabled = cJSON_IsTrue(streaming_enabled);
     }
 
+    // Manual resolution, frame rate and codec from the stream form. Left at
+    // 0/empty they are auto-detected by stream probing or ONVIF discovery.
     cJSON *width = cJSON_GetObjectItem(stream_json, "width");
     if (width && cJSON_IsNumber(width)) {
         config.width = width->valueint;
@@ -676,8 +990,43 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *codec = cJSON_GetObjectItem(stream_json, "codec");
     if (codec && cJSON_IsString(codec)) {
-        strncpy(config.codec, codec->valuestring, sizeof(config.codec) - 1);
-        config.codec[sizeof(config.codec) - 1] = '\0';
+        safe_strcpy(config.codec, codec->valuestring, sizeof(config.codec), 0);
+    }
+
+    cJSON *playback_transport =
+        cJSON_GetObjectItem(stream_json, "playback_transport");
+    if (playback_transport) {
+        if (!cJSON_IsString(playback_transport) ||
+            !playback_transport_is_valid(playback_transport->valuestring)) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "playback_transport is invalid");
+            return;
+        }
+        safe_strcpy(config.playback_transport, playback_transport->valuestring,
+                    sizeof(config.playback_transport), 0);
+    }
+
+    cJSON *eptz_config = cJSON_GetObjectItem(stream_json, "eptz_config");
+    if (eptz_config) {
+        char eptz_error[160];
+        if (!copy_valid_eptz_config(eptz_config, config.eptz_config,
+                                    sizeof(config.eptz_config), eptz_error,
+                                    sizeof(eptz_error))) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400, eptz_error);
+            return;
+        }
+    }
+
+    /* INT_01 L9: per-camera observation evidence opt-in and budgets. */
+    char observation_error[160];
+    if (stream_observation_settings_apply_json(stream_json, &config, NULL,
+                                               observation_error,
+                                               sizeof(observation_error)) != 0) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, observation_error);
+        return;
     }
 
     cJSON *priority = cJSON_GetObjectItem(stream_json, "priority");
@@ -708,7 +1057,7 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *detection_model = cJSON_GetObjectItem(stream_json, "detection_model");
     if (detection_model && cJSON_IsString(detection_model)) {
-        strncpy(config.detection_model, detection_model->valuestring, sizeof(config.detection_model) - 1);
+        safe_strcpy(config.detection_model, detection_model->valuestring, sizeof(config.detection_model), 0);
     }
 
     cJSON *detection_threshold = cJSON_GetObjectItem(stream_json, "detection_threshold");
@@ -734,14 +1083,12 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *detection_object_filter = cJSON_GetObjectItem(stream_json, "detection_object_filter");
     if (detection_object_filter && cJSON_IsString(detection_object_filter)) {
-        strncpy(config.detection_object_filter, detection_object_filter->valuestring, sizeof(config.detection_object_filter) - 1);
-        config.detection_object_filter[sizeof(config.detection_object_filter) - 1] = '\0';
+        safe_strcpy(config.detection_object_filter, detection_object_filter->valuestring, sizeof(config.detection_object_filter), 0);
     }
 
     cJSON *detection_object_filter_list = cJSON_GetObjectItem(stream_json, "detection_object_filter_list");
     if (detection_object_filter_list && cJSON_IsString(detection_object_filter_list)) {
-        strncpy(config.detection_object_filter_list, detection_object_filter_list->valuestring, sizeof(config.detection_object_filter_list) - 1);
-        config.detection_object_filter_list[sizeof(config.detection_object_filter_list) - 1] = '\0';
+        safe_strcpy(config.detection_object_filter_list, detection_object_filter_list->valuestring, sizeof(config.detection_object_filter_list), 0);
     }
 
     cJSON *protocol = cJSON_GetObjectItem(stream_json, "protocol");
@@ -749,11 +1096,29 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         config.protocol = (stream_protocol_t)protocol->valueint;
     }
 
+    /* codec is user-settable as a hint (select Auto / H.264 / H.265) so
+     * lightNVR can make the right call on the initial go2rtc registration —
+     * specifically whether to pre-add the ffmpeg H.264 fallback for WebRTC
+     * (#374). The detection thread overwrites this with the real codec once
+     * it reads a packet, and re-registers with go2rtc if the user was wrong. */
+    cJSON *codec_hint = cJSON_GetObjectItem(stream_json, "codec");
+    if (codec_hint && cJSON_IsString(codec_hint)) {
+        safe_strcpy(config.codec, codec_hint->valuestring, sizeof(config.codec), 0);
+    }
+
     cJSON *record_audio = cJSON_GetObjectItem(stream_json, "record_audio");
     if (record_audio && cJSON_IsBool(record_audio)) {
         config.record_audio = cJSON_IsTrue(record_audio);
         log_info("Audio recording %s for stream %s",
                 config.record_audio ? "enabled" : "disabled", config.name);
+    }
+
+    // Opt-in voice-enhancement filter for recordings (discussion #395).
+    // Defaults to false in stream_config_t zero-init; only flipped on if
+    // the client explicitly requests it.
+    cJSON *audio_voice_enhancement = cJSON_GetObjectItem(stream_json, "audio_voice_enhancement");
+    if (audio_voice_enhancement && cJSON_IsBool(audio_voice_enhancement)) {
+        config.audio_voice_enhancement = cJSON_IsTrue(audio_voice_enhancement);
     }
 
     // Check if backchannel_enabled flag is set in the request
@@ -767,11 +1132,23 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     // Parse retention policy settings
     cJSON *retention_days = cJSON_GetObjectItem(stream_json, "retention_days");
     if (retention_days && cJSON_IsNumber(retention_days)) {
+        if (retention_days->valueint < -1 || retention_days->valueint > 365) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400, "retention_days must be between -1 and 365");
+            return;
+        }
         config.retention_days = retention_days->valueint;
     }
 
     cJSON *detection_retention_days = cJSON_GetObjectItem(stream_json, "detection_retention_days");
     if (detection_retention_days && cJSON_IsNumber(detection_retention_days)) {
+        if (detection_retention_days->valueint < -1 ||
+            detection_retention_days->valueint > 365) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "detection_retention_days must be between -1 and 365");
+            return;
+        }
         config.detection_retention_days = detection_retention_days->valueint;
     }
 
@@ -844,24 +1221,36 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
                 config.recording_schedule[j] = (item && cJSON_IsTrue(item)) ? 1 : 0;
             }
         }
-    } else {
-        // Default: all hours enabled
-        memset(config.recording_schedule, 1, sizeof(config.recording_schedule));
+    }
+
+    cJSON *detection_record_on_schedule =
+        cJSON_GetObjectItem(stream_json, "detection_record_on_schedule");
+    if (detection_record_on_schedule && cJSON_IsBool(detection_record_on_schedule)) {
+        config.detection_record_on_schedule =
+            cJSON_IsTrue(detection_record_on_schedule);
+    }
+    cJSON *detection_recording_schedule =
+        cJSON_GetObjectItem(stream_json, "detection_recording_schedule");
+    if (detection_recording_schedule && cJSON_IsArray(detection_recording_schedule) &&
+        cJSON_GetArraySize(detection_recording_schedule) == 168) {
+        for (int j = 0; j < 168; j++) {
+            cJSON *item = cJSON_GetArrayItem(detection_recording_schedule, j);
+            config.detection_recording_schedule[j] =
+                (item && cJSON_IsTrue(item)) ? 1 : 0;
+        }
     }
 
     // Parse tags setting (comma-separated list, e.g. "outdoor,critical,entrance")
     cJSON *tags_post = cJSON_GetObjectItem(stream_json, "tags");
     if (tags_post && cJSON_IsString(tags_post)) {
-        strncpy(config.tags, tags_post->valuestring, sizeof(config.tags) - 1);
-        config.tags[sizeof(config.tags) - 1] = '\0';
+        safe_strcpy(config.tags, tags_post->valuestring, sizeof(config.tags), 0);
     } else {
         config.tags[0] = '\0';
     }
 
     cJSON *admin_url_post = cJSON_GetObjectItem(stream_json, "admin_url");
     if (admin_url_post && cJSON_IsString(admin_url_post)) {
-        strncpy(config.admin_url, admin_url_post->valuestring, sizeof(config.admin_url) - 1);
-        config.admin_url[sizeof(config.admin_url) - 1] = '\0';
+        safe_strcpy(config.admin_url, admin_url_post->valuestring, sizeof(config.admin_url), 0);
     } else {
         config.admin_url[0] = '\0';
     }
@@ -869,14 +1258,98 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     // Parse cross-stream motion trigger source
     cJSON *motion_trigger_source_post = cJSON_GetObjectItem(stream_json, "motion_trigger_source");
     if (motion_trigger_source_post && cJSON_IsString(motion_trigger_source_post)) {
-        strncpy(config.motion_trigger_source, motion_trigger_source_post->valuestring,
-                sizeof(config.motion_trigger_source) - 1);
-        config.motion_trigger_source[sizeof(config.motion_trigger_source) - 1] = '\0';
+        safe_strcpy(config.motion_trigger_source, motion_trigger_source_post->valuestring,
+                sizeof(config.motion_trigger_source), 0);
     } else {
         config.motion_trigger_source[0] = '\0';
     }
 
     normalize_stream_recording_quality(&config);
+    // Parse go2rtc source override (T11)
+    //
+    // Accept either a single line (URL) or multi-line YAML.  When the value
+    // contains a newline we treat it as YAML and run the syntax validator
+    // — this rejects malformed lists with HTTP 400 carrying line/column
+    // info instead of failing later in go2rtc with an opaque error.
+    // Single-line URLs skip validation; they're not YAML by intent.
+    cJSON *go2rtc_source_override_post = cJSON_GetObjectItem(stream_json, "go2rtc_source_override");
+    if (go2rtc_source_override_post && cJSON_IsString(go2rtc_source_override_post)) {
+        const char *src = go2rtc_source_override_post->valuestring;
+
+        // Code editors commonly retain a final newline after their visible
+        // content is deleted. Whitespace-only input means "clear override";
+        // preserving it would generate a stream key with no producers.
+        if (!string_has_non_whitespace(src)) {
+            config.go2rtc_source_override[0] = '\0';
+        } else {
+            if (!validate_go2rtc_source_override(
+                    src, sizeof(config.go2rtc_source_override), res)) {
+                cJSON_Delete(stream_json);
+                return;
+            }
+
+            safe_strcpy(config.go2rtc_source_override, src,
+                    sizeof(config.go2rtc_source_override), 0);
+        }
+    } else {
+        config.go2rtc_source_override[0] = '\0';
+    }
+
+    // Parse sub-stream URL
+    cJSON *sub_stream_url_post = cJSON_GetObjectItem(stream_json, "sub_stream_url");
+    if (sub_stream_url_post && cJSON_IsString(sub_stream_url_post)) {
+        safe_strcpy(config.sub_stream_url, sub_stream_url_post->valuestring,
+                sizeof(config.sub_stream_url), 0);
+    } else {
+        config.sub_stream_url[0] = '\0';
+    }
+
+    // Parse secondary detection stream URL
+    cJSON *detection_url_post = cJSON_GetObjectItem(stream_json, "detection_url");
+    if (detection_url_post && cJSON_IsString(detection_url_post)) {
+        if (!is_allowed_detection_url(detection_url_post->valuestring)) {
+            log_error("Rejected detection_url with disallowed scheme for stream %s",
+                      config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "detection_url must use http, https, rtsp, or rtsps");
+            return;
+        }
+        if (strlen(detection_url_post->valuestring) >= sizeof(config.detection_url)) {
+            log_error("detection_url too long (%zu bytes, max %zu) for stream %s",
+                      strlen(detection_url_post->valuestring),
+                      sizeof(config.detection_url) - 1, config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 413, "detection_url exceeds size limit");
+            return;
+        }
+        safe_strcpy(config.detection_url, detection_url_post->valuestring,
+                sizeof(config.detection_url), 0);
+    } else {
+        config.detection_url[0] = '\0';
+    }
+
+    // RTMP/RTMPS publish (restream) destination, e.g. YouTube Live ingest URL.
+    cJSON *publish_url_post = cJSON_GetObjectItem(stream_json, "publish_url");
+    if (publish_url_post && cJSON_IsString(publish_url_post)) {
+        const char *pub = publish_url_post->valuestring;
+        if (pub[0] != '\0' && !is_allowed_publish_url(pub)) {
+            log_error("Rejected invalid publish_url for stream %s", config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400, "publish_url destinations must be rtmp:// or rtmps:// URLs");
+            return;
+        }
+        if (strlen(pub) >= sizeof(config.publish_url)) {
+            log_error("publish_url too long (%zu bytes, max %zu) for stream %s",
+                      strlen(pub), sizeof(config.publish_url) - 1, config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 413, "publish_url exceeds size limit");
+            return;
+        }
+        safe_strcpy(config.publish_url, pub, sizeof(config.publish_url), 0);
+    } else {
+        config.publish_url[0] = '\0';
+    }
 
     // Check if isOnvif flag is set in the request
     cJSON *is_onvif = cJSON_GetObjectItem(stream_json, "isOnvif");
@@ -905,15 +1378,18 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         // Extract username and password if provided
         cJSON *onvif_username = cJSON_GetObjectItem(stream_json, "onvif_username");
         cJSON *onvif_password = cJSON_GetObjectItem(stream_json, "onvif_password");
+        cJSON *onvif_profile = cJSON_GetObjectItem(stream_json, "onvif_profile");
 
         if (onvif_username && cJSON_IsString(onvif_username)) {
-            strncpy(config.onvif_username, onvif_username->valuestring, sizeof(config.onvif_username) - 1);
-            config.onvif_username[sizeof(config.onvif_username) - 1] = '\0';
+            safe_strcpy(config.onvif_username, onvif_username->valuestring, sizeof(config.onvif_username), 0);
         }
 
         if (onvif_password && cJSON_IsString(onvif_password)) {
-            strncpy(config.onvif_password, onvif_password->valuestring, sizeof(config.onvif_password) - 1);
-            config.onvif_password[sizeof(config.onvif_password) - 1] = '\0';
+            safe_strcpy(config.onvif_password, onvif_password->valuestring, sizeof(config.onvif_password), 0);
+        }
+
+        if (onvif_profile && cJSON_IsString(onvif_profile)) {
+            safe_strcpy(config.onvif_profile, onvif_profile->valuestring, sizeof(config.onvif_profile), 0);
         }
 
         normalize_stream_url_credentials(&config);
@@ -921,8 +1397,7 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         // Build ONVIF device URL, using onvif_port if specified
         char onvif_device_url[MAX_URL_LENGTH];
         if (build_onvif_test_url(&config, onvif_device_url, sizeof(onvif_device_url)) != 0) {
-            strncpy(onvif_device_url, config.url, sizeof(onvif_device_url) - 1);
-            onvif_device_url[sizeof(onvif_device_url) - 1] = '\0';
+            safe_strcpy(onvif_device_url, config.url, sizeof(onvif_device_url), 0);
         }
 
         // Test ONVIF connection
@@ -1001,6 +1476,25 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         return;
     }
 
+    /* camera_uuid is generated by SQLite so callers cannot choose or reuse an
+     * identity accidentally. Load it back before placing the configuration in
+     * the runtime stream manager. */
+    stream_config_t *persisted_config = calloc(1, sizeof(*persisted_config));
+    if (!persisted_config ||
+        get_stream_config_by_name(config.name, persisted_config) != 0) {
+        log_error("Failed to load generated camera UUID for stream: %s", config.name);
+        free(persisted_config);
+        delete_stream_config_internal(config.name, true);
+        http_response_set_json_error(res, 500,
+                                     "Failed to load created stream identity");
+        return;
+    }
+    safe_strcpy(config.camera_uuid, persisted_config->camera_uuid,
+                sizeof(config.camera_uuid), 0);
+    safe_strcpy(config.location_uuid, persisted_config->location_uuid,
+                sizeof(config.location_uuid), 0);
+    free(persisted_config);
+
     // Create stream in memory from the database configuration
     // This also registers the stream with go2rtc via go2rtc_integration_register_stream()
     stream_handle_t stream = add_stream(&config);
@@ -1025,8 +1519,9 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
             // Continue anyway, stream is created
         }
 
-        // Start detection thread if detection is enabled and we have a model
-        if (config.detection_based_recording && config.detection_model[0] != '\0') {
+        // Start detection when enabled and currently permitted by its schedule.
+        if (config.detection_based_recording &&
+            is_detection_recording_scheduled(&config)) {
             // If continuous recording is also enabled, run detection in annotation-only mode
             bool annotation_only = config.record;
             log_info("Detection enabled for new stream %s, starting unified detection thread with model %s (annotation_only=%s)",
@@ -1056,6 +1551,8 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON_AddBoolToObject(success, "success", true);
     add_storage_capacity_warning(success);
+    cJSON_AddStringToObject(success, "camera_uuid", config.camera_uuid);
+    cJSON_AddStringToObject(success, "location_uuid", config.location_uuid);
 
     // Add ONVIF detection result if applicable
     if (onvif_test_performed) {
@@ -1116,6 +1613,9 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         http_response_set_json_error(res, 500, "Failed to get stream configuration");
         return;
     }
+    if (!check_stream_write_access(req, res, &config)) {
+        return;
+    }
 
     // Parse JSON from request body
     cJSON *stream_json = httpd_parse_json_body(req);
@@ -1125,9 +1625,141 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         return;
     }
 
+    // Check if there's a request to set/clear privacy mode (lightweight toggle, no full restart).
+    // Handled before any other field so a rejected or privacy-only request
+    // never triggers ONVIF probes or other per-field work.
+    cJSON *privacy_request = cJSON_GetObjectItem(stream_json, "set_privacy_mode");
+    if (privacy_request && cJSON_IsBool(privacy_request)) {
+        // Reject mixed updates to avoid silently discarding ordinary config
+        // fields. Identifying metadata ("name") is tolerated and ignored.
+        cJSON *field = NULL;
+        cJSON_ArrayForEach(field, stream_json) {
+            if (!field->string ||
+                (strcmp(field->string, "set_privacy_mode") != 0 &&
+                 strcmp(field->string, "name") != 0)) {
+                cJSON_Delete(stream_json);
+                http_response_set_json_error(
+                    res, 400,
+                    "set_privacy_mode cannot be combined with other update fields");
+                return;
+            }
+        }
+
+        bool enable_privacy = cJSON_IsTrue(privacy_request);
+        log_info("Privacy mode %s requested for stream %s", enable_privacy ? "enable" : "disable", stream_id);
+
+        if (set_stream_privacy_mode(stream_id, enable_privacy) != 0) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 500, "Failed to update privacy mode");
+            return;
+        }
+        log_info("Successfully set privacy_mode=%d for stream %s", enable_privacy ? 1 : 0, stream_id);
+
+        char sub_name[MAX_STREAM_NAME + 8];
+        snprintf(sub_name, sizeof(sub_name), "%s_sub", stream_id);
+        bool has_sub_stream = config.sub_stream_url[0] != '\0';
+        // Parts of this stream that live in the generated go2rtc.yaml (a source
+        // override, or an RTMP publish/restream entry) only change when go2rtc
+        // restarts and regenerates its config from the saved privacy flag.
+        bool yaml_backed =
+            (!g_config.audio_disabled && config.go2rtc_source_override[0] != '\0') ||
+            config.publish_url[0] != '\0';
+        // Whether the stream is (enable) no longer / (disable) again served by go2rtc
+        bool go2rtc_applied = true;
+
+        if (enable_privacy) {
+            // Unregister the main stream and its sub-stream so clients cannot
+            // connect through either. If go2rtc is not running nothing is being
+            // served, and config generation, startup sync and the health monitor
+            // all skip privacy-mode streams, so only a failure against a live
+            // go2rtc is reported.
+            if (go2rtc_stream_is_ready()) {
+                if (!go2rtc_integration_unregister_stream(stream_id)) {
+                    go2rtc_applied = false;
+                }
+                if (has_sub_stream && !go2rtc_api_remove_stream(sub_name)) {
+                    go2rtc_applied = false;
+                }
+                // Drop the YAML source override / RTMP publish entry, which an
+                // API delete does not stop.
+                if (yaml_backed && !go2rtc_integration_restart_process()) {
+                    go2rtc_applied = false;
+                }
+            }
+            if (go2rtc_applied) {
+                log_info("Stream %s is no longer served by go2rtc (privacy mode)", stream_id);
+            } else {
+                log_error("Privacy mode saved for stream %s but go2rtc still serves it", stream_id);
+            }
+        } else if (!config.enabled) {
+            // A disabled stream must stay unregistered; clearing privacy only
+            // updates the saved flag. Enabling the stream registers it later.
+            log_info("Privacy mode cleared for disabled stream %s; not registering with go2rtc", stream_id);
+        } else if (yaml_backed) {
+            // Regenerate go2rtc.yaml (override / publish entries) and restart;
+            // the restart re-registers every enabled non-privacy stream,
+            // including this one and its sub-stream.
+            if (go2rtc_integration_restart_process()) {
+                log_info("Restarted go2rtc to restore stream %s after privacy mode cleared", stream_id);
+            } else {
+                go2rtc_applied = false;
+                log_warn("Failed to restart go2rtc to restore stream %s", stream_id);
+            }
+        } else {
+            // Resume: re-register with go2rtc. If this fails the health monitor
+            // re-adds missing enabled streams, so report it without failing.
+            if (go2rtc_integration_reload_stream(stream_id)) {
+                log_info("Re-registered stream %s with go2rtc after privacy mode cleared", stream_id);
+            } else {
+                go2rtc_applied = false;
+                log_warn("Failed to re-register stream %s with go2rtc", stream_id);
+            }
+            if (has_sub_stream &&
+                !go2rtc_stream_register_substream(
+                    sub_name, config.sub_stream_url,
+                    config.onvif_username[0] != '\0' ? config.onvif_username : NULL,
+                    config.onvif_password[0] != '\0' ? config.onvif_password : NULL,
+                    config.protocol)) {
+                go2rtc_applied = false;
+                log_warn("Failed to re-register sub-stream %s with go2rtc", sub_name);
+            }
+        }
+
+        cJSON_Delete(stream_json);
+
+        if (enable_privacy && !go2rtc_applied) {
+            // The saved flag is on (and keeps go2rtc from re-adding the stream),
+            // but the camera is still viewable right now. Do not report success;
+            // retrying the request repeats the unregister.
+            http_response_set_json_error(
+                res, 502,
+                "Privacy mode was saved but the stream could not be removed from go2rtc; retry");
+            return;
+        }
+
+        cJSON *response = cJSON_CreateObject();
+        if (response) {
+            cJSON_AddBoolToObject(response, "success", true);
+            cJSON_AddBoolToObject(response, "privacy_mode", enable_privacy);
+            cJSON_AddBoolToObject(response, "stream_registered",
+                                  !enable_privacy && config.enabled && go2rtc_applied);
+            char *response_str = cJSON_PrintUnformatted(response);
+            cJSON_Delete(response);
+            if (response_str) {
+                http_response_set_json(res, 200, response_str);
+                free(response_str);
+                return;
+            }
+        }
+        http_response_set_json_error(res, 500, "Failed to build response");
+        return;
+    }
+
     // Update configuration with provided values
     bool config_changed = false;
     bool requires_restart = false;  // Flag for changes that require stream restart
+    bool go2rtc_override_changed = false;  // Track go2rtc source override changes
+    bool sub_stream_changed = false;  // Track sub-stream URL changes
     bool has_record = false;  // Track if record flag was provided
     bool has_streaming_enabled = false;  // Track if streaming_enabled flag was provided
     bool non_dynamic_config_changed = false;  // Track if non-dynamic fields changed
@@ -1136,14 +1768,11 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
     // Save original values for comparison
     char original_url[MAX_URL_LENGTH];
-    strncpy(original_url, config.url, MAX_URL_LENGTH - 1);
-    original_url[MAX_URL_LENGTH - 1] = '\0';
+    safe_strcpy(original_url, config.url, MAX_URL_LENGTH, 0);
     char original_secondary_url[MAX_URL_LENGTH];
-    strncpy(original_secondary_url, config.secondary_url, MAX_URL_LENGTH - 1);
-    original_secondary_url[MAX_URL_LENGTH - 1] = '\0';
+    safe_strcpy(original_secondary_url, config.secondary_url, MAX_URL_LENGTH, 0);
     char original_recording_quality[sizeof(config.recording_quality)];
-    strncpy(original_recording_quality, config.recording_quality, sizeof(original_recording_quality) - 1);
-    original_recording_quality[sizeof(original_recording_quality) - 1] = '\0';
+    safe_strcpy(original_recording_quality, config.recording_quality, sizeof(original_recording_quality), 0);
     normalize_recording_quality_value(original_recording_quality,
                                       config.secondary_url,
                                       original_recording_quality,
@@ -1151,13 +1780,13 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
     stream_protocol_t original_protocol = config.protocol;
     bool original_record_audio = config.record_audio;
+    bool original_backchannel_enabled = config.backchannel_enabled;
     bool recording_quality_changed = false;
 
     cJSON *url = cJSON_GetObjectItem(stream_json, "url");
     if (url && cJSON_IsString(url)) {
         if (strcmp(config.url, url->valuestring) != 0) {
-            strncpy(config.url, url->valuestring, sizeof(config.url) - 1);
-            config.url[sizeof(config.url) - 1] = '\0';
+            safe_strcpy(config.url, url->valuestring, sizeof(config.url), 0);
             config_changed = true;
             requires_restart = true;  // URL changes always require restart
             char safe_original_url[MAX_URL_LENGTH];
@@ -1206,11 +1835,15 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
                  config.name);
     }
 
+    bool original_enabled = config.enabled;
     cJSON *enabled = cJSON_GetObjectItem(stream_json, "enabled");
     if (enabled && cJSON_IsBool(enabled)) {
-        config.enabled = cJSON_IsTrue(enabled);
-        config_changed = true;
-        non_dynamic_config_changed = true;
+        bool new_enabled = cJSON_IsTrue(enabled);
+        if (config.enabled != new_enabled) {
+            config.enabled = new_enabled;
+            config_changed = true;
+            non_dynamic_config_changed = true;
+        }
     }
 
     cJSON *streaming_enabled = cJSON_GetObjectItem(stream_json, "streaming_enabled");
@@ -1245,12 +1878,66 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         config.codec[sizeof(config.codec) - 1] = '\0';
         config_changed = true;
     }
+    cJSON *playback_transport =
+        cJSON_GetObjectItem(stream_json, "playback_transport");
+    if (playback_transport) {
+        if (!cJSON_IsString(playback_transport) ||
+            !playback_transport_is_valid(playback_transport->valuestring)) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "playback_transport is invalid");
+            return;
+        }
+        if (strcmp(config.playback_transport,
+                   playback_transport->valuestring) != 0) {
+            safe_strcpy(config.playback_transport,
+                        playback_transport->valuestring,
+                        sizeof(config.playback_transport), 0);
+            config_changed = true;
+        }
+    }
+
+    cJSON *eptz_config = cJSON_GetObjectItem(stream_json, "eptz_config");
+    if (eptz_config) {
+        char parsed_eptz_config[EPTZ_CONFIG_MAX];
+        char eptz_error[160];
+        if (!copy_valid_eptz_config(eptz_config, parsed_eptz_config,
+                                    sizeof(parsed_eptz_config), eptz_error,
+                                    sizeof(eptz_error))) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400, eptz_error);
+            return;
+        }
+        if (strcmp(config.eptz_config, parsed_eptz_config) != 0) {
+            safe_strcpy(config.eptz_config, parsed_eptz_config,
+                        sizeof(config.eptz_config), 0);
+            config_changed = true;
+        }
+    }
+
+    /* INT_01 L9: observation evidence settings never restart the stream or
+     * detector. The worker persists them; the evidence encoder re-reads the
+     * flag from the database, and a running detection thread's cached copy
+     * is refreshed by the INT_01 L6 hook (unified_detection_set_observation_settings). */
+    char observation_error[160];
+    bool observation_changed = false;
+    if (stream_observation_settings_apply_json(stream_json, &config,
+                                               &observation_changed,
+                                               observation_error,
+                                               sizeof(observation_error)) != 0) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, observation_error);
+        return;
+    }
+    if (observation_changed) config_changed = true;
 
     cJSON *priority = cJSON_GetObjectItem(stream_json, "priority");
     if (priority && cJSON_IsNumber(priority)) {
-        config.priority = priority->valueint;
-        config_changed = true;
-        non_dynamic_config_changed = true;
+        if (config.priority != priority->valueint) {
+            config.priority = priority->valueint;
+            config_changed = true;
+            non_dynamic_config_changed = true;
+        }
     }
 
     cJSON *record = cJSON_GetObjectItem(stream_json, "record");
@@ -1287,10 +1974,10 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     cJSON *detection_model_json = cJSON_GetObjectItem(stream_json, "detection_model");
     bool has_detection_model = false;
     if (detection_model_json && cJSON_IsString(detection_model_json)) {
-        char detection_model_value[256] = {0};
-        strncpy(detection_model_value, detection_model_json->valuestring, sizeof(detection_model_value) - 1);
+        char detection_model_value[256];
+        safe_strcpy(detection_model_value, detection_model_json->valuestring, sizeof(detection_model_value), 0);
         has_detection_model = true;
-        strncpy(config.detection_model, detection_model_value, sizeof(config.detection_model) - 1);
+        safe_strcpy(config.detection_model, detection_model_value, sizeof(config.detection_model), 0);
         config_changed = true;
         non_dynamic_config_changed = true;
     }
@@ -1330,15 +2017,13 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *detection_object_filter = cJSON_GetObjectItem(stream_json, "detection_object_filter");
     if (detection_object_filter && cJSON_IsString(detection_object_filter)) {
-        strncpy(config.detection_object_filter, detection_object_filter->valuestring, sizeof(config.detection_object_filter) - 1);
-        config.detection_object_filter[sizeof(config.detection_object_filter) - 1] = '\0';
+        safe_strcpy(config.detection_object_filter, detection_object_filter->valuestring, sizeof(config.detection_object_filter), 0);
         config_changed = true;
     }
 
     cJSON *detection_object_filter_list = cJSON_GetObjectItem(stream_json, "detection_object_filter_list");
     if (detection_object_filter_list && cJSON_IsString(detection_object_filter_list)) {
-        strncpy(config.detection_object_filter_list, detection_object_filter_list->valuestring, sizeof(config.detection_object_filter_list) - 1);
-        config.detection_object_filter_list[sizeof(config.detection_object_filter_list) - 1] = '\0';
+        safe_strcpy(config.detection_object_filter_list, detection_object_filter_list->valuestring, sizeof(config.detection_object_filter_list), 0);
         config_changed = true;
     }
 
@@ -1353,6 +2038,21 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
             log_info("Audio recording changed from %s to %s - restart required",
                     prev_record_audio ? "enabled" : "disabled",
                     config.record_audio ? "enabled" : "disabled");
+        }
+    }
+
+    // Voice-enhancement is a runtime toggle — the recording thread picks it up
+    // at the next segment and the transcoder builds or drains its filter graph
+    // on the next packet, so flipping it doesn't require a stream restart.
+    // (Discussion #395.)
+    cJSON *audio_voice_enhancement = cJSON_GetObjectItem(stream_json, "audio_voice_enhancement");
+    if (audio_voice_enhancement && cJSON_IsBool(audio_voice_enhancement)) {
+        bool prev_avoe = config.audio_voice_enhancement;
+        config.audio_voice_enhancement = cJSON_IsTrue(audio_voice_enhancement);
+        if (prev_avoe != config.audio_voice_enhancement) {
+            config_changed = true;
+            log_info("Audio voice enhancement %s for stream %s",
+                    config.audio_voice_enhancement ? "enabled" : "disabled", config.name);
         }
     }
 
@@ -1373,6 +2073,12 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     cJSON *retention_days = cJSON_GetObjectItem(stream_json, "retention_days");
     if (retention_days && cJSON_IsNumber(retention_days)) {
         int new_retention = retention_days->valueint;
+        if (new_retention < -1 || new_retention > 365) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "retention_days must be between -1 and 365");
+            return;
+        }
         if (config.retention_days != new_retention) {
             config.retention_days = new_retention;
             config_changed = true;
@@ -1385,6 +2091,12 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     cJSON *detection_retention_days = cJSON_GetObjectItem(stream_json, "detection_retention_days");
     if (detection_retention_days && cJSON_IsNumber(detection_retention_days)) {
         int new_detection_retention = detection_retention_days->valueint;
+        if (new_detection_retention < -1 || new_detection_retention > 365) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "detection_retention_days must be between -1 and 365");
+            return;
+        }
         if (config.detection_retention_days != new_detection_retention) {
             config.detection_retention_days = new_detection_retention;
             config_changed = true;
@@ -1532,6 +2244,38 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         }
     }
 
+    cJSON *detection_record_on_schedule =
+        cJSON_GetObjectItem(stream_json, "detection_record_on_schedule");
+    if (detection_record_on_schedule && cJSON_IsBool(detection_record_on_schedule)) {
+        bool new_value = cJSON_IsTrue(detection_record_on_schedule);
+        if (config.detection_record_on_schedule != new_value) {
+            config.detection_record_on_schedule = new_value;
+            config_changed = true;
+            log_info("Detection recording schedule mode changed to %s for stream %s",
+                     new_value ? "enabled" : "disabled", config.name);
+        }
+    }
+
+    cJSON *detection_recording_schedule =
+        cJSON_GetObjectItem(stream_json, "detection_recording_schedule");
+    if (detection_recording_schedule &&
+        cJSON_IsArray(detection_recording_schedule) &&
+        cJSON_GetArraySize(detection_recording_schedule) == 168) {
+        bool changed = false;
+        for (int j = 0; j < 168; j++) {
+            cJSON *item = cJSON_GetArrayItem(detection_recording_schedule, j);
+            uint8_t new_value = (item && cJSON_IsTrue(item)) ? 1 : 0;
+            if (config.detection_recording_schedule[j] != new_value) {
+                config.detection_recording_schedule[j] = new_value;
+                changed = true;
+            }
+        }
+        if (changed) {
+            config_changed = true;
+            log_info("Detection recording schedule updated for stream %s", config.name);
+        }
+    }
+
     cJSON *protocol = cJSON_GetObjectItem(stream_json, "protocol");
     if (protocol && cJSON_IsNumber(protocol)) {
         stream_protocol_t new_protocol = (stream_protocol_t)protocol->valueint;
@@ -1545,12 +2289,29 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         }
     }
 
+    /* codec hint (#374): lets the user declare H.264 vs H.265 so the initial
+     * go2rtc registration picks the right source list. If the value changes,
+     * require a stream restart so the go2rtc re-registration picks it up
+     * immediately rather than waiting for the detection thread's next run. */
+    cJSON *codec_put = cJSON_GetObjectItem(stream_json, "codec");
+    if (codec_put && cJSON_IsString(codec_put)) {
+        char new_codec[sizeof(config.codec)];
+        safe_strcpy(new_codec, codec_put->valuestring, sizeof(new_codec), 0);
+        if (strcasecmp(config.codec, new_codec) != 0) {
+            safe_strcpy(config.codec, new_codec, sizeof(config.codec), 0);
+            config_changed = true;
+            non_dynamic_config_changed = true;
+            requires_restart = true;
+            log_info("Codec hint changed to '%s' for stream %s - restart required",
+                     config.codec, config.name);
+        }
+    }
+
     // Parse tags setting (metadata only, no restart needed)
     cJSON *tags_put = cJSON_GetObjectItem(stream_json, "tags");
     if (tags_put && cJSON_IsString(tags_put)) {
         if (strncmp(config.tags, tags_put->valuestring, sizeof(config.tags) - 1) != 0) {
-            strncpy(config.tags, tags_put->valuestring, sizeof(config.tags) - 1);
-            config.tags[sizeof(config.tags) - 1] = '\0';
+            safe_strcpy(config.tags, tags_put->valuestring, sizeof(config.tags), 0);
             config_changed = true;
             log_info("Tags changed to '%s' for stream %s", config.tags, config.name);
         }
@@ -1564,8 +2325,7 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     cJSON *admin_url_put = cJSON_GetObjectItem(stream_json, "admin_url");
     if (admin_url_put && cJSON_IsString(admin_url_put)) {
         if (strncmp(config.admin_url, admin_url_put->valuestring, sizeof(config.admin_url) - 1) != 0) {
-            strncpy(config.admin_url, admin_url_put->valuestring, sizeof(config.admin_url) - 1);
-            config.admin_url[sizeof(config.admin_url) - 1] = '\0';
+            safe_strcpy(config.admin_url, admin_url_put->valuestring, sizeof(config.admin_url), 0);
             config_changed = true;
             log_info("Admin URL changed for stream %s", config.name);
         }
@@ -1581,9 +2341,8 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     if (motion_trigger_source_put && cJSON_IsString(motion_trigger_source_put)) {
         if (strncmp(config.motion_trigger_source, motion_trigger_source_put->valuestring,
                     sizeof(config.motion_trigger_source) - 1) != 0) {
-            strncpy(config.motion_trigger_source, motion_trigger_source_put->valuestring,
-                    sizeof(config.motion_trigger_source) - 1);
-            config.motion_trigger_source[sizeof(config.motion_trigger_source) - 1] = '\0';
+            safe_strcpy(config.motion_trigger_source, motion_trigger_source_put->valuestring,
+                    sizeof(config.motion_trigger_source), 0);
             config_changed = true;
             log_info("Motion trigger source changed to '%s' for stream %s",
                      config.motion_trigger_source, config.name);
@@ -1595,16 +2354,143 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         }
     }
 
+    // Parse go2rtc source override
+    cJSON *go2rtc_source_override_put = cJSON_GetObjectItem(stream_json, "go2rtc_source_override");
+    if (go2rtc_source_override_put && cJSON_IsString(go2rtc_source_override_put)) {
+        const char *src = go2rtc_source_override_put->valuestring;
+        if (!string_has_non_whitespace(src)) {
+            src = "";
+        }
+
+        if (src[0] != '\0' &&
+            !validate_go2rtc_source_override(
+                src, sizeof(config.go2rtc_source_override), res)) {
+            cJSON_Delete(stream_json);
+            return;
+        }
+
+        if (strncmp(config.go2rtc_source_override, src,
+                    sizeof(config.go2rtc_source_override) - 1) != 0) {
+            safe_strcpy(config.go2rtc_source_override, src,
+                    sizeof(config.go2rtc_source_override), 0);
+            config_changed = true;
+            requires_restart = true;
+            go2rtc_override_changed = true;
+            log_info("go2rtc source override changed for stream %s", config.name);
+        }
+    } else if (go2rtc_source_override_put && cJSON_IsNull(go2rtc_source_override_put)) {
+        if (config.go2rtc_source_override[0] != '\0') {
+            config.go2rtc_source_override[0] = '\0';
+            config_changed = true;
+            requires_restart = true;
+            go2rtc_override_changed = true;
+            log_info("go2rtc source override cleared for stream %s", config.name);
+        }
+    }
+
+    // Parse sub-stream URL
+    cJSON *sub_stream_url_put = cJSON_GetObjectItem(stream_json, "sub_stream_url");
+    if (sub_stream_url_put && cJSON_IsString(sub_stream_url_put)) {
+        if (strncmp(config.sub_stream_url, sub_stream_url_put->valuestring,
+                    sizeof(config.sub_stream_url) - 1) != 0) {
+            safe_strcpy(config.sub_stream_url, sub_stream_url_put->valuestring,
+                    sizeof(config.sub_stream_url), 0);
+            config_changed = true;
+            requires_restart = true;
+            sub_stream_changed = true;
+            log_info("Sub-stream URL changed for stream %s", config.name);
+        }
+    } else if (sub_stream_url_put && cJSON_IsNull(sub_stream_url_put)) {
+        if (config.sub_stream_url[0] != '\0') {
+            config.sub_stream_url[0] = '\0';
+            config_changed = true;
+            requires_restart = true;
+            sub_stream_changed = true;
+            log_info("Sub-stream URL cleared for stream %s", config.name);
+        }
+    }
+
+    // Parse secondary detection stream URL
+    bool has_detection_url = false;
+    cJSON *detection_url_put = cJSON_GetObjectItem(stream_json, "detection_url");
+    if (detection_url_put && cJSON_IsString(detection_url_put)) {
+        if (!is_allowed_detection_url(detection_url_put->valuestring)) {
+            log_error("Rejected detection_url with disallowed scheme for stream %s",
+                      config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                "detection_url must use http, https, rtsp, or rtsps");
+            return;
+        }
+        if (strlen(detection_url_put->valuestring) >= sizeof(config.detection_url)) {
+            log_error("detection_url too long (%zu bytes, max %zu) for stream %s",
+                      strlen(detection_url_put->valuestring),
+                      sizeof(config.detection_url) - 1, config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 413, "detection_url exceeds size limit");
+            return;
+        }
+        if (strncmp(config.detection_url, detection_url_put->valuestring,
+                    sizeof(config.detection_url) - 1) != 0) {
+            safe_strcpy(config.detection_url, detection_url_put->valuestring,
+                    sizeof(config.detection_url), 0);
+            has_detection_url = true;
+            config_changed = true;
+            non_dynamic_config_changed = true;
+            log_info("Detection URL changed for stream %s", config.name);
+        }
+    } else if (detection_url_put && cJSON_IsNull(detection_url_put)) {
+        if (config.detection_url[0] != '\0') {
+            config.detection_url[0] = '\0';
+            has_detection_url = true;
+            config_changed = true;
+            non_dynamic_config_changed = true;
+            log_info("Detection URL cleared for stream %s", config.name);
+        }
+    }
+
+    // RTMP/RTMPS publish (restream) destination. Changes require regenerating
+    // go2rtc.yaml (which carries the publish: block) and restarting go2rtc.
+    bool publish_changed = false;
+    cJSON *publish_url_put = cJSON_GetObjectItem(stream_json, "publish_url");
+    if (publish_url_put && cJSON_IsString(publish_url_put)) {
+        const char *pub = publish_url_put->valuestring;
+        if (pub[0] != '\0' && !is_allowed_publish_url(pub)) {
+            log_error("Rejected invalid publish_url for stream %s", config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400, "publish_url destinations must be rtmp:// or rtmps:// URLs");
+            return;
+        }
+        if (strlen(pub) >= sizeof(config.publish_url)) {
+            log_error("publish_url too long (%zu bytes, max %zu) for stream %s",
+                      strlen(pub), sizeof(config.publish_url) - 1, config.name);
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 413, "publish_url exceeds size limit");
+            return;
+        }
+        if (strncmp(config.publish_url, pub, sizeof(config.publish_url) - 1) != 0) {
+            safe_strcpy(config.publish_url, pub, sizeof(config.publish_url), 0);
+            publish_changed = true;
+            config_changed = true;
+            log_info("Publish (restream) URL changed for stream %s", config.name);
+        }
+    } else if (publish_url_put && cJSON_IsNull(publish_url_put)) {
+        if (config.publish_url[0] != '\0') {
+            config.publish_url[0] = '\0';
+            publish_changed = true;
+            config_changed = true;
+            log_info("Publish (restream) URL cleared for stream %s", config.name);
+        }
+    }
+
     // Update is_onvif flag based on request or URL
     bool original_is_onvif = config.is_onvif;
 
-    // Check if isOnvif flag is set in the request
+    // Check if isOnvif flag is explicitly set in the request.
+    // For PUT updates, preserve existing persisted value when omitted.
     cJSON *is_onvif = cJSON_GetObjectItem(stream_json, "isOnvif");
     if (is_onvif && cJSON_IsBool(is_onvif)) {
         config.is_onvif = cJSON_IsTrue(is_onvif);
-    } else {
-        // Fall back to URL-based detection if not explicitly set
-        config.is_onvif = (strstr(config.url, "onvif") != NULL);
     }
 
     if (original_is_onvif != config.is_onvif) {
@@ -1633,10 +2519,10 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     // Save original credentials before any update so we can detect changes
     char original_onvif_username[sizeof(config.onvif_username)];
     char original_onvif_password[sizeof(config.onvif_password)];
-    strncpy(original_onvif_username, config.onvif_username, sizeof(original_onvif_username) - 1);
-    original_onvif_username[sizeof(original_onvif_username) - 1] = '\0';
-    strncpy(original_onvif_password, config.onvif_password, sizeof(original_onvif_password) - 1);
-    original_onvif_password[sizeof(original_onvif_password) - 1] = '\0';
+    char original_onvif_profile[sizeof(config.onvif_profile)];
+    safe_strcpy(original_onvif_username, config.onvif_username, sizeof(original_onvif_username), 0);
+    safe_strcpy(original_onvif_password, config.onvif_password, sizeof(original_onvif_password), 0);
+    safe_strcpy(original_onvif_profile, config.onvif_profile, sizeof(original_onvif_profile), 0);
 
     if (config.is_onvif) {
         log_info("Testing ONVIF capabilities for stream %s", config.name);
@@ -1645,34 +2531,37 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         // Extract username and password if provided
         cJSON *onvif_username = cJSON_GetObjectItem(stream_json, "onvif_username");
         cJSON *onvif_password = cJSON_GetObjectItem(stream_json, "onvif_password");
+        cJSON *onvif_profile = cJSON_GetObjectItem(stream_json, "onvif_profile");
 
         if (onvif_username && cJSON_IsString(onvif_username)) {
-            strncpy(config.onvif_username, onvif_username->valuestring, sizeof(config.onvif_username) - 1);
-            config.onvif_username[sizeof(config.onvif_username) - 1] = '\0';
+            safe_strcpy(config.onvif_username, onvif_username->valuestring, sizeof(config.onvif_username), 0);
         }
 
         if (onvif_password && cJSON_IsString(onvif_password)) {
-            strncpy(config.onvif_password, onvif_password->valuestring, sizeof(config.onvif_password) - 1);
-            config.onvif_password[sizeof(config.onvif_password) - 1] = '\0';
+            safe_strcpy(config.onvif_password, onvif_password->valuestring, sizeof(config.onvif_password), 0);
+        }
+
+        if (onvif_profile && cJSON_IsString(onvif_profile)) {
+            safe_strcpy(config.onvif_profile, onvif_profile->valuestring, sizeof(config.onvif_profile), 0);
         }
 
         normalize_stream_url_credentials(&config);
 
         // Detect if credentials actually changed (after normalisation) and mark for restart + go2rtc reload
         if (strcmp(original_onvif_username, config.onvif_username) != 0 ||
-            strcmp(original_onvif_password, config.onvif_password) != 0) {
+            strcmp(original_onvif_password, config.onvif_password) != 0 ||
+            strcmp(original_onvif_profile, config.onvif_profile) != 0) {
             credentials_changed = true;
             config_changed = true;
             requires_restart = true;
             non_dynamic_config_changed = true;
-            log_info("ONVIF credentials changed for stream %s - restart and go2rtc reload required", config.name);
+            log_info("ONVIF credentials/profile changed for stream %s - restart and go2rtc reload required", config.name);
         }
 
         // Build ONVIF device URL, using onvif_port if specified
         char onvif_device_url[MAX_URL_LENGTH];
         if (build_onvif_test_url(&config, onvif_device_url, sizeof(onvif_device_url)) != 0) {
-            strncpy(onvif_device_url, config.url, sizeof(onvif_device_url) - 1);
-            onvif_device_url[sizeof(onvif_device_url) - 1] = '\0';
+            safe_strcpy(onvif_device_url, config.url, sizeof(onvif_device_url), 0);
         }
 
         // Test ONVIF connection
@@ -1691,126 +2580,29 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     // Check if there's a request to enable a disabled stream
     cJSON *enable_request = cJSON_GetObjectItem(stream_json, "enable_disabled");
     if (enable_request && cJSON_IsBool(enable_request) && cJSON_IsTrue(enable_request)) {
-        // Request to enable a disabled stream
-        log_info("Enable requested for disabled stream %s", stream_id);
-
-        // Check if the stream is currently disabled
-        bool currently_disabled = false;
-        sqlite3 *db = get_db_handle();
-        if (db) {
-            sqlite3_stmt *stmt;
-            const char *sql = "SELECT enabled FROM streams WHERE name = ?;";
-            if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-                sqlite3_bind_text(stmt, 1, stream_id, -1, SQLITE_STATIC);
-                if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
-                    currently_disabled = sqlite3_column_int(stmt, 0) == 0;
-                }
-                sqlite3_finalize(stmt);
-            }
+        // An explicit "enabled": false in the same request contradicts this.
+        if (enabled && cJSON_IsBool(enabled) && !cJSON_IsTrue(enabled)) {
+            cJSON_Delete(stream_json);
+            http_response_set_json_error(res, 400,
+                                         "enable_disabled cannot be combined with enabled=false");
+            return;
         }
 
-        if (currently_disabled) {
-            // Enable the stream by setting enabled to 1 (reuse the same handle)
-            db = get_db_handle();
-            if (db) {
-                sqlite3_stmt *stmt;
-                const char *sql = "UPDATE streams SET enabled = 1 WHERE name = ?;";
-                if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-                    sqlite3_bind_text(stmt, 1, stream_id, -1, SQLITE_STATIC);
-                    if (sqlite3_step(stmt) != SQLITE_DONE) {
-                        log_error("Failed to enable stream %s: %s", stream_id, sqlite3_errmsg(db));
-                    } else {
-                        log_info("Successfully enabled stream %s", stream_id);
-
-                        // Get the stream configuration to register with go2rtc
-                        stream_config_t stream_config;
-                        if (get_stream_config_by_name(stream_id, &stream_config) == 0) {
-                            // Use centralized function to register the stream with go2rtc
-                            if (go2rtc_integration_reload_stream(stream_id)) {
-                                log_info("Successfully registered stream %s with go2rtc", stream_id);
-                            } else {
-                                log_warn("Failed to register stream %s with go2rtc (go2rtc may not be ready)", stream_id);
-                            }
-
-                            // If detection is enabled for this stream, start the unified detection thread
-                            if (stream_config.detection_based_recording && stream_config.detection_model[0] != '\0') {
-                                // If continuous recording is also enabled, run detection in annotation-only mode
-                                bool annotation_only = stream_config.record;
-                                log_info("Starting unified detection thread for enabled stream %s (annotation_only=%s)",
-                                         stream_id, annotation_only ? "true" : "false");
-
-                                // Start unified detection thread
-                                if (start_unified_detection_thread(stream_id,
-                                                                  stream_config.detection_model,
-                                                                  stream_config.detection_threshold,
-                                                                  stream_config.pre_detection_buffer,
-                                                                  stream_config.post_detection_buffer,
-                                                                  annotation_only) != 0) {
-                                    log_warn("Failed to start unified detection thread for stream %s", stream_id);
-                                } else {
-                                    log_info("Successfully started unified detection thread for stream %s", stream_id);
-                                }
-                            }
-                        } else {
-                            log_error("Failed to get configuration for stream %s", stream_id);
-                        }
-                    }
-                    sqlite3_finalize(stmt);
-                }
-            }
+        /*
+         * Do not update SQLite directly here: the worker persists the whole
+         * config loaded above, so a direct write would be overwritten by the
+         * stale enabled=false. Route the change through the normal update path;
+         * the worker sees original_enabled=false -> enabled=true, registers the
+         * stream with go2rtc, starts it, and starts detection if configured.
+         */
+        if (!original_enabled) {
+            log_info("Enable requested for disabled stream %s", stream_id);
+            config.enabled = true;
+            config_changed = true;
+            non_dynamic_config_changed = true;
+        } else {
+            log_info("Enable requested for stream %s, which is already enabled", stream_id);
         }
-    }
-
-    // Check if there's a request to set/clear privacy mode (lightweight toggle, no full restart)
-    cJSON *privacy_request = cJSON_GetObjectItem(stream_json, "set_privacy_mode");
-    if (privacy_request && cJSON_IsBool(privacy_request)) {
-        bool enable_privacy = cJSON_IsTrue(privacy_request);
-        log_info("Privacy mode %s requested for stream %s", enable_privacy ? "enable" : "disable", stream_id);
-
-        sqlite3 *db = get_db_handle();
-        if (db) {
-            sqlite3_stmt *stmt;
-            const char *sql = "UPDATE streams SET privacy_mode = ? WHERE name = ?;";
-            if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-                sqlite3_bind_int(stmt, 1, enable_privacy ? 1 : 0);
-                sqlite3_bind_text(stmt, 2, stream_id, -1, SQLITE_STATIC);
-                if (sqlite3_step(stmt) != SQLITE_DONE) {
-                    log_error("Failed to set privacy mode for stream %s: %s", stream_id, sqlite3_errmsg(db));
-                } else {
-                    log_info("Successfully set privacy_mode=%d for stream %s", enable_privacy ? 1 : 0, stream_id);
-                    // If enabling privacy, stop stream processing; if disabling, restart it
-                    if (enable_privacy) {
-                        // Unregister from go2rtc so clients cannot connect
-                        go2rtc_integration_unregister_stream(stream_id);
-                        log_info("Unregistered stream %s from go2rtc due to privacy mode", stream_id);
-                    } else {
-                        // Resume: re-register with go2rtc
-                        if (go2rtc_integration_reload_stream(stream_id)) {
-                            log_info("Re-registered stream %s with go2rtc after privacy mode cleared", stream_id);
-                        } else {
-                            log_warn("Failed to re-register stream %s with go2rtc", stream_id);
-                        }
-                    }
-                }
-                sqlite3_finalize(stmt);
-            }
-        }
-
-        cJSON_Delete(stream_json);
-        cJSON *response = cJSON_CreateObject();
-        if (response) {
-            cJSON_AddBoolToObject(response, "success", true);
-            cJSON_AddBoolToObject(response, "privacy_mode", enable_privacy);
-            char *response_str = cJSON_PrintUnformatted(response);
-            cJSON_Delete(response);
-            if (response_str) {
-                http_response_set_json(res, 200, response_str);
-                free(response_str);
-                return;
-            }
-        }
-        http_response_set_json_error(res, 500, "Failed to build response");
-        return;
     }
 
     // Clean up JSON
@@ -1829,13 +2621,14 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     }
 
     // Populate task with all necessary data
-    task->stream = stream;
     memcpy(&task->config, &config, sizeof(stream_config_t));
-    strncpy(task->stream_id, stream_id, MAX_STREAM_NAME - 1);
-    strncpy(task->original_url, original_url, MAX_URL_LENGTH - 1);
-    strncpy(task->original_secondary_url, original_secondary_url, MAX_URL_LENGTH - 1);
+    safe_strcpy(task->stream_id, stream_id, MAX_STREAM_NAME, 0);
+    safe_strcpy(task->original_url, original_url, MAX_URL_LENGTH, 0);
+    safe_strcpy(task->original_secondary_url, original_secondary_url, MAX_URL_LENGTH, 0);
     task->original_protocol = original_protocol;
     task->original_record_audio = original_record_audio;
+    task->original_backchannel_enabled = original_backchannel_enabled;
+    task->original_enabled = original_enabled;
     task->config_changed = config_changed;
     task->requires_restart = requires_restart;
     task->is_running = is_running;
@@ -1847,18 +2640,22 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     task->has_detection_model = has_detection_model;
     task->has_detection_threshold = has_detection_threshold;
     task->has_detection_interval = has_detection_interval;
+    task->has_detection_url = has_detection_url;
     task->has_record = has_record;
     task->has_streaming_enabled = has_streaming_enabled;
     task->non_dynamic_config_changed = non_dynamic_config_changed;
     task->credentials_changed = credentials_changed;
     task->recording_quality_changed = recording_quality_changed;
     task->retention_policy_changed = retention_policy_changed;
+    task->go2rtc_override_changed = go2rtc_override_changed;
+    task->sub_stream_changed = sub_stream_changed;
+    task->publish_changed = publish_changed;
 
     log_info("Detection settings before update - Model: %s, Threshold: %.2f, Interval: %d, Pre-buffer: %d, Post-buffer: %d",
              config.detection_model, config.detection_threshold, config.detection_interval,
              config.pre_detection_buffer, config.post_detection_buffer);
 
-    // Send an immediate 202 Accepted response to the client
+    // Prepare the accepted response; the backend sends it after this handler returns.
     // Include ONVIF test results if applicable
     cJSON *response = cJSON_CreateObject();
     if (!response) {
@@ -1892,21 +2689,37 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         return;
     }
 
-    http_response_set_json(res, 202, json_str);
-    free(json_str);
-
     // Spawn background thread to perform the actual update work
     // This prevents blocking the web server event loop
     pthread_t thread_id;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-
-    if (pthread_create(&thread_id, &attr, (void *(*)(void *))put_stream_worker, task) != 0) {
-        log_error("Failed to create worker thread for PUT stream");
+    int attr_rc = pthread_attr_init(&attr);
+    if (attr_rc != 0) {
+        log_error("Failed to initialize thread attributes for PUT stream (rc=%d)", attr_rc);
+        free(json_str);
         put_stream_task_free(task);
-        // Response already sent, just log the error
+        http_response_set_json_error(res, 500, "Failed to start update task");
+        return;
+    }
+
+    attr_rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (attr_rc != 0) {
+        log_error("Failed to set detached thread attribute for PUT stream (rc=%d)", attr_rc);
+        pthread_attr_destroy(&attr);
+        free(json_str);
+        put_stream_task_free(task);
+        http_response_set_json_error(res, 500, "Failed to start update task");
+        return;
+    }
+
+    if (pthread_create(&thread_id, &attr, put_stream_worker, task) != 0) {
+        log_error("Failed to create worker thread for PUT stream");
+        free(json_str);
+        put_stream_task_free(task);
+        http_response_set_json_error(res, 500, "Failed to start update task");
     } else {
+        http_response_set_json(res, 202, json_str);
+        free(json_str);
         log_info("PUT stream task started in worker thread for: %s", stream_id);
     }
 
@@ -1917,8 +2730,8 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
  * @brief Structure for DELETE stream background task
  */
 typedef struct {
-    stream_handle_t stream;                    // Stream handle
-    char stream_id[MAX_STREAM_NAME];          // Decoded stream ID
+    char stream_id[MAX_STREAM_NAME];          // Current name, checked against captured UUID
+    char camera_uuid[CAMERA_UUID_STRING_SIZE];
     bool permanent_delete;                     // Whether to permanently delete
 } delete_stream_task_t;
 
@@ -1929,26 +2742,43 @@ typedef struct {
  * It handles stopping the stream, detection threads, removing from memory,
  * database deletion, and go2rtc unregistration.
  */
-static void delete_stream_worker(delete_stream_task_t *task) {
+static void *delete_stream_worker(void *arg) {
+    delete_stream_task_t *task = (delete_stream_task_t *)arg;
     if (!task) {
         log_error("Invalid DELETE stream task");
-        return;
+        return NULL;
     }
 
     log_set_thread_context("StreamAPI", task->stream_id);
     log_info("Processing DELETE /api/streams/%s in worker thread", task->stream_id);
 
+    // Re-resolve the handle by name: a handle captured in the request handler
+    // is a slot pointer that may have been freed or reused by another stream
+    // (e.g. a concurrent DELETE) before this worker runs.
+    stream_handle_t stream = get_stream_by_name(task->stream_id);
+    if (!stream) {
+        log_warn("Stream %s no longer exists, nothing to delete", task->stream_id);
+        free(task);
+        return NULL;
+    }
+
+    if (!stream_task_identity_matches(task->stream_id, task->camera_uuid)) {
+        log_warn("Camera identity changed; dropping queued DELETE for %s", task->stream_id);
+        free(task);
+        return NULL;
+    }
+
     // Stop stream if it's running
-    stream_status_t status = get_stream_status(task->stream);
+    stream_status_t status = get_stream_status(stream);
     if (status == STREAM_STATUS_RUNNING || status == STREAM_STATUS_STARTING) {
-        if (stop_stream(task->stream) != 0) {
+        if (stop_stream(stream) != 0) {
             log_error("Failed to stop stream: %s", task->stream_id);
             // Continue anyway
         }
 
         // Wait for stream to stop
         int timeout = 30; // 3 seconds
-        while (get_stream_status(task->stream) != STREAM_STATUS_STOPPED && timeout > 0) {
+        while (get_stream_status(stream) != STREAM_STATUS_STOPPED && timeout > 0) {
             usleep(100000); // 100ms
             timeout--;
         }
@@ -1965,20 +2795,22 @@ static void delete_stream_worker(delete_stream_task_t *task) {
         }
     }
 
-    // Delete stream from memory
-    if (remove_stream(task->stream) != 0) {
-        log_error("Failed to delete stream from memory: %s", task->stream_id);
-        free(task);
-        return;
-    }
-
-    // Delete the stream from the database (permanently or just disable)
+    // Persist deletion before clearing the runtime slot. get_stream_by_name()
+    // reloads missing streams from the database, so clearing memory first lets
+    // a concurrent reader resurrect the camera while its row still exists.
     if (delete_stream_config_internal(task->stream_id, task->permanent_delete) != 0) {
         log_error("Failed to %s stream configuration in database for %s",
                 task->permanent_delete ? "permanently delete" : "disable",
                 task->stream_id);
         free(task);
-        return;
+        return NULL;
+    }
+
+    // Delete stream from memory only after the database change succeeds.
+    if (remove_stream(stream) != 0) {
+        log_error("Failed to delete stream from memory: %s", task->stream_id);
+        free(task);
+        return NULL;
     }
 
     // Unregister stream from go2rtc
@@ -1992,6 +2824,7 @@ static void delete_stream_worker(delete_stream_task_t *task) {
             task->stream_id);
 
     free(task);
+    return NULL;
 }
 
 /**
@@ -2030,6 +2863,15 @@ void handle_delete_stream(const http_request_t *req, http_response_t *res) {
         return;
     }
 
+    stream_config_t config;
+    if (get_stream_config(stream, &config) != 0) {
+        http_response_set_json_error(res, 500, "Failed to get stream configuration");
+        return;
+    }
+    if (!check_stream_write_access(req, res, &config)) {
+        return;
+    }
+
     // Allocate task for the background worker
     delete_stream_task_t *task = calloc(1, sizeof(delete_stream_task_t));
     if (!task) {
@@ -2038,11 +2880,11 @@ void handle_delete_stream(const http_request_t *req, http_response_t *res) {
         return;
     }
 
-    task->stream = stream;
-    strncpy(task->stream_id, stream_id, sizeof(task->stream_id) - 1);
+    safe_strcpy(task->stream_id, stream_id, sizeof(task->stream_id), 0);
+    safe_strcpy(task->camera_uuid, config.camera_uuid, sizeof(task->camera_uuid), 0);
     task->permanent_delete = permanent_delete;
 
-    // Send 202 Accepted response immediately so we don't block the event loop
+    // Prepare the accepted response; the backend sends it after this handler returns.
     cJSON *response_json = cJSON_CreateObject();
     if (!response_json) {
         log_error("Failed to create response JSON object");
@@ -2065,21 +2907,37 @@ void handle_delete_stream(const http_request_t *req, http_response_t *res) {
         return;
     }
 
-    http_response_set_json(res, 202, json_str);
-    free(json_str);
-
     // Spawn background thread to perform the actual deletion work
     // This prevents blocking the web server event loop
     pthread_t thread_id;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int attr_rc = pthread_attr_init(&attr);
+    if (attr_rc != 0) {
+        log_error("Failed to initialize pthread attributes for DELETE stream worker (rc=%d)", attr_rc);
+        free(task);
+        free(json_str);
+        http_response_set_json_error(res, 500, "Failed to start delete task");
+        return;
+    }
 
-    if (pthread_create(&thread_id, &attr, (void *(*)(void *))delete_stream_worker, task) != 0) {
+    attr_rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (attr_rc != 0) {
+        log_error("Failed to set detached state for DELETE stream worker (rc=%d)", attr_rc);
+        pthread_attr_destroy(&attr);
+        free(task);
+        free(json_str);
+        http_response_set_json_error(res, 500, "Failed to start delete task");
+        return;
+    }
+
+    if (pthread_create(&thread_id, &attr, delete_stream_worker, task) != 0) {
         log_error("Failed to create worker thread for DELETE stream");
         free(task);
-        // Response already sent, just log the error
+        free(json_str);
+        http_response_set_json_error(res, 500, "Failed to start delete task");
     } else {
+        http_response_set_json(res, 202, json_str);
+        free(json_str);
         log_info("DELETE stream task started in worker thread for: %s", stream_id);
     }
 
@@ -2091,7 +2949,111 @@ void handle_delete_stream(const http_request_t *req, http_response_t *res) {
  */
 typedef struct {
     char stream_name[MAX_STREAM_NAME];  // Decoded stream name
+    char camera_uuid[CAMERA_UUID_STRING_SIZE];
+    uint64_t restart_generation;
 } refresh_stream_task_t;
+
+#define STREAM_REFRESH_COOLDOWN_SECONDS 30
+
+typedef struct {
+    bool used;
+    bool in_progress;
+    char stream_name[MAX_STREAM_NAME];
+    struct timespec last_started;
+} refresh_stream_guard_t;
+
+static refresh_stream_guard_t refresh_stream_guards[MAX_STREAMS];
+static pthread_mutex_t refresh_stream_guards_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* A player retry is cheap, but this endpoint restarts shared source state.
+ * Coalesce duplicate requests so several browser cells cannot continuously
+ * disrupt one another on a multi-view dashboard (#457). */
+static bool reserve_stream_refresh(const char *stream_name,
+                                   int *retry_after_seconds) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        now.tv_sec = time(NULL);
+        now.tv_nsec = 0;
+    }
+    if (retry_after_seconds) {
+        *retry_after_seconds = 0;
+    }
+
+    pthread_mutex_lock(&refresh_stream_guards_mutex);
+    int free_slot = -1;
+    int reusable_slot = -1;
+    time_t oldest_start = now.tv_sec;
+
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        refresh_stream_guard_t *guard = &refresh_stream_guards[i];
+        if (!guard->used) {
+            if (free_slot < 0) free_slot = i;
+            continue;
+        }
+        if (strcmp(guard->stream_name, stream_name) == 0) {
+            time_t elapsed = now.tv_sec - guard->last_started.tv_sec;
+            if (elapsed < 0) {
+                guard->last_started = now;
+                elapsed = 0;
+            }
+            if (guard->in_progress || elapsed < STREAM_REFRESH_COOLDOWN_SECONDS) {
+                if (retry_after_seconds) {
+                    *retry_after_seconds = guard->in_progress
+                        ? 1
+                        : STREAM_REFRESH_COOLDOWN_SECONDS - (int)elapsed;
+                }
+                pthread_mutex_unlock(&refresh_stream_guards_mutex);
+                return false;
+            }
+            guard->in_progress = true;
+            guard->last_started = now;
+            pthread_mutex_unlock(&refresh_stream_guards_mutex);
+            return true;
+        }
+        if (!guard->in_progress && guard->last_started.tv_sec <= oldest_start) {
+            oldest_start = guard->last_started.tv_sec;
+            reusable_slot = i;
+        }
+    }
+
+    int slot = free_slot >= 0 ? free_slot : reusable_slot;
+    if (slot < 0) {
+        if (retry_after_seconds) *retry_after_seconds = 1;
+        pthread_mutex_unlock(&refresh_stream_guards_mutex);
+        return false;
+    }
+
+    refresh_stream_guard_t *guard = &refresh_stream_guards[slot];
+    memset(guard, 0, sizeof(*guard));
+    guard->used = true;
+    guard->in_progress = true;
+    guard->last_started = now;
+    safe_strcpy(guard->stream_name, stream_name, sizeof(guard->stream_name), 0);
+    pthread_mutex_unlock(&refresh_stream_guards_mutex);
+    return true;
+}
+
+static void finish_stream_refresh(const char *stream_name, bool discard) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        now.tv_sec = time(NULL);
+        now.tv_nsec = 0;
+    }
+    pthread_mutex_lock(&refresh_stream_guards_mutex);
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        refresh_stream_guard_t *guard = &refresh_stream_guards[i];
+        if (guard->used && strcmp(guard->stream_name, stream_name) == 0) {
+            if (discard) {
+                memset(guard, 0, sizeof(*guard));
+            } else {
+                guard->in_progress = false;
+                guard->last_started = now;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&refresh_stream_guards_mutex);
+}
 
 /**
  * @brief Worker function for stream refresh
@@ -2099,28 +3061,58 @@ typedef struct {
  * This function performs the actual go2rtc reload and detection thread
  * restart in a background thread so the event loop is not blocked.
  */
-static void refresh_stream_worker(refresh_stream_task_t *task) {
+static void *refresh_stream_worker(void *arg) {
+    refresh_stream_task_t *task = arg;
     if (!task) {
         log_error("Invalid refresh stream task");
-        return;
+        return NULL;
     }
 
     log_set_thread_context("StreamAPI", task->stream_name);
     log_info("Processing stream refresh for %s in worker thread", task->stream_name);
+
+    if (!stream_task_identity_matches(task->stream_name, task->camera_uuid)) {
+        log_warn("Camera identity changed; dropping queued refresh for %s", task->stream_name);
+        finish_stream_refresh(task->stream_name, true);
+        free(task);
+        return NULL;
+    }
 
     // If go2rtc integration is not initialized, try to start it
     if (!go2rtc_integration_is_initialized()) {
         log_info("go2rtc integration not initialized, attempting full start");
         if (!go2rtc_integration_full_start()) {
             log_error("Failed to start go2rtc integration for stream refresh: %s", task->stream_name);
+            finish_stream_refresh(task->stream_name, false);
             free(task);
-            return;
+            return NULL;
         }
         log_info("go2rtc integration started successfully");
     }
 
-    // Reload the stream with go2rtc
-    bool success = go2rtc_integration_reload_stream(task->stream_name);
+    // Serialize refresh reconfiguration with the shared process lifecycle. If
+    // a global restart completed while this task was queued/waiting, that
+    // restart already regenerated YAML and re-registered every stream, so the
+    // refresh is coalesced instead of disturbing the newly serving instance.
+    go2rtc_lifecycle_guard_t lifecycle_guard;
+    bool lifecycle_entered = go2rtc_lifecycle_begin(
+        GO2RTC_LIFECYCLE_RECONFIGURE, false, true, &lifecycle_guard);
+    bool success = false;
+    if (!lifecycle_entered) {
+        log_error("Failed to enter go2rtc lifecycle for stream refresh: %s",
+                  task->stream_name);
+    } else if (!stream_task_identity_matches(task->stream_name, task->camera_uuid)) {
+        log_warn("Camera identity changed while refresh waited for lifecycle: %s", task->stream_name);
+    } else if (lifecycle_guard.restart_generation != task->restart_generation) {
+        log_info("Coalesced refresh for %s with completed global go2rtc restart",
+                 task->stream_name);
+        success = true;
+    } else {
+        success = go2rtc_integration_reload_stream(task->stream_name);
+    }
+    if (lifecycle_entered) {
+        go2rtc_lifecycle_end(&lifecycle_guard, success);
+    }
 
     if (success) {
         log_info("Successfully refreshed go2rtc registration for stream: %s", task->stream_name);
@@ -2133,7 +3125,8 @@ static void refresh_stream_worker(refresh_stream_task_t *task) {
         stream_handle_t stream = get_stream_by_name(task->stream_name);
         stream_config_t config;
         if (stream && get_stream_config(stream, &config) == 0) {
-            if (config.detection_based_recording && config.detection_model[0] != '\0') {
+            if (config.detection_based_recording &&
+                is_detection_recording_scheduled(&config)) {
                 log_info("Restarting unified detection thread for stream: %s", task->stream_name);
 
                 // Stop existing detection thread if running
@@ -2162,7 +3155,9 @@ static void refresh_stream_worker(refresh_stream_task_t *task) {
         log_error("Failed to refresh go2rtc registration for stream: %s", task->stream_name);
     }
 
+    finish_stream_refresh(task->stream_name, false);
     free(task);
+    return NULL;
 }
 
 /**
@@ -2195,6 +3190,12 @@ void handle_post_stream_refresh(const http_request_t *req, http_response_t *res)
         *suffix = '\0';
     }
 
+    user_t user;
+    fleet_camera_t authorized_camera;
+    authorization_evaluation_t evaluation;
+    if (!httpd_authorize_stream_action_with_context(req, res, AUTHZ_CAMERA_CONFIGURE,
+            stream_name, &user, &authorized_camera, &evaluation)) return;
+
     log_info("Refreshing go2rtc registration for stream: %s", stream_name);
 
     // Check if the stream exists
@@ -2205,20 +3206,48 @@ void handle_post_stream_refresh(const http_request_t *req, http_response_t *res)
         return;
     }
 
+    int retry_after_seconds = 0;
+    if (!reserve_stream_refresh(stream_name, &retry_after_seconds)) {
+        cJSON *response = cJSON_CreateObject();
+        if (!response) {
+            http_response_set_json_error(res, 500, "Failed to create response JSON");
+            return;
+        }
+        cJSON_AddBoolToObject(response, "success", true);
+        cJSON_AddBoolToObject(response, "coalesced", true);
+        cJSON_AddStringToObject(response, "message",
+                                "A recent stream refresh is already active or cooling down");
+        cJSON_AddStringToObject(response, "stream", stream_name);
+        cJSON_AddNumberToObject(response, "retry_after_seconds", retry_after_seconds);
+        char *json_str = cJSON_PrintUnformatted(response);
+        cJSON_Delete(response);
+        if (!json_str) {
+            http_response_set_json_error(res, 500, "Failed to convert response JSON");
+            return;
+        }
+        http_response_set_json(res, 202, json_str);
+        free(json_str);
+        return;
+    }
+
     // Allocate task for worker thread
     refresh_stream_task_t *task = calloc(1, sizeof(refresh_stream_task_t));
     if (!task) {
         log_error("Failed to allocate refresh stream task");
+        finish_stream_refresh(stream_name, true);
         http_response_set_json_error(res, 500, "Internal server error");
         return;
     }
-    strncpy(task->stream_name, stream_name, MAX_STREAM_NAME - 1);
+    safe_strcpy(task->stream_name, stream_name, MAX_STREAM_NAME, 0);
+    safe_strcpy(task->camera_uuid, authorized_camera.camera_uuid, sizeof(task->camera_uuid), 0);
+    task->restart_generation = go2rtc_lifecycle_restart_generation();
 
     // Send immediate 202 Accepted response
     cJSON *response = cJSON_CreateObject();
     if (!response) {
         log_error("Failed to create response JSON object");
         free(task);
+        finish_stream_refresh(stream_name, true);
         http_response_set_json_error(res, 500, "Failed to create response JSON");
         return;
     }
@@ -2233,29 +3262,51 @@ void handle_post_stream_refresh(const http_request_t *req, http_response_t *res)
     if (!json_str) {
         log_error("Failed to convert response JSON to string");
         free(task);
+        finish_stream_refresh(stream_name, true);
         http_response_set_json_error(res, 500, "Failed to convert response JSON");
         return;
     }
-
-    http_response_set_json(res, 202, json_str);
-    free(json_str);
 
     // Spawn background thread to perform the actual refresh work
     // This prevents blocking the web server event loop
     pthread_t thread_id;
     pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int attr_rc = pthread_attr_init(&attr);
+    if (attr_rc != 0) {
+        log_error("Failed to initialize pthread attributes for stream refresh");
+        free(task);
+        finish_stream_refresh(stream_name, true);
+        free(json_str);
+        http_response_set_json_error(res, 500, "Failed to start stream refresh");
+        return;
+    }
 
-    if (pthread_create(&thread_id, &attr, (void *(*)(void *))refresh_stream_worker, task) != 0) {
+    attr_rc = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (attr_rc != 0) {
+        log_error("Failed to configure detached pthread attributes for stream refresh");
+        free(task);
+        finish_stream_refresh(stream_name, true);
+        free(json_str);
+        pthread_attr_destroy(&attr);
+        http_response_set_json_error(res, 500, "Failed to start stream refresh");
+        return;
+    }
+
+    if (pthread_create(&thread_id, &attr, refresh_stream_worker, task) != 0) {
         log_error("Failed to create worker thread for stream refresh");
         free(task);
-        // Response already sent, just log the error
+        finish_stream_refresh(stream_name, true);
+        free(json_str);
+        pthread_attr_destroy(&attr);
+        http_response_set_json_error(res, 500, "Failed to start stream refresh");
+        return;
     } else {
         log_info("Stream refresh task started in worker thread for: %s", stream_name);
     }
 
     pthread_attr_destroy(&attr);
+    http_response_set_json(res, 202, json_str);
+    free(json_str);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2274,6 +3325,11 @@ void handle_post_stream_h264(const http_request_t *req, http_response_t *res) {
     char *suffix = strstr(stream_name, "/h264");
     if (suffix) {
         *suffix = '\0';
+    }
+
+    // Anyone who may watch the camera live may ask for its H.264 version
+    if (!httpd_authorize_stream_action(req, res, AUTHZ_LIVE_VIEW, stream_name)) {
+        return;
     }
 
     stream_handle_t stream = get_stream_by_name(stream_name);

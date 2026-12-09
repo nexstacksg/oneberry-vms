@@ -1,9 +1,18 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 #include <unistd.h>
+
 #include "core/logger.h"
+#include "utils/strings.h"
 #include "video/stream_state.h"
 #include "video/hls/hls_context.h"
 
@@ -108,8 +117,7 @@ void mark_stream_stopping(const char *stream_name) {
 
     // Add to the list if there's space
     if (stopping_stream_count < MAX_STREAMS) {
-        strncpy(stopping_streams[stopping_stream_count], stream_name, MAX_STREAM_NAME - 1);
-        stopping_streams[stopping_stream_count][MAX_STREAM_NAME - 1] = '\0';
+        safe_strcpy(stopping_streams[stopping_stream_count], stream_name, MAX_STREAM_NAME, 0);
         stopping_stream_count++;
         log_info("Marked stream %s as stopping (legacy method)", stream_name);
     }
@@ -159,7 +167,7 @@ void unmark_stream_stopping(const char *stream_name) {
         if (strcmp(stopping_streams[i], stream_name) == 0) {
             // Remove by shifting remaining entries
             for (int j = i; j < stopping_stream_count - 1; j++) {
-                strncpy(stopping_streams[j], stopping_streams[j + 1], MAX_STREAM_NAME);
+                safe_strcpy(stopping_streams[j], stopping_streams[j + 1], MAX_STREAM_NAME, 0);
             }
             stopping_stream_count--;
             log_info("Unmarked stream %s as stopping (legacy method)", stream_name);
@@ -174,11 +182,15 @@ void unmark_stream_stopping(const char *stream_name) {
  * Initialize the HLS context management
  */
 void init_hls_contexts(void) {
-    // Initialize contexts array
-    memset((void *)streaming_contexts, 0, sizeof(streaming_contexts));
+    // Initialize contexts array. Both clears are bounded to the configured
+    // slot count: zeroing the full ceiling would make every page of these
+    // arrays resident even on an instance running a handful of streams.
+    const int slots = configured_stream_slots();
+    memset((void *)streaming_contexts, 0,
+           (size_t)slots * sizeof(streaming_contexts[0]));
 
     // Initialize stopping streams array
-    memset(stopping_streams, 0, sizeof(stopping_streams));
+    memset(stopping_streams, 0, (size_t)slots * sizeof(stopping_streams[0]));
     stopping_stream_count = 0;
 
     log_info("HLS context management initialized");
@@ -236,7 +248,8 @@ void cleanup_hls_contexts(void) {
 
     // Lock the stopping mutex to reset the stopping streams array
     pthread_mutex_lock(&stopping_mutex);
-    memset(stopping_streams, 0, sizeof(stopping_streams));
+    memset(stopping_streams, 0,
+           (size_t)configured_stream_slots() * sizeof(stopping_streams[0]));
     stopping_stream_count = 0;
     pthread_mutex_unlock(&stopping_mutex);
 

@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 /**
  * MP4 Recording Core
  *
@@ -30,12 +37,13 @@
 #include "core/url_utils.h"
 #include "core/path_utils.h"
 #include "core/shutdown_coordinator.h"
+#include "utils/strings.h"
 #include "video/stream_manager.h"
 #include "video/streams.h"
 #include "video/mp4_writer.h"
 #include "video/mp4_recording.h"
 #include "video/mp4_recording_internal.h"
-#include "storage/nas_storage.h"
+#include "video/recording_path.h"
 #include "video/mp4_writer_thread.h"
 #include "video/mp4_segment_recorder.h"
 #include "video/stream_packet_processor.h"
@@ -50,13 +58,49 @@ mp4_recording_ctx_t *recording_contexts[MAX_STREAMS];
 // Must NOT be held across blocking operations such as pthread_join_with_timeout().
 static pthread_mutex_t recording_contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+// Slots claimed by a starter that has not published its context yet. Held
+// separately from recording_contexts[] on purpose: the mutex is dropped during
+// directory creation and path setup, and every other reader of that array does
+// `if (recording_contexts[i]) recording_contexts[i]->...`, so parking a
+// sentinel pointer there would be dereferenced. Guarded by the mutex above.
+static bool recording_slot_reserved[MAX_STREAMS];
+
+/**
+ * @brief Claim a free recording slot. Caller must hold recording_contexts_mutex.
+ *
+ * @return Reserved slot index, or -1 when every slot is taken. A reserved slot
+ *         must later be handed to publish_recording_slot(), on success and on
+ *         every failure path, or it leaks for the lifetime of the process.
+ */
+static int reserve_recording_slot_locked(void) {
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (!recording_contexts[i] && !recording_slot_reserved[i]) {
+            recording_slot_reserved[i] = true;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * @brief Publish a finished context into its reserved slot, or drop the claim.
+ *
+ * @param ctx Context to publish, or NULL to release the slot unused.
+ */
+static void publish_recording_slot(int slot, mp4_recording_ctx_t *ctx) {
+    if (slot < 0) return;
+    pthread_mutex_lock(&recording_contexts_mutex);
+    if (ctx) recording_contexts[slot] = ctx;
+    recording_slot_reserved[slot] = false;
+    pthread_mutex_unlock(&recording_contexts_mutex);
+}
+
 // Flag to indicate if shutdown is in progress
 volatile sig_atomic_t shutdown_in_progress = 0;
 
 // Forward declarations
 static void *mp4_recording_thread(void *arg);
 
-#define RECORDING_QUALITY_HIGH "high"
 #define RECORDING_QUALITY_LOW  "low"
 #define GO2RTC_LOW_QUALITY_SUFFIX "__low"
 
@@ -64,10 +108,6 @@ static bool stream_uses_low_quality_recording(const stream_config_t *config) {
     return config &&
            config->secondary_url[0] != '\0' &&
            strcmp(config->recording_quality, RECORDING_QUALITY_LOW) == 0;
-}
-
-static const char *get_recording_quality_dir(const stream_config_t *config) {
-    return stream_uses_low_quality_recording(config) ? RECORDING_QUALITY_LOW : RECORDING_QUALITY_HIGH;
 }
 
 static void get_recording_input_source_name(const stream_config_t *config,
@@ -99,23 +139,6 @@ static void get_recording_input_url(const stream_config_t *config,
     buffer[buffer_size - 1] = '\0';
 }
 
-static void build_mp4_output_dir(const char *stream_name,
-                                 const stream_config_t *config,
-                                 const config_t *global_config,
-                                 char *mp4_dir,
-                                 size_t mp4_dir_size) {
-    char encoded_name[MAX_STREAM_NAME];
-    const char *quality_dir = get_recording_quality_dir(config);
-
-    sanitize_stream_name(stream_name, encoded_name, MAX_STREAM_NAME);
-
-    (void)global_config;
-    // NAS when connected, otherwise the local MP4 folder
-    char mp4_root[MAX_PATH_LENGTH];
-    nas_mp4_recording_dir(mp4_root, sizeof(mp4_root));
-    snprintf(mp4_dir, mp4_dir_size, "%s/%s/%s", mp4_root, encoded_name, quality_dir);
-}
-
 /**
  * Join and free a dead recording context that has already been extracted from
  * recording_contexts[] by the caller.
@@ -136,21 +159,139 @@ static void build_mp4_output_dir(const char *stream_name,
  * @param ctx         The dead context extracted from recording_contexts[].
  * @param stream_name For logging only.
  */
-static void cleanup_dead_recording(mp4_recording_ctx_t *ctx, const char *stream_name) {
-    // Join the outer recording thread — it will stop the inner RTSP thread,
-    // unregister the writer, and close it.  15 seconds is enough for the
-    // inner thread's 10-second join timeout plus margin.
-    int join_result = pthread_join_with_timeout(ctx->thread, NULL, 15);
-    if (join_result == 0) {
-        // Thread exited — safe to free the context.
-        free(ctx);
-        log_info("Cleaned up dead MP4 recording for stream %s, will restart", stream_name);
-    } else {
-        log_warn("Could not join outer recording thread for %s within 15s, detaching", stream_name);
-        pthread_detach(ctx->thread);
-        // Cannot safely free ctx — the detached thread still references it.
-        // Accept the small leak; the OS reclaims memory on process exit.
+/*
+ * Decide whether a start request for stream_name may proceed.
+ *
+ * Returns 0 when no context exists for the stream (a stopped one was reaped
+ * first if necessary), 1 when a context already serves it (the caller reports
+ * success), and -1 when the previous context has stopped but its thread has
+ * not finished exiting (the caller reports failure so the next service check
+ * retries).
+ *
+ * The outer recording thread owns its inner RTSP reader: it restarts a dead
+ * reader itself, with bounded attempts and then a cooldown, and it is the only
+ * thread that unregisters and closes the writer. A context whose thread is
+ * still running is therefore never torn down from here. The previous "exists
+ * but is dead" path did exactly that whenever the reader was merely
+ * restarting: it detached the live thread after a 15 s join timeout and
+ * started a second thread for the same stream, whose writer registration
+ * replaced and closed the writer the detached thread was still using. On
+ * cameras the box cannot reach that produced a SIGSEGV every few minutes.
+ */
+static int claim_start_for_stream(const char *stream_name) {
+    mp4_recording_ctx_t *stopped = NULL;
+    int slot = -1;
+    pthread_mutex_lock(&recording_contexts_mutex);
+    for (int i = 0; i < g_config.max_streams; i++) {
+        mp4_recording_ctx_t *ctx = recording_contexts[i];
+        if (!ctx || strcmp(ctx->config.name, stream_name) != 0) {
+            continue;
+        }
+        if (ctx->running) {
+            mp4_writer_t *writer = ctx->mp4_writer;
+            bool healthy = writer && mp4_writer_is_recording(writer);
+            pthread_mutex_unlock(&recording_contexts_mutex);
+            if (healthy) {
+                log_info("MP4 recording for stream %s already running and healthy", stream_name);
+            } else if (!writer) {
+                log_info("MP4 recording for stream %s is initializing, skipping duplicate start", stream_name);
+            } else {
+                log_info("MP4 recording thread for stream %s is alive and recovering its RTSP reader; "
+                         "leaving it to finish", stream_name);
+            }
+            return 1;
+        }
+        if (ctx->reaping) {
+            pthread_mutex_unlock(&recording_contexts_mutex);
+            log_info("MP4 recording for stream %s is being reaped by another starter", stream_name);
+            return -1;
+        }
+        // The thread cleared running on its way out (or a stop request did).
+        // Reap it here, but keep the slot until the join succeeds so nobody
+        // starts a second thread for the stream in the meantime.
+        ctx->reaping = 1;
+        stopped = ctx;
+        slot = i;
+        break;
     }
+    pthread_mutex_unlock(&recording_contexts_mutex);
+    if (!stopped) {
+        return 0;
+    }
+
+    int join_result = pthread_join_with_timeout(stopped->thread, NULL, 15);
+    pthread_mutex_lock(&recording_contexts_mutex);
+    if (join_result != 0) {
+        stopped->reaping = 0;
+        pthread_mutex_unlock(&recording_contexts_mutex);
+        log_warn("MP4 recording thread for stream %s has stopped but not exited within 15 s; "
+                 "will retry on the next check", stream_name);
+        return -1;
+    }
+    if (recording_contexts[slot] == stopped) {
+        recording_contexts[slot] = NULL;
+    }
+    pthread_mutex_unlock(&recording_contexts_mutex);
+
+    // The thread normally stops its reader, unregisters and closes its writer
+    // before exiting. A writer still attached means it left through an error
+    // path before that block; the thread is gone, so closing here is safe.
+    if (stopped->mp4_writer) {
+        mp4_writer_t *writer = stopped->mp4_writer;
+        stopped->mp4_writer = NULL;
+        unregister_mp4_writer_for_stream(stream_name);
+        mp4_writer_close(writer);
+    }
+    free(stopped);
+    log_info("Reaped exited MP4 recording thread for stream %s, restarting", stream_name);
+    return 0;
+}
+
+bool mp4_recording_thread_alive(const char *stream_name) {
+    if (!stream_name || stream_name[0] == '\0') {
+        return false;
+    }
+    bool alive = false;
+    pthread_mutex_lock(&recording_contexts_mutex);
+    for (int i = 0; i < g_config.max_streams; i++) {
+        mp4_recording_ctx_t *ctx = recording_contexts[i];
+        if (ctx && ctx->running && strcmp(ctx->config.name, stream_name) == 0) {
+            alive = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&recording_contexts_mutex);
+    return alive;
+}
+
+int get_mp4_recording_runtime_info(const char *stream_name,
+                                   recording_runtime_info_t *info) {
+    if (!stream_name || !info) {
+        return -1;
+    }
+
+    memset(info, 0, sizeof(*info));
+    pthread_mutex_lock(&recording_contexts_mutex);
+    for (int i = 0; i < g_config.max_streams; i++) {
+        mp4_recording_ctx_t *ctx = recording_contexts[i];
+        if (!ctx || strcmp(ctx->config.name, stream_name) != 0) {
+            continue;
+        }
+
+        info->initializing = ctx->running && ctx->mp4_writer == NULL;
+        info->active = ctx->running && ctx->mp4_writer != NULL &&
+                       mp4_writer_is_recording(ctx->mp4_writer);
+        safe_strcpy(info->trigger_type,
+                    ctx->trigger_type[0] ? ctx->trigger_type : "scheduled",
+                    sizeof(info->trigger_type), 0);
+        if (ctx->mp4_writer) {
+            info->recording_id = ctx->mp4_writer->current_recording_id;
+        }
+        pthread_mutex_unlock(&recording_contexts_mutex);
+        return (info->active || info->initializing) ? 0 : 1;
+    }
+    pthread_mutex_unlock(&recording_contexts_mutex);
+    return 1;
 }
 
 /**
@@ -168,8 +309,7 @@ static void *mp4_recording_thread(void *arg) {
 
     // Make a local copy of the stream name for thread safety
     char stream_name[MAX_STREAM_NAME];
-    strncpy(stream_name, ctx->config.name, MAX_STREAM_NAME - 1);
-    stream_name[MAX_STREAM_NAME - 1] = '\0';
+    safe_strcpy(stream_name, ctx->config.name, MAX_STREAM_NAME, 0);
 
     log_set_thread_context("MP4Recorder", stream_name);
     log_info("Starting MP4 recording thread for stream %s", stream_name);
@@ -182,8 +322,7 @@ static void *mp4_recording_thread(void *arg) {
 
     // Verify output directory exists and is writable
     char mp4_dir[MAX_PATH_LENGTH];
-    strncpy(mp4_dir, ctx->output_path, MAX_PATH_LENGTH - 1);
-    mp4_dir[MAX_PATH_LENGTH - 1] = '\0';
+    safe_strcpy(mp4_dir, ctx->output_path, MAX_PATH_LENGTH, 0);
 
     // Remove filename from path to get directory
     char *last_slash = strrchr(mp4_dir, '/');
@@ -204,7 +343,7 @@ static void *mp4_recording_thread(void *arg) {
         }
 
         // Set permissions
-        if (chmod_recursive(mp4_dir, 0755) != 0) {
+        if (chmod_path(mp4_dir, 0755) != 0) {
             log_warn("Failed to set permissions on directory: %s", mp4_dir);
         }
 
@@ -216,7 +355,7 @@ static void *mp4_recording_thread(void *arg) {
         log_error("Output directory is not writable: %s", mp4_dir);
 
         // Try to fix permissions
-        if (chmod_recursive(mp4_dir, 0755) != 0) {
+        if (chmod_path(mp4_dir, 0755) != 0) {
             log_warn("Failed to set permissions on directory: %s", mp4_dir);
         }
 
@@ -242,24 +381,38 @@ static void *mp4_recording_thread(void *arg) {
         ctx->running = 0;
         return NULL;
     }
+    ctx->mp4_writer->placement = ctx->placement;
+    safe_strcpy(ctx->mp4_writer->camera_uuid, ctx->config.camera_uuid,
+                sizeof(ctx->mp4_writer->camera_uuid), 0);
 
     // Configure audio recording based on stream config BEFORE anything else uses the writer
     mp4_writer_set_audio(ctx->mp4_writer, ctx->config.record_audio ? 1 : 0);
 
     // Set trigger type on the writer
     if (ctx->trigger_type[0] != '\0') {
-        strncpy(ctx->mp4_writer->trigger_type, ctx->trigger_type, sizeof(ctx->mp4_writer->trigger_type) - 1);
-        ctx->mp4_writer->trigger_type[sizeof(ctx->mp4_writer->trigger_type) - 1] = '\0';
+        safe_strcpy(ctx->mp4_writer->trigger_type, ctx->trigger_type, sizeof(ctx->mp4_writer->trigger_type), 0);
     }
+    ctx->mp4_writer->schedule_restricted =
+        strcmp(ctx->mp4_writer->trigger_type, "scheduled") == 0 &&
+        ctx->config.record_on_schedule;
 
     log_info("Created MP4 writer for %s at %s (trigger_type: %s)", stream_name, ctx->output_path, ctx->mp4_writer->trigger_type);
 
     // Register the MP4 writer for this stream so get_recording_state() can find it
     if (register_mp4_writer_for_stream(stream_name, ctx->mp4_writer) != 0) {
-        log_warn("Failed to register MP4 writer for stream %s", stream_name);
-    } else {
-        log_info("Registered MP4 writer for stream %s", stream_name);
+        // The previous recording thread for this stream still owns a
+        // registered writer (it was stopped but has not finished exiting).
+        // Two threads on one stream would free each other's state, so back
+        // off; the next service check starts again once it is gone.
+        log_warn("Not starting MP4 recording for %s: its previous writer is still registered",
+                 stream_name);
+        mp4_writer_t *unregistered = ctx->mp4_writer;
+        ctx->mp4_writer = NULL;
+        mp4_writer_close(unregistered);
+        ctx->running = 0;
+        return NULL;
     }
+    log_info("Registered MP4 writer for stream %s", stream_name);
 
     // Set segment duration in the MP4 writer
     int segment_duration = ctx->config.segment_duration > 0 ? ctx->config.segment_duration : 60;
@@ -305,7 +458,7 @@ static void *mp4_recording_thread(void *arg) {
 
         // Keep go2rtc URLs clean (without query selectors). This avoids 404s from
         // some go2rtc versions that do not accept ?video on RTSP paths.
-        if (success && !ctx->config.record_audio) {
+        if (success && (!ctx->config.record_audio || g_config.audio_disabled)) {
             char *query = strchr(actual_url, '?');
             if (query) {
                 *query = '\0';
@@ -324,8 +477,7 @@ static void *mp4_recording_thread(void *arg) {
                                   actual_url, sizeof(actual_url)) != 0) {
             log_warn("Failed to inject credentials into recording URL for stream %s, using raw URL",
                      stream_name);
-            strncpy(actual_url, recording_input_url, sizeof(actual_url) - 1);
-            actual_url[sizeof(actual_url) - 1] = '\0';
+            safe_strcpy(actual_url, recording_input_url, sizeof(actual_url), 0);
         }
     }
 
@@ -350,8 +502,7 @@ static void *mp4_recording_thread(void *arg) {
 
     // Keep a copy of the recording URL for self-healing restarts
     char restart_url[MAX_PATH_LENGTH];
-    strncpy(restart_url, actual_url, sizeof(restart_url) - 1);
-    restart_url[sizeof(restart_url) - 1] = '\0';
+    safe_strcpy(restart_url, actual_url, sizeof(restart_url), 0);
 
     // Dead-detection state for the inner RTSP writer thread
     int dead_check_seconds  = 0;   // consecutive seconds mp4_writer_is_recording() == 0
@@ -417,8 +568,7 @@ static void *mp4_recording_thread(void *arg) {
                         if (using_go2rtc) {
                             char fresh_url[MAX_PATH_LENGTH];
                             if (go2rtc_stream_get_rtsp_url(recording_source_name, fresh_url, sizeof(fresh_url))) {
-                                strncpy(restart_url, fresh_url, sizeof(restart_url) - 1);
-                                restart_url[sizeof(restart_url) - 1] = '\0';
+                                safe_strcpy(restart_url, fresh_url, sizeof(restart_url), 0);
                                 log_info("Refreshed go2rtc URL for stream %s source %s after cooldown",
                                          stream_name, recording_source_name);
                             }
@@ -447,8 +597,7 @@ static void *mp4_recording_thread(void *arg) {
                     if (using_go2rtc) {
                         char fresh_url[MAX_PATH_LENGTH];
                         if (go2rtc_stream_get_rtsp_url(recording_source_name, fresh_url, sizeof(fresh_url))) {
-                            strncpy(restart_url, fresh_url, sizeof(restart_url) - 1);
-                            restart_url[sizeof(restart_url) - 1] = '\0';
+                            safe_strcpy(restart_url, fresh_url, sizeof(restart_url), 0);
                             log_info("Refreshed go2rtc URL for stream %s source %s",
                                      stream_name, recording_source_name);
                         }
@@ -474,7 +623,8 @@ static void *mp4_recording_thread(void *arg) {
             } else {
                 // Thread is healthy — clear the stale-detection counters.
                 if (dead_check_seconds > 0) {
-                    log_info("Stream %s: recording thread recovered after %d dead seconds",
+                    log_info("Stream %s: recording thread responsive after %d dead seconds "
+                             "(packet or retry activity; not confirmation of a completed segment)",
                              stream_name, dead_check_seconds);
                 }
                 dead_check_seconds = 0;
@@ -511,6 +661,7 @@ static void *mp4_recording_thread(void *arg) {
         mp4_writer_close(writer);
     }
 
+    ctx->running = 0;
     log_info("MP4 recording thread for stream %s exited", stream_name);
     return NULL;
 }
@@ -544,74 +695,64 @@ void cleanup_mp4_recording_backend(void) {
     // Set shutdown flag to signal all threads to exit
     shutdown_in_progress = 1;
 
-    // Create a local array to store contexts we need to clean up
-    // This prevents race conditions by ensuring we handle each context safely
-    typedef struct {
-        mp4_recording_ctx_t *ctx;
-        pthread_t thread;
-        char stream_name[MAX_STREAM_NAME];
-        int index;
-    } cleanup_item_t;
-
-    // On the heap: MAX_STREAMS items are too big for a thread stack
-    cleanup_item_t *items_to_cleanup = calloc(MAX_STREAMS, sizeof(*items_to_cleanup));
-    if (!items_to_cleanup) {
-        log_error("Out of memory collecting MP4 recordings to stop");
-        return;
+    int capacity = g_config.max_streams;
+    if (capacity < 1 || capacity > MAX_STREAMS) {
+        capacity = MAX_STREAMS;
     }
-    int cleanup_count = 0;
 
-    // Collect all active contexts under the mutex, signal them to stop, and
-    // null their slots.  Joins are performed outside the lock (they can block
-    // up to 15 s each).
+    // Signal every context first so their threads can wind down in parallel.
+    // Extract each context separately below, keeping the MAX_STREAMS-sized
+    // cleanup worklist off the stack while still joining outside the mutex.
     pthread_mutex_lock(&recording_contexts_mutex);
-    for (int i = 0; i < g_config.max_streams; i++) {
+    for (int i = 0; i < capacity; i++) {
         if (recording_contexts[i]) {
             recording_contexts[i]->running = 0;
-
-            items_to_cleanup[cleanup_count].ctx = recording_contexts[i];
-            items_to_cleanup[cleanup_count].thread = recording_contexts[i]->thread;
-            strncpy(items_to_cleanup[cleanup_count].stream_name,
-                    recording_contexts[i]->config.name,
-                    MAX_STREAM_NAME - 1);
-            items_to_cleanup[cleanup_count].stream_name[MAX_STREAM_NAME - 1] = '\0';
-            items_to_cleanup[cleanup_count].index = i;
-
-            // Null the slot now so new recordings (if any race) see it as free
-            recording_contexts[i] = NULL;
-
-            cleanup_count++;
         }
     }
     pthread_mutex_unlock(&recording_contexts_mutex);
 
-    // Join threads outside the mutex — each can block up to 15 s (outer thread
-    // needs 10 s for the inner RTSP thread plus margin).
-    for (int i = 0; i < cleanup_count; i++) {
-        log_info("Waiting for MP4 recording thread for %s to exit",
-                items_to_cleanup[i].stream_name);
+    for (int i = 0; i < capacity; i++) {
+        mp4_recording_ctx_t *ctx = NULL;
+        pthread_t thread;
+        char stream_name[MAX_STREAM_NAME];
 
-        int join_result = pthread_join_with_timeout(items_to_cleanup[i].thread, NULL, 15);
+        pthread_mutex_lock(&recording_contexts_mutex);
+        if (recording_contexts[i]) {
+            ctx = recording_contexts[i];
+            thread = ctx->thread;
+            safe_strcpy(stream_name, ctx->config.name, sizeof(stream_name), 0);
+            recording_contexts[i] = NULL;
+        }
+        pthread_mutex_unlock(&recording_contexts_mutex);
+
+        if (!ctx) {
+            continue;
+        }
+
+        // Join outside the mutex — each can block up to 15 s (outer thread
+        // needs 10 s for the inner RTSP thread plus margin).
+        log_info("Waiting for MP4 recording thread for %s to exit",
+                stream_name);
+
+        int join_result = pthread_join_with_timeout(thread, NULL, 15);
         if (join_result != 0) {
             log_warn("Could not join MP4 recording thread for %s within timeout: %s",
-                    items_to_cleanup[i].stream_name, strerror(join_result));
+                    stream_name, strerror(join_result));
 
             // Do NOT free the context — the detached thread still references it.
             // Accept the small memory leak; the OS reclaims on process exit.
-            pthread_detach(items_to_cleanup[i].thread);
+            pthread_detach(thread);
             log_warn("Detached MP4 recording thread for %s, skipping context free to avoid use-after-free",
-                    items_to_cleanup[i].stream_name);
+                    stream_name);
         } else {
             log_info("Successfully joined MP4 recording thread for %s",
-                    items_to_cleanup[i].stream_name);
+                    stream_name);
             // Thread has exited — safe to free the context.
             // The slot was already nulled above under the lock.
-            free(items_to_cleanup[i].ctx);
-            log_info("Freed MP4 recording context for %s", items_to_cleanup[i].stream_name);
+            free(ctx);
+            log_info("Freed MP4 recording context for %s", stream_name);
         }
     }
-
-    free(items_to_cleanup);
 
     // Clean up static resources in the MP4 segment recorder
     log_info("Cleaning up MP4 segment recorder resources");
@@ -642,39 +783,9 @@ int start_mp4_recording(const char *stream_name) {
         return -1;
     }
 
-    // Check if already running — also verify the recording is actually healthy.
-    // Extract a dead context (if any) under the mutex, then join it outside.
-    // FIX: treat writer==NULL + ctx->running==1 as "initializing" to prevent
-    // duplicate instances during the RTSP-connect window (see start_mp4_recording_with_trigger).
-    mp4_recording_ctx_t *dead_ctx = NULL;
-    pthread_mutex_lock(&recording_contexts_mutex);
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (recording_contexts[i] && strcmp(recording_contexts[i]->config.name, stream_name) == 0) {
-            mp4_writer_t *writer = recording_contexts[i]->mp4_writer;
-            if (writer && mp4_writer_is_recording(writer)) {
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s already running and healthy", stream_name);
-                return 0;  // Already running and healthy
-            }
-            if (!writer && recording_contexts[i]->running) {
-                // Still initializing — mp4_writer not yet assigned by the thread.  // <-- bug fix
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s is initializing, skipping duplicate start", stream_name);
-                return 0;
-            }
-            // Dead — extract from slot under the lock, join outside
-            log_warn("MP4 recording for stream %s exists but is dead, cleaning up before restart", stream_name);
-            dead_ctx = recording_contexts[i];
-            dead_ctx->running = 0;
-            recording_contexts[i] = NULL;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&recording_contexts_mutex);
-
-    // Join the dead thread outside the mutex (can block up to 15 s)
-    if (dead_ctx) {
-        cleanup_dead_recording(dead_ctx, stream_name);
+    int claim = claim_start_for_stream(stream_name);
+    if (claim != 0) {
+        return claim > 0 ? 0 : -1;
     }
 
     // MAJOR ARCHITECTURAL CHANGE: We no longer need to start the HLS streaming thread
@@ -683,25 +794,25 @@ int start_mp4_recording(const char *stream_name) {
 
     // Find empty slot (under lock)
     pthread_mutex_lock(&recording_contexts_mutex);
-    int slot = -1;
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (!recording_contexts[i]) {
-            slot = i;
-            break;
-        }
-    }
+    int slot = reserve_recording_slot_locked();
 
     if (slot == -1) {
         pthread_mutex_unlock(&recording_contexts_mutex);
         log_error("No slot available for new MP4 recording");
         return -1;
     }
-    // Slot reserved — release the mutex before file I/O and context setup
+    // Slot reserved — release the mutex before file I/O and context setup.
+    // The reservation keeps a concurrent starter from claiming the same slot
+    // while it is still NULL in recording_contexts[].
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     // Create context
     mp4_recording_ctx_t *ctx = malloc(sizeof(mp4_recording_ctx_t));
     if (!ctx) {
+        // Hand the reservation back: leaking it would retire the slot for the
+        // life of the process, so repeated allocation failures would leave the
+        // NVR unable to record even after memory recovers.
+        publish_recording_slot(slot, NULL);
         log_error("Memory allocation failed for MP4 recording context");
         return -1;
     }
@@ -709,64 +820,38 @@ int start_mp4_recording(const char *stream_name) {
     memset(ctx, 0, sizeof(mp4_recording_ctx_t));
     memcpy(&ctx->config, &config, sizeof(stream_config_t));
     ctx->running = 1;
-    strncpy(ctx->trigger_type, "scheduled", sizeof(ctx->trigger_type) - 1);
+    safe_strcpy(ctx->trigger_type,
+                config.record_on_schedule ? "scheduled" : "continuous",
+                sizeof(ctx->trigger_type), 0);
 
     // Create output paths
     const config_t *global_config = get_streaming_config();
 
-    // Create timestamp for MP4 filename
-    char timestamp_str[32];
+    // Recording start time; prepare_mp4_recording_path() derives the filename
+    // and any month/day directories from it.
     time_t now = time(NULL);
-    struct tm tm_buf;
-    const struct tm *tm_info = localtime_r(&now, &tm_buf);
-    strftime(timestamp_str, sizeof(timestamp_str), "%Y%m%d_%H%M%S", tm_info);
 
-    char mp4_dir[MAX_PATH_LENGTH];
-    build_mp4_output_dir(stream_name, &config, global_config, mp4_dir, sizeof(mp4_dir));
-
-    // Create MP4 directory if it doesn't exist
-    int ret = mkdir_recursive(mp4_dir);
-    if (ret != 0) {
-        log_error("Failed to create MP4 directory: %s (return code: %d)", mp4_dir, ret);
-
-        // Try to create the parent directory first
-        char parent_dir[MAX_PATH_LENGTH];
-        nas_mp4_recording_dir(parent_dir, MAX_PATH_LENGTH);
-
-        ret = mkdir_recursive(parent_dir);
-        if (ret != 0) {
-            log_error("Failed to create parent MP4 directory: %s (return code: %d)", parent_dir, ret);
-            free(ctx);
-            return -1;
-        }
-
-        // Try again to create the stream-specific directory
-        ret = mkdir_recursive(mp4_dir);
-        if (ret != 0) {
-            log_error("Still failed to create MP4 directory: %s (return code: %d)", mp4_dir, ret);
-            free(ctx);
-            return -1;
-        }
+    if (prepare_placed_mp4_recording_path(
+            global_config, stream_name, now, ctx->output_path,
+            sizeof(ctx->output_path), &ctx->placement) != 0) {
+        log_error("Storage placement blocked MP4 output for %s (reason: %s)",
+                  stream_name, ctx->placement.reason);
+        publish_recording_slot(slot, NULL);
+        free(ctx);
+        return -1;
     }
-
-    // Set appropriate permissions for MP4 directory (owner rwx, group/others rx)
-    if (chmod_recursive(mp4_dir, 0755) != 0) {
-        log_warn("Failed to set permissions on MP4 directory: %s", mp4_dir);
-    }
-
-    // Full path for the MP4 file
-    snprintf(ctx->output_path, MAX_PATH_LENGTH, "%s/recording_%s.mp4",
-             mp4_dir, timestamp_str);
 
     // Start recording thread and store context under the mutex
     pthread_mutex_lock(&recording_contexts_mutex);
     if (pthread_create(&ctx->thread, NULL, mp4_recording_thread, ctx) != 0) {
+        recording_slot_reserved[slot] = false;
         pthread_mutex_unlock(&recording_contexts_mutex);
         free(ctx);
         log_error("Failed to create MP4 recording thread for %s", stream_name);
         return -1;
     }
     recording_contexts[slot] = ctx;
+    recording_slot_reserved[slot] = false;
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     log_info("Started MP4 recording for %s in slot %d", stream_name, slot);
@@ -796,61 +881,34 @@ int start_mp4_recording_with_url(const char *stream_name, const char *url) {
         return -1;
     }
 
-    // Check if already running — also verify the recording is actually healthy.
-    mp4_recording_ctx_t *dead_ctx = NULL;
-    pthread_mutex_lock(&recording_contexts_mutex);
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (recording_contexts[i] && strcmp(recording_contexts[i]->config.name, stream_name) == 0) {
-            mp4_writer_t *writer = recording_contexts[i]->mp4_writer;
-            if (writer && mp4_writer_is_recording(writer)) {
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s already running and healthy", stream_name);
-                return 0;  // Already running and healthy
-            }
-            if (!writer && recording_contexts[i]->running) {
-                // Still initializing — mp4_writer not yet assigned by the thread.  // <-- bug fix
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s is initializing, skipping duplicate start", stream_name);
-                return 0;
-            }
-            // Dead — extract from slot under the lock, join outside
-            log_warn("MP4 recording for stream %s exists but is dead, cleaning up before restart", stream_name);
-            dead_ctx = recording_contexts[i];
-            dead_ctx->running = 0;
-            recording_contexts[i] = NULL;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&recording_contexts_mutex);
-
-    // Join the dead thread outside the mutex (can block up to 15 s)
-    if (dead_ctx) {
-        cleanup_dead_recording(dead_ctx, stream_name);
+    int claim = claim_start_for_stream(stream_name);
+    if (claim != 0) {
+        return claim > 0 ? 0 : -1;
     }
 
     log_info("Using standalone recording thread for stream %s with custom URL", stream_name);
 
     // Find empty slot (under lock)
     pthread_mutex_lock(&recording_contexts_mutex);
-    int slot = -1;
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (!recording_contexts[i]) {
-            slot = i;
-            break;
-        }
-    }
+    int slot = reserve_recording_slot_locked();
 
     if (slot == -1) {
         pthread_mutex_unlock(&recording_contexts_mutex);
         log_error("No slot available for new MP4 recording");
         return -1;
     }
-    // Slot reserved — release the mutex before file I/O and context setup
+    // Slot reserved — release the mutex before file I/O and context setup.
+    // The reservation keeps a concurrent starter from claiming the same slot
+    // while it is still NULL in recording_contexts[].
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     // Create context
     mp4_recording_ctx_t *ctx = malloc(sizeof(mp4_recording_ctx_t));
     if (!ctx) {
+        // Hand the reservation back: leaking it would retire the slot for the
+        // life of the process, so repeated allocation failures would leave the
+        // NVR unable to record even after memory recovers.
+        publish_recording_slot(slot, NULL);
         log_error("Memory allocation failed for MP4 recording context");
         return -1;
     }
@@ -859,68 +917,41 @@ int start_mp4_recording_with_url(const char *stream_name, const char *url) {
     memcpy(&ctx->config, &config, sizeof(stream_config_t));
 
     // Override the URL in the config with the provided URL
-    strncpy(ctx->config.url, url, MAX_PATH_LENGTH - 1);
-    ctx->config.url[MAX_PATH_LENGTH - 1] = '\0';
+    safe_strcpy(ctx->config.url, url, MAX_PATH_LENGTH, 0);
 
     ctx->running = 1;
-    strncpy(ctx->trigger_type, "scheduled", sizeof(ctx->trigger_type) - 1);
+    safe_strcpy(ctx->trigger_type,
+                config.record_on_schedule ? "scheduled" : "continuous",
+                sizeof(ctx->trigger_type), 0);
 
     // Create output paths
     const config_t *global_config = get_streaming_config();
 
-    // Create timestamp for MP4 filename
-    char timestamp_str[32];
+    // Recording start time; prepare_mp4_recording_path() derives the filename
+    // and any month/day directories from it.
     time_t now = time(NULL);
-    struct tm tm_buf;
-    const struct tm *tm_info = localtime_r(&now, &tm_buf);
-    strftime(timestamp_str, sizeof(timestamp_str), "%Y%m%d_%H%M%S", tm_info);
 
-    char mp4_dir[MAX_PATH_LENGTH];
-    build_mp4_output_dir(stream_name, &config, global_config, mp4_dir, sizeof(mp4_dir));
-
-    // Create MP4 directory if it doesn't exist
-    int ret = mkdir_recursive(mp4_dir);
-    if (ret != 0) {
-        log_error("Failed to create MP4 directory: %s (return code: %d)", mp4_dir, ret);
-
-        // Try to create the parent directory first
-        char parent_dir[MAX_PATH_LENGTH];
-        nas_mp4_recording_dir(parent_dir, MAX_PATH_LENGTH);
-
-        ret = mkdir_recursive(parent_dir);
-        if (ret != 0) {
-            log_error("Failed to create parent MP4 directory: %s (return code: %d)", parent_dir, ret);
-            free(ctx);
-            return -1;
-        }
-
-        // Try again to create the stream-specific directory
-        ret = mkdir_recursive(mp4_dir);
-        if (ret != 0) {
-            log_error("Still failed to create MP4 directory: %s (return code: %d)", mp4_dir, ret);
-            free(ctx);
-            return -1;
-        }
+    if (prepare_placed_mp4_recording_path(
+            global_config, stream_name, now, ctx->output_path,
+            sizeof(ctx->output_path), &ctx->placement) != 0) {
+        log_error("Storage placement blocked MP4 output for %s (reason: %s)",
+                  stream_name, ctx->placement.reason);
+        publish_recording_slot(slot, NULL);
+        free(ctx);
+        return -1;
     }
-
-    // Set permissions for MP4 directory (owner rwx, group/others rx)
-    if (chmod_recursive(mp4_dir, 0755) != 0) {
-        log_warn("Failed to set permissions on MP4 directory: %s", mp4_dir);
-    }
-
-    // Full path for the MP4 file
-    snprintf(ctx->output_path, MAX_PATH_LENGTH, "%s/recording_%s.mp4",
-             mp4_dir, timestamp_str);
 
     // Start recording thread and store context under the mutex
     pthread_mutex_lock(&recording_contexts_mutex);
     if (pthread_create(&ctx->thread, NULL, mp4_recording_thread, ctx) != 0) {
+        recording_slot_reserved[slot] = false;
         pthread_mutex_unlock(&recording_contexts_mutex);
         free(ctx);
         log_error("Failed to create MP4 recording thread for %s", stream_name);
         return -1;
     }
     recording_contexts[slot] = ctx;
+    recording_slot_reserved[slot] = false;
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     log_info("Started MP4 recording for %s in slot %d", stream_name, slot);
@@ -1015,63 +1046,39 @@ int start_mp4_recording_with_trigger(const char *stream_name, const char *trigge
         return -1;
     }
 
-    // Check if already running — also verify the recording is actually healthy.
-    mp4_recording_ctx_t *dead_ctx = NULL;
-    pthread_mutex_lock(&recording_contexts_mutex);
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (recording_contexts[i] && strcmp(recording_contexts[i]->config.name, stream_name) == 0) {
-            mp4_writer_t *writer = recording_contexts[i]->mp4_writer;
-            if (writer && mp4_writer_is_recording(writer)) {
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s already running and healthy", stream_name);
-                return 0;  // Already running and healthy
-            }
-            if (!writer && recording_contexts[i]->running) {
-                // Still initializing — mp4_writer not yet assigned by the thread.
-                // RTSP connect / avformat_find_stream_info still in progress.
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s is initializing, skipping duplicate start", stream_name);
-                return 0;
-            }
-
-            // Dead — extract from slot under the lock, join outside
-            log_warn("MP4 recording for stream %s exists but is dead, cleaning up before restart", stream_name);
-            dead_ctx = recording_contexts[i];
-            dead_ctx->running = 0;
-            recording_contexts[i] = NULL;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&recording_contexts_mutex);
-
-    // Join the dead thread outside the mutex (can block up to 15 s)
-    if (dead_ctx) {
-        cleanup_dead_recording(dead_ctx, stream_name);
+    int claim = claim_start_for_stream(stream_name);
+    if (claim != 0) {
+        return claim > 0 ? 0 : -1;
     }
 
-    log_info("Using standalone recording thread for stream %s with trigger_type: %s", stream_name, trigger_type);
+    const char *effective_trigger_type =
+        (trigger_type && trigger_type[0] != '\0')
+            ? trigger_type
+            : (config.record_on_schedule ? "scheduled" : "continuous");
+    log_info("Using standalone recording thread for stream %s with trigger_type: %s",
+             stream_name, effective_trigger_type);
 
     // Find empty slot (under lock)
     pthread_mutex_lock(&recording_contexts_mutex);
-    int slot = -1;
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (!recording_contexts[i]) {
-            slot = i;
-            break;
-        }
-    }
+    int slot = reserve_recording_slot_locked();
 
     if (slot == -1) {
         pthread_mutex_unlock(&recording_contexts_mutex);
         log_error("No slot available for new MP4 recording");
         return -1;
     }
-    // Slot reserved — release the mutex before file I/O and context setup
+    // Slot reserved — release the mutex before file I/O and context setup.
+    // The reservation keeps a concurrent starter from claiming the same slot
+    // while it is still NULL in recording_contexts[].
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     // Create context
     mp4_recording_ctx_t *ctx = malloc(sizeof(mp4_recording_ctx_t));
     if (!ctx) {
+        // Hand the reservation back: leaking it would retire the slot for the
+        // life of the process, so repeated allocation failures would leave the
+        // NVR unable to record even after memory recovers.
+        publish_recording_slot(slot, NULL);
         log_error("Memory allocation failed for MP4 recording context");
         return -1;
     }
@@ -1081,55 +1088,41 @@ int start_mp4_recording_with_trigger(const char *stream_name, const char *trigge
     ctx->running = 1;
 
     // Set trigger type
-    if (trigger_type) {
-        strncpy(ctx->trigger_type, trigger_type, sizeof(ctx->trigger_type) - 1);
-        ctx->trigger_type[sizeof(ctx->trigger_type) - 1] = '\0';
-    } else {
-        strncpy(ctx->trigger_type, "scheduled", sizeof(ctx->trigger_type) - 1);
-    }
+    safe_strcpy(ctx->trigger_type, effective_trigger_type,
+                sizeof(ctx->trigger_type), 0);
 
     // Create output paths
     const config_t *global_config = get_streaming_config();
 
-    // Create timestamp for MP4 filename
-    char timestamp_str[32];
+    // Recording start time; prepare_mp4_recording_path() derives the filename
+    // and any month/day directories from it.
     time_t now = time(NULL);
-    struct tm tm_buf;
-    const struct tm *tm_info = localtime_r(&now, &tm_buf);
-    strftime(timestamp_str, sizeof(timestamp_str), "%Y%m%d_%H%M%S", tm_info);
 
-    char mp4_dir[MAX_PATH_LENGTH];
-    build_mp4_output_dir(stream_name, &config, global_config, mp4_dir, sizeof(mp4_dir));
-
-    // Create MP4 directory if it doesn't exist
-    int ret = mkdir_recursive(mp4_dir);
-    if (ret != 0) {
-        log_error("Failed to create MP4 directory: %s (return code: %d)", mp4_dir, ret);
+    if (prepare_placed_mp4_recording_path(
+            global_config, stream_name, now, ctx->output_path,
+            sizeof(ctx->output_path), &ctx->placement) != 0) {
+        log_error("Storage placement blocked MP4 output for %s (reason: %s)",
+                  stream_name, ctx->placement.reason);
+        publish_recording_slot(slot, NULL);
         free(ctx);
         return -1;
     }
 
-    // Set permissions for MP4 directory (owner rwx, group/others rx)
-    if (chmod_recursive(mp4_dir, 0755) != 0) {
-        log_warn("Failed to set permissions on MP4 directory: %s", mp4_dir);
-    }
-
-    // Full path for the MP4 file
-    snprintf(ctx->output_path, MAX_PATH_LENGTH, "%s/recording_%s.mp4",
-             mp4_dir, timestamp_str);
-
     // Start recording thread and store context under the mutex
     pthread_mutex_lock(&recording_contexts_mutex);
     if (pthread_create(&ctx->thread, NULL, mp4_recording_thread, ctx) != 0) {
+        recording_slot_reserved[slot] = false;
         pthread_mutex_unlock(&recording_contexts_mutex);
         free(ctx);
         log_error("Failed to create MP4 recording thread for %s", stream_name);
         return -1;
     }
     recording_contexts[slot] = ctx;
+    recording_slot_reserved[slot] = false;
     pthread_mutex_unlock(&recording_contexts_mutex);
 
-    log_info("Started MP4 recording for %s in slot %d with trigger_type: %s", stream_name, slot, trigger_type);
+    log_info("Started MP4 recording for %s in slot %d with trigger_type: %s",
+             stream_name, slot, effective_trigger_type);
 
     return 0;
 }
@@ -1157,67 +1150,41 @@ int start_mp4_recording_with_url_and_trigger(const char *stream_name, const char
     }
 
     // Override the URL with the provided one
-    strncpy(config.url, url, sizeof(config.url) - 1);
-    config.url[sizeof(config.url) - 1] = '\0';
+    safe_strcpy(config.url, url, sizeof(config.url), 0);
 
-    // Check if already running — also verify the recording is actually healthy.
-    // FIX: treat writer==NULL + ctx->running==1 as "initializing" to prevent
-    // duplicate instances during the RTSP-connect window (see start_mp4_recording_with_trigger).
-    mp4_recording_ctx_t *dead_ctx = NULL;
-    pthread_mutex_lock(&recording_contexts_mutex);
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (recording_contexts[i] && strcmp(recording_contexts[i]->config.name, stream_name) == 0) {
-            mp4_writer_t *writer = recording_contexts[i]->mp4_writer;
-            if (writer && mp4_writer_is_recording(writer)) {
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s already running and healthy", stream_name);
-                return 0;  // Already running and healthy
-            }
-            if (!writer && recording_contexts[i]->running) {
-                // Still initializing — mp4_writer not yet assigned by the thread.  // <-- bug fix
-                pthread_mutex_unlock(&recording_contexts_mutex);
-                log_info("MP4 recording for stream %s is initializing, skipping duplicate start", stream_name);
-                return 0;
-            }
-            // Dead — extract from slot under the lock, join outside
-            log_warn("MP4 recording for stream %s exists but is dead, cleaning up before restart", stream_name);
-            dead_ctx = recording_contexts[i];
-            dead_ctx->running = 0;
-            recording_contexts[i] = NULL;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&recording_contexts_mutex);
-
-    // Join the dead thread outside the mutex (can block up to 15 s)
-    if (dead_ctx) {
-        cleanup_dead_recording(dead_ctx, stream_name);
+    int claim = claim_start_for_stream(stream_name);
+    if (claim != 0) {
+        return claim > 0 ? 0 : -1;
     }
 
+    const char *effective_trigger_type =
+        (trigger_type && trigger_type[0] != '\0')
+            ? trigger_type
+            : (config.record_on_schedule ? "scheduled" : "continuous");
     log_info("Using standalone recording thread for stream %s with trigger_type: %s",
-             stream_name, trigger_type);
+             stream_name, effective_trigger_type);
 
     // Find empty slot (under lock)
     pthread_mutex_lock(&recording_contexts_mutex);
-    int slot = -1;
-    for (int i = 0; i < g_config.max_streams; i++) {
-        if (!recording_contexts[i]) {
-            slot = i;
-            break;
-        }
-    }
+    int slot = reserve_recording_slot_locked();
 
     if (slot == -1) {
         pthread_mutex_unlock(&recording_contexts_mutex);
         log_error("No slot available for new MP4 recording");
         return -1;
     }
-    // Slot reserved — release the mutex before file I/O and context setup
+    // Slot reserved — release the mutex before file I/O and context setup.
+    // The reservation keeps a concurrent starter from claiming the same slot
+    // while it is still NULL in recording_contexts[].
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     // Create context
     mp4_recording_ctx_t *ctx = malloc(sizeof(mp4_recording_ctx_t));
     if (!ctx) {
+        // Hand the reservation back: leaking it would retire the slot for the
+        // life of the process, so repeated allocation failures would leave the
+        // NVR unable to record even after memory recovers.
+        publish_recording_slot(slot, NULL);
         log_error("Memory allocation failed for MP4 recording context");
         return -1;
     }
@@ -1227,56 +1194,41 @@ int start_mp4_recording_with_url_and_trigger(const char *stream_name, const char
     ctx->running = 1;
 
     // Set trigger type
-    if (trigger_type) {
-        strncpy(ctx->trigger_type, trigger_type, sizeof(ctx->trigger_type) - 1);
-        ctx->trigger_type[sizeof(ctx->trigger_type) - 1] = '\0';
-    } else {
-        strncpy(ctx->trigger_type, "scheduled", sizeof(ctx->trigger_type) - 1);
-    }
+    safe_strcpy(ctx->trigger_type, effective_trigger_type,
+                sizeof(ctx->trigger_type), 0);
 
     // Create output paths
     const config_t *global_config = get_streaming_config();
 
-    // Create timestamp for MP4 filename
-    char timestamp_str[32];
+    // Recording start time; prepare_mp4_recording_path() derives the filename
+    // and any month/day directories from it.
     time_t now = time(NULL);
-    struct tm tm_buf;
-    const struct tm *tm_info = localtime_r(&now, &tm_buf);
-    strftime(timestamp_str, sizeof(timestamp_str), "%Y%m%d_%H%M%S", tm_info);
 
-    char mp4_dir[MAX_PATH_LENGTH];
-    build_mp4_output_dir(stream_name, &config, global_config, mp4_dir, sizeof(mp4_dir));
-
-    // Create MP4 directory if it doesn't exist
-    int ret = mkdir_recursive(mp4_dir);
-    if (ret != 0) {
-        log_error("Failed to create MP4 directory: %s (return code: %d)", mp4_dir, ret);
+    if (prepare_placed_mp4_recording_path(
+            global_config, stream_name, now, ctx->output_path,
+            sizeof(ctx->output_path), &ctx->placement) != 0) {
+        log_error("Storage placement blocked MP4 output for %s (reason: %s)",
+                  stream_name, ctx->placement.reason);
+        publish_recording_slot(slot, NULL);
         free(ctx);
         return -1;
     }
 
-    // Set permissions for MP4 directory (owner rwx, group/others rx)
-    if (chmod_recursive(mp4_dir, 0755) != 0) {
-        log_warn("Failed to set permissions on MP4 directory: %s", mp4_dir);
-    }
-
-    // Full path for the MP4 file
-    snprintf(ctx->output_path, MAX_PATH_LENGTH, "%s/recording_%s.mp4",
-             mp4_dir, timestamp_str);
-
     // Start recording thread and store context under the mutex
     pthread_mutex_lock(&recording_contexts_mutex);
     if (pthread_create(&ctx->thread, NULL, mp4_recording_thread, ctx) != 0) {
+        recording_slot_reserved[slot] = false;
         pthread_mutex_unlock(&recording_contexts_mutex);
         free(ctx);
         log_error("Failed to create MP4 recording thread for %s", stream_name);
         return -1;
     }
     recording_contexts[slot] = ctx;
+    recording_slot_reserved[slot] = false;
     pthread_mutex_unlock(&recording_contexts_mutex);
 
     log_info("Started MP4 recording for %s in slot %d with trigger_type: %s",
-             stream_name, slot, trigger_type);
+             stream_name, slot, effective_trigger_type);
 
     return 0;
 }

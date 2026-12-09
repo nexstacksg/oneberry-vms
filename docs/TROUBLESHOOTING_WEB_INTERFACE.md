@@ -56,18 +56,29 @@ If you installed LightNVR directly on your system (not using Docker), use the fo
 
 #### Quick Diagnosis
 
-Run the diagnostic script:
+Work through these checks in order — the first one that fails is your problem:
+
 ```bash
-sudo bash scripts/diagnose_web_issue.sh
+# 1. Is the service running?
+systemctl status lightnvr
+
+# 2. Where does it think the web root is?
+grep '^root' /etc/lightnvr/lightnvr.ini
+
+# 3. Does that directory exist and contain the entry point?
+ls -la /var/lib/lightnvr/www/index.html
+
+# 4. Are the hashed asset bundles there too?
+ls /var/lib/lightnvr/www/assets/ | head
+
+# 5. What did it say on startup?
+sudo journalctl -u lightnvr -n 50 --no-pager
 ```
 
-This will check:
-- Service status
-- Configuration file
-- Web root directory existence
-- Critical web files
-- Assets directory
-- Recent logs
+A missing `index.html` in step 3 means the assets were never installed — continue to the
+fix below. If everything above passes but the page is still blank, the problem is in the
+browser rather than on disk; skip to
+[JavaScript Errors in Browser Console](#issue-javascript-errors-in-browser-console).
 
 #### Quick Fix
 
@@ -113,10 +124,9 @@ sudo systemctl restart lightnvr
 # Navigate to LightNVR source directory
 cd /path/to/lightnvr
 
-# Install Node.js and npm if not already installed
-# On Debian/Ubuntu:
-sudo apt-get update
-sudo apt-get install -y nodejs npm
+# Install the Node.js version pinned by the repository (requires nvm)
+nvm install
+nvm use
 
 # Build web assets
 cd web
@@ -282,14 +292,11 @@ sudo cat /etc/lightnvr/lightnvr.ini | grep -A 2 "\[web\]"
    - Username: `admin`
    - Password: `admin`
 
-3. If you changed the password and forgot it, reset in config:
-```bash
-sudo nano /etc/lightnvr/lightnvr.ini
-```
-Change the password line under `[web]` section, then:
-```bash
-sudo systemctl restart lightnvr
-```
+3. If you changed the password and forgot it, changing `[web] password` no longer updates
+   an existing database user. Follow the account recreation procedure in
+   [Authentication Issues](TROUBLESHOOTING.md#authentication-issues). An account recreated
+   with fallback `admin` / `admin` must complete the blocking password-change screen;
+   supplying `[web] password` before recreation skips that gate.
 
 ## Getting More Help
 
@@ -364,4 +371,3 @@ To avoid web interface issues in future installations:
 
 3. **Keep backups**:
    The install_web_assets.sh script automatically creates backups before overwriting files.
-

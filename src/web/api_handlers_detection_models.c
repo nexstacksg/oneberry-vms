@@ -1,3 +1,10 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2025-2026 OpenSensor Engineering and LightNVR contributors
+ *
+ * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
+ */
+
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
@@ -10,9 +17,13 @@
 
 #include "web/api_handlers.h"
 #include "web/request_response.h"
+#include "web/httpd_utils.h"
 #define LOG_COMPONENT "DetectionAPI"
 #include "core/logger.h"
+#include "web/api_timing.h"
 #include "core/config.h"
+#include "core/authorization.h"
+#include "database/db_fleet_query.h"
 #include "video/detection.h"
 #include "video/api_detection.h"
 #include "video/onvif_detection.h"
@@ -26,7 +37,36 @@
  * This handler returns a list of available detection models
  */
 void handle_get_detection_models(const http_request_t *req, http_response_t *res) {
-    (void)req;
+    user_t user;
+    api_phase_timer_t phase = api_phase_begin(req, "model list authentication");
+    bool authenticated = httpd_check_action_access(req, &user);
+    api_phase_end(&phase);
+    if (!authenticated) {
+        http_response_set_json_error(res, 401, "Unauthorized");
+        return;
+    }
+    authorization_evaluation_t global_evaluation;
+    bool globally_allowed =
+        authorization_evaluate(&user, AUTHZ_CAMERA_CONFIGURE, NULL,
+                               &global_evaluation) == 0 &&
+        global_evaluation.decision == AUTHZ_DECISION_ALLOW;
+    if (!globally_allowed) {
+        fleet_camera_t *cameras = NULL;
+        int camera_count = 0;
+        if (db_fleet_camera_load(&cameras, &camera_count) != 0 ||
+            authorization_filter_cameras(&user, AUTHZ_CAMERA_CONFIGURE,
+                                         cameras, &camera_count) != 0) {
+            free(cameras);
+            http_response_set_json_error(
+                res, 500, "Authorization policy evaluation failed");
+            return;
+        }
+        free(cameras);
+        if (camera_count == 0) {
+            http_response_set_json_error(res, 403, "Forbidden");
+            return;
+        }
+    }
     log_info("Handling GET /api/detection/models request");
 
     // Get models directory from config or use default
@@ -57,7 +97,18 @@ void handle_get_detection_models(const http_request_t *req, http_response_t *res
     
     // Add models array to response
     cJSON_AddItemToObject(response, "models", models_array);
-    
+
+    // Report which inference engines this binary was compiled with. Without
+    // this the UI cannot tell "no models installed" apart from "models are
+    // installed but this build can't run them", which is exactly the confusion
+    // a source build without `git submodule update --init` produces.
+#ifdef HAVE_LITERT
+    cJSON_AddBoolToObject(response, "litert_available", true);
+#else
+    cJSON_AddBoolToObject(response, "litert_available", false);
+#endif
+    cJSON_AddBoolToObject(response, "sod_available", is_sod_available());
+
     // Initialize model count
     int model_count = 0;
 
@@ -83,7 +134,7 @@ void handle_get_detection_models(const http_request_t *req, http_response_t *res
     cJSON *api_model = cJSON_CreateObject();
     if (api_model) {
         cJSON_AddStringToObject(api_model, "id", "api-detection");
-        cJSON_AddStringToObject(api_model, "name", "API Detection (light-object-detect)");
+        cJSON_AddStringToObject(api_model, "name", "API Detection");
         cJSON_AddStringToObject(api_model, "path", "api-detection");
         cJSON_AddStringToObject(api_model, "type", MODEL_TYPE_API);
         cJSON_AddBoolToObject(api_model, "supported", true);
@@ -116,8 +167,10 @@ void handle_get_detection_models(const http_request_t *req, http_response_t *res
     }
 
     // Check if models directory exists
+    phase = api_phase_begin(req, "model directory scan");
     DIR *dir = opendir(models_dir);
     if (!dir) {
+        api_phase_end(&phase);
         log_warn("Models directory does not exist: %s", models_dir);
         cJSON_AddStringToObject(response, "message", "Models directory does not exist");
         // Still return the built-in models above
@@ -153,23 +206,47 @@ void handle_get_detection_models(const http_request_t *req, http_response_t *res
             continue;
         }
         
-        // Check if file is a supported model
         bool supported = is_model_supported(full_path);
-        const char *model_type = get_model_type(full_path);
-        
+
+        // Sidecar and junk files (a model's <basename>.labels.txt, a README, a
+        // half-finished download) are not models at all — keep hiding those so
+        // the picker stays clean. A recognized model file this build simply
+        // cannot run is different: dropping it silently makes an installed
+        // model look missing, so list it and say why it is unusable.
+        //
+        // Recognition is by extension rather than get_model_type(), which folds
+        // "this build can't run it" into the type by returning "unknown" — the
+        // very distinction being drawn here.
+        const char *ext = strrchr(entry->d_name, '.');
+        bool is_tflite = ext && strcasecmp(ext, ".tflite") == 0;
+        bool is_sod = ext && strcasecmp(ext, ".sod") == 0;
+        if (!supported && !is_tflite && !is_sod) {
+            continue;
+        }
+
+        const char *model_type = supported ? get_model_type(full_path)
+                                           : (is_tflite ? MODEL_TYPE_TFLITE : MODEL_TYPE_SOD);
+
         // Create model object
         cJSON *model_obj = cJSON_CreateObject();
         if (!model_obj) {
             log_error("Failed to create model JSON object");
             continue;
         }
-        
+
         // Add model properties (id = full_path so the backend can locate the file)
         cJSON_AddStringToObject(model_obj, "id", full_path);
         cJSON_AddStringToObject(model_obj, "name", entry->d_name);
         cJSON_AddStringToObject(model_obj, "path", full_path);
         cJSON_AddStringToObject(model_obj, "type", model_type);
         cJSON_AddBoolToObject(model_obj, "supported", supported);
+        if (!supported) {
+            cJSON_AddStringToObject(model_obj, "unsupported_reason",
+                is_tflite
+                    ? "This build has no in-process LiteRT engine "
+                      "(rebuild with -DENABLE_LITERT=ON and the third_party/litert submodule initialized)"
+                    : "This build has no SOD support (rebuild with -DENABLE_SOD=ON)");
+        }
         
         // Add file size
         if (stat(full_path, &st) == 0) {
@@ -183,6 +260,7 @@ void handle_get_detection_models(const http_request_t *req, http_response_t *res
     
     // Close directory
     closedir(dir);
+    api_phase_end(&phase);
     
     // Add model count to response
     cJSON_AddNumberToObject(response, "count", model_count);

@@ -1,11 +1,13 @@
 FROM ubuntu:24.04
 
+ARG NODE_MAJOR=26
+
 # Avoid interactive prompts during package install
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install Node.js 20.x from NodeSource repository (required for selenium-webdriver and other packages)
+# Install the Node 26 LTS baseline used by the web toolchain.
 RUN apt-get update && apt-get install -y curl ca-certificates gnupg \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
     && apt-get install -y nodejs
 
 # Install required packages
