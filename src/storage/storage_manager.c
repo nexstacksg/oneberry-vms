@@ -593,8 +593,12 @@ int apply_retention_policy(void) {
             config.max_storage_mb = 0; // No quota
         }
 
-        // Tri-state per-stream retention: -1 inherits the live global value,
-        // 0 is explicitly unlimited, and positive values override in days.
+        // Oneberry semantics: a per-stream value <= 0 means "use the global
+        // retention" (the UI saves 0 for that). get_stream_retention_config()
+        // has already resolved it for a configured stream, so its values are
+        // positive here; there is no per-stream "unlimited". Only the -1
+        // placeholders set above (deleted cameras) are resolved here: they
+        // follow the live global value and are left alone when it is 0.
         if (config.retention_days < 0) {
             config.retention_days = storage_manager.retention_days;
         }

@@ -582,6 +582,8 @@ target_link_options(test_mp4_segment_retry_pairing PRIVATE
     "-Wl,--wrap=get_stream_config_by_name" "-Wl,--wrap=storage_should_pause_recording"
     "-Wl,--wrap=prepare_placed_mp4_recording_path"
     "-Wl,--wrap=add_recording_metadata" "-Wl,--wrap=update_recording_metadata"
+    "-Wl,--wrap=delete_stale_incomplete_recording_metadata"
+    "-Wl,--wrap=update_recording_archive_metadata"
     "-Wl,--wrap=update_stream_storage_cache_add_recording")
 set_tests_properties(test_mp4_segment_retry_pairing PROPERTIES TIMEOUT 10)
 add_layer3_test(test_recording_video_params CI_UNIT CI_SANITIZER)

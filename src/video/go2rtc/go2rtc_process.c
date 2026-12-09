@@ -125,7 +125,9 @@ static bool read_proc_cmdline(pid_t pid, char *cmdline, size_t cmdline_size, siz
  * was before the upstream sync. That API is unauthenticated.
  * LIGHTNVR_GO2RTC_DIRECT_ACCESS=0 (or "false") restores upstream's
  * loopback-only listener and media-authority policy, for use once the UI
- * goes through the proxy. The RTSP listener is loopback-only either way.
+ * goes through the proxy. The RTSP listener follows the same switch: all
+ * interfaces by default (other recorders and players pull cameras from this
+ * server), loopback-only when direct access is off.
  */
 static bool go2rtc_direct_browser_access(void) {
     const char *value = getenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS");

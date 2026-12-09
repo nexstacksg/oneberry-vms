@@ -815,6 +815,12 @@ void handle_users_create(const http_request_t *req, http_response_t *res) {
             }
             return;
         }
+        // An administrator with an empty list is unrestricted, as in
+        // db_authorization_migrate_legacy_users(): with no grant at all the
+        // account would hold no administrative action either.
+        if (role == USER_ROLE_ADMIN && initial_access->tag_count == 0) {
+            initial_access->unrestricted = true;
+        }
     } else {
         initial_access->unrestricted = (role == USER_ROLE_ADMIN);
     }
@@ -1066,9 +1072,27 @@ void handle_users_update(const http_request_t *req, http_response_t *res) {
             // camera groups keep an empty restriction, which matches no streams.
             requested_access->unrestricted = (final_role == USER_ROLE_ADMIN);
         }
+        // An administrator left with an empty scope is unrestricted (see
+        // handle_users_create): no grant would also remove the admin actions.
+        if (final_role == USER_ROLE_ADMIN && !requested_access->unrestricted &&
+            requested_access->tag_count == 0) {
+            requested_access->unrestricted = true;
+        }
         apply_access = role_changed ||
             !legacy_access_equal(current_access, requested_access);
         free(current_access);
+
+        // Global actions (user management among them) need an all-cameras
+        // grant, so demoting or tag-restricting one's own account would lock
+        // the requester out, as PUT /api/auth/users/:id/authorization refuses.
+        if (apply_access && current_user.id == user_id &&
+            !(final_role == USER_ROLE_ADMIN && requested_access->unrestricted)) {
+            free(requested_access);
+            cJSON_Delete(json_req);
+            http_response_set_json_error(
+                res, 409, "This change would remove your own user-management access");
+            return;
+        }
 
         // Granting a role is bounded by the requester's own authority, as on create.
         if (apply_access &&

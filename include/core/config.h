@@ -128,8 +128,8 @@ typedef struct {
     bool backchannel_enabled; // Whether two-way audio is enabled for this stream
 
     // Per-stream retention policy settings
-    int retention_days;              // -1 = use global, 0 = unlimited, >0 = days
-    int detection_retention_days;    // -1 = use global, 0 = unlimited, >0 = days
+    int retention_days;              // <= 0 = use global (Oneberry; the UI saves 0), >0 = days
+    int detection_retention_days;    // <= 0 = use global (3x retention_days), >0 = days
     int max_storage_mb;              // Storage quota in MB (0 = unlimited)
 
     // Tiered retention multipliers (applied to base retention_days)

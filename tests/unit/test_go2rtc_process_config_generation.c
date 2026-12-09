@@ -66,7 +66,8 @@ int __wrap_fchmod(int fd, mode_t mode) {
     return __real_fchmod(fd, mode);
 }
 void setUp(void) { fail_private_chmod = false; override_fault = NO_FAULT; write_calls = 0; }
-void tearDown(void) {}
+/* Every test starts from the default (direct browser access on). */
+void tearDown(void) { unsetenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS"); }
 
 static char *read_text_file(const char *path) {
     FILE *fp = fopen(path, "rb");
@@ -130,7 +131,10 @@ static void remove_tree(const char *path) {
     rmdir(path);
 }
 
+/* Upstream's locked-down layout: the Oneberry build writes it only when
+ * direct browser access to go2rtc is turned off. */
 void test_generate_startup_config_uses_saved_webrtc_settings(void) {
+    TEST_ASSERT_EQUAL_INT(0, setenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS", "0", 1));
     load_default_config(&g_config);
     g_config.go2rtc_api_port = 31984;
     g_config.go2rtc_rtsp_port = 31554;
@@ -157,10 +161,74 @@ void test_generate_startup_config_uses_saved_webrtc_settings(void) {
     TEST_ASSERT_NOT_NULL(strstr(contents, "  listen: \":31555\""));
     TEST_ASSERT_NOT_NULL(strstr(contents, "    - \"192.168.50.10:31555\""));
     TEST_ASSERT_NULL(strstr(contents, "stun.l.google.com"));
+    /* Loopback-only API: no cross-origin access, no all-interface listener. */
+    TEST_ASSERT_NULL(strstr(contents, "origin:"));
+    TEST_ASSERT_NULL(strstr(contents, "  listen: :31984"));
+    TEST_ASSERT_NULL(strstr(contents, "  listen: \":31554\""));
 
     free(contents);
     unlink(config_path);
     rmdir(config_dir);
+}
+
+static char *generate_config_with_direct_access(const char *value) {
+    if (value) {
+        TEST_ASSERT_EQUAL_INT(0, setenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS", value, 1));
+    } else {
+        TEST_ASSERT_EQUAL_INT(0, unsetenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS"));
+    }
+    load_default_config(&g_config);
+    g_config.go2rtc_api_port = 31984;
+    g_config.go2rtc_rtsp_port = 31554;
+    g_config.go2rtc_webrtc_listen_port = 31555;
+    g_config.go2rtc_ice_servers[0] = '\0';
+
+    char dir_template[] = "/tmp/lightnvr-go2rtc-config-XXXXXX";
+    char *config_dir = mkdtemp(dir_template);
+    TEST_ASSERT_NOT_NULL(config_dir);
+    char config_path[PATH_MAX];
+    snprintf(config_path, sizeof(config_path), "%s/go2rtc.yaml", config_dir);
+    bool generated = go2rtc_process_generate_startup_config(
+        "/bin/true", config_dir, g_config.go2rtc_api_port);
+    char *contents = generated ? read_text_file(config_path) : NULL;
+    unlink(config_path);
+    rmdir(config_dir);
+    TEST_ASSERT_TRUE(generated);
+    TEST_ASSERT_NOT_NULL(contents);
+    return contents;
+}
+
+/* Oneberry default: the web UI signals WebRTC, opens MSE and loads snapshots
+ * from go2rtc's own port, which is cross-origin, and other players pull RTSP
+ * from this server. So unless LIGHTNVR_GO2RTC_DIRECT_ACCESS turns it off, the
+ * API and RTSP listen on all interfaces and the API allows any origin. */
+void test_generate_startup_config_allows_direct_browser_access_by_default(void) {
+    const char *direct[] = {NULL, "", "1", "true"};
+    for (size_t i = 0; i < sizeof(direct) / sizeof(direct[0]); i++) {
+        char *contents = generate_config_with_direct_access(direct[i]);
+        bool open_layout =
+            strstr(contents, "api:\n  listen: :31984\n") != NULL &&
+            strstr(contents, "  origin: '*'\n") != NULL &&
+            strstr(contents, "\nrtsp:\n  listen: \":31554\"\n") != NULL &&
+            strstr(contents, "127.0.0.1:31984") == NULL &&
+            strstr(contents, "127.0.0.1:31554") == NULL &&
+            /* WebRTC media is unaffected by the switch. */
+            strstr(contents, "  listen: \":31555\"") != NULL;
+        free(contents);
+        TEST_ASSERT_TRUE_MESSAGE(open_layout, direct[i] ? direct[i] : "(unset)");
+    }
+
+    const char *locked[] = {"0", "false", "no", "off"};
+    for (size_t i = 0; i < sizeof(locked) / sizeof(locked[0]); i++) {
+        char *contents = generate_config_with_direct_access(locked[i]);
+        bool locked_layout =
+            strstr(contents, "api:\n  listen: 127.0.0.1:31984\n") != NULL &&
+            strstr(contents, "origin:") == NULL &&
+            strstr(contents, "\nrtsp:\n  listen: \"127.0.0.1:31554\"\n") != NULL &&
+            strstr(contents, "  listen: \":31555\"") != NULL;
+        free(contents);
+        TEST_ASSERT_TRUE_MESSAGE(locked_layout, locked[i]);
+    }
 }
 
 /* External IP accepts a list: one WebRTC candidate per entry, so clients on
@@ -646,6 +714,7 @@ int main(int argc, char **argv) {
 
     UNITY_BEGIN();
     RUN_TEST(test_generate_startup_config_uses_saved_webrtc_settings);
+    RUN_TEST(test_generate_startup_config_allows_direct_browser_access_by_default);
     RUN_TEST(test_generate_startup_config_writes_one_candidate_per_external_ip);
     RUN_TEST(test_external_candidates_parse_valid_and_reject_invalid);
     RUN_TEST(test_external_candidates_output_bounds);

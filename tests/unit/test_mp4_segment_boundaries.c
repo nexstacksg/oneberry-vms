@@ -155,8 +155,11 @@ static void record_and_check_boundary(int expected_camera_seconds,
         }
         av_packet_unref(packet);
     }
-    /* Both files include the boundary keyframe; no intermediate frames vanish. */
-    TEST_ASSERT_EQUAL_INT(expected_segment_seconds * 24 + 1, video_packets);
+    /* Oneberry: the boundary keyframe is not written twice. It is held back
+     * (pending_video_keyframe, checked above) and opens the next file, so each
+     * file holds exactly the frames from its own first keyframe up to, but not
+     * including, the next boundary keyframe: nothing vanishes, nothing repeats. */
+    TEST_ASSERT_EQUAL_INT(expected_segment_seconds * 24, video_packets);
     av_packet_free(&packet);
     avformat_close_input(&recorded);
 }

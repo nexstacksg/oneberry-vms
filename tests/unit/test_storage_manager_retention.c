@@ -95,8 +95,17 @@ static void add_stream_with_quota(const char *name, int max_storage_mb) {
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config(name, &cfg));
 }
 
-/* Configure a stream with an explicit tri-state retention policy
- * (-1 inherit global, 0 unlimited, >0 days) and no quota. */
+/* The global retention lives in two places that production keeps in step
+ * (main.c and the settings handler): g_config.retention_days, which
+ * get_stream_retention_config() resolves "use global" against, and the storage
+ * manager's own copy, which deleted cameras follow. */
+static void set_global_retention(int days) {
+    g_config.retention_days = days;
+    TEST_ASSERT_EQUAL_INT(0, set_retention_days(days));
+}
+
+/* Configure a stream with a per-stream retention policy (Oneberry: <= 0 uses
+ * the global value, >0 days) and no quota. */
 static void add_stream_with_retention(const char *name, bool enabled,
                                       int retention_days, int detection_retention_days) {
     stream_config_t s = make_stream(name);
@@ -172,7 +181,7 @@ void setUp(void) {
      * exercising that need the two to agree, same as production. */
     safe_strcpy(g_config.storage_path, g_storage_root, sizeof(g_config.storage_path), 0);
     TEST_ASSERT_EQUAL_INT(0, init_storage_manager(g_storage_root, 0));
-    TEST_ASSERT_EQUAL_INT(0, set_retention_days(0));
+    set_global_retention(0);
     TEST_ASSERT_EQUAL_INT(0, set_max_storage_size(0));
 }
 
@@ -315,7 +324,7 @@ void test_apply_retention_policy_enforces_global_max_size_oldest_first(void) {
     TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&rec_b_old));
     TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&rec_b_new));
 
-    TEST_ASSERT_EQUAL_INT(0, set_retention_days(0));
+    set_global_retention(0);
     TEST_ASSERT_EQUAL_INT(2, apply_retention_policy());
 
     TEST_ASSERT_EQUAL_INT(2, count_recordings());
@@ -388,15 +397,17 @@ void test_apply_retention_policy_expires_disabled_stream_recordings(void) {
      * out on the same rules as an enabled one. The age-based passes used
      * to iterate enabled streams only, so a camera "deleted" from the UI
      * (which merely disables it) kept every recording until disk pressure
-     * reached it. Protected rows stay exempt exactly as before. */
+     * reached it. Protected rows stay exempt exactly as before.
+     * Both ways of saying "use global" are covered: 0, which the Oneberry UI
+     * saves, and -1. */
     const time_t expired = 20 * 86400;
     const time_t fresh = 3600;
     char enabled_old[PATH_MAX], enabled_new[PATH_MAX];
     char disabled_old[PATH_MAX], disabled_new[PATH_MAX], disabled_protected[PATH_MAX];
 
     create_mp4_dir();
-    TEST_ASSERT_EQUAL_INT(0, set_retention_days(14));
-    add_stream_with_retention("enabled_cam", true, -1, -1);
+    set_global_retention(14);
+    add_stream_with_retention("enabled_cam", true, 0, 0);
     add_stream_with_retention("disabled_cam", false, -1, -1);
 
     add_recording_aged("enabled_cam", "enabled-old.mp4", expired, enabled_old, sizeof(enabled_old));
@@ -418,27 +429,61 @@ void test_apply_retention_policy_expires_disabled_stream_recordings(void) {
 }
 
 void test_apply_retention_policy_honours_disabled_stream_explicit_retention(void) {
-    /* Per-stream retention resolves identically for a disabled stream:
-     * 0 is explicitly unlimited and beats the global value, a positive
-     * value overrides the global value in both directions. */
-    char unlimited_old[PATH_MAX], short_old[PATH_MAX], short_new[PATH_MAX];
+    /* Per-stream retention resolves identically for a disabled stream.
+     * Oneberry semantics (upstream differs: there 0 is "unlimited"): 0 means
+     * "use the global value", so it does NOT exempt a camera from retention;
+     * a positive value overrides the global value in both directions. */
+    char inherit_old[PATH_MAX], inherit_new[PATH_MAX];
+    char short_old[PATH_MAX], short_new[PATH_MAX];
+    char long_old[PATH_MAX], long_expired[PATH_MAX];
 
     create_mp4_dir();
-    TEST_ASSERT_EQUAL_INT(0, set_retention_days(14));
-    add_stream_with_retention("disabled_unlimited", false, 0, 0);
+    set_global_retention(14);
+    add_stream_with_retention("disabled_inherit", false, 0, 0);
     add_stream_with_retention("disabled_short", false, 3, 3);
+    add_stream_with_retention("disabled_long", false, 60, 60);
 
-    add_recording_aged("disabled_unlimited", "unlimited-old.mp4", 400 * 86400,
-                       unlimited_old, sizeof(unlimited_old));
+    /* 0 = global (14 days): past it goes, within it stays. */
+    add_recording_aged("disabled_inherit", "inherit-old.mp4", 400 * 86400,
+                       inherit_old, sizeof(inherit_old));
+    add_recording_aged("disabled_inherit", "inherit-new.mp4", 5 * 86400,
+                       inherit_new, sizeof(inherit_new));
     /* Older than the 3-day override but younger than the 14-day global. */
     add_recording_aged("disabled_short", "short-old.mp4", 5 * 86400, short_old, sizeof(short_old));
     add_recording_aged("disabled_short", "short-new.mp4", 1 * 86400, short_new, sizeof(short_new));
+    /* Older than the 14-day global but younger than the 60-day override. */
+    add_recording_aged("disabled_long", "long-old.mp4", 20 * 86400, long_old, sizeof(long_old));
+    add_recording_aged("disabled_long", "long-expired.mp4", 90 * 86400,
+                       long_expired, sizeof(long_expired));
 
-    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
+    TEST_ASSERT_EQUAL_INT(3, apply_retention_policy());
 
-    assert_recording_kept(unlimited_old);
+    assert_recording_deleted(inherit_old);
+    assert_recording_kept(inherit_new);
     assert_recording_deleted(short_old);
     assert_recording_kept(short_new);
+    assert_recording_kept(long_old);
+    assert_recording_deleted(long_expired);
+}
+
+void test_apply_retention_policy_follows_a_changed_global_value(void) {
+    /* A camera on "use global" (0) follows the global value as it changes;
+     * nothing is frozen into the stream row. */
+    char old_path[PATH_MAX], new_path[PATH_MAX];
+
+    create_mp4_dir();
+    add_stream_with_retention("global_cam", true, 0, 0);
+    add_recording_aged("global_cam", "global-old.mp4", 20 * 86400, old_path, sizeof(old_path));
+    add_recording_aged("global_cam", "global-new.mp4", 2 * 86400, new_path, sizeof(new_path));
+
+    set_global_retention(25);
+    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
+    assert_recording_kept(old_path);
+
+    set_global_retention(14);
+    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
+    assert_recording_deleted(old_path);
+    assert_recording_kept(new_path);
 }
 
 void test_cleanup_pace_sleeps_at_least_as_long_as_the_database_work(void) {
@@ -462,12 +507,12 @@ void test_apply_retention_policy_expires_recordings_of_deleted_streams(void) {
     add_recording_aged("ghost_cam", "ghost-old.mp4", 20 * 86400, ghost_old, sizeof(ghost_old));
     add_recording_aged("ghost_cam", "ghost-new.mp4", 3600, ghost_new, sizeof(ghost_new));
 
-    TEST_ASSERT_EQUAL_INT(0, set_retention_days(0));
+    set_global_retention(0);
     TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
     assert_recording_kept(ghost_old);
     assert_recording_kept(ghost_new);
 
-    TEST_ASSERT_EQUAL_INT(0, set_retention_days(14));
+    set_global_retention(14);
     TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
     assert_recording_deleted(ghost_old);
     assert_recording_kept(ghost_new);
@@ -487,6 +532,7 @@ int main(void) {
     RUN_TEST(test_apply_retention_policy_removes_transcode_cache_alongside_recording);
     RUN_TEST(test_apply_retention_policy_expires_disabled_stream_recordings);
     RUN_TEST(test_apply_retention_policy_honours_disabled_stream_explicit_retention);
+    RUN_TEST(test_apply_retention_policy_follows_a_changed_global_value);
     RUN_TEST(test_apply_retention_policy_expires_recordings_of_deleted_streams);
     RUN_TEST(test_cleanup_pace_sleeps_at_least_as_long_as_the_database_work);
     int result = UNITY_END();

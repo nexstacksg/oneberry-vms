@@ -2276,15 +2276,214 @@ void test_stream_health_filters_camera_metrics_by_live_view_scope(void) {
     metrics_shutdown();
 }
 
-void test_user_create_rejects_retired_allowed_tags_field(void) {
-    cJSON *json = call_handler_path(
-        handle_users_create, HTTP_METHOD_POST, "/api/auth/users",
-        "{\"username\":\"retiredtags\",\"password\":\"password123\","
-        "\"role\":2,\"allowed_tags\":\"Outdoor\"}", NULL, 400);
-    cJSON_Delete(json);
+/* ---- Oneberry role + allowed_tags compatibility on the users API ----
+ * Upstream retired both fields (400). The Oneberry UI still sends them with
+ * every save, so the users handler accepts them and turns them into the
+ * user's authorization grants. These tests check the resulting grants and the
+ * access they give, not just the status code. */
+#define VIEWER_ROLE_UUID "00000000-0000-4000-8000-000000000003"
+
+static int load_user_policy(int64_t user_id, authorization_grant_t **grants) {
+    char mode[USER_AUTHORIZATION_MODE_MAX] = {0};
+    int count = 0;
+    int64_t version = 0;
+    *grants = NULL;
+    TEST_ASSERT_EQUAL_INT(
+        DB_AUTHORIZATION_OK,
+        db_authorization_get_user_policy(user_id, mode, grants, &count, &version));
+    TEST_ASSERT_EQUAL_STRING("policy", mode);
+    return count;
+}
+
+static void assert_no_grants(int64_t user_id) {
+    authorization_grant_t *grants = NULL;
+    TEST_ASSERT_EQUAL_INT(0, load_user_policy(user_id, &grants));
+    free(grants);
+}
+
+static void assert_single_all_grant(int64_t user_id, const char *role_uuid) {
+    authorization_grant_t *grants = NULL;
+    TEST_ASSERT_EQUAL_INT(1, load_user_policy(user_id, &grants));
+    TEST_ASSERT_EQUAL_STRING("all", grants[0].scope_type);
+    TEST_ASSERT_EQUAL_STRING(role_uuid, grants[0].role_uuid);
+    TEST_ASSERT_TRUE(grants[0].enabled);
+    free(grants);
+}
+
+/* One tag_any selector grant of role_uuid naming exactly the given tags. */
+static void assert_single_tag_grant(int64_t user_id, const char *role_uuid,
+                                    const char *const *labels, int label_count) {
+    authorization_grant_t *grants = NULL;
+    TEST_ASSERT_EQUAL_INT(1, load_user_policy(user_id, &grants));
+    TEST_ASSERT_EQUAL_STRING("selector", grants[0].scope_type);
+    TEST_ASSERT_EQUAL_STRING(role_uuid, grants[0].role_uuid);
+    TEST_ASSERT_TRUE(grants[0].enabled);
+    cJSON *selector = cJSON_Parse(grants[0].selector_json);
+    TEST_ASSERT_NOT_NULL(selector);
+    const cJSON *expression = cJSON_GetObjectItemCaseSensitive(selector, "expression");
+    TEST_ASSERT_EQUAL_STRING(
+        "tag_any", cJSON_GetObjectItemCaseSensitive(expression, "op")->valuestring);
+    const cJSON *uuids = cJSON_GetObjectItemCaseSensitive(expression, "uuids");
+    TEST_ASSERT_EQUAL_INT(label_count, cJSON_GetArraySize(uuids));
+    for (int i = 0; i < label_count; i++) {
+        camera_tag_t tag = find_tag(labels[i]);
+        bool found = false;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, uuids) {
+            if (cJSON_IsString(item) && strcmp(item->valuestring, tag.uuid) == 0) found = true;
+        }
+        TEST_ASSERT_TRUE_MESSAGE(found, labels[i]);
+    }
+    cJSON_Delete(selector);
+    free(grants);
+}
+
+static authorization_decision_t user_decision(int64_t user_id,
+                                              authorization_action_t action,
+                                              const char *camera_uuid) {
     user_t user;
-    TEST_ASSERT_NOT_EQUAL(0,
-                          db_auth_get_user_by_username("retiredtags", &user));
+    TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(user_id, &user));
+    fleet_camera_t *inventory = NULL;
+    const fleet_camera_t *camera =
+        camera_uuid ? load_camera(camera_uuid, &inventory) : NULL;
+    authorization_evaluation_t evaluation;
+    TEST_ASSERT_EQUAL_INT(
+        0, authorization_evaluate(&user, action, camera, &evaluation));
+    free(inventory);
+    return evaluation.decision;
+}
+
+/* POST /api/auth/users; returns the new id and checks the echoed allowed_tags
+ * (NULL = JSON null, i.e. "all cameras" in the UI). */
+static int64_t create_user_via_api(const char *username, const char *fields,
+                                   const char *expected_allowed_tags) {
+    char body[512];
+    snprintf(body, sizeof(body),
+             "{\"username\":\"%s\",\"password\":\"password123\"%s}", username, fields);
+    cJSON *json = call_handler_path(handle_users_create, HTTP_METHOD_POST,
+                                    "/api/auth/users", body, NULL, 200);
+    const cJSON *allowed = cJSON_GetObjectItemCaseSensitive(json, "allowed_tags");
+    TEST_ASSERT_NOT_NULL(allowed);
+    if (expected_allowed_tags) {
+        TEST_ASSERT_TRUE(cJSON_IsString(allowed));
+        TEST_ASSERT_EQUAL_STRING(expected_allowed_tags, allowed->valuestring);
+    } else {
+        TEST_ASSERT_TRUE(cJSON_IsNull(allowed));
+    }
+    TEST_ASSERT_EQUAL_STRING(
+        "policy",
+        cJSON_GetObjectItemCaseSensitive(json, "authorization_mode")->valuestring);
+    TEST_ASSERT_TRUE(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "is_active")));
+    int64_t id = (int64_t)cJSON_GetObjectItemCaseSensitive(json, "id")->valuedouble;
+    cJSON_Delete(json);
+    TEST_ASSERT_GREATER_THAN_INT64(0, id);
+    return id;
+}
+
+static cJSON *update_user_via_api(int64_t user_id, const char *body,
+                                  const char *api_key, int expected_status) {
+    char path[128];
+    snprintf(path, sizeof(path), "/api/auth/users/%lld", (long long)user_id);
+    return call_handler_path(handle_users_update, HTTP_METHOD_PUT, path, body,
+                             api_key, expected_status);
+}
+
+void test_user_create_maps_allowed_tags_to_camera_grants(void) {
+    stream_config_t yard = create_camera("Compat Yard", "Outdoor");
+    stream_config_t lobby = create_camera("Compat Lobby", "Indoor");
+    const char *outdoor[] = {"Outdoor"};
+
+    /* A tag list limits the user to cameras carrying one of those tags. */
+    int64_t tagged = create_user_via_api(
+        "tagviewer", ",\"role\":2,\"allowed_tags\":\"Outdoor\"", "Outdoor");
+    assert_single_tag_grant(tagged, VIEWER_ROLE_UUID, outdoor, 1);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(tagged, AUTHZ_LIVE_VIEW, yard.camera_uuid));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(tagged, AUTHZ_LIVE_VIEW, lobby.camera_uuid));
+    /* The Viewer role is granted, nothing more. */
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(tagged, AUTHZ_PTZ_CONTROL, yard.camera_uuid));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(tagged, AUTHZ_USERS_MANAGE, NULL));
+
+    /* Labels are trimmed, matched case-insensitively and de-duplicated; a
+     * group that no camera carries yet is created. */
+    const char *two[] = {"Outdoor", "Garage"};
+    int64_t operator_id = create_user_via_api(
+        "tagoperator", ",\"role\":1,\"allowed_tags\":\" outdoor , Garage,Outdoor,\"",
+        "Outdoor,Garage");
+    assert_single_tag_grant(operator_id, OPERATOR_ROLE_UUID, two, 2);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(operator_id, AUTHZ_PTZ_CONTROL, yard.camera_uuid));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(operator_id, AUTHZ_PTZ_CONTROL, lobby.camera_uuid));
+
+    /* A non-admin with "", null or no allowed_tags at all sees no camera
+     * until an administrator assigns a group: no grant is written. */
+    const char *no_camera_fields[] = {
+        ",\"role\":2,\"allowed_tags\":\"\"", ",\"role\":2,\"allowed_tags\":null",
+        ",\"role\":2", ",\"role\":1,\"allowed_tags\":\" , \"", ""};
+    for (size_t i = 0; i < sizeof(no_camera_fields) / sizeof(no_camera_fields[0]); i++) {
+        char username[32];
+        snprintf(username, sizeof(username), "nocamera%zu", i);
+        int64_t id = create_user_via_api(username, no_camera_fields[i], "");
+        assert_no_grants(id);
+        TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                              user_decision(id, AUTHZ_LIVE_VIEW, yard.camera_uuid));
+        TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                              user_decision(id, AUTHZ_LIVE_VIEW, lobby.camera_uuid));
+    }
+
+    /* An administrator is unrestricted unless a tag list is given. */
+    const char *admin_fields[] = {
+        ",\"role\":0,\"allowed_tags\":null", ",\"role\":0", ",\"role\":0,\"allowed_tags\":\"\""};
+    for (size_t i = 0; i < sizeof(admin_fields) / sizeof(admin_fields[0]); i++) {
+        char username[32];
+        snprintf(username, sizeof(username), "fulladmin%zu", i);
+        int64_t id = create_user_via_api(username, admin_fields[i], NULL);
+        assert_single_all_grant(id, ADMIN_ROLE_UUID);
+        TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                              user_decision(id, AUTHZ_LIVE_VIEW, lobby.camera_uuid));
+        TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                              user_decision(id, AUTHZ_USERS_MANAGE, NULL));
+    }
+
+    /* Malformed values are refused before a user exists. */
+    const char *invalid[] = {"42", "true", "[\"Outdoor\"]", "{}"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "{\"username\":\"badtags\",\"password\":\"password123\","
+                 "\"role\":2,\"allowed_tags\":%s}", invalid[i]);
+        cJSON *json = call_handler_path(handle_users_create, HTTP_METHOD_POST,
+                                        "/api/auth/users", body, NULL, 400);
+        cJSON_Delete(json);
+        user_t user;
+        TEST_ASSERT_NOT_EQUAL(0, db_auth_get_user_by_username("badtags", &user));
+    }
+
+    /* The list endpoint reports the same allowed_tags the UI edits. */
+    cJSON *list = call_handler_path(handle_users_list, HTTP_METHOD_GET,
+                                    "/api/auth/users", NULL, NULL, 200);
+    int checked = 0;
+    cJSON *entry = NULL;
+    cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(list, "users")) {
+        const char *name = cJSON_GetObjectItemCaseSensitive(entry, "username")->valuestring;
+        const cJSON *allowed = cJSON_GetObjectItemCaseSensitive(entry, "allowed_tags");
+        if (strcmp(name, "tagviewer") == 0) {
+            TEST_ASSERT_EQUAL_STRING("Outdoor", allowed->valuestring);
+            checked++;
+        } else if (strcmp(name, "nocamera0") == 0) {
+            TEST_ASSERT_EQUAL_STRING("", allowed->valuestring);
+            checked++;
+        } else if (strcmp(name, "fulladmin0") == 0) {
+            TEST_ASSERT_TRUE(cJSON_IsNull(allowed));
+            checked++;
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(3, checked);
+    cJSON_Delete(list);
 }
 
 void test_user_create_rejects_noninteger_and_out_of_range_roles(void) {
@@ -2373,17 +2572,109 @@ void test_user_update_rolls_back_every_field_and_sessions_on_failure(void) {
     TEST_ASSERT_EQUAL_INT(0, db_auth_authenticate("atomicuser", "replacement123", &authenticated_id));
 }
 
-void test_user_update_rejects_roles_before_changing_credentials(void) {
+void test_user_update_applies_role_and_allowed_tags_as_grants(void) {
+    stream_config_t yard = create_camera("Compat Yard", "Outdoor");
+    stream_config_t lobby = create_camera("Compat Lobby", "Indoor");
+    const char *outdoor[] = {"Outdoor"};
+    const char *indoor[] = {"Indoor"};
+    int64_t id = create_user_via_api(
+        "editeduser", ",\"role\":2,\"allowed_tags\":\"Outdoor\"", "Outdoor");
+
+    /* Role alone: the role changes, the camera scope stays. */
+    cJSON *json = update_user_via_api(id, "{\"role\":1}", NULL, 200);
+    TEST_ASSERT_EQUAL_INT(USER_ROLE_USER, cJSON_GetObjectItem(json, "role")->valueint);
+    TEST_ASSERT_EQUAL_STRING("Outdoor", cJSON_GetObjectItem(json, "allowed_tags")->valuestring);
+    cJSON_Delete(json);
+    user_t user;
+    TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(id, &user));
+    TEST_ASSERT_EQUAL_INT(USER_ROLE_USER, user.role);
+    assert_single_tag_grant(id, OPERATOR_ROLE_UUID, outdoor, 1);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(id, AUTHZ_PTZ_CONTROL, yard.camera_uuid));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(id, AUTHZ_PTZ_CONTROL, lobby.camera_uuid));
+
+    /* Tags alone: the scope changes, the role stays. */
+    json = update_user_via_api(id, "{\"allowed_tags\":\"Indoor\"}", NULL, 200);
+    TEST_ASSERT_EQUAL_STRING("Indoor", cJSON_GetObjectItem(json, "allowed_tags")->valuestring);
+    cJSON_Delete(json);
+    assert_single_tag_grant(id, OPERATOR_ROLE_UUID, indoor, 1);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(id, AUTHZ_LIVE_VIEW, yard.camera_uuid));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(id, AUTHZ_LIVE_VIEW, lobby.camera_uuid));
+
+    /* The UI sends role and allowed_tags with every save: an unchanged pair
+     * must not rewrite the grants (the policy version stays put). */
+    int64_t before = 0, after = 0;
+    TEST_ASSERT_EQUAL_INT(0, db_authorization_get_policy_version(&before));
+    json = update_user_via_api(
+        id, "{\"role\":1,\"allowed_tags\":\"indoor\",\"email\":\"same@example.com\"}",
+        NULL, 200);
+    TEST_ASSERT_EQUAL_STRING("same@example.com", cJSON_GetObjectItem(json, "email")->valuestring);
+    cJSON_Delete(json);
+    TEST_ASSERT_EQUAL_INT(0, db_authorization_get_policy_version(&after));
+    TEST_ASSERT_EQUAL_INT64(before, after);
+    assert_single_tag_grant(id, OPERATOR_ROLE_UUID, indoor, 1);
+
+    /* "" (and null for a non-admin) removes all camera access. */
+    json = update_user_via_api(id, "{\"role\":1,\"allowed_tags\":\"\"}", NULL, 200);
+    TEST_ASSERT_EQUAL_STRING("", cJSON_GetObjectItem(json, "allowed_tags")->valuestring);
+    cJSON_Delete(json);
+    assert_no_grants(id);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(id, AUTHZ_LIVE_VIEW, lobby.camera_uuid));
+
+    /* Access can be given back: the role comes from the user row. */
+    json = update_user_via_api(id, "{\"allowed_tags\":\"Outdoor\"}", NULL, 200);
+    cJSON_Delete(json);
+    assert_single_tag_grant(id, OPERATOR_ROLE_UUID, outdoor, 1);
+
+    json = update_user_via_api(id, "{\"role\":2,\"allowed_tags\":null}", NULL, 200);
+    TEST_ASSERT_EQUAL_INT(USER_ROLE_VIEWER, cJSON_GetObjectItem(json, "role")->valueint);
+    TEST_ASSERT_EQUAL_STRING("", cJSON_GetObjectItem(json, "allowed_tags")->valuestring);
+    cJSON_Delete(json);
+    assert_no_grants(id);
+
+    /* Promotion to administrator with null: every camera and admin actions. */
+    json = update_user_via_api(id, "{\"role\":0,\"allowed_tags\":null}", NULL, 200);
+    TEST_ASSERT_EQUAL_INT(USER_ROLE_ADMIN, cJSON_GetObjectItem(json, "role")->valueint);
+    TEST_ASSERT_TRUE(cJSON_IsNull(cJSON_GetObjectItem(json, "allowed_tags")));
+    cJSON_Delete(json);
+    assert_single_all_grant(id, ADMIN_ROLE_UUID);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(id, AUTHZ_USERS_MANAGE, NULL));
+
+    /* Demotion takes the admin actions away again and applies the tag list. */
+    json = update_user_via_api(id, "{\"role\":2,\"allowed_tags\":\"Outdoor\"}", NULL, 200);
+    cJSON_Delete(json);
+    assert_single_tag_grant(id, VIEWER_ROLE_UUID, outdoor, 1);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(id, AUTHZ_USERS_MANAGE, NULL));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(id, AUTHZ_LIVE_VIEW, yard.camera_uuid));
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(id, AUTHZ_LIVE_VIEW, lobby.camera_uuid));
+
+    /* A malformed allowed_tags changes nothing. */
+    json = update_user_via_api(
+        id, "{\"allowed_tags\":42,\"email\":\"other@example.com\"}", NULL, 400);
+    cJSON_Delete(json);
+    TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(id, &user));
+    TEST_ASSERT_EQUAL_STRING("same@example.com", user.email);
+    assert_single_tag_grant(id, VIEWER_ROLE_UUID, outdoor, 1);
+}
+
+void test_user_update_rejects_invalid_roles_before_changing_credentials(void) {
     int64_t target_id = 0;
     TEST_ASSERT_EQUAL_INT(0, db_auth_create_user(
         "rolecheck", "password123", NULL, USER_ROLE_VIEWER, true, &target_id));
-    char path[128];
-    snprintf(path, sizeof(path), "/api/auth/users/%lld", (long long)target_id);
     char token[128];
     TEST_ASSERT_EQUAL_INT(0, db_auth_create_session(
         target_id, NULL, NULL, 3600, token, sizeof(token)));
+    /* Valid roles (0-3) are applied, see the test above. */
     const char *invalid_roles[] = {
-        "0", "1", "2", "3", "-2", "-1", "-1.5", "-0.5", "0.5", "3.5", "4", "1e100",
+        "-2", "-1", "-1.5", "-0.5", "0.5", "3.5", "4", "1e100",
         "\"2\"", "null", "true", "{}", "[]"
     };
     for (size_t i = 0; i < sizeof(invalid_roles) / sizeof(invalid_roles[0]); i++) {
@@ -2391,21 +2682,113 @@ void test_user_update_rejects_roles_before_changing_credentials(void) {
         snprintf(body, sizeof(body),
                  "{\"role\":%s,\"password\":\"replacement123\","
                  "\"email\":\"changed@example.com\"}", invalid_roles[i]);
-        cJSON *json = call_handler_path(handle_users_update, HTTP_METHOD_PUT,
-                                        path, body, NULL, 400);
-        TEST_ASSERT_EQUAL_STRING("role updates are not supported via this endpoint; update authorization grants instead",
+        cJSON *json = update_user_via_api(target_id, body, NULL, 400);
+        TEST_ASSERT_EQUAL_STRING("Invalid role",
                                  cJSON_GetObjectItem(json, "error")->valuestring);
         cJSON_Delete(json);
         user_t user;
         TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(target_id, &user));
         TEST_ASSERT_EQUAL_INT(USER_ROLE_VIEWER, user.role);
         TEST_ASSERT_EQUAL_STRING("", user.email);
+        TEST_ASSERT_EQUAL_STRING("legacy", user.authorization_mode);
         int64_t authenticated_id = 0;
         TEST_ASSERT_EQUAL_INT(0, db_auth_authenticate(
             "rolecheck", "password123", &authenticated_id));
         TEST_ASSERT_EQUAL_INT64(target_id, authenticated_id);
         TEST_ASSERT_EQUAL_INT(0, db_auth_validate_session(token, &authenticated_id));
     }
+}
+
+void test_user_update_access_changes_are_bounded_and_cannot_lock_out_requester(void) {
+    stream_config_t yard = create_camera("Compat Yard", "Outdoor");
+    const char *outdoor[] = {"Outdoor"};
+    int64_t target = create_user_via_api(
+        "boundtarget", ",\"role\":2,\"allowed_tags\":\"Outdoor\"", "Outdoor");
+    char target_key[128];
+    TEST_ASSERT_EQUAL_INT(0, db_auth_generate_api_key(target, target_key, sizeof(target_key)));
+
+    /* A user manager who holds only the Viewer role over all cameras. */
+    int64_t manager_id = 0;
+    TEST_ASSERT_EQUAL_INT(0, db_auth_create_user("boundmanager", "password123", NULL,
+                                               USER_ROLE_ADMIN, true, &manager_id));
+    TEST_ASSERT_EQUAL_INT(0, db_authorization_set_user_mode(manager_id, "policy"));
+    authorization_role_t manager_role;
+    memset(&manager_role, 0, sizeof(manager_role));
+    safe_strcpy(manager_role.name, "Bounded manager", sizeof(manager_role.name), 0);
+    manager_role.action_mask = authorization_action_bit(AUTHZ_USERS_MANAGE);
+    int64_t version = 0, new_version = 0;
+    TEST_ASSERT_EQUAL_INT(0, db_authorization_get_policy_version(&version));
+    TEST_ASSERT_EQUAL_INT(DB_AUTHORIZATION_OK,
+        db_authorization_role_create(&manager_role, version, &new_version));
+    create_grant(manager_id, manager_role.uuid, "all", NULL, NULL);
+    create_grant(manager_id, VIEWER_ROLE_UUID, "all", NULL, NULL);
+    char manager_key[128];
+    TEST_ASSERT_EQUAL_INT(0, db_auth_generate_api_key(manager_id, manager_key, sizeof(manager_key)));
+
+    int64_t admin = create_user_via_api("selfadmin", ",\"role\":0,\"allowed_tags\":null", NULL);
+    char admin_key[128];
+    TEST_ASSERT_EQUAL_INT(0, db_auth_generate_api_key(admin, admin_key, sizeof(admin_key)));
+
+    g_config.web_auth_enabled = true;
+
+    /* Without user management, role and allowed_tags are not self-service. */
+    const char *self_service[] = {"{\"role\":0}", "{\"allowed_tags\":null}",
+                                  "{\"allowed_tags\":\"Outdoor,Indoor\"}"};
+    for (size_t i = 0; i < sizeof(self_service) / sizeof(self_service[0]); i++) {
+        cJSON *json = update_user_via_api(target, self_service[i], target_key, 403);
+        cJSON_Delete(json);
+    }
+    assert_single_tag_grant(target, VIEWER_ROLE_UUID, outdoor, 1);
+
+    /* The manager cannot hand out roles above its own authority... */
+    const char *escalations[] = {"{\"role\":0}", "{\"role\":0,\"allowed_tags\":null}",
+                                 "{\"role\":1}", "{\"role\":3,\"allowed_tags\":\"Outdoor\"}"};
+    for (size_t i = 0; i < sizeof(escalations) / sizeof(escalations[0]); i++) {
+        cJSON *json = update_user_via_api(target, escalations[i], manager_key, 403);
+        cJSON_Delete(json);
+        user_t user;
+        TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(target, &user));
+        TEST_ASSERT_EQUAL_INT(USER_ROLE_VIEWER, user.role);
+        assert_single_tag_grant(target, VIEWER_ROLE_UUID, outdoor, 1);
+    }
+    /* ...but may regroup a user within the role it holds. */
+    const char *garage[] = {"Garage"};
+    cJSON *json = update_user_via_api(
+        target, "{\"role\":2,\"allowed_tags\":\"Garage\"}", manager_key, 200);
+    cJSON_Delete(json);
+    assert_single_tag_grant(target, VIEWER_ROLE_UUID, garage, 1);
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_DENY,
+                          user_decision(target, AUTHZ_LIVE_VIEW, yard.camera_uuid));
+
+    /* An administrator saving their own unchanged role/tags is fine... */
+    json = update_user_via_api(
+        admin, "{\"role\":0,\"allowed_tags\":null,\"email\":\"admin@example.com\"}",
+        admin_key, 200);
+    TEST_ASSERT_EQUAL_STRING("admin@example.com", cJSON_GetObjectItem(json, "email")->valuestring);
+    cJSON_Delete(json);
+    /* ...but demoting or tag-restricting themselves would drop the all-camera
+     * grant that user management needs: refused, nothing changed. */
+    const char *lockouts[] = {
+        "{\"role\":2,\"allowed_tags\":null,\"email\":\"gone@example.com\"}",
+        "{\"role\":1}", "{\"allowed_tags\":\"Outdoor\"}",
+        "{\"role\":0,\"allowed_tags\":\"Outdoor\"}"};
+    for (size_t i = 0; i < sizeof(lockouts) / sizeof(lockouts[0]); i++) {
+        json = update_user_via_api(admin, lockouts[i], admin_key, 409);
+        cJSON_Delete(json);
+        user_t user;
+        TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(admin, &user));
+        TEST_ASSERT_EQUAL_INT(USER_ROLE_ADMIN, user.role);
+        TEST_ASSERT_EQUAL_STRING("admin@example.com", user.email);
+        assert_single_all_grant(admin, ADMIN_ROLE_UUID);
+    }
+    TEST_ASSERT_EQUAL_INT(AUTHZ_DECISION_ALLOW,
+                          user_decision(admin, AUTHZ_USERS_MANAGE, NULL));
+    /* The same administrator can still demote somebody else. */
+    json = update_user_via_api(
+        manager_id, "{\"role\":2,\"allowed_tags\":\"Outdoor\"}", admin_key, 200);
+    cJSON_Delete(json);
+    assert_single_tag_grant(manager_id, VIEWER_ROLE_UUID, outdoor, 1);
+    g_config.web_auth_enabled = false;
 }
 
 void test_user_update_rejects_nonstring_password_without_changes(void) {
@@ -3765,11 +4148,13 @@ int main(void) {
     RUN_TEST(test_player_telemetry_requires_live_view_authorization);
     RUN_TEST(test_metrics_require_system_admin_authorization);
     RUN_TEST(test_stream_health_filters_camera_metrics_by_live_view_scope);
-    RUN_TEST(test_user_create_rejects_retired_allowed_tags_field);
+    RUN_TEST(test_user_create_maps_allowed_tags_to_camera_grants);
     RUN_TEST(test_user_create_rejects_noninteger_and_out_of_range_roles);
     RUN_TEST(test_user_create_accepts_integer_and_default_roles);
     RUN_TEST(test_user_update_rolls_back_every_field_and_sessions_on_failure);
-    RUN_TEST(test_user_update_rejects_roles_before_changing_credentials);
+    RUN_TEST(test_user_update_applies_role_and_allowed_tags_as_grants);
+    RUN_TEST(test_user_update_rejects_invalid_roles_before_changing_credentials);
+    RUN_TEST(test_user_update_access_changes_are_bounded_and_cannot_lock_out_requester);
     RUN_TEST(test_user_update_preserves_omitted_role);
     RUN_TEST(test_user_update_rejects_nonstring_password_without_changes);
     RUN_TEST(test_user_creation_requires_actions_and_all_camera_scope);

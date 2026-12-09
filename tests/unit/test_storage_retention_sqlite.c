@@ -27,6 +27,8 @@
 #include "utils/strings.h"
 #include "database/db_core.h"
 #include "database/db_recordings.h"
+#include "database/db_streams.h"
+#include "storage/nas_storage.h"
 
 /* ---- test database path ---- */
 #define TEST_DB_PATH "/tmp/lightnvr_unit_retention_test.db"
@@ -200,7 +202,17 @@ void test_recent_incomplete_recording_is_not_returned_by_retention(void) {
 void test_missing_stream_recordings_are_returned_for_cleanup(void) {
     time_t now = time(NULL);
 
-    exec_sql_or_fail("INSERT INTO streams (name, url) VALUES ('cam_active', 'rtsp://camera/stream');");
+    /* The schema only accepts streams with a generated camera UUID, so the
+     * fixture goes through the stream API instead of a bare INSERT. */
+    stream_config_t active;
+    memset(&active, 0, sizeof(active));
+    safe_strcpy(active.name, "cam_active", sizeof(active.name), 0);
+    safe_strcpy(active.url, "rtsp://camera/stream", sizeof(active.url), 0);
+    safe_strcpy(active.codec, "h264", sizeof(active.codec), 0);
+    active.enabled = true;
+    TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&active));
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("cam_active", &active));
+    TEST_ASSERT_TRUE(active.camera_uuid[0] != '\0');
 
     recording_metadata_t keep = make_recording("cam_active", "/rec/active.mp4",
                                                now - 2 * 86400, "scheduled", false);
@@ -226,6 +238,21 @@ void test_missing_stream_recordings_are_returned_for_cleanup(void) {
     recent_incomplete_stale.is_complete = false;
     recent_incomplete_stale.end_time = 0;
     add_recording_metadata(&recent_incomplete_stale);
+
+    /* Recorded before cam_active was renamed: the old name matches no stream,
+     * but the capture-time camera UUID still does, so it has an owner. */
+    recording_metadata_t renamed = make_recording("cam_before_rename", "/rec/renamed.mp4",
+                                                  now - 3 * 86400, "scheduled", false);
+    safe_strcpy(renamed.camera_uuid, active.camera_uuid, sizeof(renamed.camera_uuid), 0);
+    TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&renamed));
+    exec_sql_or_fail("UPDATE recordings SET stream_name='cam_before_rename' "
+                     "WHERE file_path='/rec/renamed.mp4';");
+
+    /* NAS backup copies are outside local retention altogether. */
+    recording_metadata_t nas_copy = make_recording("cam_removed",
+                                                   NAS_BACKUP_DIR "/cam_removed/copy.mp4",
+                                                   now - 4 * 86400, "scheduled", false);
+    TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&nas_copy));
 
     recording_metadata_t out[10];
     int n = get_recordings_for_missing_streams(out, 10, 7);

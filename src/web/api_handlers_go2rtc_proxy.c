@@ -390,38 +390,42 @@ bool go2rtc_proxy_build_url(const http_request_t *req, char *url, size_t capacit
  *   "<name>__low"       low-quality stream (secondary_url)
  *   "<name>__h264"      on-demand H.264 conversion of "<name>"
  *   "<name>__low__h264" on-demand H.264 conversion of "<name>__low"
- * Writes the camera name into parent; false when source has no such suffix. */
-static bool managed_variant_parent(const char *source, char *parent, size_t capacity) {
+ * Removes one such suffix from name in place; false when it has none.
+ * *conversion is set when the suffix was "__h264": only then may what is left
+ * be a managed stream itself ("<name>__low" or "<name>_sub"). Callers resolve
+ * one level at a time, so a real camera whose own name ends in a suffix (say
+ * "gate_sub") is found before its name is shortened to another camera's. */
+static bool managed_variant_strip(char *name, bool *conversion) {
     static const char *const suffixes[] = {"__h264", "__low", "_sub"};
-    size_t length = strlen(source);
-    if (length >= capacity) return false;
-    memcpy(parent, source, length + 1);
-    bool stripped = false;
+    size_t length = strlen(name);
     for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
         size_t suffix_length = strlen(suffixes[i]);
         if (length > suffix_length &&
-            strcmp(parent + length - suffix_length, suffixes[i]) == 0) {
-            length -= suffix_length;
-            parent[length] = '\0';
-            stripped = true;
-            // "_sub" never combines with the other two
-            if (i == 1 || i == 2) break;
+            strcmp(name + length - suffix_length, suffixes[i]) == 0) {
+            name[length - suffix_length] = '\0';
+            *conversion = (i == 0);
+            return true;
         }
     }
-    return stripped;
+    return false;
 }
 
 static bool authorize_source(const http_request_t *req, http_response_t *res,
                              authorization_action_t action, const char *source) {
     if (httpd_authorize_media_stream_action(req, res, action, source)) return true;
-    // Managed substreams inherit the parent camera's policy only when there
+    // Managed variants inherit the parent camera's policy only when there
     // is no actual camera with that name. Never turn a denial into a fallback.
     char parent[MAX_STREAM_NAME];
-    if (res->status_code != 404 || !managed_variant_parent(source, parent, sizeof(parent)))
-        return false;
-    http_response_free(res);
-    http_response_init(res);
-    return httpd_authorize_media_stream_action(req, res, action, parent) != 0;
+    if (strlen(source) >= sizeof(parent)) return false;
+    safe_strcpy(parent, source, sizeof(parent), 0);
+    bool conversion = true;
+    while (res->status_code == 404 && conversion &&
+           managed_variant_strip(parent, &conversion)) {
+        http_response_free(res);
+        http_response_init(res);
+        if (httpd_authorize_media_stream_action(req, res, action, parent)) return true;
+    }
+    return false;
 }
 
 /* Only opaque, short-lived leases cross the loopback boundary. Keep the
@@ -456,7 +460,11 @@ static void go2rtc_media_policy_release_lease(const char *token) {
 static int lease_camera(const char *source, fleet_camera_t *camera) {
     int result = db_fleet_camera_find_by_name_readonly(source, camera);
     char parent[MAX_STREAM_NAME];
-    if (result == 1 && managed_variant_parent(source, parent, sizeof(parent))) {
+    if (result != 1 || strlen(source) >= sizeof(parent)) return result;
+    safe_strcpy(parent, source, sizeof(parent), 0);
+    bool conversion = true;
+    // Same one-level-at-a-time resolution as authorize_source()
+    while (result == 1 && conversion && managed_variant_strip(parent, &conversion)) {
         result = db_fleet_camera_find_by_name_readonly(parent, camera);
     }
     return result;

@@ -259,6 +259,76 @@ void test_existing_lease_does_not_follow_substream_name_reassignment(void) {
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&replacement));
     check(403, NULL); /* Even the all-fleet principal must negotiate a new lease. */
 }
+static void use_source(const char *source) {
+    snprintf(original.query_string, sizeof(original.query_string), "src=%s", source);
+    snprintf(callback.query_string, sizeof(callback.query_string), "src=%s", source);
+    http_response_free(&response);
+    http_response_init(&response);
+}
+/* Oneberry registers "<cam>__low", "<cam>__h264" and "<cam>__low__h264" in
+ * go2rtc next to the camera itself: they are that camera's video and follow
+ * its authorization and lease. */
+void test_oneberry_managed_variants_inherit_parent_camera(void) {
+    const char *variants[] = {"camera__low", "camera__h264", "camera__low__h264", "camera_sub"};
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        use_source(variants[i]);
+        issue();
+        check(200, NULL);
+    }
+    /* A variant of a camera that does not exist is no camera at all, and a
+     * suffix is only honoured at the end of the name. */
+    const char *unknown[] = {"ghost__low", "ghost__low__h264", "camera__h264__low",
+                             "camera__low_sub", "camera__lowx", "__low"};
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        use_source(unknown[i]);
+        TEST_ASSERT_FALSE_MESSAGE(go2rtc_proxy_authorize_request(&original, &response),
+                                  unknown[i]);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(404, response.status_code, unknown[i]);
+    }
+    /* Losing the parent camera's grant revokes the variant's lease as well. */
+    use_source("camera__low__h264");
+    issue();
+    check(200, NULL);
+    sqlite3_exec(get_db_handle(), "DELETE FROM authz_grants;", NULL, NULL, NULL);
+    check(403, NULL);
+}
+/* A real camera may itself be called "<other>_sub" or "<other>__low". Its
+ * H.264 conversion belongs to that camera, not to the one whose name remains
+ * after removing both suffixes: the fixture user may only view "camera". */
+void test_variant_of_camera_named_like_a_variant_does_not_fall_through(void) {
+    const char *names[] = {"camera_sub", "camera__low"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        stream_config_t other = {0};
+        strcpy(other.name, names[i]);
+        strcpy(other.url, "rtsp://fixture.invalid/other");
+        other.enabled = true;
+        other.streaming_enabled = true;
+        TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&other));
+        char variant[MAX_STREAM_NAME];
+        snprintf(variant, sizeof(variant), "%s__h264", names[i]);
+        use_source(names[i]);
+        TEST_ASSERT_FALSE(go2rtc_proxy_authorize_request(&original, &response));
+        TEST_ASSERT_EQUAL_INT(403, response.status_code);
+        use_source(variant);
+        TEST_ASSERT_FALSE_MESSAGE(go2rtc_proxy_authorize_request(&original, &response), variant);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(403, response.status_code, variant);
+    }
+    /* The fixture user's own camera and its variants are unaffected. */
+    use_source("camera__h264");
+    issue();
+    check(200, NULL);
+    /* With a grant on every camera the variant resolves to the real camera. */
+    TEST_ASSERT_EQUAL_INT(
+        0, db_authorization_create_user_grant(user_id, role.uuid, "all", NULL, NULL, NULL));
+    use_source("camera_sub__h264");
+    issue();
+    check(200, NULL);
+    fleet_camera_t resolved, expected;
+    TEST_ASSERT_EQUAL_INT(0, lease_camera("camera_sub__h264", &resolved));
+    TEST_ASSERT_EQUAL_INT(0, db_fleet_camera_find_by_name_readonly("camera_sub", &expected));
+    TEST_ASSERT_EQUAL_STRING(expected.camera_uuid, resolved.camera_uuid);
+    TEST_ASSERT_TRUE(strcmp(camera.camera_uuid, resolved.camera_uuid) != 0);
+}
 void test_disabled_account_revokes_existing_basic_lease(void) {
     issue();
     check(200, NULL);
@@ -339,6 +409,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_instance_audio_disable_remuxes_native_hls_despite_cached_grant);
     RUN_TEST(test_lease_binds_source_loopback_immutable_identity_and_expiry);
     RUN_TEST(test_existing_lease_does_not_follow_substream_name_reassignment);
+    RUN_TEST(test_oneberry_managed_variants_inherit_parent_camera);
+    RUN_TEST(test_variant_of_camera_named_like_a_variant_does_not_fall_through);
     RUN_TEST(test_disabled_account_revokes_existing_basic_lease);
     RUN_TEST(test_session_and_legacy_key_revocation);
     RUN_TEST(test_scoped_token_intersects_owner_and_observes_revocation);

@@ -53,8 +53,20 @@ static void assert_fps(int expected, bool finalized) {
 static void test_clock_rate_stays_provisional_until_measured(void) {
     video->avg_frame_rate = (AVRational){90000, 1};
     video->r_frame_rate = (AVRational){90000, 1};
-    assert_fps(15, false);
+    // Oneberry: with only the RTP clock rate to go on, the recorder reports
+    // "unknown" (0) rather than a default of 15, so update_stream_video_params()
+    // keeps the fps already saved for the camera; width/height/codec are still
+    // written, and the health metric is not given a made-up expected rate.
+    stored_fps = -1;
+    update_recording_video_params(&ctx, "fps-recorder");
     TEST_ASSERT_EQUAL_INT(1, writes);
+    TEST_ASSERT_EQUAL_INT(0, stored_fps);
+    TEST_ASSERT_FALSE(ctx.video_params_detected);
+    stream_metrics_t before[2];
+    int tracked = metrics_snapshot_all(before, 2);
+    TEST_ASSERT_LESS_OR_EQUAL_INT(1, tracked);
+    if (tracked == 1)
+        TEST_ASSERT_EQUAL_INT(0, (int)before[0].configured_fps);
     // Later segments complete the arrival measurement and correct DB + health.
     for (int i = 0; i <= 70; i++)
         stream_frame_rate_observe(&ctx.segment_info.fps_measurement, i * 100000LL);

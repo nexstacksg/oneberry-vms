@@ -259,6 +259,9 @@ void test_managed_launch_and_restart_pin_listeners_after_overrides(void) {
 }
 
 int main(void) {
+    /* This checks upstream's loopback-only listener policy, which the Oneberry
+     * build applies only with direct browser access to go2rtc turned off. */
+    setenv("LIGHTNVR_GO2RTC_DIRECT_ACCESS", "0", 1);
     UNITY_BEGIN();
     RUN_TEST(test_managed_launch_and_restart_pin_listeners_after_overrides);
     return UNITY_END();
