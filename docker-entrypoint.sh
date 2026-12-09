@@ -389,6 +389,17 @@ cleanup_stale_pid_file() {
         cfg_val=$(grep -E '^\s*pid_file\s*=' /etc/lightnvr/lightnvr.ini \
                   | sed 's/[^=]*=[ \t]*//' | sed 's/[ \t]*[;#].*//' \
                   | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | head -1)
+        # Configs written before the non-root runtime keep the PID file in
+        # /var/run, which UID 10001 cannot write: move it to the new default.
+        if [ "$cfg_val" = "/var/run/lightnvr.pid" ]; then
+            if sed -i 's#^\(\s*pid_file\s*=\s*\)/var/run/lightnvr\.pid#\1/var/run/lightnvr/lightnvr.pid#' \
+                   /etc/lightnvr/lightnvr.ini 2>/dev/null; then
+                log_info "Moved pid_file in lightnvr.ini to /var/run/lightnvr/lightnvr.pid"
+                cfg_val="/var/run/lightnvr/lightnvr.pid"
+            else
+                log_warn "Could not update pid_file in lightnvr.ini; set it to /var/run/lightnvr/lightnvr.pid"
+            fi
+        fi
         if [ -n "$cfg_val" ]; then
             pid_file="$cfg_val"
         fi

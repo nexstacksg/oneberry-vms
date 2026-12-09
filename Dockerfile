@@ -468,7 +468,9 @@ RUN set -eu; \
       test "$actual_sqlite" = "$expected_sqlite"; \
     else \
       expected_sqlite="$((SQLITE_AUTOCONF_VERSION / 1000000)).$(((SQLITE_AUTOCONF_VERSION / 10000) % 100)).$(((SQLITE_AUTOCONF_VERSION / 100) % 100))"; \
-      test "$actual_sqlite" = "$expected_sqlite"; \
+      # Debian sid can ship a newer SQLite than the pinned build; the dynamic
+      # loader then uses the newer library, which is fine. Only older is wrong.
+      test "$(printf '%s\n%s\n' "$expected_sqlite" "$actual_sqlite" | sort -V | head -n1)" = "$expected_sqlite"; \
     fi
 
 # Copy SOD libraries (use /usr/lib/ consistently; on usrmerge systems /lib → /usr/lib)
