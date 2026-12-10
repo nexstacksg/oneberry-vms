@@ -583,9 +583,15 @@ bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
         return false;
     }
 
+    // No live-audio transcoder (upstream #767) on a camera's own stream. With
+    // that extra source, go2rtc answers a WebRTC offer for an H.265 camera
+    // without audio with the transcoder's start-up error instead of "codecs
+    // not matched", which is the answer the live tile needs to switch such a
+    // camera to MSE or to its "__h264" version. The stored codec cannot be
+    // used to make an exception: it reads "h264" until something probes it.
     bool result = go2rtc_stream_register_locked(
         stream_id, stream_url, username, password, backchannel_enabled,
-        protocol, record_audio, codec, true);
+        protocol, record_audio, codec, false);
 
     // Optional secondary URL: the same camera's low-quality stream, registered
     // as "<stream_id>__low" for live tiles. Like upstream's grid sub-streams it
