@@ -129,30 +129,31 @@ void test_hardware_preview_keeps_original_and_software_fallback(void) {
     camera_config.height = 2160;
     TEST_ASSERT_TRUE(go2rtc_stream_register("camera", "rtsp://camera/main",
         NULL, NULL, NULL, false, STREAM_PROTOCOL_TCP, true, "hevc"));
-    TEST_ASSERT_EQUAL_INT(4, source_count);
+    /* A camera's own stream gets no in-stream H.264 source, hardware or not:
+     * live tiles ask for the on-demand "<id>__h264" stream instead. */
+    TEST_ASSERT_EQUAL_INT(2, source_count);
     TEST_ASSERT_EQUAL_STRING("rtsp://camera/main#transport=tcp#timeout=30", registered_sources[0]);
     TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#audio=aac#audio=opus", registered_sources[1]);
-    TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#video=h264#hardware#width=1920#height=540", registered_sources[2]);
-    TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#video=h264", registered_sources[3]);
     /* A substream has independent geometry; do not stretch it to the main. */
     TEST_ASSERT_TRUE(go2rtc_stream_register_substream("camera_sub",
         "rtsp://camera/sub", NULL, NULL, STREAM_PROTOCOL_TCP));
     TEST_ASSERT_EQUAL_STRING("ffmpeg:camera_sub#video=h264#hardware", registered_sources[1]);
 }
 
-void test_hardware_preview_preserves_portrait_and_small_geometry(void) {
+/* An H.265 camera and its low-quality stream are registered with the camera
+ * URL only, so go2rtc answers "codecs not matched" to a WebRTC offer and the
+ * live tile switches to MSE or to the on-demand "__h264" stream. */
+void test_h265_camera_and_low_stream_have_no_in_stream_h264_source(void) {
     g_config.hw_accel_enabled = true;
-    snprintf(camera_config.name, sizeof(camera_config.name), "camera");
-    camera_config.width = 2160;
-    camera_config.height = 3840;
+    TEST_ASSERT_TRUE(go2rtc_stream_register("camera", "rtsp://camera/main",
+        "rtsp://camera/low", NULL, NULL, false, STREAM_PROTOCOL_TCP, false, "hevc"));
+    /* The low-quality stream is registered last. */
+    TEST_ASSERT_EQUAL_STRING("camera__low", registered_name);
+    TEST_ASSERT_EQUAL_INT(1, source_count);
     TEST_ASSERT_TRUE(go2rtc_stream_register("camera", "rtsp://camera/main",
         NULL, NULL, NULL, false, STREAM_PROTOCOL_TCP, false, "hevc"));
-    TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#video=h264#hardware#width=606#height=1080", registered_sources[1]);
-    camera_config.width = 640;
-    camera_config.height = 480;
-    TEST_ASSERT_TRUE(go2rtc_stream_register("camera", "rtsp://camera/main",
-        NULL, NULL, NULL, false, STREAM_PROTOCOL_TCP, false, "hevc"));
-    TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#video=h264#hardware#width=640#height=480", registered_sources[1]);
+    TEST_ASSERT_EQUAL_STRING("camera", registered_name);
+    TEST_ASSERT_EQUAL_INT(1, source_count);
 }
 
 void test_substream_fallback_preserves_instance_audio_policy(void) {
@@ -168,11 +169,10 @@ void test_substream_fallback_preserves_instance_audio_policy(void) {
 void test_main_stream_audio_and_video_fallbacks_are_preserved(void) {
     TEST_ASSERT_TRUE(go2rtc_stream_register("camera", "rtsp://camera/main",
         NULL, NULL, NULL, true, STREAM_PROTOCOL_TCP, true, "hevc"));
-    TEST_ASSERT_EQUAL_INT(3, source_count);
+    TEST_ASSERT_EQUAL_INT(2, source_count);
     TEST_ASSERT_EQUAL_STRING("rtsp://camera/main#transport=tcp#timeout=30#backchannel=1",
                              registered_sources[0]);
     TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#audio=aac#audio=opus", registered_sources[1]);
-    TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#video=h264", registered_sources[2]);
 }
 
 /* The live tile relies on go2rtc answering "codecs not matched" for an H.265
@@ -216,7 +216,7 @@ int main(void) {
     RUN_TEST(test_substream_keeps_video_fallback_after_h264_main_registration);
     RUN_TEST(test_substream_fallback_respects_hardware_opt_in_and_udp);
     RUN_TEST(test_hardware_preview_keeps_original_and_software_fallback);
-    RUN_TEST(test_hardware_preview_preserves_portrait_and_small_geometry);
+    RUN_TEST(test_h265_camera_and_low_stream_have_no_in_stream_h264_source);
     RUN_TEST(test_substream_fallback_preserves_instance_audio_policy);
     RUN_TEST(test_main_stream_audio_and_video_fallbacks_are_preserved);
     RUN_TEST(test_main_stream_without_record_audio_has_no_live_opus_source);

@@ -213,7 +213,8 @@ static bool go2rtc_stream_register_locked(const char *stream_id, const char *str
                                           const char *username, const char *password,
                                           bool backchannel_enabled, stream_protocol_t protocol,
                                           bool record_audio, const char *codec,
-                                          bool live_audio_fallback) {
+                                          bool live_audio_fallback,
+                                          bool h264_video_fallback) {
     if (!g_initialized) {
         log_error("go2rtc stream integration not initialized");
         return false;
@@ -447,7 +448,14 @@ static bool go2rtc_stream_register_locked(const char *stream_id, const char *str
     bool is_h264 = (codec && codec[0] != '\0' && strcasecmp(codec, "h264") == 0);
     char ffmpeg_h264_source[URL_BUFFER_SIZE];
     char ffmpeg_hardware_source[URL_BUFFER_SIZE];
-    if (!is_h264) {
+    if (!h264_video_fallback) {
+        // Oneberry live tiles play H.265 in the browser over MSE and ask for
+        // the on-demand "<id>__h264" stream only when the browser cannot. An
+        // H.264 source inside the camera's own stream would make go2rtc
+        // convert it on the server for every WebRTC viewer instead.
+        log_info("Stream %s: no in-stream H.264 fallback (converted on demand as %s%s)",
+                 stream_id, stream_id, H264_STREAM_SUFFIX);
+    } else if (!is_h264) {
         // Only ask go2rtc for the #hardware encoder when the operator opted in
         // via hw_accel_enabled. Some hosts (e.g. LXC containers where vainfo
         // probes succeed but VAAPI encoding fails with "Function not
@@ -565,7 +573,7 @@ static bool go2rtc_stream_register_with_lifecycle(const char *stream_id, const c
 
     bool result = go2rtc_stream_register_locked(
         stream_id, stream_url, username, password, backchannel_enabled,
-        protocol, record_audio, codec, live_audio_fallback);
+        protocol, record_audio, codec, live_audio_fallback, true);
     go2rtc_lifecycle_end(&guard, result);
     return result;
 }
@@ -591,19 +599,19 @@ bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
     // used to make an exception: it reads "h264" until something probes it.
     bool result = go2rtc_stream_register_locked(
         stream_id, stream_url, username, password, backchannel_enabled,
-        protocol, record_audio, codec, false);
+        protocol, record_audio, codec, false, false);
 
     // Optional secondary URL: the same camera's low-quality stream, registered
     // as "<stream_id>__low" for live tiles. Like upstream's grid sub-streams it
-    // gets no audio transcoder and no backchannel, and its codec is unknown
-    // (never borrow the main stream's), so the H.264 fallback source is kept.
+    // gets no audio transcoder and no backchannel. Like the primary it gets
+    // no in-stream H.264 source: tiles ask for "<id>__low__h264" when needed.
     // A failure here does not fail the primary registration.
     if (result && stream_id && secondary_stream_url && secondary_stream_url[0] != '\0') {
         char secondary_stream_id[URL_BUFFER_SIZE] = {0};
         if (build_secondary_stream_id(stream_id, secondary_stream_id, sizeof(secondary_stream_id))) {
             if (go2rtc_stream_register_locked(secondary_stream_id, secondary_stream_url,
                                               username, password, false, protocol,
-                                              false, NULL, false)) {
+                                              false, NULL, false, false)) {
                 log_info("Successfully registered low-quality go2rtc stream alias %s for primary stream %s",
                          secondary_stream_id, stream_id);
             } else {
