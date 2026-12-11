@@ -2515,6 +2515,14 @@ static const char migration_9006_up[] =
 static const char migration_9006_down[] =
     "SELECT 1;";
 
+static const char migration_9007_up[] =
+    "UPDATE storage_targets\n"
+    "   SET high_watermark_pct = 98.0, low_watermark_pct = 96.0\n"
+    " WHERE is_default = 1 AND high_watermark_pct = 90.0 AND low_watermark_pct = 80.0;";
+
+static const char migration_9007_down[] =
+    "SELECT 1;";
+
 static const migration_t embedded_migrations_data[] = {
     {
         .version = "0001",
@@ -3272,8 +3280,15 @@ static const migration_t embedded_migrations_data[] = {
         .sql_down = migration_9006_down,
         .is_embedded = true
     },
+    {
+        .version = "9007",
+        .description = "relax_default_storage_watermarks",
+        .sql_up = migration_9007_up,
+        .sql_down = migration_9007_down,
+        .is_embedded = true
+    },
 };
 
-#define EMBEDDED_MIGRATIONS_COUNT 108
+#define EMBEDDED_MIGRATIONS_COUNT 109
 
 #endif /* DB_EMBEDDED_MIGRATIONS_H */

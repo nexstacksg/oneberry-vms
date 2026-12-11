@@ -1067,8 +1067,12 @@ int db_storage_target_bootstrap_default(
     candidate.is_default = true;
     safe_strcpy(candidate.storage_class, "hot",
                 sizeof(candidate.storage_class), 0);
-    candidate.high_watermark_pct = 90.0;
-    candidate.low_watermark_pct = 80.0;
+    // Recording pauses on a target at its high watermark. Upstream's 90/80
+    // would stop every camera on a disk that is meant to run about 94% full
+    // (see storage_min_free_pct), so the default target only pauses when the
+    // clean-up has failed to keep any room at all.
+    candidate.high_watermark_pct = 98.0;
+    candidate.low_watermark_pct = 96.0;
     char error[STORAGE_TARGET_ERROR_MAX] = {0};
     if (db_storage_target_validate(&candidate, error, sizeof(error)) !=
         DB_STORAGE_TARGET_OK) {
@@ -1178,7 +1182,7 @@ int db_storage_target_bootstrap_default(
                     "INSERT INTO storage_targets(uuid,name,target_type,"
                     "root_path,enabled,is_default,storage_class,reserve_bytes,"
                     "high_watermark_pct,low_watermark_pct,health_status)"
-                    " VALUES(?,?,'filesystem',?,1,1,'hot',0,90,80,'unknown');";
+                    " VALUES(?,?,'filesystem',?,1,1,'hot',0,98,96,'unknown');";
                 statement = NULL;
                 result = sqlite3_prepare_v2(db, insert_sql, -1, &statement,
                                             NULL);
@@ -1223,7 +1227,7 @@ int db_storage_target_bootstrap_default(
             "INSERT INTO storage_targets(uuid,name,target_type,root_path,"
             "enabled,is_default,storage_class,reserve_bytes,"
             "high_watermark_pct,low_watermark_pct,health_status)"
-            " VALUES(?,?, 'filesystem',?,1,1,'hot',0,90,80,'unknown');";
+            " VALUES(?,?, 'filesystem',?,1,1,'hot',0,98,96,'unknown');";
         statement = NULL;
         result = sqlite3_prepare_v2(db, insert_sql, -1, &statement, NULL);
         if (result == SQLITE_OK) {

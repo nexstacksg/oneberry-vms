@@ -575,12 +575,15 @@ void load_default_config(config_t *config) {
     config->auto_delete_oldest = true;
     config->mp4_faststart = true; // mp4_faststart_mutex is already held.
 
-    // Capacity-based retention: keep 10% of the volume free by default so the
+    // Capacity-based retention: keep 6% of the volume free by default so the
     // disk is self-bounding even when retention_days exceeds what fits.
-    config->storage_min_free_pct = 10;
-    config->storage_pressure_warning_pct = 20.0;
-    config->storage_pressure_critical_pct = 10.0;
-    config->storage_pressure_emergency_pct = 5.0;
+    // Oneberry sites record many cameras on a disk that holds about a day of
+    // footage, so the disk is meant to run nearly full: upstream's 10% free
+    // (with pressure bands at 20/10/5) costs hours of footage there.
+    config->storage_min_free_pct = 6;
+    config->storage_pressure_warning_pct = 8.0;
+    config->storage_pressure_critical_pct = 4.0;
+    config->storage_pressure_emergency_pct = 2.0;
 
     // Thumbnail/grid view settings
     config->generate_thumbnails = true;
@@ -880,13 +883,13 @@ int validate_config(config_t *config) {
         config->storage_pressure_critical_pct >= config->storage_pressure_warning_pct ||
         config->storage_pressure_warning_pct > 100.0) {
         log_warn("storage pressure thresholds invalid (emergency=%.1f critical=%.1f warning=%.1f); "
-                 "resetting to defaults 5/10/20",
+                 "resetting to defaults 2/4/8",
                  config->storage_pressure_emergency_pct,
                  config->storage_pressure_critical_pct,
                  config->storage_pressure_warning_pct);
-        config->storage_pressure_emergency_pct = 5.0;
-        config->storage_pressure_critical_pct = 10.0;
-        config->storage_pressure_warning_pct = 20.0;
+        config->storage_pressure_emergency_pct = 2.0;
+        config->storage_pressure_critical_pct = 4.0;
+        config->storage_pressure_warning_pct = 8.0;
     }
 
     if (strlen(config->web_root) == 0) {
