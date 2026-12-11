@@ -1,0 +1,8 @@
+**
+!go2rtc/
+!go2rtc/**
+go2rtc/.git
+go2rtc/go2rtc
+!patches/
+!patches/go2rtc/
+!patches/go2rtc/**

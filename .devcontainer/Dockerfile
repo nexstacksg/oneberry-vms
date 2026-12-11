@@ -1,37 +1,35 @@
-FROM ubuntu:24.04
+FROM node:26.13.0-bookworm-slim AS node
 
-ARG NODE_MAJOR=26
+FROM debian:trixie-slim AS toolchain
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential cmake pkg-config git openssh-client ca-certificates curl wget file \
+    gdb clang-tidy python3 golang-go sqlite3 ffmpeg tzdata procps \
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
+    libavfilter-dev libsqlite3-dev libcurl4-openssl-dev libmbedtls-dev libuv1-dev \
+    libllhttp-dev libcjson-dev libmosquitto-dev libyaml-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=node /usr/local/ /usr/local/
+RUN node --version && npm --version && pkg-config --atleast-version=61 libavcodec
 
-# Avoid interactive prompts during package install
-ENV DEBIAN_FRONTEND=noninteractive
+# Apply Oneberry's patches only to the image copy of the pinned submodule.
+FROM toolchain AS media
+WORKDIR /tmp/go2rtc
+COPY go2rtc/ ./
+COPY patches/go2rtc/ /tmp/patches/
+ENV GOTOOLCHAIN=auto
+RUN sh /tmp/patches/apply.sh /tmp/go2rtc \
+    && go mod tidy \
+    && go test ./pkg/rtsp/ -run TimeFix \
+    && CGO_ENABLED=0 go build -buildvcs=false -trimpath -o /usr/local/bin/go2rtc .
 
-# Install the Node 26 LTS baseline used by the web toolchain.
-RUN apt-get update && apt-get install -y curl ca-certificates gnupg \
-    && curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
-    && apt-get install -y nodejs
-
-# Install required packages
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    cmake \
-    libsqlite3-dev \
-    pkg-config \
-    libavcodec-dev \
-    libavformat-dev \
-    libavutil-dev \
-    libswscale-dev \
-    libcurl4-openssl-dev \
-    libmbedtls-dev \
-    libcjson-dev \
-    libwolfssl-dev \
-    libssl-dev \
-    libuv1-dev \
-    libllhttp-dev \
-    file \
-    systemd \
-    && apt-get clean
-
-# Create a non-root user for VS Code
-RUN useradd -m vscode
+FROM toolchain
+COPY --from=media /usr/local/bin/go2rtc /usr/local/bin/go2rtc
+ARG DEV_UID=1000
+ARG DEV_GID=1000
+RUN groupadd --gid "${DEV_GID}" vscode \
+    && useradd --uid "${DEV_UID}" --gid vscode --create-home --shell /bin/bash vscode \
+    && install -d -o vscode -g vscode /workspace/build /workspace/node_modules \
+       /workspace/web/node_modules /etc/lightnvr /var/lib/lightnvr/data
 USER vscode
-WORKDIR /home/vscode
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

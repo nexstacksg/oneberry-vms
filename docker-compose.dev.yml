@@ -1,0 +1,38 @@
+name: oneberry-dev
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+      args:
+        DEV_UID: ${DEV_UID:-1000}
+        DEV_GID: ${DEV_GID:-1000}
+    init: true
+    environment:
+      TZ: Asia/Singapore
+      ONEBERRY_DEV_API: http://127.0.0.1:18080
+      LIGHTNVR_GO2RTC_EXTERNAL_IP: "${LIGHTNVR_GO2RTC_EXTERNAL_IP:-127.0.0.1}"
+      LIGHTNVR_GO2RTC_STUN_ENABLED: "false"
+    ports:
+      # HTTP live view contacts go2rtc directly. Its API is unauthenticated.
+      - "0.0.0.0:5173:5173"
+      - "0.0.0.0:11984:11984"
+      - "0.0.0.0:18555:18555/tcp"
+      - "0.0.0.0:18555:18555/udp"
+      # Vite proxies application requests. RTSP is for local clients.
+      - "127.0.0.1:18080:18080"
+      - "127.0.0.1:18554:18554"
+    volumes:
+      - .:/workspace
+      - build:/workspace/build
+      - root_modules:/workspace/node_modules
+      - web_modules:/workspace/web/node_modules
+      - config:/etc/lightnvr
+      - data:/var/lib/lightnvr/data
+
+volumes:
+  build:
+  root_modules:
+  web_modules:
+  config:
+  data:

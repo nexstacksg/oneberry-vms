@@ -1,5 +1,74 @@
 # Oneberry Quickstart
 
+## Local development with Docker Compose
+
+Run these commands from the repository root. The development image includes
+the C toolchain, FFmpeg, Node, Go and the patched go2rtc binary. It starts
+idle so you can run each server in its own terminal.
+
+```bash
+git submodule update --init --recursive
+docker compose -f docker-compose.dev.yml up -d --build
+docker compose -f docker-compose.dev.yml exec dev bash .devcontainer/setup.sh
+```
+
+Alternatively, after initializing submodules, use **Dev Containers: Reopen in
+Container** in VS Code. It runs setup automatically. With VS Code, run the
+commands below in container terminals and skip the `docker compose ... exec`
+lines. The image defaults to UID/GID 1000. On Linux with other IDs, export
+`DEV_UID=$(id -u)` and `DEV_GID=$(id -g)` before the first build.
+
+In terminal 1, configure the debug build once, then build and start the
+recorder. It launches go2rtc. This example skips optional LiteRT inference
+to keep the first build small.
+
+```bash
+docker compose -f docker-compose.dev.yml exec dev bash
+cmake -S . -B build/Debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON -DENABLE_LITERT=OFF
+cmake --build build/Debug --parallel 4 --target lightnvr
+./build/Debug/bin/lightnvr -c /etc/lightnvr/lightnvr.ini --verbose
+```
+
+In terminal 2, start Vite with hot reload.
+
+```bash
+docker compose -f docker-compose.dev.yml exec dev bash
+npm --prefix web run start
+```
+
+Open <http://127.0.0.1:5173> and sign in with `admin` / `admin` on a fresh
+development database. Vite proxies API requests to port 18080. Docker binds
+the C backend (18080) and RTSP (18554) to localhost. Vite (5173), go2rtc
+HTTP/WebSockets (11984) and WebRTC (18555 TCP/UDP) listen on all host IPv4
+interfaces. Restrict access to trusted devices because the direct go2rtc
+API is unauthenticated.
+
+For LAN WebRTC, set `LIGHTNVR_GO2RTC_EXTERNAL_IP` before Compose starts.
+Use the address the browser can reach, for example the Windows LAN IPv4
+address for WSL. You can advertise multiple addresses separated by commas.
+
+```bash
+export LIGHTNVR_GO2RTC_EXTERNAL_IP="192.168.1.50,127.0.0.1"
+docker compose -f docker-compose.dev.yml up -d
+```
+
+Replace the example IP and open `http://<host-ip>:5173`. After container
+recreation, restart the recorder and Vite. WSL networking and Windows
+firewall rules must also allow the published browser ports.
+
+After C changes, stop the recorder with Ctrl+C and repeat the build and
+launch commands. To run C tests, build all targets with
+`cmake --build build/Debug --parallel 4` and run
+`ctest --test-dir build/Debug --output-on-failure`. Rerun setup after
+dependency lockfile changes. Rebuild the image after go2rtc or patch changes.
+
+Use `docker compose -f docker-compose.dev.yml down` on the host to stop.
+Named volumes keep the build, dependencies, configuration, SQLite database
+and recordings. Setup seeds the INI from `config/lightnvr-test.ini` once.
+The development defaults include one-day retention.
+
+## Native server installation
+
 This guide gets the project running from source on a server and makes it accessible from another device. It also enables built-in motion detection recording.
 
 ## What You Need

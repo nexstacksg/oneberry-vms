@@ -11,6 +11,7 @@ import themeInjectPlugin from './vite-plugin-theme-inject.js';
 import * as fsPromises from 'fs/promises';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const devApi = process.env.ONEBERRY_DEV_API;
 
 const MISSING_APP_JS_IMPORTERS = ['streams.html'];
 const MIN_COMPRESSION_SIZE_BYTES = 1024;
@@ -156,8 +157,16 @@ export default defineConfig({
 
   // Configure the dev server
   server: {
-    // Set the port for the dev server (same as Snowpack)
-    port: 8080,
+    port: devApi ? 5173 : 8080,
+    ...(devApi && {
+      host: '0.0.0.0',
+      strictPort: true,
+      proxy: {
+        '/api': devApi,
+        '/hls': devApi,
+        '/go2rtc': { target: devApi, ws: true },
+      },
+    }),
 
     // Don't open the browser on start
     open: false,
