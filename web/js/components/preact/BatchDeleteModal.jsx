@@ -6,6 +6,7 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { useQueryClient } from '../../query-client.js';
+import { Banner, Button, ConfirmDialog, Dialog, DialogBody, DialogFooter, ProgressBar } from '../ui/index.js';
 
 /**
  * BatchDeleteModal component
@@ -297,25 +298,6 @@ export function BatchDeleteModal() {
     }
   };
 
-  // Get progress bar classes
-  const getProgressBarClasses = () => {
-    let classes = 'h-4 rounded-full text-center text-xs text-white';
-    
-    // Add color class
-    if (progress.error) {
-      classes += ' ' + 'bg-danger';
-    } else {
-      classes += ' ' + 'bg-success';
-    }
-    
-    // Add animation class if needed
-    if (!progress.complete && progress.total === 0) {
-      classes += ' animate-pulse';
-    }
-    
-    return classes;
-  };
-
   // Get count text
   const getCountText = () => {
     if (progress.total > 0) {
@@ -341,110 +323,55 @@ export function BatchDeleteModal() {
     return null;
   }
 
+  if (phase === 'confirm') {
+    return (
+      <ConfirmDialog id="batch-delete-modal" tone="danger" title="Confirm Batch Delete"
+        confirmLabel={`Delete ${getConfirmDescription()}`} onConfirm={proceedWithDelete} onClose={cancelConfirm}>
+        <p class="font-medium text-destructive">This action cannot be undone</p>
+        <p>
+          You are about to permanently delete <strong>{getConfirmDescription()}</strong>.
+          Once started, this operation cannot be cancelled or reversed.
+        </p>
+      </ConfirmDialog>
+    );
+  }
+
+  // Progress: cannot be closed until the operation completes
   return (
-    <div
-      id="batch-delete-modal"
-      className="fixed inset-0 bg-black/50 overflow-y-auto h-full w-full flex items-center justify-center z-50"
-    >
-      <div className="ui-dialog relative max-w-md mx-auto p-6 w-full">
+    <Dialog id="batch-delete-modal" size="md" title={progress.complete ? 'Batch Delete Complete' : 'Deleting Recordings…'}
+      onClose={progress.complete ? closeModal : undefined}>
+      <DialogBody class="space-y-4">
+        <ProgressBar value={getProgressPercentage()} label="Delete progress" tone={progress.error ? 'danger' : 'success'}
+          class={!progress.complete && progress.total === 0 ? 'animate-pulse' : ''} />
 
-        {/* ===== PHASE 1: Confirmation ===== */}
-        {phase === 'confirm' && (
-          <>
-            <div className="flex justify-between items-center mb-4 pb-2 border-b border-border">
-              <h3 className="text-xl font-bold">Confirm Batch Delete</h3>
-              <button
-                type="button"
-                className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
-                onClick={cancelConfirm}
-              >&times;</button>
-            </div>
+        <div class="flex justify-between text-sm text-muted-foreground">
+          <div>{getCountText()}</div>
+          <div>{getPercentageText()}</div>
+        </div>
 
-            <div className="mb-4">
-              <div className="flex items-start gap-3 p-3 rounded-lg bg-danger/10 border border-danger/30 mb-4">
-                <svg className="w-6 h-6 text-danger flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
-                    d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
-                </svg>
-                <div>
-                  <p className="font-semibold text-danger mb-1">This action cannot be undone</p>
-                  <p className="text-sm text-muted-foreground">
-                    You are about to permanently delete <strong>{getConfirmDescription()}</strong>.
-                    Once started, this operation cannot be cancelled or reversed.
-                  </p>
-                </div>
-              </div>
-            </div>
+        <dl class="space-y-2 text-sm">
+          <div class="flex justify-between">
+            <dt class="text-muted-foreground">Succeeded:</dt>
+            <dd class="font-bold text-success">{progress.succeeded}</dd>
+          </div>
+          <div class="flex justify-between">
+            <dt class="text-muted-foreground">Failed:</dt>
+            <dd class="font-bold text-destructive">{progress.failed}</dd>
+          </div>
+        </dl>
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-border">
-              <button
-                className="btn btn-secondary"
-                onClick={cancelConfirm}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn btn-danger"
-                onClick={proceedWithDelete}
-              >
-                Delete {getConfirmDescription()}
-              </button>
-            </div>
-          </>
+        {!progress.complete && (
+          <Banner tone="info">This operation cannot be cancelled once started.</Banner>
         )}
-
-        {/* ===== PHASE 2: Progress (non-cancellable) ===== */}
-        {phase === 'progress' && (
-          <>
-            <div className="flex justify-between items-center mb-4 pb-2 border-b border-border">
-              <h3 className="text-xl font-bold">
-                {progress.complete ? 'Batch Delete Complete' : 'Deleting Recordings…'}
-              </h3>
-            </div>
-
-            <div className="modal-body">
-              <div className="progress-container bg-secondary rounded-full h-4 mb-4">
-                <div
-                  className={getProgressBarClasses()}
-                  style={{ width: `${getProgressPercentage()}%` }}
-                ></div>
-              </div>
-
-              <div className="flex justify-between text-muted-foreground mb-6">
-                <div>{getCountText()}</div>
-                <div>{getPercentageText()}</div>
-              </div>
-
-              <div className="mb-4">
-                <div className="flex justify-between mb-2">
-                  <span className="text-muted-foreground">Succeeded:</span>
-                  <span className="font-bold text-success">{progress.succeeded}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">Failed:</span>
-                  <span className="font-bold text-danger">{progress.failed}</span>
-                </div>
-              </div>
-
-              {!progress.complete && (
-                <div className="text-xs text-muted-foreground italic mb-4">
-                  This operation cannot be cancelled once started.
-                </div>
-              )}
-            </div>
-
-            <div className="flex justify-end pt-2 border-t border-border">
-              {progress.complete ? (
-                <button className="btn btn-primary" onClick={closeModal}>Done</button>
-              ) : (
-                <span className="text-sm text-muted-foreground italic">Please wait…</span>
-              )}
-            </div>
-          </>
+      </DialogBody>
+      <DialogFooter>
+        {progress.complete ? (
+          <Button variant="primary" onClick={closeModal}>Done</Button>
+        ) : (
+          <span class="text-sm text-muted-foreground italic">Please wait…</span>
         )}
-
-      </div>
-    </div>
+      </DialogFooter>
+    </Dialog>
   );
 }
 

@@ -5,6 +5,7 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import QRCode from 'qrcode';
 import { useI18n } from '../../../i18n.js';
+import { Banner, Button, Dialog, DialogBody, DialogFooter, Field, Input, Spinner } from '../../ui/index.js';
 
 /**
  * TOTP Setup Modal Component
@@ -24,8 +25,6 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
   const [totpEnabled, setTotpEnabled] = useState(false);
   const canvasRef = useRef(null);
   const { t } = useI18n();
-
-  const stopPropagation = (e) => e.stopPropagation();
 
   const fetchStatus = useCallback(async () => {
     try {
@@ -131,95 +130,69 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="ui-card p-6 max-w-md w-full" onClick={stopPropagation}>
-        <h2 className="text-xl font-bold mb-4">{t('users.mfaSetupNamed', { username: user.username })}</h2>
-
-        {error && (
-          <div className="mb-4 p-3 rounded-lg badge-danger">{error}</div>
-        )}
+    <Dialog size="md" title={t('users.mfaSetupNamed', { username: user.username })} onClose={onClose}
+      dismissOnBackdrop={step !== 'setup'}>
+      <DialogBody className="space-y-4">
+        {error && <Banner tone="danger">{error}</Banner>}
 
         {step === 'loading' && (
-          <div className="text-center py-4">{t('common.loading')}</div>
+          <div className="flex justify-center py-4"><Spinner label={t('common.loading')} /></div>
         )}
 
         {step === 'status' && !totpEnabled && (
-          <div>
-            <p className="mb-4 text-sm text-muted-foreground">
-              {t('users.mfaDescription')}
-            </p>
-            <button className="btn btn-primary w-full" onClick={handleSetup}>
+          <>
+            <p className="text-sm text-muted-foreground">{t('users.mfaDescription')}</p>
+            <Button variant="primary" class="w-full" onClick={handleSetup}>
               {t('users.setupTwoFactorAuthentication')}
-            </button>
-          </div>
+            </Button>
+          </>
         )}
 
         {step === 'status' && totpEnabled && (
-          <div>
-            <div className="mb-4 p-3 rounded-lg badge-success">
-              {t('users.twoFactorEnabled')}
-            </div>
-            <button className="btn btn-danger w-full" onClick={handleDisable}>
+          <>
+            <Banner tone="success">{t('users.twoFactorEnabled')}</Banner>
+            <Button variant="danger" class="w-full" onClick={handleDisable}>
               {t('users.disableTwoFactorAuthentication')}
-            </button>
-          </div>
+            </Button>
+          </>
         )}
 
         {step === 'setup' && (
-          <div>
-            <p className="mb-3 text-sm">
-              {t('users.scanQrCode')}
-            </p>
-            <div className="ui-card flex justify-center mb-3 p-2">
+          <>
+            <p className="text-sm">{t('users.scanQrCode')}</p>
+            <div className="ui-card flex justify-center p-2">
               <canvas ref={canvasRef}></canvas>
             </div>
-            <div className="mb-4">
+            <div>
               <p className="text-xs text-muted-foreground mb-1">{t('users.enterKeyManually')}</p>
               <code className="block p-2 bg-muted text-foreground rounded text-sm font-mono break-all select-all">
                 {secret}
               </code>
             </div>
-            <form onSubmit={handleVerify}>
-              <label className="block text-sm font-medium mb-1">{t('users.enterVerificationCode')}</label>
-              <input
-                type="text"
-                className="input w-full text-center text-xl tracking-widest mb-3"
-                placeholder="000000"
-                value={verifyCode}
-                onChange={(e) => setVerifyCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
-                maxLength="6"
-                autoFocus
-                required
-              />
-              <button
-                type="submit"
-                className="btn btn-primary w-full"
-                disabled={verifyCode.length !== 6}
-              >
+            <form onSubmit={handleVerify} className="space-y-3">
+              <Field label={t('users.enterVerificationCode')} htmlFor="totp-verify-code">
+                <Input id="totp-verify-code" type="text" inputMode="numeric" autoComplete="one-time-code"
+                  class="text-center text-xl tracking-widest" placeholder="000000" value={verifyCode}
+                  onChange={(e) => setVerifyCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                  maxLength="6" autoFocus required />
+              </Field>
+              <Button type="submit" variant="primary" class="w-full" disabled={verifyCode.length !== 6}>
                 {t('users.verifyAndEnable')}
-              </button>
+              </Button>
             </form>
-          </div>
+          </>
         )}
 
         {step === 'enabled' && (
-          <div>
-            <div className="mb-4 p-3 rounded-lg badge-success">
-              {t('users.twoFactorEnabledSuccess')}
-            </div>
-            <p className="mb-4 text-sm text-muted-foreground">
-              {t('users.mfaNowRequired')}
-            </p>
-          </div>
+          <>
+            <Banner tone="success">{t('users.twoFactorEnabledSuccess')}</Banner>
+            <p className="text-sm text-muted-foreground">{t('users.mfaNowRequired')}</p>
+          </>
         )}
-
-        <div className="flex justify-end mt-4">
-          <button className="btn btn-secondary" onClick={onClose}>
-            {step === 'enabled' ? t('common.done') : t('common.close')}
-          </button>
-        </div>
-      </div>
-    </div>
+      </DialogBody>
+      <DialogFooter>
+        <Button onClick={onClose}>{step === 'enabled' ? t('common.done') : t('common.close')}</Button>
+      </DialogFooter>
+    </Dialog>
   );
 }
-

@@ -7,6 +7,7 @@ import { useState, useRef, useEffect } from 'preact/hooks';
 import { getGo2rtcBaseUrl, getGo2rtcBaseUrlSync } from '../../utils/settings-utils.js';
 import { nowMilliseconds } from '../../utils/date-utils.js';
 import { useI18n } from '../../i18n.js';
+import { Button, Dialog, DialogFooter } from '../ui/index.js';
 
 /**
  * ZoneEditor Component
@@ -470,185 +471,159 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
   };
 
   return (
-    <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[60] p-4">
-      <div className="ui-dialog w-full max-w-7xl max-h-[95vh] overflow-hidden flex flex-col">
-        {/* Header */}
-        <div className="flex justify-between items-center p-6 border-b border-border">
-          <div>
-            <h3 className="text-2xl font-bold">{t('zoneEditor.title')}</h3>
-            <p className="text-sm text-muted-foreground mt-1">
-              {t('zoneEditor.subtitle', { streamName })}
-            </p>
-          </div>
-          <button
-            onClick={onClose}
-            className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
-            aria-label={t('common.close')}
-            title={t('common.close')}
-          >
-            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
-
-        {/* Content */}
-        <div className="flex-1 overflow-hidden flex">
-          {/* Canvas Area */}
-          <div className="flex-1 p-6 flex flex-col">
-            <div className="flex-1 relative bg-muted rounded-lg overflow-hidden">
-              {snapshotUrl && (
-                <img
-                  ref={imageRef}
-                  src={snapshotUrl}
-                  alt={t('zoneEditor.streamPreviewAlt')}
-                  className="hidden"
-                  crossOrigin="anonymous"
-                  onLoad={() => {
-                    console.log('✅ Snapshot loaded successfully');
-                    setImageLoaded(true);
-                    setSnapshotError(false);
-                    drawCanvas();
-                  }}
-                  onError={(e) => {
-                    console.error('❌ Failed to load snapshot:', e);
-                    console.error('Snapshot URL was:', snapshotUrl);
-                    setSnapshotError(true);
-                    setImageLoaded(true); // Show canvas anyway
-                  }}
-                />
-              )}
-              <canvas
-                ref={canvasRef}
-                onClick={handleCanvasClick}
-                onMouseDown={handleMouseDown}
-                onMouseMove={handleMouseMove}
-                onMouseUp={handleMouseUp}
-                onMouseLeave={handleMouseUp}
-                className="w-full h-full cursor-crosshair"
-                style={{ display: imageLoaded ? 'block' : 'none', minHeight: '400px' }}
+    <Dialog size="3xl" title={t('zoneEditor.title')} description={t('zoneEditor.subtitle', { streamName })}
+      onClose={onClose} closeOnEscape={false}>
+      {/* Content */}
+      <div className="flex-1 overflow-hidden flex">
+        {/* Canvas Area */}
+        <div className="flex-1 p-6 flex flex-col">
+          <div className="flex-1 relative bg-muted rounded-lg overflow-hidden">
+            {snapshotUrl && (
+              <img
+                ref={imageRef}
+                src={snapshotUrl}
+                alt={t('zoneEditor.streamPreviewAlt')}
+                className="hidden"
+                crossOrigin="anonymous"
+                onLoad={() => {
+                  console.log('✅ Snapshot loaded successfully');
+                  setImageLoaded(true);
+                  setSnapshotError(false);
+                  drawCanvas();
+                }}
+                onError={(e) => {
+                  console.error('❌ Failed to load snapshot:', e);
+                  console.error('Snapshot URL was:', snapshotUrl);
+                  setSnapshotError(true);
+                  setImageLoaded(true); // Show canvas anyway
+                }}
               />
-              {!imageLoaded && (
-                <div className="absolute inset-0 flex items-center justify-center flex-col space-y-2">
-                  <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
-                  <p className="text-muted-foreground">{t('zoneEditor.loadingSnapshot')}</p>
-                  <p className="text-xs text-muted-foreground">{t('zoneEditor.usingGo2rtcSnapshotApi')}</p>
-                </div>
-              )}
-              {imageLoaded && snapshotError && (
-                <div className="absolute top-4 left-4 bg-warning-muted border border-warning text-warning-muted-foreground px-3 py-2 rounded text-sm">
-                  ⚠️ {t('zoneEditor.snapshotUnavailable')}
-                </div>
-              )}
-            </div>
-
-            {/* Toolbar */}
-            <div className="mt-4 flex items-center justify-between bg-muted p-3 rounded-lg">
-              <div className="flex space-x-2">
-                <button
-                  onClick={() => setEditMode('draw')}
-                  type="button"
-                  className="btn btn-sm"
-                  aria-pressed={editMode === 'draw'}
-                >
-                  {t('zoneEditor.drawZone')}
-                </button>
-                <button
-                  onClick={() => setEditMode('edit')}
-                  type="button"
-                  className="btn btn-sm"
-                  aria-pressed={editMode === 'edit'}
-                >
-                  {t('zoneEditor.selectZone')}
-                </button>
-                <button
-                  onClick={() => setEditMode('delete')}
-                  type="button"
-                  className="btn btn-sm"
-                  aria-pressed={editMode === 'delete'}
-                >
-                  {t('common.delete')}
-                </button>
+            )}
+            <canvas
+              ref={canvasRef}
+              onClick={handleCanvasClick}
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseUp={handleMouseUp}
+              onMouseLeave={handleMouseUp}
+              className="w-full h-full cursor-crosshair"
+              style={{ display: imageLoaded ? 'block' : 'none', minHeight: '400px' }}
+            />
+            {!imageLoaded && (
+              <div className="absolute inset-0 flex items-center justify-center flex-col space-y-2">
+                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary"></div>
+                <p className="text-muted-foreground">{t('zoneEditor.loadingSnapshot')}</p>
+                <p className="text-xs text-muted-foreground">{t('zoneEditor.usingGo2rtcSnapshotApi')}</p>
               </div>
-              
-              {currentZone && (
-                <div className="flex space-x-2">
-                  <button onClick={completeZone} className="btn btn-success">
-                    {t('zoneEditor.completeZoneWithPoints', { count: currentZone.polygon.length })}
-                  </button>
-                  <button onClick={cancelZone} className="btn btn-secondary">
-                    {t('common.cancel')}
-                  </button>
-                </div>
-              )}
-            </div>
+            )}
+            {imageLoaded && snapshotError && (
+              <div className="absolute top-4 left-4 bg-warning-muted border border-warning text-warning-muted-foreground px-3 py-2 rounded text-sm">
+                ⚠️ {t('zoneEditor.snapshotUnavailable')}
+              </div>
+            )}
           </div>
 
-          {/* Sidebar - Zone List */}
-          <div className="w-80 border-l border-border p-6 overflow-y-auto">
-            <h4 className="font-semibold mb-4">{t('zoneEditor.zonesCount', { count: zoneList.length })}</h4>
-            
-            {zoneList.length === 0 && (
-              <p className="text-sm text-muted-foreground">
-                {t('zoneEditor.noZonesDefined')}
-              </p>
-            )}
-
-            {zoneList.map((zone, index) => (
-              <div
-                key={zone.id}
-                className={`mb-3 p-3 rounded border ${
-                  index === selectedZoneIndex ? 'border-primary bg-primary/10' : 'border-border'
-                }`}
-                onClick={() => setSelectedZoneIndex(index)}
+          {/* Toolbar */}
+          <div className="mt-4 flex items-center justify-between bg-muted p-3 rounded-lg">
+            <div className="flex space-x-2">
+              <button
+                onClick={() => setEditMode('draw')}
+                type="button"
+                className="btn btn-sm"
+                aria-pressed={editMode === 'draw'}
               >
-                <input
-                  type="text"
-                  value={zone.name}
-                  onChange={(e) => updateZoneProperty(index, 'name', e.target.value)}
-                  className="input input-sm w-full mb-2"
-                  placeholder={t('zoneEditor.zoneNamePlaceholder')}
-                />
-                
-                <div className="flex items-center space-x-2 mb-2">
-                  <label className="text-sm">{t('zoneEditor.color')}</label>
-                  <input
-                    type="color"
-                    value={zone.color || '#3b82f6'}
-                    onChange={(e) => updateZoneProperty(index, 'color', e.target.value)}
-                    className="w-12 h-8 rounded cursor-pointer"
-                  />
-                </div>
-
-                <div className="flex items-center space-x-2 mb-2">
-                  <input
-                    type="checkbox"
-                    checked={zone.enabled}
-                    onChange={(e) => updateZoneProperty(index, 'enabled', e.target.checked)}
-                    id={`zone-enabled-${index}`}
-                  />
-                  <label htmlFor={`zone-enabled-${index}`} className="text-sm">{t('common.enabled')}</label>
-                </div>
-
-                <p className="text-xs text-muted-foreground">
-                  {t('zoneEditor.pointsCount', { count: zone.polygon.length })}
-                </p>
+                {t('zoneEditor.drawZone')}
+              </button>
+              <button
+                onClick={() => setEditMode('edit')}
+                type="button"
+                className="btn btn-sm"
+                aria-pressed={editMode === 'edit'}
+              >
+                {t('zoneEditor.selectZone')}
+              </button>
+              <button
+                onClick={() => setEditMode('delete')}
+                type="button"
+                className="btn btn-sm"
+                aria-pressed={editMode === 'delete'}
+              >
+                {t('common.delete')}
+              </button>
+            </div>
+            
+            {currentZone && (
+              <div className="flex space-x-2">
+                <button onClick={completeZone} className="btn btn-success">
+                  {t('zoneEditor.completeZoneWithPoints', { count: currentZone.polygon.length })}
+                </button>
+                <button onClick={cancelZone} className="btn btn-secondary">
+                  {t('common.cancel')}
+                </button>
               </div>
-            ))}
+            )}
           </div>
         </div>
 
-        {/* Footer */}
-        <div className="flex justify-end space-x-3 p-6 border-t border-border">
-          <button onClick={onClose} className="btn btn-secondary">
-            {t('common.cancel')}
-          </button>
-          <button onClick={handleSave} className="btn btn-primary">
-            {t('zoneEditor.saveZones')}
-          </button>
+        {/* Sidebar - Zone List */}
+        <div className="w-80 border-l border-border p-6 overflow-y-auto">
+          <h4 className="font-semibold mb-4">{t('zoneEditor.zonesCount', { count: zoneList.length })}</h4>
+          
+          {zoneList.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              {t('zoneEditor.noZonesDefined')}
+            </p>
+          )}
+
+          {zoneList.map((zone, index) => (
+            <div
+              key={zone.id}
+              className={`mb-3 p-3 rounded border ${
+                index === selectedZoneIndex ? 'border-primary bg-primary/10' : 'border-border'
+              }`}
+              onClick={() => setSelectedZoneIndex(index)}
+            >
+              <input
+                type="text"
+                value={zone.name}
+                onChange={(e) => updateZoneProperty(index, 'name', e.target.value)}
+                className="input input-sm w-full mb-2"
+                placeholder={t('zoneEditor.zoneNamePlaceholder')}
+              />
+              
+              <div className="flex items-center space-x-2 mb-2">
+                <label className="text-sm">{t('zoneEditor.color')}</label>
+                <input
+                  type="color"
+                  value={zone.color || '#3b82f6'}
+                  onChange={(e) => updateZoneProperty(index, 'color', e.target.value)}
+                  className="w-12 h-8 rounded cursor-pointer"
+                />
+              </div>
+
+              <div className="flex items-center space-x-2 mb-2">
+                <input
+                  type="checkbox"
+                  checked={zone.enabled}
+                  onChange={(e) => updateZoneProperty(index, 'enabled', e.target.checked)}
+                  id={`zone-enabled-${index}`}
+                />
+                <label htmlFor={`zone-enabled-${index}`} className="text-sm">{t('common.enabled')}</label>
+              </div>
+
+              <p className="text-xs text-muted-foreground">
+                {t('zoneEditor.pointsCount', { count: zone.polygon.length })}
+              </p>
+            </div>
+          ))}
         </div>
       </div>
-    </div>
+
+      <DialogFooter>
+        <Button onClick={onClose}>{t('common.cancel')}</Button>
+        <Button variant="primary" onClick={handleSave}>{t('zoneEditor.saveZones')}</Button>
+      </DialogFooter>
+    </Dialog>
   );
 }
 

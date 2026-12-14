@@ -19,6 +19,7 @@ import {
   joinTagList,
   parseTagList,
 } from '../../utils/building-hierarchy.js';
+import { Badge, Button, ConfirmDialog, Dialog, DialogBody, DialogFooter } from '../ui/index.js';
 
 const hasTag = (value, tag) => parseTagList(value).includes(tag);
 
@@ -218,33 +219,14 @@ function AccessGroupModal({
 
   const selectedItems = items.filter((item) => selectedIds.has(String(item.__group_key)));
 
-  return (
-    <div
-      className="fixed inset-0 z-50 bg-black/55 p-4 overflow-y-auto"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="ui-dialog mx-auto my-8 w-full max-w-6xl overflow-hidden">
-        <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-5">
-          <div>
-            <h3 className="text-xl font-semibold">
-              {initialGroupTag
-                ? (mode === 'camera' ? t('cameraAccess.editCameraScope') : t('cameraAccess.editUserAccessGroup'))
-                : (mode === 'camera' ? t('cameraAccess.createCameraGroup') : t('cameraAccess.createUserGroup'))}
-            </h3>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {mode === 'camera'
-                ? t('cameraAccess.cameraGroupHelp')
-                : t('cameraAccess.userGroupHelp')}
-            </p>
-          </div>
-          <button type="button" className="btn btn-ghost btn-circle btn-sm text-lg leading-none" onClick={onClose}>
-            ×
-          </button>
-        </div>
+  const editorTitle = initialGroupTag
+    ? (mode === 'camera' ? t('cameraAccess.editCameraScope') : t('cameraAccess.editUserAccessGroup'))
+    : (mode === 'camera' ? t('cameraAccess.createCameraGroup') : t('cameraAccess.createUserGroup'));
 
-        <form onSubmit={handleSubmit} className="p-6">
+  return (
+    <Dialog as="form" size="full" title={editorTitle} onSubmit={handleSubmit} onClose={onClose} dismissOnBackdrop
+      description={mode === 'camera' ? t('cameraAccess.cameraGroupHelp') : t('cameraAccess.userGroupHelp')}>
+        <DialogBody>
           <div className="grid gap-4 md:grid-cols-[1fr_280px]">
             <div>
               {mode === 'user' && (
@@ -406,27 +388,24 @@ function AccessGroupModal({
           {selectedItems.length > 0 && (
             <div className="mt-4 flex flex-wrap gap-2">
               {selectedItems.slice(0, 8).map((item) => (
-                <span key={String(item.__group_key)} className="badge-info">
+                <Badge key={String(item.__group_key)} tone="info">
                   {mode === 'camera' ? item.name : item.username}
-                </span>
+                </Badge>
               ))}
               {selectedItems.length > 8 && (
-                <span className="badge-info">+{selectedItems.length - 8}</span>
+                <Badge tone="info">+{selectedItems.length - 8}</Badge>
               )}
             </div>
           )}
 
-          <div className="mt-6 flex items-center justify-end gap-3">
-            <button type="button" className="btn btn-secondary" onClick={onClose}>
-              {t('common.cancel')}
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={isSaving}>
-              {isSaving ? t('common.saving') : t('cameraAccess.saveGroup')}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        </DialogBody>
+        <DialogFooter>
+          <Button onClick={onClose}>{t('common.cancel')}</Button>
+          <Button type="submit" variant="primary" loading={isSaving} disabled={isSaving}>
+            {isSaving ? t('common.saving') : t('cameraAccess.saveGroup')}
+          </Button>
+        </DialogFooter>
+    </Dialog>
   );
 }
 
@@ -439,44 +418,19 @@ function AccessGroupDeleteDialog({ state, onClose, onConfirm, isDeleting }) {
     : t('cameraAccess.userCount').toLowerCase();
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !isDeleting) onClose();
-      }}
-    >
-      <div className="ui-dialog w-full max-w-lg">
-        <div className="border-b border-border px-6 py-5">
-          <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            {t('cameraAccess.deleteGroup')}
-          </div>
-          <h3 className="mt-1 text-lg font-semibold">
-            {state.label}
-          </h3>
-        </div>
-        <div className="space-y-4 px-6 py-5">
-          <p className="text-sm text-muted-foreground">
-            {state.mode === 'camera'
-              ? t('cameraAccess.deleteCameraGroupImpact', { count: state.memberCount, memberLabel })
-              : t('cameraAccess.deleteUserGroupImpact', { count: state.memberCount, memberLabel })}
-          </p>
-          <div className="rounded-lg border border-border bg-muted/20 p-4">
-            <div className="text-xs uppercase tracking-wide text-muted-foreground">
-              {t('cameraAccess.accessTag')}
-            </div>
-            <div className="mt-1 break-all font-mono text-xs">{state.tag}</div>
-          </div>
-        </div>
-        <div className="flex justify-end gap-3 border-t border-border px-6 py-4">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={isDeleting}>
-            {t('common.cancel')}
-          </button>
-          <button type="button" className="btn btn-danger" onClick={onConfirm} disabled={isDeleting}>
-            {isDeleting ? t('common.deleting') : t('cameraAccess.deleteGroup')}
-          </button>
-        </div>
+    <ConfirmDialog tone="danger" title={`${t('cameraAccess.deleteGroup')}: ${state.label}`} busy={isDeleting}
+      confirmLabel={isDeleting ? t('common.deleting') : t('cameraAccess.deleteGroup')} cancelLabel={t('common.cancel')}
+      onConfirm={onConfirm} onClose={onClose}>
+      <p>
+        {state.mode === 'camera'
+          ? t('cameraAccess.deleteCameraGroupImpact', { count: state.memberCount, memberLabel })
+          : t('cameraAccess.deleteUserGroupImpact', { count: state.memberCount, memberLabel })}
+      </p>
+      <div className="rounded-lg border border-border bg-muted/20 p-3">
+        <div className="text-xs uppercase tracking-wide">{t('cameraAccess.accessTag')}</div>
+        <div className="mt-1 break-all font-mono text-xs text-foreground">{state.tag}</div>
       </div>
-    </div>
+    </ConfirmDialog>
   );
 }
 

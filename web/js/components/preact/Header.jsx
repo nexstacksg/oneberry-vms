@@ -6,7 +6,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'preact/hooks';
 import { pickLiveLayoutExtras, pickTileQuality } from '../../utils/live-layout-extras.js';
 import { Fragment } from 'preact';
-import { createPortal, memo } from 'preact/compat';
+import { memo } from 'preact/compat';
 import {VERSION} from '../../version.js';
 import { fetchJSON, queryClient, useQuery } from '../../query-client.js';
 import { getSettings } from '../../utils/settings-utils.js';
@@ -20,7 +20,7 @@ import { matchCameraSearch, parseCameraSearch } from '../../utils/camera-search-
 import { preloadLiveSnapshots, startLiveWarmup } from '../../utils/live-warmup.js';
 import { useI18n } from '../../i18n.js';
 import LanguageSelector from './common/LanguageSelector.jsx';
-import { ThemeToggle } from '../ui/index.js';
+import { Button, Checkbox, Dialog, DialogBody, DialogFooter, Input, ThemeToggle } from '../ui/index.js';
 
 const navIcons = {
   'nav-live': (
@@ -2520,20 +2520,12 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         message={`Delete the folder "${folderToDelete?.name || ''}"?`}
         confirmLabel="Delete"
       />
-      {folderPicker && createPortal(
-        <div
-          className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-          data-keyboard-nav-preserve
-          onClick={(event) => { if (event.target === event.currentTarget) setFolderPicker(null); }}
-        >
-          <div className="ui-dialog p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">
-            <h3 id="folder-picker-title" className="text-base font-semibold mb-1">
-              Move cameras to "{cameraFolders.find((folder) => folder.id === folderPicker.folderId)?.name}"
-            </h3>
-            <p className="text-sm text-muted-foreground mb-4">
-              Checked cameras are shown in this folder. A camera can only be in one folder.
-            </p>
-            <div className="max-h-72 overflow-y-auto border border-border rounded-md divide-y divide-border">
+      {folderPicker && (
+        <Dialog portal size="md" data-testid="folder-picker" dismissOnBackdrop onClose={() => setFolderPicker(null)}
+          title={`Move cameras to "${cameraFolders.find((folder) => folder.id === folderPicker.folderId)?.name}"`}
+          description="Checked cameras are shown in this folder. A camera can only be in one folder.">
+          <DialogBody>
+            <div className="border border-border rounded-md divide-y divide-border">
               {sidebarCameraList.length === 0 && (
                 <div className="p-3 text-sm text-muted-foreground">No cameras</div>
               )}
@@ -2544,8 +2536,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
                 const checked = folderPicker.selected.has(stream.name);
                 return (
                   <label key={stream.name} className="flex items-center gap-3 px-3 py-2 text-sm cursor-pointer hover:bg-muted">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={checked}
                       onChange={() => setFolderPicker((current) => {
                         const selected = new Set(current.selected);
@@ -2563,27 +2554,14 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
                 );
               })}
             </div>
-            <div className="flex justify-end gap-3 mt-5">
-              <button
-                type="button"
-                className="px-4 py-2 border border-border rounded-md text-sm font-medium hover:bg-muted transition-colors"
-                onClick={() => setFolderPicker(null)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={saveFolderCameraPicker}
-              >
-                Save
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
+          </DialogBody>
+          <DialogFooter>
+            <Button onClick={() => setFolderPicker(null)}>Cancel</Button>
+            <Button variant="primary" onClick={saveFolderCameraPicker}>Save</Button>
+          </DialogFooter>
+        </Dialog>
       )}
-      {layoutCameraPicker && createPortal((() => {
+      {layoutCameraPicker && (() => {
         const inLayout = layoutCameraPicker.existing;
         const terms = parseCameraSearch(layoutCameraPicker.search);
         const shown = terms.length > 0
@@ -2591,20 +2569,11 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           : sidebarCameraList;
         const close = () => setLayoutCameraPicker(null);
         return (
-          <div
-            className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-            data-keyboard-nav-preserve
-            data-testid="layout-camera-picker"
-            onClick={(event) => { if (event.target === event.currentTarget) close(); }}
-            onKeyDown={(event) => { if (event.key === 'Escape') close(); }}
-          >
-            <div className="ui-dialog p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="layout-camera-picker-title">
-              <h3 id="layout-camera-picker-title" className="text-base font-semibold mb-3">
-                {layoutCameraPicker.title ? `Add cameras to "${layoutCameraPicker.title}"` : 'Add cameras to layout'}
-              </h3>
-              <input
+          <Dialog portal size="md" data-testid="layout-camera-picker" dismissOnBackdrop onClose={close}
+            title={layoutCameraPicker.title ? `Add cameras to "${layoutCameraPicker.title}"` : 'Add cameras to layout'}>
+            <DialogBody className="space-y-3">
+              <Input
                 type="search"
-                className="input w-full mb-3"
                 placeholder="Search cameras"
                 aria-label="Search cameras"
                 autoFocus
@@ -2614,7 +2583,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
                   setLayoutCameraPicker((current) => (current ? { ...current, search } : current));
                 }}
               />
-              <div className="max-h-72 overflow-y-auto border border-border rounded-md divide-y divide-border">
+              <div className="border border-border rounded-md divide-y divide-border">
                 {shown.length === 0 && (
                   <div className="p-3 text-sm text-muted-foreground">
                     {sidebarCameraList.length === 0 ? 'No cameras' : `No cameras match "${layoutCameraPicker.search.trim()}"`}
@@ -2627,8 +2596,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
                       key={stream.name}
                       className={`flex items-center gap-3 px-3 py-2 text-sm ${already ? 'opacity-60' : 'cursor-pointer hover:bg-muted'}`}
                     >
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={already || layoutCameraPicker.selected.has(stream.name)}
                         disabled={already}
                         onChange={() => setLayoutCameraPicker((current) => {
@@ -2644,28 +2612,19 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
                   );
                 })}
               </div>
-              <div className="flex items-center justify-end gap-3 mt-5">
-                <span className="flex-1 text-sm text-muted-foreground">{layoutCameraPicker.selected.size} selected</span>
-                <button
-                  type="button"
-                  className="px-4 py-2 border border-border rounded-md text-sm font-medium hover:bg-muted transition-colors"
-                  onClick={close}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={layoutCameraPicker.selected.size === 0}
-                  onClick={saveLayoutCameraPicker}
-                >
+            </DialogBody>
+            <DialogFooter align="between">
+              <span className="text-sm text-muted-foreground">{layoutCameraPicker.selected.size} selected</span>
+              <div className="flex gap-3">
+                <Button onClick={close}>Cancel</Button>
+                <Button variant="primary" disabled={layoutCameraPicker.selected.size === 0} onClick={saveLayoutCameraPicker}>
                   Add
-                </button>
+                </Button>
               </div>
-            </div>
-          </div>
+            </DialogFooter>
+          </Dialog>
         );
-      })(), document.body)}
+      })()}
       {isProfileModalOpen && currentUser && (
         <EditUserModal
           currentUser={currentUser}

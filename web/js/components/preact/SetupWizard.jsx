@@ -11,6 +11,7 @@
 
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
+import { Button, Dialog, DialogBody } from '../ui/index.js';
 
 const MAX_STREAMS_DEFAULT = 128;
 
@@ -284,8 +285,8 @@ export function SetupWizard({ onClose }) {
   const isConfirmStep  = step === TOTAL_STEPS - 1;
 
   return (
-    <div data-testid="setup-wizard" class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div class="ui-dialog w-full max-w-lg p-8">
+    <Dialog data-testid="setup-wizard" size="md" header={false} aria-label="Setup wizard">
+      <DialogBody class="p-8">
         {step === 0 && <WelcomeStep />}
         {step === 1 && <StorageStep     form={form} onChange={handleChange} />}
         {step === 2 && <PerformanceStep form={form} onChange={handleChange} cpuCores={cpuCores} />}
@@ -295,36 +296,21 @@ export function SetupWizard({ onClose }) {
 
         <div class={`mt-6 flex ${step > 0 && !isConfirmStep ? 'justify-between' : 'justify-end'}`}>
           {step > 0 && !isConfirmStep && (
-            <button
-              class="px-4 py-2 rounded border border-input text-foreground hover:bg-accent transition-colors"
-              onClick={() => setStep(s => s - 1)}
-              disabled={saving}
-            >
-              Back
-            </button>
+            <Button onClick={() => setStep(s => s - 1)} disabled={saving}>Back</Button>
           )}
           {!isConfirmStep && (
-            <button
-              class="btn btn-primary"
-              onClick={handleNext}
-              disabled={saving}
-            >
+            <Button variant="primary" onClick={handleNext} loading={saving} disabled={saving}>
               {saving ? 'Saving…' : isLastDataStep ? 'Save & Continue' : 'Next →'}
-            </button>
+            </Button>
           )}
           {isConfirmStep && (
-            <button
-              class="btn btn-primary"
-              onClick={handleComplete}
-            >
-              Go to Dashboard
-            </button>
+            <Button variant="primary" onClick={handleComplete}>Go to Dashboard</Button>
           )}
         </div>
 
         {!isConfirmStep && (
           <p class="text-center mt-4 text-xs text-muted-foreground">
-            <button class="underline hover:text-foreground" onClick={async () => {
+            <button type="button" class="underline hover:text-foreground" onClick={async () => {
               await fetch('/api/setup/status', { method: 'POST' }).catch(() => {});
               onClose();
             }}>
@@ -332,7 +318,7 @@ export function SetupWizard({ onClose }) {
             </button>
           </p>
         )}
-      </div>
-    </div>
+      </DialogBody>
+    </Dialog>
   );
 }

@@ -1,8 +1,5 @@
 import { useI18n } from '../../../i18n.js';
-
-/**
- * Delete User Modal Component
- */
+import { ConfirmDialog } from '../../ui/index.js';
 
 /**
  * Delete User Modal Component
@@ -15,41 +12,10 @@ import { useI18n } from '../../../i18n.js';
 export function DeleteUserModal({ currentUser, handleDeleteUser, onClose }) {
   const { t } = useI18n();
 
-  // Direct delete handler
-  const handleDeleteClick = (e) => {
-    e.stopPropagation(); // Stop event from bubbling up
-    handleDeleteUser();
-  };
-
-  // Stop click propagation on modal content
-  const stopPropagation = (e) => {
-    e.stopPropagation();
-  };
-
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="ui-card p-6 max-w-md w-full" onClick={stopPropagation}>
-        <h2 className="text-xl font-bold mb-4">{t('users.deleteUser')}</h2>
-
-        <p className="mb-6">
-          {t('users.deleteUserConfirmation', { username: currentUser.username })}
-        </p>
-
-        <div className="flex justify-end">
-          <button
-            className="btn btn-secondary mr-2"
-            onClick={onClose}
-          >
-            {t('common.cancel')}
-          </button>
-          <button
-            className="btn btn-danger"
-            onClick={handleDeleteClick}
-          >
-            {t('users.deleteUser')}
-          </button>
-        </div>
-      </div>
-    </div>
+    <ConfirmDialog tone="danger" title={t('users.deleteUser')} confirmLabel={t('users.deleteUser')}
+      cancelLabel={t('common.cancel')} onConfirm={() => handleDeleteUser()} onClose={onClose}>
+      <p>{t('users.deleteUserConfirmation', { username: currentUser.username })}</p>
+    </ConfirmDialog>
   );
 }

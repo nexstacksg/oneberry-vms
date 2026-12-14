@@ -1,4 +1,6 @@
+import { useState } from 'preact/hooks';
 import { cx } from './cx.js';
+import { Icon } from './Icon.jsx';
 
 /**
  * Field: label + control + hint or error, laid out the same everywhere.
@@ -67,5 +69,20 @@ export function Switch({ label, className, class: klass, ...rest }) {
       {toggle}
       <span>{label}</span>
     </label>
+  );
+}
+
+/** PasswordInput: a password field with a show/hide button. Takes Input's props. */
+export function PasswordInput({ disabled, placeholder = 'Password', autoComplete = 'new-password', className, class: klass, ...rest }) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div class="relative">
+      <Input type={visible ? 'text' : 'password'} class={cx('pr-10', klass, className)} placeholder={placeholder}
+        autoComplete={autoComplete} disabled={disabled} {...rest} />
+      <button type="button" class="absolute inset-y-0 right-0 px-3 text-muted-foreground hover:text-foreground disabled:opacity-50"
+        onClick={() => setVisible((shown) => !shown)} disabled={disabled} aria-label={visible ? 'Hide password' : 'Show password'}>
+        <Icon name={visible ? 'eyeOff' : 'eye'} />
+      </button>
+    </div>
   );
 }

@@ -3,6 +3,7 @@
  */
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
+import { Banner, Button, Dialog, DialogBody, DialogFooter, Field, Icon, Input, ProgressBar, Radio } from '../ui/index.js';
 
 /**
  * Sequential download: trigger one download per recording with a small delay.
@@ -127,26 +128,20 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
   const pct = progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
   return (
-    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div class="ui-dialog w-full max-w-md p-6">
-        <h2 class="text-lg font-semibold mb-4">Download Selected Recordings</h2>
-        <p class="text-sm text-muted-foreground mb-4">
-          {selected.length} recording{selected.length !== 1 ? 's' : ''} selected
-        </p>
-
+    <Dialog size="md" title="Download Selected Recordings" onClose={busy ? undefined : onClose}
+      description={`${selected.length} recording${selected.length !== 1 ? 's' : ''} selected`}>
+      <DialogBody class="space-y-5">
         {/* Mode selector */}
-        <div class="flex flex-col gap-3 mb-5">
+        <div class="flex flex-col gap-3">
           <label class="flex items-start gap-3 cursor-pointer">
-            <input type="radio" name="dl-mode" value="zip" checked={mode === 'zip'}
-              onChange={() => setMode('zip')} class="radio radio-sm mt-0.5" />
+            <Radio name="dl-mode" value="zip" checked={mode === 'zip'} onChange={() => setMode('zip')} class="mt-0.5" disabled={busy} />
             <div>
               <div class="font-medium text-sm">ZIP archive (recommended)</div>
               <div class="text-xs text-muted-foreground">All files packaged into a single .zip</div>
             </div>
           </label>
           <label class="flex items-start gap-3 cursor-pointer">
-            <input type="radio" name="dl-mode" value="sequential" checked={mode === 'sequential'}
-              onChange={() => setMode('sequential')} class="radio radio-sm mt-0.5" />
+            <Radio name="dl-mode" value="sequential" checked={mode === 'sequential'} onChange={() => setMode('sequential')} class="mt-0.5" disabled={busy} />
             <div>
               <div class="font-medium text-sm">Sequential downloads</div>
               <div class="text-xs text-muted-foreground">Each file downloaded separately (browser may block multiple tabs)</div>
@@ -154,60 +149,32 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
           </label>
         </div>
 
-        {/* ZIP filename input */}
         {mode === 'zip' && (
-          <div class="mb-5">
-            <label class="block text-sm font-medium mb-1">ZIP filename</label>
-            <input
-              type="text"
-              value={zipName}
-              onInput={e => setZipName(e.target.value)}
-              placeholder="recordings.zip"
-              class="input w-full"
-              style={{ focusRingColor: 'hsl(var(--primary))' }}
-              disabled={busy}
-            />
-          </div>
+          <Field label="ZIP filename" htmlFor="batch-download-zip-name">
+            <Input id="batch-download-zip-name" type="text" value={zipName} onInput={e => setZipName(e.target.value)}
+              placeholder="recordings.zip" disabled={busy} />
+          </Field>
         )}
 
-        {/* Progress bar */}
         {busy && (
-          <div class="mb-4">
+          <div>
             <div class="flex justify-between text-xs text-muted-foreground mb-1">
               <span>{mode === 'zip' ? 'Building ZIP…' : 'Downloading…'}</span>
               <span>{progress.current} / {progress.total}</span>
             </div>
-            <div class="h-2 bg-muted rounded-full overflow-hidden">
-              <div class="h-2 rounded-full transition-all"
-                style={{ width: `${pct}%`, backgroundColor: 'hsl(var(--primary))' }} />
-            </div>
+            <ProgressBar value={pct} label="Download progress" />
           </div>
         )}
 
-        {/* Error */}
-        {error && (
-          <p class="text-sm text-destructive mb-3">{error}</p>
-        )}
-
-        {/* Actions */}
-        <div class="flex justify-end gap-3">
-          <button
-            class="px-4 py-2 rounded text-sm hover:bg-muted/70 transition-colors text-muted-foreground"
-            onClick={onClose}
-            disabled={busy}
-          >
-            Cancel
-          </button>
-          <button
-            class="btn btn-primary"
-            onClick={handleDownload}
-            disabled={busy || selected.length === 0}
-          >
-            {busy ? 'Working…' : 'Download'}
-          </button>
-        </div>
-      </div>
-    </div>
+        {error && <Banner tone="danger">{error}</Banner>}
+      </DialogBody>
+      <DialogFooter>
+        <Button variant="ghost" onClick={onClose} disabled={busy}>Cancel</Button>
+        <Button variant="primary" icon={<Icon name="download" />} loading={busy} onClick={handleDownload}
+          disabled={busy || selected.length === 0}>
+          {busy ? 'Working…' : 'Download'}
+        </Button>
+      </DialogFooter>
+    </Dialog>
   );
 }
-

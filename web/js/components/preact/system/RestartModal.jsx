@@ -3,9 +3,9 @@
  * A styled modal for confirming and showing restart progress
  */
 
-import { useState, useEffect, useRef } from 'preact/hooks';
-import { createPortal } from 'preact/compat';
+import { useState, useEffect } from 'preact/hooks';
 import { useI18n } from '../../../i18n.js';
+import { Button, ConfirmDialog, Dialog, DialogBody, Spinner } from '../../ui/index.js';
 
 /**
  * RestartModal component
@@ -17,24 +17,11 @@ import { useI18n } from '../../../i18n.js';
  * @returns {JSX.Element} RestartModal component
  */
 export function RestartModal({ isOpen, onClose, onConfirm, isRestarting }) {
-  const modalRef = useRef(null);
   const [reconnectAttempts, setReconnectAttempts] = useState(0);
   const [reconnectStatus, setReconnectStatus] = useState('');
   const [serverDown, setServerDown] = useState(false);
   const maxReconnectAttempts = 60; // Try for up to 2 minutes (2s intervals)
   const { t } = useI18n();
-
-  // Handle escape key (only when not restarting)
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isOpen && !isRestarting) {
-        onClose();
-      }
-    };
-
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isRestarting, onClose]);
 
   // Handle reconnection attempts after restart
   useEffect(() => {
@@ -117,91 +104,36 @@ export function RestartModal({ isOpen, onClose, onConfirm, isRestarting }) {
     };
   }, [isRestarting, reconnectAttempts, serverDown, t]);
 
-  // Handle background click (only when not restarting)
-  const handleBackgroundClick = (e) => {
-    if (e.target === e.currentTarget && !isRestarting) {
-      onClose();
-    }
-  };
-
   if (!isOpen) return null;
 
-  return createPortal(
-    <div
-      ref={modalRef}
-      className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
-      onClick={handleBackgroundClick}
-    >
-      <div className="ui-dialog p-6 max-w-md w-full mx-4 transform transition-all duration-300 ease-out">
-        {!isRestarting ? (
-          // Confirmation state
-          <>
-            <div className="flex items-center mb-4">
-              <div className="flex-shrink-0 w-12 h-12 rounded-full bg-warning-muted flex items-center justify-center mr-4">
-                <svg className="w-6 h-6 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                </svg>
-              </div>
-              <div>
-                <h3 className="text-lg font-semibold">{t('system.restartLightNvr')}</h3>
-                <p className="text-sm text-muted-foreground">{t('system.restartServiceDescription')}</p>
-              </div>
-            </div>
+  if (!isRestarting) {
+    return (
+      <ConfirmDialog portal tone="warning" icon="refresh" title={t('system.restartLightNvr')}
+        confirmLabel={t('system.restart')} cancelLabel={t('common.cancel')} onConfirm={onConfirm} onClose={onClose}>
+        <p class="font-medium text-foreground">{t('system.restartServiceDescription')}</p>
+        <p>{t('system.restartConfirmation')}</p>
+      </ConfirmDialog>
+    );
+  }
 
-            <p className="text-muted-foreground mb-6">
-              {t('system.restartConfirmation')}
-            </p>
-
-            <div className="flex justify-end space-x-3">
-              <button
-                className="px-4 py-2 bg-muted text-muted-foreground rounded-md hover:bg-muted/80 transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-muted"
-                onClick={onClose}
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                className="btn btn-warning"
-                onClick={onConfirm}
-              >
-                {t('system.restart')}
-              </button>
-            </div>
-          </>
-        ) : (
-          // Restarting state
-          <>
-            <div className="flex flex-col items-center py-4">
-              {/* Spinner */}
-              <div className="relative w-16 h-16 mb-6">
-                <div className="absolute inset-0 border-4 border-primary/20 rounded-full"></div>
-                <div className="absolute inset-0 border-4 border-transparent border-t-primary rounded-full animate-spin"></div>
-              </div>
-
-              <h3 className="text-lg font-semibold mb-2">{t('system.restartingLightNvr')}</h3>
-              <p className="text-sm text-muted-foreground text-center mb-2">
-                {reconnectStatus || t('system.initiatingRestart')}
-              </p>
-
-              {!serverDown && (
-                <p className="text-xs text-muted-foreground/70 text-center mb-4">
-                  {t('system.restartMayTakeOneToTwoMinutes')}
-                </p>
-              )}
-
-              {reconnectAttempts >= maxReconnectAttempts && (
-                <button
-                  className="btn btn-primary mt-4"
-                  onClick={() => window.location.reload()}
-                >
-                  {t('system.refreshPage')}
-                </button>
-              )}
-            </div>
-          </>
+  // Restarting: cannot be closed until the server is back (the page reloads)
+  return (
+    <Dialog portal size="md" header={false} aria-label={t('system.restartingLightNvr')}>
+      <DialogBody class="flex flex-col items-center py-8 text-center">
+        <Spinner size="lg" class="mb-6 text-primary" />
+        <h3 class="text-lg font-semibold mb-2">{t('system.restartingLightNvr')}</h3>
+        <p class="text-sm text-muted-foreground mb-2" role="status">
+          {reconnectStatus || t('system.initiatingRestart')}
+        </p>
+        {!serverDown && (
+          <p class="text-xs text-muted-foreground/70">{t('system.restartMayTakeOneToTwoMinutes')}</p>
         )}
-      </div>
-    </div>,
-    document.body
+        {reconnectAttempts >= maxReconnectAttempts && (
+          <Button variant="primary" class="mt-6" onClick={() => window.location.reload()}>
+            {t('system.refreshPage')}
+          </Button>
+        )}
+      </DialogBody>
+    </Dialog>
   );
 }
-

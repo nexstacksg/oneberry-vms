@@ -4,17 +4,10 @@
 
 import { USER_ROLE_KEYS } from './UserRoles.js';
 import { formatAccessTag } from './userGroups.js';
-import { useEffect, useRef } from 'preact/hooks';
 import { useI18n } from '../../../i18n.js';
-
-const FOCUSABLE_SELECTORS = [
-  'a[href]',
-  'button:not([disabled])',
-  'textarea:not([disabled])',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(',');
+import {
+  Badge, Button, Checkbox, Dialog, DialogBody, DialogFooter, Field, Input, PasswordInput, Select, Textarea,
+} from '../../ui/index.js';
 
 /**
  * Edit User Modal Component
@@ -44,9 +37,6 @@ export function EditUserModal({
   showAllowedLoginCidrsField = true,
   showClearLoginLockoutButton = true,
 }) {
-  const modalRef = useRef(null);
-  const previousFocusedElementRef = useRef(null);
-  const backdropPointerDownRef = useRef(false);
   const { t } = useI18n();
 
   const resolvedSubmitLabel = submitLabel || t('users.updateUser');
@@ -56,283 +46,85 @@ export function EditUserModal({
 192.168.1.0/24
 2001:db8::1
 ${t('users.allowedLoginCidrsPlaceholderTail')}`;
+  const allowedTags = (formData.allowed_tags || '').split(',').map((tag) => tag.trim()).filter(Boolean);
 
-  useEffect(() => {
-    // Remember previously focused element
-    previousFocusedElementRef.current = document.activeElement;
-
-    const modalNode = modalRef.current;
-    if (modalNode) {
-      const focusableElements = modalNode.querySelectorAll(FOCUSABLE_SELECTORS);
-      if (focusableElements.length > 0) {
-        focusableElements[0].focus();
-      } else {
-        modalNode.setAttribute('tabindex', '-1');
-        modalNode.focus();
-      }
-    }
-
-    return () => {
-      // Restore focus to previously focused element if possible
-      const prev = previousFocusedElementRef.current;
-      if (prev && typeof prev.focus === 'function') {
-        prev.focus();
-      }
-    };
-  }, []);
-
-  const handleKeyDown = (e) => {
-    if (e.key === 'Escape') {
-      e.stopPropagation();
-      onClose();
-      return;
-    }
-
-    if (e.key === 'Tab') {
-      const modalNode = modalRef.current;
-      if (!modalNode) {
-        return;
-      }
-      const focusable = Array.from(modalNode.querySelectorAll(FOCUSABLE_SELECTORS));
-      if (focusable.length === 0) {
-        return;
-      }
-
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      const current = document.activeElement;
-
-      if (!e.shiftKey && current === last) {
-        e.preventDefault();
-        first.focus();
-      } else if (e.shiftKey && current === first) {
-        e.preventDefault();
-        last.focus();
-      }
-    }
-  };
-
-  // Direct submit handler
   const handleSubmit = (e) => {
     e.preventDefault();
-    e.stopPropagation(); // Stop event from bubbling up
+    e.stopPropagation();
     handleEditUser(e);
   };
 
-  // Stop click propagation on modal content
-  const stopPropagation = (e) => {
-    e.stopPropagation();
-  };
-
-  const handleBackdropMouseDown = (e) => {
-    backdropPointerDownRef.current = e.target === e.currentTarget;
-  };
-
-  const handleBackdropClick = (e) => {
-    if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-      onClose();
-    }
-    backdropPointerDownRef.current = false;
-  };
-
   return (
-    <div
-      className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-      onMouseDown={handleBackdropMouseDown}
-      onClick={handleBackdropClick}
-    >
-      <div
-        ref={modalRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="edit-user-modal-title"
-        className="ui-card p-6 max-w-md w-full"
-        onClick={stopPropagation}
-        onKeyDown={handleKeyDown}
-      >
-        <h2 id="edit-user-modal-title" className="text-xl font-bold mb-4">
-          {resolvedTitle}
-        </h2>
+    <Dialog as="form" size="md" title={resolvedTitle} onClose={onClose} dismissOnBackdrop onSubmit={handleSubmit}>
+      <DialogBody className="space-y-4">
+        <Field label={t('fields.username')} htmlFor="username">
+          <Input id="username" type="text" name="username" value={formData.username} onChange={handleInputChange} required />
+        </Field>
 
-        <form onSubmit={handleSubmit}>
-          <div className="mb-4">
-            <label className="block text-sm font-bold mb-2" htmlFor="username">
-              {t('fields.username')}
-            </label>
-            <input
-              className="input w-full"
-              id="username"
-              type="text"
-              name="username"
-              value={formData.username}
-              onChange={handleInputChange}
-              required
-            />
+        {showPasswordField && (
+          <Field label={t('users.passwordKeepCurrent')} htmlFor="password">
+            <PasswordInput id="password" name="password" placeholder="" value={formData.password} onChange={handleInputChange} />
+          </Field>
+        )}
+
+        <Field label={t('fields.email')} htmlFor="email">
+          <Input id="email" type="email" name="email" value={formData.email} onChange={handleInputChange} />
+        </Field>
+
+        {showRoleField && (
+          <Field label={t('fields.role')} htmlFor="role">
+            <Select id="role" name="role" value={formData.role} onChange={handleInputChange}>
+              {Object.entries(USER_ROLE_KEYS).map(([value, key]) => (
+                <option key={value} value={value}>{t(key)}</option>
+              ))}
+            </Select>
+          </Field>
+        )}
+
+        {showActiveField && (
+          <Checkbox label={t('users.active')} name="is_active" checked={formData.is_active} onChange={handleInputChange} />
+        )}
+
+        {showPasswordLockField && (
+          <div>
+            <Checkbox label={t('users.lockPasswordChanges')} name="password_change_locked"
+              checked={formData.password_change_locked} onChange={handleInputChange} />
+            <p className="field-hint ml-6">{t('users.lockPasswordChangesHelp')}</p>
           </div>
+        )}
 
-          {showPasswordField && (
-            <div className="mb-4">
-              <label className="block text-sm font-bold mb-2" htmlFor="password">
-                {t('users.passwordKeepCurrent')}
-              </label>
-              <input
-                className="input w-full"
-                id="password"
-                type="password"
-                name="password"
-                value={formData.password}
-                onChange={handleInputChange}
-              />
-            </div>
-          )}
-
-          <div className="mb-4">
-            <label className="block text-sm font-bold mb-2" htmlFor="email">
-              {t('fields.email')}
-            </label>
-            <input
-              className="input w-full"
-              id="email"
-              type="email"
-              name="email"
-              value={formData.email}
-              onChange={handleInputChange}
-            />
-          </div>
-
-          {showRoleField && (
-            <div className="mb-4">
-              <label className="block text-sm font-bold mb-2" htmlFor="role">
-                {t('fields.role')}
-              </label>
-              <select
-                className="select w-full"
-                id="role"
-                name="role"
-                value={formData.role}
-                onChange={handleInputChange}
-              >
-                {Object.entries(USER_ROLE_KEYS).map(([value, key]) => (
-                  <option key={value} value={value}>{t(key)}</option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {showActiveField && (
-            <div className="mb-4">
-              <label className="flex items-center">
-                <input
-                  type="checkbox"
-                  name="is_active"
-                  checked={formData.is_active}
-                  onChange={handleInputChange}
-                  className="checkbox checkbox-sm mr-2"
-                />
-                <span className="text-sm font-bold">{t('users.active')}</span>
-              </label>
-            </div>
-          )}
-
-          {showPasswordLockField && (
-            <div className="mb-6">
-              <label className="flex items-center">
-                <input
-                  type="checkbox"
-                  name="password_change_locked"
-                  checked={formData.password_change_locked}
-                  onChange={handleInputChange}
-                  className="checkbox checkbox-sm mr-2"
-                />
-                <span className="text-sm font-bold">{t('users.lockPasswordChanges')}</span>
-              </label>
-              <p className="text-xs text-muted-foreground mt-1 ml-6">
-                {t('users.lockPasswordChangesHelp')}
-              </p>
-            </div>
-          )}
-
-          {showAllowedTagsField && (
-            <div className="mb-4">
-              <label className="block text-sm font-bold mb-2" htmlFor="allowed_tags">
-                {t('users.userGroups')}
-              </label>
-              <input
-                className="input w-full"
-                id="allowed_tags"
-                type="text"
-                name="allowed_tags"
-                value={formData.allowed_tags || ''}
-                onChange={handleInputChange}
-                placeholder={t('users.allowedTagsPlaceholder')}
-                maxLength={255}
-              />
-              <p className="text-xs text-muted-foreground mt-1">
-                {t('users.allowedTagsHelp')}
-              </p>
-              {(formData.allowed_tags || '').split(',').filter(t => t.trim()).length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {(formData.allowed_tags || '').split(',').filter(t => t.trim()).map(tag => (
-                    <span key={tag.trim()} className="badge-info">
-                      {formatAccessTag(tag.trim())}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {showAllowedLoginCidrsField && (
-            <div className="mb-4">
-              <label className="block text-sm font-bold mb-2" htmlFor="allowed_login_cidrs">
-                {t('users.allowedLoginIpRanges')} <span className="font-normal text-muted-foreground">(CIDR)</span>
-              </label>
-              <textarea
-                className="textarea w-full"
-                id="allowed_login_cidrs"
-                name="allowed_login_cidrs"
-                value={formData.allowed_login_cidrs || ''}
-                onChange={handleInputChange}
-                placeholder={allowedLoginCidrsPlaceholder}
-                rows={4}
-                maxLength={1023}
-              />
-              <p className="text-xs text-muted-foreground mt-1">
-                {t('users.allowedLoginCidrsHelp')}
-              </p>
-            </div>
-          )}
-
-          <div className={`mt-6 flex items-center gap-3 ${showClearLoginLockoutButton ? 'justify-between' : 'justify-end'}`}>
-            {showClearLoginLockoutButton && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={handleClearLoginLockout}
-                disabled={isClearingLoginLockout}
-              >
-                {isClearingLoginLockout ? t('users.clearingLoginLockout') : t('users.clearLoginLockout')}
-              </button>
+        {showAllowedTagsField && (
+          <Field label={t('users.userGroups')} htmlFor="allowed_tags" hint={t('users.allowedTagsHelp')}>
+            <Input id="allowed_tags" type="text" name="allowed_tags" value={formData.allowed_tags || ''}
+              onChange={handleInputChange} placeholder={t('users.allowedTagsPlaceholder')} maxLength={255} />
+            {allowedTags.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1">
+                {allowedTags.map((tag) => <Badge key={tag} tone="info">{formatAccessTag(tag)}</Badge>)}
+              </div>
             )}
+          </Field>
+        )}
 
-            <div className="flex justify-end">
-            <button
-              type="button"
-              className="btn btn-secondary mr-2"
-              onClick={onClose}
-            >
-              {t('common.cancel')}
-            </button>
-            <button
-              type="submit"
-              className="btn btn-primary"
-            >
-              {resolvedSubmitLabel}
-            </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+        {showAllowedLoginCidrsField && (
+          <Field label={<>{t('users.allowedLoginIpRanges')} <span className="font-normal text-muted-foreground">(CIDR)</span></>}
+            htmlFor="allowed_login_cidrs" hint={t('users.allowedLoginCidrsHelp')}>
+            <Textarea id="allowed_login_cidrs" name="allowed_login_cidrs" value={formData.allowed_login_cidrs || ''}
+              onChange={handleInputChange} placeholder={allowedLoginCidrsPlaceholder} rows={4} maxLength={1023} />
+          </Field>
+        )}
+      </DialogBody>
+
+      <DialogFooter align={showClearLoginLockoutButton ? 'between' : 'end'}>
+        {showClearLoginLockoutButton && (
+          <Button onClick={handleClearLoginLockout} loading={isClearingLoginLockout} disabled={isClearingLoginLockout}>
+            {isClearingLoginLockout ? t('users.clearingLoginLockout') : t('users.clearLoginLockout')}
+          </Button>
+        )}
+        <div className="flex gap-3">
+          <Button onClick={onClose}>{t('common.cancel')}</Button>
+          <Button type="submit" variant="primary">{resolvedSubmitLabel}</Button>
+        </div>
+      </DialogFooter>
+    </Dialog>
   );
 }

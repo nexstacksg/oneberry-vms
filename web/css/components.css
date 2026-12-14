@@ -476,9 +476,15 @@
   color: hsl(var(--muted-foreground));
 }
 
+/* In a button or badge the spinner takes the label's colour */
+.btn .loading,
+.badge .loading {
+  color: inherit;
+}
+
 /* ── Toast notifications ─────────────────────────────────────────────── */
 .toast-container {
-  @apply fixed top-5 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2.5 w-full max-w-[450px] pointer-events-none;
+  @apply fixed top-5 left-1/2 -translate-x-1/2 z-[1400] flex flex-col items-center gap-2.5 w-full max-w-[450px] pointer-events-none;
 }
 
 .toast {

@@ -10,6 +10,7 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { formatUtils } from './recordings/formatUtils.js';
 import { formatFilenameTimestamp, nowMilliseconds } from '../../utils/date-utils.js';
 import { drawDetectionBoxes } from './detection-overlay-utils.js';
+import { Button, ConfirmDialog as KitConfirmDialog, Dialog, DialogBody, DialogFooter, Icon } from '../ui/index.js';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import customParseFormat from 'dayjs/plugin/customParseFormat';
@@ -82,49 +83,10 @@ export function DeleteConfirmationModal(props) {
     message = 'Are you sure you want to delete all recordings matching the current filters? This action cannot be undone.';
   }
 
-  // Handle escape key
-  const handleKeyDown = (e) => {
-    if (e.key === 'Escape') {
-      onClose();
-    }
-  };
-
-  // Handle background click
-  const handleBackgroundClick = (e) => {
-    if (e.target === e.currentTarget) {
-      onClose();
-    }
-  };
-
   return (
-    <div
-      class="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-      onClick={handleBackgroundClick}
-      onKeyDown={handleKeyDown}
-    >
-      <div class="ui-dialog p-6 max-w-md mx-auto">
-        <div class="mb-4">
-          <h3 class="text-lg font-semibold text-foreground">{title}</h3>
-        </div>
-
-        <p class="text-muted-foreground mb-6">{message}</p>
-
-        <div class="flex justify-end space-x-3">
-          <button
-            class="btn btn-secondary"
-            onClick={onClose}
-          >
-            Cancel
-          </button>
-          <button
-            class="btn btn-danger"
-            onClick={onConfirm}
-          >
-            Delete
-          </button>
-        </div>
-      </div>
-    </div>
+    <KitConfirmDialog tone="danger" title={title} confirmLabel="Delete" onConfirm={onConfirm} onClose={onClose}>
+      <p>{message}</p>
+    </KitConfirmDialog>
   );
 }
 
@@ -139,60 +101,17 @@ export function DeleteConfirmationModal(props) {
  * @param {string} [props.confirmLabel='Continue'] - Label for the confirm button
  */
 export function ConfirmDialog({ isOpen, onClose, onConfirm, title, message, confirmLabel = 'Continue' }) {
-  const backdropRef = useRef(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
-
   if (!isOpen) return null;
-
-  const handleBackdropClick = (e) => {
-    if (e.target === backdropRef.current) onClose();
-  };
 
   const handleConfirm = () => {
     onConfirm();
     onClose();
   };
 
-  return createPortal(
-    <div
-      ref={backdropRef}
-      data-keyboard-nav-preserve
-      className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
-      onClick={handleBackdropClick}
-    >
-      <div className="ui-dialog p-6 max-w-md w-full mx-4">
-        <div className="flex items-start mb-4">
-          <div className="flex-shrink-0 w-10 h-10 rounded-full bg-warning-muted flex items-center justify-center mr-3 mt-0.5">
-            <svg className="w-5 h-5 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
-            </svg>
-          </div>
-          <h3 className="text-base font-semibold pt-2">{title}</h3>
-        </div>
-        <p className="text-sm text-muted-foreground mb-6 ml-12">{message}</p>
-        <div className="flex justify-end space-x-3">
-          <button
-            className="px-4 py-2 border border-border rounded-md text-sm font-medium hover:bg-muted transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary"
-            onClick={onClose}
-          >
-            Cancel
-          </button>
-          <button
-            className="btn btn-primary"
-            onClick={handleConfirm}
-          >
-            {confirmLabel}
-          </button>
-        </div>
-      </div>
-    </div>,
-    document.body
+  return (
+    <KitConfirmDialog portal tone="warning" title={title} confirmLabel={confirmLabel} onConfirm={handleConfirm} onClose={onClose}>
+      <p>{message}</p>
+    </KitConfirmDialog>
   );
 }
 
@@ -206,89 +125,19 @@ export function ConfirmDialog({ isOpen, onClose, onConfirm, title, message, conf
  * @returns {JSX.Element} SnapshotPreviewModal component
  */
 export function SnapshotPreviewModal({ isOpen, onClose, imageData, streamName, onDownload }) {
-  const modalRef = useRef(null);
-
-  useEffect(() => {
-    // Handle escape key
-    const handleKeyDown = (e) => {
-      if (e.key === 'Escape' && isOpen) {
-        onClose();
-      }
-    };
-
-    document.addEventListener('keydown', handleKeyDown);
-
-    // Animate in
-    if (isOpen && modalRef.current) {
-      setTimeout(() => {
-        const modalContent = modalRef.current.querySelector('.modal-content');
-        if (modalContent) {
-          modalContent.classList.remove('scale-95', 'opacity-0');
-          modalContent.classList.add('scale-100', 'opacity-100');
-        }
-      }, 10);
-    }
-
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isOpen, onClose]);
-
-  // Handle background click
-  const handleBackgroundClick = (e) => {
-    if (e.target === e.currentTarget) {
-      onClose();
-    }
-  };
-
   if (!isOpen) return null;
 
-  return createPortal(
-    <div
-      ref={modalRef}
-      id="snapshot-preview-modal"
-      className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50"
-      onClick={handleBackgroundClick}
-    >
-      <div className="ui-dialog modal-content max-w-4xl max-h-[90vh] flex flex-col transform transition-all duration-300 ease-out scale-95 opacity-0" style={{ width: '90%' }}>
-        <div className="flex justify-between items-center p-4 border-b border-border">
-          <h3 id="snapshot-preview-title" className="text-lg font-semibold text-foreground">
-            {streamName ? `Snapshot: ${streamName}` : 'Snapshot'}
-          </h3>
-          <button
-            className="btn btn-ghost btn-circle btn-sm text-lg leading-none close"
-            onClick={onClose}
-          >
-            ✕
-          </button>
-        </div>
-        <div className="p-4 overflow-auto flex-grow">
-          <img
-            id="snapshot-preview-image"
-            className="max-w-full max-h-[70vh] mx-auto"
-            src={imageData}
-            alt="Snapshot"
-          />
-        </div>
-        <div className="p-4 border-t border-border flex justify-end space-x-2">
-          <button
-            id="snapshot-download-btn"
-            className="btn btn-primary"
-            onClick={onDownload}
-          >
-            Download
-          </button>
-          <button
-            id="snapshot-close-btn"
-            className="btn btn-secondary"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-      </div>
-    </div>,
-    document.body
+  return (
+    <Dialog portal id="snapshot-preview-modal" size="xl" title={streamName ? `Snapshot: ${streamName}` : 'Snapshot'}
+      onClose={onClose} dismissOnBackdrop>
+      <DialogBody class="p-4">
+        <img id="snapshot-preview-image" class="max-w-full max-h-[70vh] mx-auto" src={imageData} alt="Snapshot" />
+      </DialogBody>
+      <DialogFooter>
+        <Button id="snapshot-close-btn" onClick={onClose}>Close</Button>
+        <Button id="snapshot-download-btn" variant="primary" icon={<Icon name="download" />} onClick={onDownload}>Download</Button>
+      </DialogFooter>
+    </Dialog>
   );
 }
 

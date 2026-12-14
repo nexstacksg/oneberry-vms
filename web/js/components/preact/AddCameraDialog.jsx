@@ -15,7 +15,24 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { fetchJSON } from '../../query-client.js';
-import { Badge, Field, Input, SegmentedControl, Select } from '../ui/index.js';
+import {
+  Badge,
+  Banner,
+  Button,
+  Checkbox,
+  Dialog,
+  DialogBody,
+  DialogFooter,
+  EmptyState,
+  Field,
+  Icon,
+  Input,
+  PasswordInput,
+  ProgressBar,
+  SegmentedControl,
+  Select,
+  Spinner,
+} from '../ui/index.js';
 import {
   DEFAULT_RTSP_PORT,
   connectSelectedDevices,
@@ -44,34 +61,6 @@ import {
 const SCAN_API = '/api/discovery/subnet-scan';
 const POLL_INTERVAL_MS = 1000;
 
-const ICONS = {
-  radar: 'M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0-18 0M12 12m-5 0a5 5 0 1 0 10 0a5 5 0 1 0-10 0M12 12l6-6',
-  search: 'M21 21l-4.35-4.35M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14z',
-  stop: 'M7 7h10v10H7z',
-  key: 'M15 7a3 3 0 1 1-2.83 4H10v2H8v2H6v-3.17l4.17-4.17A3 3 0 0 1 15 7z',
-  eye: 'M2.5 12s3.5-7 9.5-7 9.5 7 9.5 7-3.5 7-9.5 7-9.5-7-9.5-7zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
-  eyeOff: 'M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A9.7 9.7 0 0 1 12 5c6 0 9.5 7 9.5 7a17 17 0 0 1-3.2 4.1M6.6 6.6C3.9 8.4 2.5 12 2.5 12s3.5 7 9.5 7a9.8 9.8 0 0 0 5.4-1.6',
-  plus: 'M12 5v14M5 12h14',
-  check: 'M5 13l4 4L19 7',
-  x: 'M6 6l12 12M18 6L6 18',
-  alert: 'M12 9v4m0 4h.01M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z',
-  info: 'M12 16v-4m0-4h.01M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z',
-  shield: 'M12 3l7 3v6c0 4.5-3 7.7-7 9-4-1.3-7-4.5-7-9V6l7-3z',
-  back: 'M15 18l-6-6 6-6',
-  edit: 'M4 20h4L18.5 9.5a2.8 2.8 0 0 0-4-4L4 16v4z',
-};
-const Icon = ({ name, className = 'w-4 h-4' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={ICONS[name]} />
-  </svg>
-);
-const Spinner = ({ className = 'w-4 h-4' }) => (
-  <svg className={`${className} animate-spin`} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <circle cx="12" cy="12" r="9" stroke="currentColor" strokeOpacity="0.25" strokeWidth="3" />
-    <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="3" strokeLinecap="round" />
-  </svg>
-);
-
 // Badge tone by status label (see deviceStatusLabel)
 const STATUS_TONE = {
   'Ready': 'success',
@@ -88,39 +77,9 @@ function StatusBadge({ label }) {
   const busy = label === 'Adding…' || label === 'Checking…';
   return (
     <Badge tone={STATUS_TONE[label] || 'muted'} data-testid="add-camera-status">
-      {busy ? <Spinner className="w-3 h-3" /> : label === 'Added' ? <Icon name="check" className="w-3 h-3" /> : null}
+      {busy ? <Spinner size="xs" /> : label === 'Added' ? <Icon name="check" size={12} /> : null}
       {label}
     </Badge>
-  );
-}
-
-function PasswordInput({ id, value, onInput, disabled, autoFocus, placeholder = 'Password' }) {
-  const [visible, setVisible] = useState(false);
-  return (
-    <div className="relative">
-      <Input id={id} type={visible ? 'text' : 'password'} class="pr-10" value={value} placeholder={placeholder}
-        autoComplete="new-password" disabled={disabled} autoFocus={autoFocus} onInput={onInput} />
-      <button type="button" className="absolute inset-y-0 right-0 px-3 text-muted-foreground hover:text-foreground disabled:opacity-50"
-        onClick={() => setVisible((v) => !v)} disabled={disabled} aria-label={visible ? 'Hide password' : 'Show password'}>
-        <Icon name={visible ? 'eyeOff' : 'eye'} />
-      </button>
-    </div>
-  );
-}
-
-function Banner({ tone, icon, children, testId }) {
-  const tones = {
-    warning: 'border-warning/30 bg-warning/10 text-warning-muted-foreground',
-    error: 'border-destructive/30 bg-destructive/10 text-destructive',
-    success: 'border-success/30 bg-success/10 text-success-muted-foreground',
-    info: 'border-border bg-muted/40 text-muted-foreground',
-  };
-  return (
-    <div className={`flex items-start gap-2 rounded-md border px-3 py-2 text-sm ${tones[tone]}`}
-      role={tone === 'error' ? 'alert' : 'status'} data-testid={testId}>
-      <Icon name={icon} className="w-4 h-4 mt-0.5 flex-shrink-0" />
-      <div className="min-w-0 flex-1">{children}</div>
-    </div>
   );
 }
 
@@ -149,42 +108,30 @@ function CredentialDialog({ request, onSubmit, onCancel }) {
   };
 
   return (
-    <div className="ui-backdrop fixed inset-0 flex items-center justify-center z-[60] p-4" data-keyboard-nav-preserve>
-      <form className="ui-dialog w-full max-w-md overflow-hidden"
-        role="dialog" aria-modal="true" aria-labelledby="add-camera-credential-title" onSubmit={submit}>
-        <div className="px-6 pt-6">
-          <h3 id="add-camera-credential-title" className="text-lg font-semibold leading-tight">Camera login</h3>
-          <p className="text-sm text-muted-foreground">
-            <span className="font-mono">{device.ip}</span>{brandModel ? ` · ${brandModel}` : ''} needs its own username and password.
-          </p>
-        </div>
-        <div className="px-6 py-5 space-y-4">
-          {error && <Banner tone="error" icon="alert">{error}</Banner>}
-          <Field label="Username" htmlFor="add-camera-credential-username">
-            <Input id="add-camera-credential-username" value={username} autoFocus autoComplete="off"
-              onInput={(event) => setUsername(event.currentTarget.value)} />
-          </Field>
-          <Field label="Password" htmlFor="add-camera-credential-password">
-            <PasswordInput id="add-camera-credential-password" value={password}
-              onInput={(event) => setPassword(event.currentTarget.value)} />
-          </Field>
-          {showApplyToOthers && (
-            <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
-              <input type="checkbox" className="checkbox checkbox-sm" checked={applyToOthers}
-                onChange={(event) => setApplyToOthers(event.currentTarget.checked)} />
-              Also try this login on other cameras that rejected the shared one
-            </label>
-          )}
-        </div>
-        <div className="flex justify-end gap-3 px-6 py-4 border-t border-border">
-          <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>Skip</button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !username}>
-            {busy && <Spinner />}
-            {busy ? 'Checking…' : 'Use login'}
-          </button>
-        </div>
-      </form>
-    </div>
+    <Dialog as="form" size="md" title="Camera login" onSubmit={submit} onClose={busy ? undefined : onCancel}
+      description={<><span className="font-mono">{device.ip}</span>{brandModel ? ` · ${brandModel}` : ''} needs its own username and password.</>}>
+      <DialogBody className="space-y-4">
+        {error && <Banner tone="danger">{error}</Banner>}
+        <Field label="Username" htmlFor="add-camera-credential-username">
+          <Input id="add-camera-credential-username" value={username} autoFocus autoComplete="off"
+            onInput={(event) => setUsername(event.currentTarget.value)} />
+        </Field>
+        <Field label="Password" htmlFor="add-camera-credential-password">
+          <PasswordInput id="add-camera-credential-password" value={password}
+            onInput={(event) => setPassword(event.currentTarget.value)} />
+        </Field>
+        {showApplyToOthers && (
+          <Checkbox label="Also try this login on other cameras that rejected the shared one" checked={applyToOthers}
+            onChange={(event) => setApplyToOthers(event.currentTarget.checked)} />
+        )}
+      </DialogBody>
+      <DialogFooter>
+        <Button onClick={onCancel} disabled={busy}>Skip</Button>
+        <Button type="submit" variant="primary" loading={busy} disabled={busy || !username}>
+          {busy ? 'Checking…' : 'Use login'}
+        </Button>
+      </DialogFooter>
+    </Dialog>
   );
 }
 
@@ -209,11 +156,10 @@ function RtspPathEditor({ device, edit, onChange, onTest, disabled }) {
           onInput={(event) => onChange({ sub: event.currentTarget.value })} />
       </div>
       <div className="flex items-center gap-2">
-        <button type="button" className="btn btn-secondary btn-sm" disabled={disabled || edit.testing || !String(edit.main || '').trim()}
+        <Button size="sm" loading={edit.testing} disabled={disabled || edit.testing || !String(edit.main || '').trim()}
           onClick={onTest}>
-          {edit.testing && <Spinner className="w-3.5 h-3.5" />}
           {edit.testing ? 'Testing…' : 'Test'}
-        </button>
+        </Button>
         {edit.error && <span className="text-xs text-destructive">{edit.error}</span>}
       </div>
     </div>
@@ -563,9 +509,9 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
               { value: 'auto', label: 'Auto' },
               { value: 'range', label: 'IP range' },
             ]} />
-          <button type="button" className="btn btn-ghost btn-sm" id="add-camera-manual-link" onClick={onManual} disabled={busy}>
+          <Button variant="ghost" size="sm" id="add-camera-manual-link" onClick={onManual} disabled={busy}>
             Enter address manually
-          </button>
+          </Button>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-4">
@@ -617,14 +563,12 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
 
         <div className="flex flex-col sm:flex-row sm:items-center gap-3">
           {scanning ? (
-            <button type="button" className="btn btn-secondary" onClick={cancelScan}>
-              <Icon name="stop" /> Stop scan
-            </button>
+            <Button icon={<Icon name="stop" />} onClick={cancelScan}>Stop scan</Button>
           ) : (
-            <button type="submit" id="add-camera-scan-btn" className="btn btn-primary min-w-[8rem]"
+            <Button type="submit" variant="primary" id="add-camera-scan-btn" class="min-w-[8rem]" icon={<Icon name="search" />}
               disabled={busy || (mode === 'auto' && !selectedNetwork)}>
-              <Icon name="search" /> Scan
-            </button>
+              Scan
+            </Button>
           )}
           {formError ? (
             <p className="text-sm text-destructive" role="alert">{formError}</p>
@@ -635,22 +579,20 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
       </form>
 
       {/* Progress and results */}
-      <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4" aria-live="polite">
+      <DialogBody className="space-y-4" aria-live="polite">
         {scanning && (
           <div className="rounded-lg border border-border p-4" data-testid="add-camera-scan-progress">
             <div className="flex items-center justify-between gap-3 text-sm">
               <div className="flex items-center gap-2 font-medium">
-                <Spinner className="w-4 h-4 text-primary" />
+                <Spinner size="xs" />
                 Scanning <span className="font-mono font-normal">{scan.startIp} – {scan.endIp}</span>
               </div>
               <span className="tabular-nums font-semibold">{percent}%</span>
             </div>
-            <div className="mt-3 h-2 rounded-full bg-muted overflow-hidden">
-              <div className="h-full rounded-full bg-primary transition-all duration-500" style={{ width: `${percent}%` }} />
-            </div>
+            <ProgressBar className="mt-3" value={percent} label="Scan progress" />
             <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-muted-foreground">
               <span className={`flex items-center gap-1.5 ${probingDone ? '' : 'text-foreground font-medium'}`}>
-                {probingDone ? <Icon name="check" className="w-3.5 h-3.5 text-success" /> : <span className="w-1.5 h-1.5 rounded-full bg-primary" />}
+                {probingDone ? <Icon name="check" size={14} className="text-success" /> : <span className="w-1.5 h-1.5 rounded-full bg-primary" />}
                 1. Find cameras · {scan.scannedHosts}/{scan.totalHosts} addresses
               </span>
               <span className={`flex items-center gap-1.5 ${probingDone ? 'text-foreground font-medium' : ''}`}>
@@ -662,28 +604,21 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
           </div>
         )}
 
-        {scan?.error && <Banner tone="error" icon="alert">Scan error: {scan.error}</Banner>}
+        {scan?.error && <Banner tone="danger">Scan error: {scan.error}</Banner>}
         {scan?.cancelled && !scanning && (
           <Banner tone="warning" icon="info">Scan stopped. Cameras found before stopping are listed below.</Banner>
         )}
 
         {!scan?.scanId && !scanning && (
-          <div className="flex flex-col items-center justify-center text-center py-12" data-testid="add-camera-empty">
-            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-muted text-muted-foreground mb-4">
-              <Icon name="radar" className="w-7 h-7" />
-            </div>
-            <p className="font-medium">Find cameras on your network</p>
-            <p className="text-sm text-muted-foreground mt-1">Enter the cameras' login and press Scan.</p>
-          </div>
+          <EmptyState icon="radar" title="Find cameras on your network" data-testid="add-camera-empty">
+            Enter the cameras' login and press Scan.
+          </EmptyState>
         )}
         {scan?.completed && devices.length === 0 && !scan.cancelled && !scan.error && (
-          <div className="flex flex-col items-center justify-center text-center py-12">
-            <p className="font-medium">No cameras found.</p>
-            <p className="text-sm text-muted-foreground mt-1">
-              Check that the cameras are powered on and reachable from this server, try an IP range, or{' '}
-              <button type="button" className="underline hover:text-foreground" onClick={onManual}>enter an address</button>.
-            </p>
-          </div>
+          <EmptyState title="No cameras found.">
+            Check that the cameras are powered on and reachable from this server, try an IP range, or{' '}
+            <button type="button" className="underline hover:text-foreground" onClick={onManual}>enter an address</button>.
+          </EmptyState>
         )}
 
         {devices.length > 0 && (
@@ -702,7 +637,7 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
                 <thead>
                   <tr>
                     <th className="w-10">
-                      <input type="checkbox" className="checkbox checkbox-sm" aria-label="Select all" checked={allSelected}
+                      <Checkbox aria-label="Select all" checked={allSelected}
                         disabled={selectableDevices.length === 0 || busy} onChange={toggleAll} />
                     </th>
                     <th>Name</th>
@@ -726,7 +661,7 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
                     return (
                       <tr key={device.ip} data-ip={device.ip} className={addedName ? 'text-muted-foreground' : ''}>
                         <td className="align-top">
-                          <input type="checkbox" className="checkbox checkbox-sm" aria-label={`Select ${device.ip}`} checked={isSelected}
+                          <Checkbox aria-label={`Select ${device.ip}`} checked={isSelected}
                             disabled={!selectable || busy} onChange={() => toggleOne(device.ip)} />
                         </td>
                         <td className="align-top min-w-[12rem]">
@@ -735,7 +670,7 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
                               <div className="font-medium">{addedName}</div>
                               <button type="button" className="mt-1 inline-flex items-center gap-1 text-xs text-primary hover:underline"
                                 data-testid="add-camera-edit-link" onClick={() => onEditCamera?.(addedName)}>
-                                <Icon name="edit" className="w-3 h-3" /> Edit settings
+                                <Icon name="edit" size={12} /> Edit settings
                               </button>
                             </div>
                           ) : (
@@ -762,10 +697,10 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
                           <StatusBadge label={label} />
                           {detail && <p className="mt-1 text-xs text-muted-foreground max-w-sm leading-snug">{detail}</p>}
                           {canFixLogin && (
-                            <button type="button" disabled={busy} onClick={() => retryRowCredentials(device)}
-                              className="btn btn-secondary btn-xs mt-2">
-                              <Icon name="key" className="w-3.5 h-3.5" /> Enter login
-                            </button>
+                            <Button size="xs" class="mt-2" icon={<Icon name="key" size={14} />} disabled={busy}
+                              onClick={() => retryRowCredentials(device)}>
+                              Enter login
+                            </Button>
                           )}
                           {needsPath && (
                             <RtspPathEditor device={device} edit={pathEdits[device.ip] || {}} disabled={busy}
@@ -781,10 +716,9 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
             </div>
           </section>
         )}
-      </div>
+      </DialogBody>
 
-      {/* Footer */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-border">
+      <DialogFooter align="between">
         <div className="flex items-center gap-3 text-sm text-muted-foreground">
           {devices.length > 0 && <span>{connecting ? 'Adding cameras…' : `${selectedCount} of ${selectableDevices.length} selected`}</span>}
           {devices.length > 0 && folders.length > 0 && (
@@ -798,12 +732,11 @@ function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded
             </label>
           )}
         </div>
-        <button type="button" id="add-camera-add-selected-btn" className="btn btn-primary"
+        <Button variant="primary" id="add-camera-add-selected-btn" loading={connecting} icon={<Icon name="plus" />}
           disabled={selectedCount === 0 || busy} onClick={addSelected}>
-          {connecting ? <Spinner /> : <Icon name="plus" />}
           {connecting ? 'Adding…' : selectedCount ? `Add ${selectedCount} camera${selectedCount === 1 ? '' : 's'}` : 'Add cameras'}
-        </button>
-      </div>
+        </Button>
+      </DialogFooter>
 
       <CredentialDialog
         request={credentialRequest}
@@ -965,14 +898,15 @@ function ManualPanel({ existingNames, folders, initialHost, initialFolderId, onC
   };
 
   return (
-    <form className="flex-1 overflow-y-auto px-6 py-5" onSubmit={submit} data-testid="add-camera-manual-form">
-      <button type="button" className="btn btn-ghost btn-sm -ml-2 mb-3" onClick={onBack} disabled={busy} id="add-camera-back-link">
-        <Icon name="back" /> Back to network scan
-      </button>
+    <DialogBody as="form" onSubmit={submit} data-testid="add-camera-manual-form">
+      <Button variant="ghost" size="sm" class="-ml-2 mb-3" icon={<Icon name="back" />} onClick={onBack} disabled={busy}
+        id="add-camera-back-link">
+        Back to network scan
+      </Button>
 
       <div className="max-w-xl space-y-4">
         {added && (
-          <Banner tone="success" icon="check" testId="add-camera-manual-added">
+          <Banner tone="success" data-testid="add-camera-manual-added">
             <span className="font-medium">{added}</span> was added.{' '}
             <button type="button" className="underline" onClick={() => onEditCamera?.(added)}>Edit settings</button>
           </Banner>
@@ -1012,18 +946,12 @@ function ManualPanel({ existingNames, folders, initialHost, initialFolderId, onC
           </Field>
         </div>
 
-        <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
-          <input type="checkbox" className="checkbox checkbox-sm" id="add-camera-use-url" checked={form.useUrl} disabled={busy}
-            onChange={(event) => { set({ useUrl: event.currentTarget.checked }); setNotice(''); }} />
-          Use RTSP URL instead
-        </label>
+        <Checkbox label="Use RTSP URL instead" id="add-camera-use-url" checked={form.useUrl} disabled={busy}
+          onChange={(event) => { set({ useUrl: event.currentTarget.checked }); setNotice(''); }} />
 
         {form.useUrl && hasEmbeddedLogin && (
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" className="checkbox checkbox-sm" checked={!!form.overrideLogin} disabled={busy}
-              onChange={(event) => set({ overrideLogin: event.currentTarget.checked })} />
-            Replace the login in the URLs with the username and password above
-          </label>
+          <Checkbox label="Replace the login in the URLs with the username and password above" checked={!!form.overrideLogin}
+            disabled={busy} onChange={(event) => set({ overrideLogin: event.currentTarget.checked })} />
         )}
 
         {folders.length > 0 && (
@@ -1035,9 +963,9 @@ function ManualPanel({ existingNames, folders, initialHost, initialFolderId, onC
           </Field>
         )}
 
-        {notice && <Banner tone="info" icon="info">{notice}</Banner>}
+        {notice && <Banner tone="info">{notice}</Banner>}
         {error && (
-          <Banner tone="error" icon="alert" testId="add-camera-manual-error">
+          <Banner tone="danger" data-testid="add-camera-manual-error">
             {error}
             {existing && (
               <>
@@ -1049,16 +977,15 @@ function ManualPanel({ existingNames, folders, initialHost, initialFolderId, onC
         )}
 
         <div className="flex items-center gap-3 pt-1">
-          <button type="submit" id="add-camera-submit" className="btn btn-primary" disabled={busy}>
-            {busy ? <Spinner /> : <Icon name="plus" />}
+          <Button type="submit" variant="primary" id="add-camera-submit" loading={busy} icon={<Icon name="plus" />} disabled={busy}>
             {busy ? stage || 'Working…' : allowUntested ? 'Add anyway' : 'Add camera'}
-          </button>
+          </Button>
           <p className="text-xs text-muted-foreground flex items-center gap-1">
-            <Icon name="shield" className="w-3.5 h-3.5" /> Records 24/7 by default; change this in Edit.
+            <Icon name="shield" size={14} /> Records 24/7 by default; change this in Edit.
           </p>
         </div>
       </div>
-    </form>
+    </DialogBody>
   );
 }
 
@@ -1089,33 +1016,19 @@ export function AddCameraDialog({
   if (!isOpen) return null;
 
   return (
-    <div className="ui-backdrop fixed inset-0 flex items-center justify-center z-[1300] p-4" data-keyboard-nav-preserve>
-      <div className="ui-dialog w-full max-w-6xl max-h-[94vh] overflow-hidden flex flex-col"
-        id="add-camera-dialog" role="dialog" aria-modal="true" aria-labelledby="add-camera-title">
-        <div className="flex items-center justify-between gap-4 px-6 py-4 border-b border-border">
-          <div className="min-w-0">
-            <h3 id="add-camera-title" className="text-lg font-semibold leading-tight">Add Camera</h3>
-            <p className="text-sm text-muted-foreground truncate">
-              {view === 'discover'
-                ? 'Find ONVIF and RTSP cameras on your network, or enter one by address.'
-                : 'Add one camera by its address and login.'}
-            </p>
-          </div>
-          <button type="button" className="btn btn-ghost btn-circle btn-sm" onClick={onClose} aria-label="Close">
-            <Icon name="x" className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Both stay mounted so switching views keeps scan results and typed values */}
-        <div className={view === 'discover' ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>
-          <DiscoverPanel isOpen={isOpen} existingNames={existingNames} folders={folders} initialFolderId={initialFolderId}
-            onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onManual={() => setView('manual')} />
-        </div>
-        <div className={view === 'manual' ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>
-          <ManualPanel existingNames={existingNames} folders={folders} initialHost={initialHost} initialFolderId={initialFolderId}
-            onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onBack={() => setView('discover')} />
-        </div>
+    <Dialog size="full" id="add-camera-dialog" title="Add Camera" onClose={onClose}
+      description={view === 'discover'
+        ? 'Find ONVIF and RTSP cameras on your network, or enter one by address.'
+        : 'Add one camera by its address and login.'}>
+      {/* Both stay mounted so switching views keeps scan results and typed values */}
+      <div className={view === 'discover' ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>
+        <DiscoverPanel isOpen={isOpen} existingNames={existingNames} folders={folders} initialFolderId={initialFolderId}
+          onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onManual={() => setView('manual')} />
       </div>
-    </div>
+      <div className={view === 'manual' ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>
+        <ManualPanel existingNames={existingNames} folders={folders} initialHost={initialHost} initialFolderId={initialFolderId}
+          onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onBack={() => setView('discover')} />
+      </div>
+    </Dialog>
   );
 }

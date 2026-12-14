@@ -1,8 +1,5 @@
 import { useI18n } from '../../../i18n.js';
-
-/**
- * API Key Modal Component
- */
+import { Button, Dialog, DialogBody, DialogFooter, Field, Icon, Input } from '../../ui/index.js';
 
 /**
  * API Key Modal Component
@@ -17,78 +14,32 @@ import { useI18n } from '../../../i18n.js';
 export function ApiKeyModal({ currentUser, newApiKey, handleGenerateApiKey, copyApiKey, onClose }) {
   const { t } = useI18n();
 
-  // Stop click propagation on modal content
-  const stopPropagation = (e) => {
-    e.stopPropagation();
-  };
-
-  // Log the API key for debugging
-  console.log('API Key Modal - newApiKey:', newApiKey);
-
-  // Create a custom close handler that prevents closing if an API key is displayed
-  const handleClose = (e) => {
-    // If we have an API key, prevent closing when clicking outside
-    if (newApiKey && newApiKey !== t('users.generatingApiKey')) {
-      // Only allow closing via the close button
-      return;
-    }
-    // Otherwise, proceed with normal close
-    onClose(e);
-  };
+  // A new key is shown only once: once it is on screen, only the button closes the dialog
+  const keyShown = Boolean(newApiKey) && newApiKey !== t('users.generatingApiKey');
 
   return (
-    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={handleClose}>
-      <div className="ui-card p-6 max-w-md w-full" onClick={stopPropagation}>
-        <h2 className="text-xl font-bold mb-4">{t('users.apiKeyFor', { username: currentUser.username })}</h2>
-
-        <div className="mb-6">
-          {newApiKey ? (
-            <div className="mb-4">
-              <label className="block text-sm font-bold mb-2">
-                {t('users.apiKey')}
-              </label>
-              <div className="flex">
-                <input
-                  className="input w-full rounded-l-md"
-                  type="text"
-                  value={newApiKey}
-                  readOnly
-                />
-                <button
-                  className="btn btn-primary"
-                  onClick={copyApiKey}
-                >
-                  {t('common.copy')}
-                </button>
-              </div>
-              <p className="text-sm text-muted-foreground mt-2">
-                {t('users.apiKeyShownOnce')}
-              </p>
+    <Dialog size="md" title={t('users.apiKeyFor', { username: currentUser.username })} onClose={onClose}
+      closeOnEscape={!keyShown} dismissOnBackdrop={!keyShown}>
+      <DialogBody>
+        {newApiKey ? (
+          <Field label={t('users.apiKey')} htmlFor="api-key-value" hint={t('users.apiKeyShownOnce')}>
+            <div class="flex gap-2">
+              <Input id="api-key-value" class="font-mono" type="text" value={newApiKey} readOnly />
+              <Button variant="primary" icon={<Icon name="copy" />} onClick={copyApiKey}>{t('common.copy')}</Button>
             </div>
-          ) : (
-            <>
-              <p className="mb-4">
-                {t('users.generateApiKeyDescription')}
-              </p>
-              <button
-                className="btn btn-primary w-full mb-4"
-                onClick={handleGenerateApiKey}
-              >
-                {t('users.generateNewApiKey')}
-              </button>
-            </>
-          )}
-        </div>
-
-        <div className="flex justify-end">
-          <button
-            className={newApiKey && newApiKey !== t('users.generatingApiKey') ? 'btn-primary' : 'btn-secondary'}
-            onClick={onClose}
-          >
-            {newApiKey && newApiKey !== t('users.generatingApiKey') ? t('common.done') : t('common.close')}
-          </button>
-        </div>
-      </div>
-    </div>
+          </Field>
+        ) : (
+          <div class="space-y-4">
+            <p>{t('users.generateApiKeyDescription')}</p>
+            <Button variant="primary" class="w-full" onClick={handleGenerateApiKey}>{t('users.generateNewApiKey')}</Button>
+          </div>
+        )}
+      </DialogBody>
+      <DialogFooter>
+        <Button variant={keyShown ? 'primary' : 'secondary'} onClick={onClose}>
+          {keyShown ? t('common.done') : t('common.close')}
+        </Button>
+      </DialogFooter>
+    </Dialog>
   );
 }
