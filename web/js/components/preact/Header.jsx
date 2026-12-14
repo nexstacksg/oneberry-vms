@@ -20,6 +20,7 @@ import { matchCameraSearch, parseCameraSearch } from '../../utils/camera-search-
 import { preloadLiveSnapshots, startLiveWarmup } from '../../utils/live-warmup.js';
 import { useI18n } from '../../i18n.js';
 import LanguageSelector from './common/LanguageSelector.jsx';
+import { ThemeToggle } from '../ui/index.js';
 
 const navIcons = {
   'nav-live': (
@@ -2478,6 +2479,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           <div className="sidebar-account">
             <div className="sidebar-section-label">Account</div>
             <div className="sidebar-account-tools">
+              <ThemeToggle className="sidebar-theme-toggle" />
               <LanguageSelector mobile={true}/>
               {demoMode && !localStorage.getItem('auth') && (
                 <span className="sidebar-demo-badge">{t('auth.demoMode')}</span>
@@ -2524,7 +2526,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           data-keyboard-nav-preserve
           onClick={(event) => { if (event.target === event.currentTarget) setFolderPicker(null); }}
         >
-          <div className="bg-card text-card-foreground rounded-lg shadow-xl p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">
+          <div className="ui-dialog p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="folder-picker-title">
             <h3 id="folder-picker-title" className="text-base font-semibold mb-1">
               Move cameras to "{cameraFolders.find((folder) => folder.id === folderPicker.folderId)?.name}"
             </h3>
@@ -2571,7 +2573,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
               </button>
               <button
                 type="button"
-                className="px-4 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
+                className="btn btn-primary"
                 onClick={saveFolderCameraPicker}
               >
                 Save
@@ -2596,13 +2598,13 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
             onClick={(event) => { if (event.target === event.currentTarget) close(); }}
             onKeyDown={(event) => { if (event.key === 'Escape') close(); }}
           >
-            <div className="bg-card text-card-foreground rounded-lg shadow-xl p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="layout-camera-picker-title">
+            <div className="ui-dialog p-6 max-w-md w-full mx-4" role="dialog" aria-modal="true" aria-labelledby="layout-camera-picker-title">
               <h3 id="layout-camera-picker-title" className="text-base font-semibold mb-3">
                 {layoutCameraPicker.title ? `Add cameras to "${layoutCameraPicker.title}"` : 'Add cameras to layout'}
               </h3>
               <input
                 type="search"
-                className="w-full mb-3 px-3 py-2 text-sm border border-border rounded-md bg-background text-foreground"
+                className="input w-full mb-3"
                 placeholder="Search cameras"
                 aria-label="Search cameras"
                 autoFocus
@@ -2653,7 +2655,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
                 </button>
                 <button
                   type="button"
-                  className="px-4 py-2 rounded-md text-sm font-medium bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50"
+                  className="btn btn-primary"
                   disabled={layoutCameraPicker.selected.size === 0}
                   onClick={saveLayoutCameraPicker}
                 >

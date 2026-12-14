@@ -46,7 +46,7 @@ export function WebServiceInfo({ systemInfo }) {
     : null;
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4">
+    <div className="ui-card p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.webService')}</h3>
 
       {isLoading ? (
@@ -72,7 +72,7 @@ export function WebServiceInfo({ systemInfo }) {
             <div className="flex justify-between items-center">
               <span className="font-medium">{t('system.successRate')}:</span>
               <div className="flex items-center gap-2">
-                <div className="w-20 bg-gray-200 rounded-full h-2 dark:bg-gray-700">
+                <div className="w-20 bg-secondary rounded-full h-2">
                   <div className="h-2 rounded-full"
                        style={{
                          width: `${successRate}%`,

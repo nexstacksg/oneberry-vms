@@ -146,7 +146,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
         role="dialog"
         aria-modal="true"
         aria-labelledby="edit-user-modal-title"
-        className="bg-card text-card-foreground rounded-lg p-6 max-w-md w-full"
+        className="ui-card p-6 max-w-md w-full"
         onClick={stopPropagation}
         onKeyDown={handleKeyDown}
       >
@@ -160,7 +160,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
               {t('fields.username')}
             </label>
             <input
-              className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+              className="input w-full"
               id="username"
               type="text"
               name="username"
@@ -176,7 +176,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                 {t('users.passwordKeepCurrent')}
               </label>
               <input
-                className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                className="input w-full"
                 id="password"
                 type="password"
                 name="password"
@@ -191,7 +191,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
               {t('fields.email')}
             </label>
             <input
-              className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+              className="input w-full"
               id="email"
               type="email"
               name="email"
@@ -206,7 +206,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                 {t('fields.role')}
               </label>
               <select
-                className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                className="select w-full"
                 id="role"
                 name="role"
                 value={formData.role}
@@ -227,7 +227,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                   name="is_active"
                   checked={formData.is_active}
                   onChange={handleInputChange}
-                  className="mr-2"
+                  className="checkbox checkbox-sm mr-2"
                 />
                 <span className="text-sm font-bold">{t('users.active')}</span>
               </label>
@@ -242,7 +242,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                   name="password_change_locked"
                   checked={formData.password_change_locked}
                   onChange={handleInputChange}
-                  className="mr-2"
+                  className="checkbox checkbox-sm mr-2"
                 />
                 <span className="text-sm font-bold">{t('users.lockPasswordChanges')}</span>
               </label>
@@ -258,7 +258,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                 {t('users.userGroups')}
               </label>
               <input
-                className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                className="input w-full"
                 id="allowed_tags"
                 type="text"
                 name="allowed_tags"
@@ -288,7 +288,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                 {t('users.allowedLoginIpRanges')} <span className="font-normal text-muted-foreground">(CIDR)</span>
               </label>
               <textarea
-                className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                className="textarea w-full"
                 id="allowed_login_cidrs"
                 name="allowed_login_cidrs"
                 value={formData.allowed_login_cidrs || ''}
@@ -307,7 +307,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
             {showClearLoginLockoutButton && (
               <button
                 type="button"
-                className="btn-secondary"
+                className="btn btn-secondary"
                 onClick={handleClearLoginLockout}
                 disabled={isClearingLoginLockout}
               >
@@ -318,14 +318,14 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
             <div className="flex justify-end">
             <button
               type="button"
-              className="btn-secondary mr-2"
+              className="btn btn-secondary mr-2"
               onClick={onClose}
             >
               {t('common.cancel')}
             </button>
             <button
               type="submit"
-              className="btn-primary"
+              className="btn btn-primary"
             >
               {resolvedSubmitLabel}
             </button>

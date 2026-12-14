@@ -574,7 +574,7 @@ export function MSEVideoCell({
           top: '8px',
           left: '8px',
           padding: '4px 8px',
-          backgroundColor: 'rgba(0, 0, 0, 0.7)',
+          backgroundColor: 'hsl(var(--overlay) / 0.7)',
           fontWeight: 'bold',
           zIndex: 10,
           pointerEvents: 'none',
@@ -601,7 +601,7 @@ export function MSEVideoCell({
             left: 0,
             right: 0,
             bottom: 0,
-            backgroundColor: 'rgba(0, 0, 0, 0.8)',
+            backgroundColor: 'hsl(var(--overlay) / 0.8)',
             display: 'flex',
             flexDirection: 'column',
             alignItems: 'center',
@@ -620,7 +620,7 @@ export function MSEVideoCell({
               height: '40px',
               lineHeight: '40px',
               borderRadius: '50%',
-              backgroundColor: 'rgba(220, 38, 38, 0.8)',
+              backgroundColor: 'hsl(var(--danger) / 0.8)',
               textAlign: 'center'
             }}
           >
@@ -641,14 +641,14 @@ export function MSEVideoCell({
             onClick={handleRetry}
             style={{
               padding: '8px 20px',
-              backgroundColor: '#2563eb',
-              color: 'white',
+              backgroundColor: 'hsl(var(--on-overlay))',
+              color: 'hsl(var(--overlay))',
               borderRadius: '4px',
               border: 'none',
               cursor: 'pointer',
               fontWeight: 'bold',
               fontSize: '14px',
-              boxShadow: '0 2px 4px rgba(0, 0, 0, 0.2)',
+              boxShadow: '0 2px 4px hsl(var(--overlay) / 0.2)',
               transition: 'background-color 0.2s ease'
             }}
           >
@@ -688,12 +688,12 @@ export function MSEVideoCell({
             onClick={() => setShowPrivacyConfirm(true)}
             style={{
               padding: '8px 12px',
-              backgroundColor: 'rgba(0, 0, 0, 0.7)',
+              backgroundColor: 'hsl(var(--overlay) / 0.7)',
               color: 'white',
               border: 'none',
               borderRadius: '4px',
               cursor: 'pointer',
-              boxShadow: '0 2px 4px rgba(0, 0, 0, 0.3)',
+              boxShadow: '0 2px 4px hsl(var(--overlay) / 0.3)',
               transition: 'background-color 0.2s ease',
               display: 'flex',
               alignItems: 'center',
@@ -714,14 +714,14 @@ export function MSEVideoCell({
               onClick={() => setLocalShowDetections(!localShowDetections)}
               style={{
                 padding: '8px 12px',
-                backgroundColor: 'rgba(0, 0, 0, 0.7)',
+                backgroundColor: 'hsl(var(--overlay) / 0.7)',
                 color: 'white',
                 border: 'none',
                 borderRadius: '4px',
                 cursor: 'pointer',
                 fontSize: '14px',
                 fontWeight: 'bold',
-                boxShadow: '0 2px 4px rgba(0, 0, 0, 0.3)',
+                boxShadow: '0 2px 4px hsl(var(--overlay) / 0.3)',
                 transition: 'background-color 0.2s ease'
               }}
             >
@@ -746,14 +746,14 @@ export function MSEVideoCell({
               onClick={() => setShowPTZControls(!showPTZControls)}
               style={{
                 padding: '8px 12px',
-                backgroundColor: showPTZControls ? '#2563eb' : 'rgba(0, 0, 0, 0.7)',
+                backgroundColor: showPTZControls ? 'hsl(var(--on-overlay) / 0.25)' : 'hsl(var(--overlay) / 0.7)',
                 color: 'white',
                 border: 'none',
                 borderRadius: '4px',
                 cursor: 'pointer',
                 fontSize: '14px',
                 fontWeight: 'bold',
-                boxShadow: '0 2px 4px rgba(0, 0, 0, 0.3)',
+                boxShadow: '0 2px 4px hsl(var(--overlay) / 0.3)',
                 transition: 'background-color 0.2s ease'
               }}
               title={t('live.togglePtzControls')}
@@ -771,12 +771,12 @@ export function MSEVideoCell({
             }}
             style={{
               padding: '8px 12px',
-              backgroundColor: 'rgba(0, 0, 0, 0.7)',
+              backgroundColor: 'hsl(var(--overlay) / 0.7)',
               color: 'white',
               border: 'none',
               borderRadius: '4px',
               cursor: 'pointer',
-              boxShadow: '0 2px 4px rgba(0, 0, 0, 0.3)',
+              boxShadow: '0 2px 4px hsl(var(--overlay) / 0.3)',
               transition: 'background-color 0.2s ease',
               display: 'flex',
               alignItems: 'center',
@@ -796,14 +796,14 @@ export function MSEVideoCell({
             onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)}
             style={{
               padding: '8px 12px',
-              backgroundColor: 'rgba(0, 0, 0, 0.7)',
+              backgroundColor: 'hsl(var(--overlay) / 0.7)',
               color: 'white',
               border: 'none',
               borderRadius: '4px',
               cursor: 'pointer',
               fontSize: '14px',
               fontWeight: 'bold',
-              boxShadow: '0 2px 4px rgba(0, 0, 0, 0.3)',
+              boxShadow: '0 2px 4px hsl(var(--overlay) / 0.3)',
               transition: 'background-color 0.2s ease'
             }}
             title={t('live.toggleFullscreen')}
@@ -840,7 +840,7 @@ export function MSEVideoCell({
             position: 'absolute',
             top: '8px',
             right: '8px',
-            backgroundColor: 'rgba(16, 185, 129, 0.8)',
+            backgroundColor: 'hsl(var(--success) / 0.8)',
             color: 'white',
             padding: '4px 8px',
             borderRadius: '4px',

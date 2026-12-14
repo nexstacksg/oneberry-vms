@@ -99,7 +99,7 @@ export function UsersView() {
   }, [selectedUserGroup, userGroups]);
 
   const renderPageHeader = (actionButton = null) => (
-    <div className="page-header mb-5 rounded-xl border border-border bg-card p-4 text-card-foreground shadow-sm">
+    <div className="ui-card page-header mb-5 p-4">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h2 className="text-2xl font-semibold tracking-tight">{t('users.userManagement')}</h2>
@@ -112,15 +112,15 @@ export function UsersView() {
           <div className="grid grid-cols-3 overflow-hidden rounded-lg border border-border bg-background text-center shadow-sm">
             <div className="min-w-[5.25rem] px-3 py-2">
               <div className="text-lg font-semibold leading-none">{users.length}</div>
-              <div className="mt-1 text-[11px] uppercase text-muted-foreground">Users</div>
+              <div className="mt-1 text-micro uppercase text-muted-foreground">Users</div>
             </div>
             <div className="min-w-[5.25rem] border-x border-border px-3 py-2">
-              <div className="text-lg font-semibold leading-none text-[hsl(var(--success))]">{activeUserCount}</div>
-              <div className="mt-1 text-[11px] uppercase text-muted-foreground">{t('users.active')}</div>
+              <div className="text-lg font-semibold leading-none text-success">{activeUserCount}</div>
+              <div className="mt-1 text-micro uppercase text-muted-foreground">{t('users.active')}</div>
             </div>
             <div className="min-w-[5.25rem] px-3 py-2">
               <div className="text-lg font-semibold leading-none">{adminUserCount}</div>
-              <div className="mt-1 text-[11px] uppercase text-muted-foreground">Admins</div>
+              <div className="mt-1 text-micro uppercase text-muted-foreground">Admins</div>
             </div>
           </div>
           {actionButton}
@@ -429,7 +429,7 @@ export function UsersView() {
   if (loading && users.length === 0) {
     return (
       <div className="flex justify-center items-center p-8">
-        <div className="w-12 h-12 border-4 border-blue-600 border-t-transparent rounded-full animate-spin"></div>
+        <div className="w-12 h-12 border-4 border-info border-t-transparent rounded-full animate-spin"></div>
         <span className="sr-only">{t('common.loading')}</span>
       </div>
     );
@@ -446,7 +446,7 @@ export function UsersView() {
       <div>
         {renderPageHeader()}
 
-        <div className={`border px-4 py-3 rounded relative mb-4 ${isForbiddenError ? 'bg-yellow-100 border-yellow-400 text-yellow-700 dark:bg-yellow-900 dark:border-yellow-600 dark:text-yellow-200' : 'bg-red-100 border-red-400 text-red-700 dark:bg-red-900 dark:border-red-600 dark:text-red-200'}`}>
+        <div className={`border px-4 py-3 rounded relative mb-4 ${isForbiddenError ? 'bg-warning-muted border-warning text-warning-muted-foreground' : 'bg-danger-muted border-danger text-danger-muted-foreground'}`}>
           <h4 className="font-bold mb-2">
               {isForbiddenError ? t('users.accessDenied') : t('auth.authenticationRequired')}
           </h4>
@@ -457,7 +457,7 @@ export function UsersView() {
           </p>
           {isUnauthorizedError && (
             <button
-              className="mt-3 btn-primary"
+              className="btn btn-primary mt-3"
               onClick={() => window.location.href = '/login.html'}
             >
               {t('auth.goToLogin')}
@@ -474,14 +474,14 @@ export function UsersView() {
       <div>
         {renderPageHeader(
           <button
-            className="btn-primary inline-flex min-h-10 items-center justify-center rounded-lg px-4 font-semibold shadow-sm"
+            className="btn btn-primary min-h-10"
             onClick={() => refetchUsers()}
           >
             {t('common.retry')}
           </button>
         )}
 
-        <div className="bg-red-100 border border-red-400 text-red-700 px-4 py-3 rounded relative mb-4 dark:bg-red-900 dark:border-red-600 dark:text-red-200">
+        <div className="bg-danger-muted border border-danger text-danger-muted-foreground px-4 py-3 rounded relative mb-4">
           <h4 className="font-bold mb-2">{t('users.errorLoadingUsers')}</h4>
           <p>{error.message || t('users.errorLoadingUsersDescription')}</p>
         </div>
@@ -495,7 +495,7 @@ export function UsersView() {
       <div>
         {renderPageHeader(
           <button
-            className="btn-primary inline-flex min-h-10 items-center justify-center rounded-lg px-4 font-semibold shadow-sm"
+            className="btn btn-primary min-h-10"
             onClick={handleAddUserClick}
           >
             {t('users.addUser')}
@@ -524,7 +524,7 @@ export function UsersView() {
     <div>
       {renderPageHeader(
         <button
-          className="btn-primary inline-flex min-h-10 items-center justify-center rounded-lg px-4 font-semibold shadow-sm"
+          className="btn btn-primary min-h-10"
           onClick={handleAddUserClick}
         >
           {t('users.addUser')}

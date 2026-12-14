@@ -124,14 +124,14 @@ export function GridPicker({ cols, rows, onSelect, maxCells }) {
       {/* Popover */}
       {open && (
         <div
-          className="absolute right-0 top-full mt-1.5 z-50 bg-card border border-border rounded-lg shadow-xl p-3 select-none"
+          className="ui-dialog absolute right-0 top-full mt-1.5 z-50 p-3 select-none"
           onMouseLeave={() => setHover({ c: cols, r: rows })}
         >
           <p className="text-xs font-semibold text-center text-foreground mb-2 tabular-nums">
             {hover.c} × {hover.r}
           </p>
           {streamCount > 0 && (
-            <p className="text-[10px] text-center text-muted-foreground mb-2">
+            <p className="text-micro text-center text-muted-foreground mb-2">
               Recommended: {recommendedLayout[0]} × {recommendedLayout[1]}
             </p>
           )}

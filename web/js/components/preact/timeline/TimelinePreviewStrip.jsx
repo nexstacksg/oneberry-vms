@@ -164,7 +164,7 @@ export function TimelinePreviewStrip({ segments: propSegments }) {
           <button
             key={sample.key}
             type="button"
-            className="group relative aspect-video overflow-hidden rounded-[3px] border border-border/60 bg-slate-900 transition-all hover:border-primary/50 hover:shadow-sm disabled:cursor-default disabled:opacity-70"
+            className="group relative aspect-video overflow-hidden rounded-[3px] border border-border/60 bg-secondary transition-all hover:border-primary/50 hover:shadow-sm disabled:cursor-default disabled:opacity-70"
             disabled={!sample.thumbUrl}
             title={sample.timestamp ? formatPreviewLabel(sample.timestamp) : 'Open recording'}
             aria-label={sample.timestamp ? `Open recording at ${formatPreviewLabel(sample.timestamp)}` : 'Open recording'}
@@ -178,7 +178,7 @@ export function TimelinePreviewStrip({ segments: propSegments }) {
                 imgClassName="h-full w-full object-cover opacity-90 transition-opacity group-hover:opacity-100"
               />
             ) : (
-              <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 text-[9px] text-white/35">
+              <div className="flex h-full w-full items-center justify-center bg-muted text-micro text-white/35">
                 No preview
               </div>
             )}

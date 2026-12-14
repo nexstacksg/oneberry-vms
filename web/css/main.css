@@ -21,7 +21,7 @@
 footer {
   @apply text-card-foreground py-3 px-4 flex justify-between items-center text-sm mt-4;
   background: transparent;
-  border-top: 1px solid hsl(var(--border) / 0.75);
+  border-top: 1px solid hsl(var(--border-color) / 0.75);
   color: hsl(var(--muted-foreground));
 }
 
@@ -70,7 +70,7 @@ th {
 
 .loading-container .spinner {
   @apply w-12 h-12 border-4 rounded-full animate-spin mb-4;
-  border-color: hsl(var(--border));
+  border-color: hsl(var(--border-color));
   border-top-color: hsl(var(--primary));
 }
 

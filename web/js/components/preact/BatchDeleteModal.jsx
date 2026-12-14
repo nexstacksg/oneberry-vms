@@ -303,9 +303,9 @@ export function BatchDeleteModal() {
     
     // Add color class
     if (progress.error) {
-      classes += ' ' + 'bg-[hsl(var(--danger))]';
+      classes += ' ' + 'bg-danger';
     } else {
-      classes += ' ' + 'bg-[hsl(var(--success))]';
+      classes += ' ' + 'bg-success';
     }
     
     // Add animation class if needed
@@ -346,7 +346,7 @@ export function BatchDeleteModal() {
       id="batch-delete-modal"
       className="fixed inset-0 bg-black/50 overflow-y-auto h-full w-full flex items-center justify-center z-50"
     >
-      <div className="relative bg-card text-card-foreground rounded-lg shadow-xl max-w-md mx-auto p-6 w-full">
+      <div className="ui-dialog relative max-w-md mx-auto p-6 w-full">
 
         {/* ===== PHASE 1: Confirmation ===== */}
         {phase === 'confirm' && (
@@ -354,19 +354,20 @@ export function BatchDeleteModal() {
             <div className="flex justify-between items-center mb-4 pb-2 border-b border-border">
               <h3 className="text-xl font-bold">Confirm Batch Delete</h3>
               <button
-                className="text-muted-foreground hover:text-foreground text-2xl font-bold"
+                type="button"
+                className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
                 onClick={cancelConfirm}
               >&times;</button>
             </div>
 
             <div className="mb-4">
-              <div className="flex items-start gap-3 p-3 rounded-lg bg-red-500/10 border border-red-500/30 mb-4">
-                <svg className="w-6 h-6 text-red-500 flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <div className="flex items-start gap-3 p-3 rounded-lg bg-danger/10 border border-danger/30 mb-4">
+                <svg className="w-6 h-6 text-danger flex-shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
                     d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
                 </svg>
                 <div>
-                  <p className="font-semibold text-red-500 mb-1">This action cannot be undone</p>
+                  <p className="font-semibold text-danger mb-1">This action cannot be undone</p>
                   <p className="text-sm text-muted-foreground">
                     You are about to permanently delete <strong>{getConfirmDescription()}</strong>.
                     Once started, this operation cannot be cancelled or reversed.
@@ -377,13 +378,13 @@ export function BatchDeleteModal() {
 
             <div className="flex justify-end gap-2 pt-2 border-t border-border">
               <button
-                className="px-4 py-2 bg-secondary text-secondary-foreground rounded hover:bg-secondary/80 transition-colors"
+                className="btn btn-secondary"
                 onClick={cancelConfirm}
               >
                 Cancel
               </button>
               <button
-                className="px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700 transition-colors font-medium"
+                className="btn btn-danger"
                 onClick={proceedWithDelete}
               >
                 Delete {getConfirmDescription()}
@@ -402,7 +403,7 @@ export function BatchDeleteModal() {
             </div>
 
             <div className="modal-body">
-              <div className="progress-container bg-gray-200 dark:bg-gray-700 rounded-full h-4 mb-4">
+              <div className="progress-container bg-secondary rounded-full h-4 mb-4">
                 <div
                   className={getProgressBarClasses()}
                   style={{ width: `${getProgressPercentage()}%` }}
@@ -417,11 +418,11 @@ export function BatchDeleteModal() {
               <div className="mb-4">
                 <div className="flex justify-between mb-2">
                   <span className="text-muted-foreground">Succeeded:</span>
-                  <span className="font-bold text-green-600 dark:text-green-400">{progress.succeeded}</span>
+                  <span className="font-bold text-success">{progress.succeeded}</span>
                 </div>
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">Failed:</span>
-                  <span className="font-bold text-red-600 dark:text-red-400">{progress.failed}</span>
+                  <span className="font-bold text-danger">{progress.failed}</span>
                 </div>
               </div>
 
@@ -434,7 +435,7 @@ export function BatchDeleteModal() {
 
             <div className="flex justify-end pt-2 border-t border-border">
               {progress.complete ? (
-                <button className="btn-primary" onClick={closeModal}>Done</button>
+                <button className="btn btn-primary" onClick={closeModal}>Done</button>
               ) : (
                 <span className="text-sm text-muted-foreground italic">Please wait…</span>
               )}

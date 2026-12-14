@@ -54,7 +54,7 @@ export function TimelineThumbnailTile({
 
   if (loadState === 'loading') {
     return (
-      <div className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 text-[9px] text-white/35 ${className}`}>
+      <div className={`flex h-full w-full items-center justify-center bg-muted text-micro text-white/35 ${className}`}>
         Loading...
       </div>
     );
@@ -62,14 +62,14 @@ export function TimelineThumbnailTile({
 
   if (loadState === 'error') {
     return (
-      <div className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 text-[9px] text-white/45 ${className}`}>
+      <div className={`flex h-full w-full items-center justify-center bg-muted text-micro text-white/45 ${className}`}>
         Preview unavailable
       </div>
     );
   }
 
   return (
-    <div className={`flex h-full w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-950 text-[9px] text-white/35 ${className}`}>
+    <div className={`flex h-full w-full items-center justify-center bg-muted text-micro text-white/35 ${className}`}>
       No preview
     </div>
   );

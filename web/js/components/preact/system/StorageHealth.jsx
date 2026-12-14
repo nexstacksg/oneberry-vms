@@ -72,7 +72,7 @@ export function StorageHealth({ formatBytes }) {
 
   if (isLoading) {
     return (
-      <div className="bg-card text-card-foreground rounded-lg shadow p-4 h-full">
+      <div className="ui-card p-4 h-full">
         <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.storageHealth')}</h3>
         <div className="text-muted-foreground text-center py-4">{t('common.loading')}</div>
       </div>
@@ -81,7 +81,7 @@ export function StorageHealth({ formatBytes }) {
 
   if (error || !health) {
     return (
-      <div className="bg-card text-card-foreground rounded-lg shadow p-4 h-full">
+      <div className="ui-card p-4 h-full">
         <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.storageHealth')}</h3>
         <div className="text-muted-foreground text-center py-4">
           {t('system.storageHealthUnavailable')}
@@ -97,7 +97,7 @@ export function StorageHealth({ formatBytes }) {
   const isElevated = health.pressure_level !== 'NORMAL';
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4 h-full">
+    <div className="ui-card p-4 h-full">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.storageHealth')}</h3>
       <div className="space-y-3">
         {/* Pressure level badge */}
@@ -115,7 +115,7 @@ export function StorageHealth({ formatBytes }) {
             <span>{t('system.bytesUsed', { value: formatBytes(health.used_space_bytes || 0) })}</span>
             <span>{t('system.bytesFreeSummary', { free: formatBytes(health.free_space_bytes || 0), total: formatBytes(totalSpace), percent: freePct })}</span>
           </div>
-          <div className="w-full bg-gray-200 rounded-full h-2.5 dark:bg-gray-700">
+          <div className="w-full bg-secondary rounded-full h-2.5">
             <div className="h-2.5 rounded-full"
                  style={{
                    width: `${usedPct}%`,
@@ -152,14 +152,14 @@ export function StorageHealth({ formatBytes }) {
         )}
         <div className="pt-2 flex gap-2 flex-wrap">
           <button
-            className="btn-primary text-xs px-3 py-1 rounded disabled:opacity-50"
+            className="btn btn-primary btn-sm"
             title={t('system.runCleanupTitle')}
             onClick={() => cleanupMutation.mutate(false)}
             disabled={cleanupPending}>
             {cleanupPending ? t('system.running') : t('system.runCleanup')}
           </button>
           <button
-            className="btn-warning text-xs px-3 py-1 rounded disabled:opacity-50"
+            className="btn btn-warning btn-sm"
             title={t('system.forceFreeSpaceTitle')}
             onClick={() => cleanupMutation.mutate(true)}
             disabled={cleanupPending}>

@@ -176,7 +176,7 @@ function RecordingScheduleGrid({ schedule, onChange }) {
       </div>
 
       {/* Grid */}
-      <div className="overflow-x-auto rounded-lg border border-border bg-card p-3">
+      <div className="ui-card overflow-x-auto p-3">
         <div style={{ minWidth: '340px' }}>
           {/* Day header row */}
           <div className="flex mb-1">
@@ -187,7 +187,7 @@ function RecordingScheduleGrid({ schedule, onChange }) {
                 type="button"
                 title={t('streamsConfig.toggleAllDay', { day })}
                 onClick={() => toggleDay(dayIdx)}
-                className="flex-1 text-center text-[10px] font-semibold text-muted-foreground hover:text-primary hover:bg-primary/10 rounded transition-colors py-0.5 leading-none"
+                className="flex-1 text-center text-micro font-semibold text-muted-foreground hover:text-primary hover:bg-primary/10 rounded transition-colors py-0.5 leading-none"
               >
                 {day}
               </button>
@@ -206,7 +206,7 @@ function RecordingScheduleGrid({ schedule, onChange }) {
                 style={{ width: '28px', height: '13px' }}
               >
                 {hourIdx % 3 === 0 && (
-                  <span className="text-[9px] text-muted-foreground leading-none">{hourLabel}</span>
+                  <span className="text-micro text-muted-foreground leading-none">{hourLabel}</span>
                 )}
               </button>
               {/* Day cells */}
@@ -233,13 +233,13 @@ function RecordingScheduleGrid({ schedule, onChange }) {
           <div className="flex items-center justify-end gap-3 mt-2 pt-2 border-t border-border/50">
             <div className="flex items-center gap-1">
               <div className="w-3 h-2.5 rounded-sm bg-muted/40 border border-border/30" />
-              <span className="text-[10px] text-muted-foreground">{t('streamsConfig.noRecording')}</span>
+              <span className="text-micro text-muted-foreground">{t('streamsConfig.noRecording')}</span>
             </div>
             <div className="flex items-center gap-1">
               <div className="w-3 h-2.5 rounded-sm bg-primary/70" />
-              <span className="text-[10px] text-muted-foreground">{t('streamsConfig.recordingActive')}</span>
+              <span className="text-micro text-muted-foreground">{t('streamsConfig.recordingActive')}</span>
             </div>
-            <span className="text-[10px] text-muted-foreground italic">{t('streamsConfig.clickHeadersOrDragCells')}</span>
+            <span className="text-micro text-muted-foreground italic">{t('streamsConfig.clickHeadersOrDragCells')}</span>
           </div>
         </div>
       </div>
@@ -518,7 +518,7 @@ export function StreamConfigModal({
             </p>
             {!isEditing && !isCloning && onSwitchToSubnetScan && (
               <div className="mt-3 inline-flex rounded-md border border-border p-0.5 text-sm" role="tablist">
-                <button type="button" role="tab" aria-selected="true" className="px-3 py-1 rounded bg-primary text-primary-foreground">
+                <button type="button" role="tab" aria-selected="true" className="btn btn-primary btn-sm">
                   Known Address
                 </button>
                 <button type="button" role="tab" aria-selected="false" id="add-device-subnet-scan-tab"
@@ -557,7 +557,7 @@ export function StreamConfigModal({
                     type="text"
                     id="stream-name"
                     name="name"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="input w-full"
                     value={currentStream.name}
                     onChange={onInputChange}
                     maxLength={63}
@@ -565,7 +565,7 @@ export function StreamConfigModal({
                     placeholder={t('streamsConfig.streamNamePlaceholder')}
                   />
                   {isEditing && currentStream.originalName && currentStream.name.trim() !== currentStream.originalName && (
-                    <p className="mt-1 text-xs text-amber-600 dark:text-amber-400" data-testid="stream-rename-hint">
+                    <p className="mt-1 text-xs text-warning" data-testid="stream-rename-hint">
                       Renaming from "{currentStream.originalName}". Its recordings, layouts and folders move to the new name; the camera reconnects briefly when you save.
                     </p>
                   )}
@@ -579,7 +579,7 @@ export function StreamConfigModal({
                     <label htmlFor="stream-folder" className="block text-sm font-medium mb-2">Folder</label>
                     <select
                       id="stream-folder"
-                      className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                      className="select w-full"
                       value={cameraFolders.some(folder => folder.id === folderId) ? folderId : ''}
                       onChange={(event) => onFolderChange(event.target.value)}
                     >
@@ -597,7 +597,7 @@ export function StreamConfigModal({
                     <label htmlFor="stream-display-aspect" className="block text-sm font-medium mb-2">Aspect ratio</label>
                     <select
                       id="stream-display-aspect"
-                      className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                      className="select w-full"
                       value={displayAspectRatio}
                       onChange={(event) => onDisplayAspectRatioChange(event.target.value)}
                     >
@@ -637,7 +637,7 @@ export function StreamConfigModal({
                         type="button"
                         onClick={onTestUrl}
                         disabled={!String(currentStream.url || '').trim() || urlProbe.status === 'detecting'}
-                        className="shrink-0 px-4 py-2 bg-secondary text-secondary-foreground rounded-md hover:bg-secondary/80 transition-colors font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="btn btn-secondary shrink-0"
                         title="Test the stream and fill in resolution, FPS and codec"
                       >
                         {urlProbe.status === 'detecting' ? 'Testing…' : 'Test'}
@@ -653,7 +653,7 @@ export function StreamConfigModal({
                     </p>
                   )}
                   {urlProbe.status === 'detected' && (
-                    <p className="mt-1 text-xs text-green-600 dark:text-green-400" data-testid="stream-url-probe">
+                    <p className="mt-1 text-xs text-success" data-testid="stream-url-probe">
                       Stream OK: {urlProbe.summary || 'connected'}. Resolution, FPS and codec have been set.
                     </p>
                   )}
@@ -715,7 +715,7 @@ export function StreamConfigModal({
                     type="text"
                     id="stream-building"
                     list="stream-building-options"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="input w-full"
                     placeholder={t('streamsConfig.buildingPlaceholder')}
                     value={currentBuildingName}
                     onChange={(event) => updateLocationTags(event.target.value, currentAreaName)}
@@ -741,7 +741,7 @@ export function StreamConfigModal({
                     type="text"
                     id="stream-area"
                     list="stream-area-options"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="input w-full"
                     placeholder={t('streamsConfig.areaPlaceholder')}
                     value={currentAreaName}
                     onChange={(event) => updateLocationTags(currentBuildingName, event.target.value)}
@@ -767,7 +767,7 @@ export function StreamConfigModal({
                     type="text"
                     id="stream-tags"
                     name="tags"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="input w-full"
                     placeholder={t('streamsConfig.streamTagsPlaceholder')}
                     value={currentStream.tags || ''}
                     onChange={onInputChange}
@@ -796,7 +796,7 @@ export function StreamConfigModal({
                       type="checkbox"
                       id="stream-enabled"
                       name="enabled"
-                      className="h-4 w-4 rounded border-input"
+                      className="checkbox checkbox-sm"
                       style={primaryAccentStyle}
                       checked={currentStream.enabled}
                       onChange={onInputChange}
@@ -808,7 +808,7 @@ export function StreamConfigModal({
                       type="checkbox"
                       id="stream-streaming-enabled"
                       name="streamingEnabled"
-                      className="h-4 w-4 rounded border-input"
+                      className="checkbox checkbox-sm"
                       style={primaryAccentStyle}
                       checked={currentStream.streamingEnabled}
                       onChange={onInputChange}
@@ -823,7 +823,7 @@ export function StreamConfigModal({
                       type="checkbox"
                       id="stream-is-onvif"
                       name="isOnvif"
-                      className="h-4 w-4 rounded border-input"
+                      className="checkbox checkbox-sm"
                       style={primaryAccentStyle}
                       checked={currentStream.isOnvif}
                       onChange={onInputChange}
@@ -847,7 +847,7 @@ export function StreamConfigModal({
                           type="text"
                           id="stream-onvif-username"
                           name="onvifUsername"
-                          className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                          className="input w-full"
                           placeholder="admin"
                           value={currentStream.onvifUsername || ''}
                           onChange={onInputChange}
@@ -859,7 +859,7 @@ export function StreamConfigModal({
                           type="password"
                           id="stream-onvif-password"
                           name="onvifPassword"
-                          className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                          className="input w-full"
                           placeholder="••••••••"
                           value={currentStream.onvifPassword || ''}
                           onChange={onInputChange}
@@ -871,7 +871,7 @@ export function StreamConfigModal({
                           type="text"
                           id="stream-onvif-profile"
                           name="onvifProfile"
-                          className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                          className="input w-full"
                           placeholder="Profile_1"
                           value={currentStream.onvifProfile || ''}
                           onChange={onInputChange}
@@ -883,7 +883,7 @@ export function StreamConfigModal({
                           type="number"
                           id="stream-onvif-port"
                           name="onvifPort"
-                          className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                          className="input w-full"
                           placeholder="80"
                           min="0"
                           max="65535"
@@ -901,7 +901,7 @@ export function StreamConfigModal({
                   <select
                     id="stream-resolution"
                     name="width"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={currentResolutionValue}
                     onChange={handleResolutionChange}
                   >
@@ -921,7 +921,7 @@ export function StreamConfigModal({
                   <select
                     id="stream-fps"
                     name="fps"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={currentFpsValue}
                     onChange={handleFpsChange}
                   >
@@ -941,7 +941,7 @@ export function StreamConfigModal({
                   <select
                     id="stream-codec"
                     name="codec"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={currentStream.codec || 'h264'}
                     onChange={onInputChange}
                   >
@@ -961,7 +961,7 @@ export function StreamConfigModal({
                   <select
                     id="stream-protocol"
                     name="protocol"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={currentStream.protocol}
                     onChange={onInputChange}
                   >
@@ -990,7 +990,7 @@ export function StreamConfigModal({
                           type="checkbox"
                           id="stream-record"
                           name="record"
-                          className="h-4 w-4 mt-0.5 rounded border-input"
+                          className="checkbox checkbox-sm mt-0.5"
                           style={primaryAccentStyle}
                           checked={currentStream.record}
                           onChange={onInputChange}
@@ -1013,7 +1013,7 @@ export function StreamConfigModal({
                               type="checkbox"
                               id="stream-record-on-schedule"
                               name="recordOnSchedule"
-                              className="h-3.5 w-3.5 rounded border-input"
+                              className="checkbox checkbox-sm"
                               style={primaryAccentStyle}
                               checked={currentStream.recordOnSchedule || false}
                               onChange={onInputChange}
@@ -1046,7 +1046,7 @@ export function StreamConfigModal({
                         type="checkbox"
                         id="stream-detection-enabled"
                         name="detectionEnabled"
-                        className="h-4 w-4 mt-0.5 rounded border-input"
+                        className="checkbox checkbox-sm mt-0.5"
                         style={primaryAccentStyle}
                         checked={currentStream.detectionEnabled}
                         onChange={onInputChange}
@@ -1093,7 +1093,7 @@ export function StreamConfigModal({
                   <select
                     id="stream-recording-quality"
                     name="recordingQuality"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={currentStream.secondaryUrl ? (currentStream.recordingQuality || 'high') : 'high'}
                     onChange={onInputChange}
                     disabled={!currentStream.secondaryUrl}
@@ -1117,7 +1117,7 @@ export function StreamConfigModal({
                         type="checkbox"
                         id="stream-record-audio"
                         name="recordAudio"
-                        className="h-4 w-4 rounded border-input"
+                        className="checkbox checkbox-sm"
                         style={primaryAccentStyle}
                         checked={currentStream.recordAudio}
                         onChange={onInputChange}
@@ -1129,7 +1129,7 @@ export function StreamConfigModal({
                         type="checkbox"
                         id="stream-backchannel-enabled"
                         name="backchannelEnabled"
-                        className="h-4 w-4 rounded border-input"
+                        className="checkbox checkbox-sm"
                         style={primaryAccentStyle}
                         checked={currentStream.backchannelEnabled}
                         onChange={onInputChange}
@@ -1155,7 +1155,7 @@ export function StreamConfigModal({
                           <select
                             id="stream-detection-model"
                             name="detectionModel"
-                            className="flex-1 px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="select flex-1"
                             value={getDetectionModelSelectValue(currentStream.detectionModel)}
                             onChange={onInputChange}
                           >
@@ -1170,7 +1170,7 @@ export function StreamConfigModal({
                           <button
                             type="button"
                             onClick={onRefreshModels}
-                            className="p-2 rounded-md bg-secondary hover:bg-secondary/80 text-secondary-foreground focus:outline-none"
+                            className="btn btn-secondary btn-square btn-sm"
                             title={t('streamsConfig.refreshModels')}
                           >
                             <svg className="w-5 h-5" fill="currentColor" viewBox="0 0 20 20">
@@ -1229,7 +1229,7 @@ export function StreamConfigModal({
                                   type="text"
                                   id="stream-custom-api-url"
                                   name="detectionModel"
-                                  className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground font-mono text-sm"
+                                  className="input w-full font-mono"
                                   placeholder={t('streamsConfig.customApiEndpointPlaceholder')}
                                   value={currentStream.detectionModel}
                                   onChange={onInputChange}
@@ -1254,7 +1254,7 @@ export function StreamConfigModal({
                                   };
                                   onInputChange(event);
                                 }}
-                                className="w-full px-3 py-2 bg-secondary hover:bg-secondary/80 text-secondary-foreground rounded-md text-sm font-medium transition-colors"
+                                className="btn btn-secondary w-full"
                               >
                                 {t('streamsConfig.overrideWithCustomEndpoint')}
                               </button>
@@ -1299,7 +1299,7 @@ export function StreamConfigModal({
                             type="number"
                             id="stream-detection-interval"
                             name="detectionInterval"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                            className="input w-full"
                             min="1"
                             max="100"
                             value={currentStream.detectionInterval}
@@ -1321,7 +1321,7 @@ export function StreamConfigModal({
                             type="number"
                             id="stream-pre-buffer"
                             name="preBuffer"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             max="60"
                             value={currentStream.preBuffer}
@@ -1338,7 +1338,7 @@ export function StreamConfigModal({
                             type="number"
                             id="stream-post-buffer"
                             name="postBuffer"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             max="300"
                             value={currentStream.postBuffer}
@@ -1380,7 +1380,7 @@ export function StreamConfigModal({
                         <select
                           id="stream-detection-object-filter"
                           name="detectionObjectFilter"
-                          className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                          className="select w-full"
                           value={currentStream.detectionObjectFilter || 'none'}
                           onChange={onInputChange}
                         >
@@ -1402,7 +1402,7 @@ export function StreamConfigModal({
                             type="text"
                             id="stream-detection-object-filter-list"
                             name="detectionObjectFilterList"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             placeholder={t('streamsConfig.objectFilterListPlaceholder')}
                             value={currentStream.detectionObjectFilterList || ''}
                             onChange={onInputChange}
@@ -1430,7 +1430,7 @@ export function StreamConfigModal({
                         type="number"
                         id="retention-days"
                         name="retentionDays"
-                        className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                        className="input w-full"
                         min="0"
                         max="365"
                         value={currentStream.retentionDays || 0}
@@ -1446,7 +1446,7 @@ export function StreamConfigModal({
                         type="number"
                         id="detection-retention-days"
                         name="detectionRetentionDays"
-                        className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                        className="input w-full"
                         min="0"
                         max="365"
                         value={currentStream.detectionRetentionDays || 0}
@@ -1462,7 +1462,7 @@ export function StreamConfigModal({
                         type="number"
                         id="max-storage-mb"
                         name="maxStorageMb"
-                        className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                        className="input w-full"
                         min="0"
                         step="100"
                         value={currentStream.maxStorageMb || 0}
@@ -1502,7 +1502,7 @@ export function StreamConfigModal({
                     <button
                       type="button"
                       onClick={() => setShowZoneEditor(true)}
-                      className="btn-primary"
+                      className="btn btn-primary"
                     >
                       {detectionZones.length === 0 ? t('streamsConfig.configureZones') : t('streamsConfig.editZones')}
                     </button>
@@ -1526,7 +1526,7 @@ export function StreamConfigModal({
                               ({zone.polygon.length} points)
                             </span>
                           </div>
-                          <span className={`text-sm px-2 py-1 rounded ${zone.enabled ? 'bg-[hsl(var(--success-muted))] text-[hsl(var(--success-muted-foreground))]' : 'bg-muted text-muted-foreground'}`}>
+                          <span className={`text-sm px-2 py-1 rounded ${zone.enabled ? 'bg-success-muted text-success-muted-foreground' : 'bg-muted text-muted-foreground'}`}>
                             {zone.enabled ? t('common.enabled') : t('common.disabled')}
                           </span>
                         </div>
@@ -1534,12 +1534,12 @@ export function StreamConfigModal({
                     </div>
                   )}
 
-                  <div className="rounded-lg p-4 bg-[hsl(var(--info-muted))] border border-[hsl(var(--info)_/_0.3)]">
+                  <div className="rounded-lg p-4 bg-info-muted border border-info/30">
                     <div className="flex">
-                      <svg className="w-5 h-5 mr-2 flex-shrink-0 text-[hsl(var(--info))]" fill="currentColor" viewBox="0 0 20 20">
+                      <svg className="w-5 h-5 mr-2 flex-shrink-0 text-info" fill="currentColor" viewBox="0 0 20 20">
                         <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clipRule="evenodd" />
                       </svg>
-                      <div className="text-sm text-[hsl(var(--info-muted-foreground))]">
+                      <div className="text-sm text-info-muted-foreground">
                         <p className="font-medium mb-1">{t('streamsConfig.zoneDetectionTips')}:</p>
                         <ul className="list-disc list-inside space-y-1 text-xs">
                           <li>{t('streamsConfig.zoneTipConfigure')}</li>
@@ -1569,7 +1569,7 @@ export function StreamConfigModal({
                         type="checkbox"
                         id="motion-recording-enabled"
                         name="motionRecordingEnabled"
-                        className="h-4 w-4 rounded border-input"
+                        className="checkbox checkbox-sm"
                         style={primaryAccentStyle}
                         checked={currentStream.motionRecordingEnabled}
                         onChange={onInputChange}
@@ -1592,7 +1592,7 @@ export function StreamConfigModal({
                             type="number"
                             id="motion-pre-buffer"
                             name="motionPreBuffer"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             max="30"
                             value={currentStream.motionPreBuffer}
@@ -1609,7 +1609,7 @@ export function StreamConfigModal({
                             type="number"
                             id="motion-post-buffer"
                             name="motionPostBuffer"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             max="60"
                             value={currentStream.motionPostBuffer}
@@ -1626,7 +1626,7 @@ export function StreamConfigModal({
                             type="number"
                             id="motion-max-duration"
                             name="motionMaxDuration"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="60"
                             max="3600"
                             step="60"
@@ -1644,7 +1644,7 @@ export function StreamConfigModal({
                             type="number"
                             id="motion-retention-days"
                             name="motionRetentionDays"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="1"
                             max="365"
                             value={currentStream.motionRetentionDays}
@@ -1660,7 +1660,7 @@ export function StreamConfigModal({
                           <select
                             id="motion-codec"
                             name="motionCodec"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="select w-full"
                             value={currentStream.motionCodec}
                             onChange={onInputChange}
                           >
@@ -1676,7 +1676,7 @@ export function StreamConfigModal({
                           <select
                             id="motion-quality"
                             name="motionQuality"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="select w-full"
                             value={currentStream.motionQuality}
                             onChange={onInputChange}
                           >
@@ -1690,7 +1690,7 @@ export function StreamConfigModal({
                           <button
                             type="button"
                             onClick={onTestMotion}
-                            className="px-4 py-2 bg-secondary text-secondary-foreground rounded-md hover:bg-secondary/80 transition-colors font-medium"
+                            className="btn btn-secondary"
                           >
                             {t('streamsConfig.triggerTestMotionEvent')}
                           </button>
@@ -1718,7 +1718,7 @@ export function StreamConfigModal({
                       type="checkbox"
                       id="ptz-enabled"
                       name="ptzEnabled"
-                      className="h-4 w-4 text-primary focus:ring-primary border-input rounded"
+                      className="checkbox checkbox-sm"
                       checked={currentStream.ptzEnabled || false}
                       onChange={onInputChange}
                     />
@@ -1742,7 +1742,7 @@ export function StreamConfigModal({
                             type="number"
                             id="ptz-max-x"
                             name="ptzMaxX"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             value={currentStream.ptzMaxX || 0}
                             onChange={onInputChange}
@@ -1758,7 +1758,7 @@ export function StreamConfigModal({
                             type="number"
                             id="ptz-max-y"
                             name="ptzMaxY"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             value={currentStream.ptzMaxY || 0}
                             onChange={onInputChange}
@@ -1774,7 +1774,7 @@ export function StreamConfigModal({
                             type="number"
                             id="ptz-max-z"
                             name="ptzMaxZ"
-                            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                            className="input w-full"
                             min="0"
                             value={currentStream.ptzMaxZ || 0}
                             onChange={onInputChange}
@@ -1789,7 +1789,7 @@ export function StreamConfigModal({
                           type="checkbox"
                           id="ptz-has-home"
                           name="ptzHasHome"
-                          className="h-4 w-4 text-primary focus:ring-primary border-input rounded"
+                          className="checkbox checkbox-sm"
                           checked={currentStream.ptzHasHome || false}
                           onChange={onInputChange}
                         />
@@ -1817,7 +1817,7 @@ export function StreamConfigModal({
                   <select
                     id="stream-priority"
                     name="priority"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={currentStream.priority}
                     onChange={onInputChange}
                   >
@@ -1836,7 +1836,7 @@ export function StreamConfigModal({
                     type="number"
                     id="stream-segment"
                     name="segment"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="input w-full"
                     min="60"
                     max="3600"
                     value={currentStream.segment}
@@ -1853,7 +1853,7 @@ export function StreamConfigModal({
                     type="text"
                     id="motion-trigger-source"
                     name="motionTriggerSource"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="input w-full"
                     placeholder={t('streamsConfig.motionTriggerSourcePlaceholder')}
                     value={currentStream.motionTriggerSource || ''}
                     onChange={onInputChange}
@@ -1881,7 +1881,7 @@ export function StreamConfigModal({
               id="stream-save-btn"
               type="button"
               onClick={onSave}
-              className="px-6 py-2 btn-primary font-medium"
+              className="btn btn-primary"
             >
               {isEditing ? t('streamsConfig.updateStream') : t('streams.addStream')}
             </button>

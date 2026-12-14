@@ -193,7 +193,7 @@ export function CloudStorageSettings({ canModify }) {
   const tone = {
     ok: { borderColor: 'hsl(142 70% 40% / 0.45)', background: 'hsl(142 70% 40% / 0.08)', dot: 'hsl(142 70% 40%)' },
     bad: { borderColor: 'hsl(0 75% 50% / 0.45)', background: 'hsl(0 75% 50% / 0.07)', dot: 'hsl(0 75% 50%)' },
-    muted: { borderColor: 'hsl(var(--border))', background: 'hsl(var(--muted) / 0.35)', dot: 'hsl(var(--muted-foreground))' },
+    muted: { borderColor: 'hsl(var(--border-color))', background: 'hsl(var(--muted) / 0.35)', dot: 'hsl(var(--muted-foreground))' },
   }[view.tone];
   const changed = enabled && saved && (
     serviceFromSaved(saved) !== form.service || (saved.endpoint || '') !== form.endpoint.trim()
@@ -203,7 +203,7 @@ export function CloudStorageSettings({ canModify }) {
   const disabled = !canModify || Boolean(busy);
 
   return (
-    <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-testid="cloud-settings">
+    <div class="ui-card settings-group p-4" data-testid="cloud-settings">
       <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">Cloud Storage</h3>
 
       <div data-testid="cloud-status" data-state={enabled ? status.state : 'disabled'}
@@ -216,7 +216,7 @@ export function CloudStorageSettings({ canModify }) {
       </div>
 
       <Row id="cloud-service" label="Service">
-        <select id="cloud-service" data-testid="cloud-service" class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60"
+        <select id="cloud-service" data-testid="cloud-service" class="select"
           value={form.service} disabled={disabled} onChange={(event) => update('service', event.currentTarget.value)}>
           {Object.entries(SERVICES).map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
         </select>
@@ -265,7 +265,7 @@ export function CloudStorageSettings({ canModify }) {
         </div>
       </Row>
       <Row id="cloud-bw" label="Upload speed limit" hint="Mbit/s for all uploads together; 0 = no limit. Keep some bandwidth for live viewing.">
-        <input id="cloud-bw" data-testid="cloud-bw" type="number" min="0" class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60"
+        <input id="cloud-bw" data-testid="cloud-bw" type="number" min="0" class="input"
           style={{ width: '8rem' }} value={form.bwlimit_mbps} disabled={disabled}
           onInput={(event) => update('bwlimit_mbps', event.currentTarget.value)} />
       </Row>
@@ -281,16 +281,16 @@ export function CloudStorageSettings({ canModify }) {
 
       {canModify && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', justifyContent: 'flex-end' }}>
-          <button type="button" class="btn-secondary" data-testid="cloud-test" disabled={missing || Boolean(busy)} onClick={testConnection}>
+          <button type="button" class="btn btn-secondary" data-testid="cloud-test" disabled={missing || Boolean(busy)} onClick={testConnection}>
             {busy === 'test' ? 'Testing…' : 'Test connection'}
           </button>
           {enabled && (
-            <button type="button" class="btn-secondary" data-testid="cloud-disconnect" disabled={Boolean(busy)} onClick={disconnect}>
+            <button type="button" class="btn btn-secondary" data-testid="cloud-disconnect" disabled={Boolean(busy)} onClick={disconnect}>
               {busy === 'disconnect' ? 'Disconnecting…' : 'Disconnect'}
             </button>
           )}
           {(!enabled || changed) && (
-            <button type="button" class="btn-primary" data-testid="cloud-connect" disabled={missing || Boolean(busy)} onClick={connect}>
+            <button type="button" class="btn btn-primary" data-testid="cloud-connect" disabled={missing || Boolean(busy)} onClick={connect}>
               {busy === 'connect' ? 'Connecting…' : (enabled ? 'Save and reconnect' : 'Connect')}
             </button>
           )}

@@ -128,7 +128,7 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
 
   return (
     <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-      <div class="bg-card text-card-foreground rounded-lg shadow-xl w-full max-w-md p-6">
+      <div class="ui-dialog w-full max-w-md p-6">
         <h2 class="text-lg font-semibold mb-4">Download Selected Recordings</h2>
         <p class="text-sm text-muted-foreground mb-4">
           {selected.length} recording{selected.length !== 1 ? 's' : ''} selected
@@ -138,7 +138,7 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
         <div class="flex flex-col gap-3 mb-5">
           <label class="flex items-start gap-3 cursor-pointer">
             <input type="radio" name="dl-mode" value="zip" checked={mode === 'zip'}
-              onChange={() => setMode('zip')} class="mt-0.5" />
+              onChange={() => setMode('zip')} class="radio radio-sm mt-0.5" />
             <div>
               <div class="font-medium text-sm">ZIP archive (recommended)</div>
               <div class="text-xs text-muted-foreground">All files packaged into a single .zip</div>
@@ -146,7 +146,7 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
           </label>
           <label class="flex items-start gap-3 cursor-pointer">
             <input type="radio" name="dl-mode" value="sequential" checked={mode === 'sequential'}
-              onChange={() => setMode('sequential')} class="mt-0.5" />
+              onChange={() => setMode('sequential')} class="radio radio-sm mt-0.5" />
             <div>
               <div class="font-medium text-sm">Sequential downloads</div>
               <div class="text-xs text-muted-foreground">Each file downloaded separately (browser may block multiple tabs)</div>
@@ -163,7 +163,7 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
               value={zipName}
               onInput={e => setZipName(e.target.value)}
               placeholder="recordings.zip"
-              class="w-full px-3 py-2 rounded border border-border bg-background text-sm focus:outline-none focus:ring-2"
+              class="input w-full"
               style={{ focusRingColor: 'hsl(var(--primary))' }}
               disabled={busy}
             />
@@ -199,7 +199,7 @@ export function BatchDownloadModal({ isOpen, onClose, recordings = [], selectedI
             Cancel
           </button>
           <button
-            class="btn-primary px-4 py-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+            class="btn btn-primary"
             onClick={handleDownload}
             disabled={busy || selected.length === 0}
           >

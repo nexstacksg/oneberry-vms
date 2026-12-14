@@ -7,7 +7,7 @@ import { useState, useEffect } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
 import { useQuery, useMutation, fetchJSON } from '../../query-client.js';
-import { ThemeCustomizer, hasThemeCustomizationOptions } from './ThemeCustomizer.jsx';
+import { ThemeToggle } from '../ui/index.js';
 import { NasStorageSettings } from './NasStorageSettings.jsx';
 import { CloudStorageSettings } from './CloudStorageSettings.jsx';
 import { validateSession } from '../../utils/auth-utils.js';
@@ -31,7 +31,7 @@ const SETTINGS_TABS = [
 
 export function SettingsView() {
   const { t } = useI18n();
-  const showThemeCustomization = hasThemeCustomizationOptions();
+  const showThemeCustomization = true;
   const [userRole, setUserRole] = useState(null);
   const [restartNotice, setRestartNotice] = useState(null);
   const [settings, setSettings] = useState({
@@ -484,13 +484,13 @@ export function SettingsView() {
   if (isViewer) {
     return (
       <section id="settings-page" class="page">
-        <div class="page-header flex justify-between items-center mb-4 p-4 bg-card text-card-foreground rounded-lg shadow">
+        <div class="ui-card page-header flex justify-between items-center mb-4 p-4">
           <h2 class="text-xl font-bold">{t('settings.title')}</h2>
         </div>
 
         <div class="settings-container space-y-6">
           {showThemeCustomization && (
-            <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4">
+            <div class="ui-card settings-group p-4">
               <button
                 onClick={toggleAppearance}
                 class="w-full flex items-center justify-between pb-2 border-b border-border mb-4 group"
@@ -503,14 +503,18 @@ export function SettingsView() {
                 </span>
               </button>
               {showAppearance && (
-                <div id="appearance-settings-content">
-                  <ThemeCustomizer />
+                <div id="appearance-settings-content" class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="flex flex-col gap-1">
+                    <span class="text-sm font-medium">{t('appearance.theme')}</span>
+                    <span class="text-xs text-muted-foreground">{t('appearance.themeDescription')}</span>
+                  </div>
+                  <ThemeToggle />
                 </div>
               )}
             </div>
           )}
 
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4">
+          <div class="ui-card settings-group p-4">
             <p class="text-muted-foreground">
               {t('settings.adminOnly')}
             </p>
@@ -522,7 +526,7 @@ export function SettingsView() {
 
   return (
     <section id="settings-page" class="page">
-      <div class="page-header flex justify-between items-center mb-4 p-4 bg-card text-card-foreground rounded-lg shadow">
+      <div class="ui-card page-header flex justify-between items-center mb-4 p-4">
         <h2 class="text-xl font-bold">{t('settings.title')}</h2>
         <div class="controls flex items-center gap-4">
           {!canModifySettings && userRole && (
@@ -541,7 +545,7 @@ export function SettingsView() {
       >
         <div class="settings-container space-y-6">
           {restartNotice && (
-            <div class="rounded-lg border border-yellow-400 bg-yellow-50 dark:bg-yellow-900/20 text-yellow-900 dark:text-yellow-100 shadow p-4">
+            <div class="rounded-lg border border-warning bg-warning-muted text-warning-muted-foreground shadow p-4">
               <div class="flex items-start gap-3">
                 <div class="text-lg leading-none">⚠️</div>
                 <div>
@@ -575,7 +579,7 @@ export function SettingsView() {
           </div>
 
           {showThemeCustomization && (
-            <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
+            <div class="ui-card settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
               <button
                 onClick={toggleAppearance}
                 class="w-full flex items-center justify-between pb-2 border-b border-border mb-4 group"
@@ -588,21 +592,25 @@ export function SettingsView() {
                 </span>
               </button>
               {showAppearance && (
-                <div id="appearance-settings-content">
-                  <ThemeCustomizer />
+                <div id="appearance-settings-content" class="flex flex-wrap items-center justify-between gap-3">
+                  <div class="flex flex-col gap-1">
+                    <span class="text-sm font-medium">{t('appearance.theme')}</span>
+                    <span class="text-xs text-muted-foreground">{t('appearance.themeDescription')}</span>
+                  </div>
+                  <ThemeToggle />
                 </div>
               )}
             </div>
           )}
 
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.general')}</h3>
             <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
               <label for="setting-log-level" class="font-medium">{t('settings.logLevel')}</label>
               <select
                 id="setting-log-level"
                 name="logLevel"
-                class="col-span-2 p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="select col-span-2"
                 value={settings.logLevel}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -620,7 +628,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-syslog-enabled"
                 name="syslogEnabled"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.syslogEnabled}
                 onChange={handleInputChange}
@@ -638,7 +646,7 @@ export function SettingsView() {
                   type="text"
                   id="setting-syslog-ident"
                   name="syslogIdent"
-                  class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                  class="input w-full max-w-md"
                   value={settings.syslogIdent}
                   onChange={handleInputChange}
                   disabled={!canModifySettings}
@@ -653,7 +661,7 @@ export function SettingsView() {
                 <select
                   id="setting-syslog-facility"
                   name="syslogFacility"
-                  class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                  class="select"
                   value={settings.syslogFacility}
                   onChange={handleInputChange}
                   disabled={!canModifySettings}
@@ -675,7 +683,7 @@ export function SettingsView() {
             </>
           )}
           </div>
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.storage')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-storage-path" class="font-medium">{t('settings.storagePath')}</label>
@@ -683,7 +691,7 @@ export function SettingsView() {
               type="text"
               id="setting-storage-path"
               name="storagePath"
-              class="col-span-2 p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+              class="input col-span-2"
               value={settings.storagePath}
               onChange={handleInputChange}
               disabled={!canModifySettings}
@@ -696,7 +704,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-storage-path-hls"
                 name="storagePathHls"
-                class="w-full p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full"
                 value={settings.storagePathHls}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -712,7 +720,7 @@ export function SettingsView() {
                 id="setting-max-storage"
                 name="maxStorage"
                 min="0"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.maxStorage}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -728,7 +736,7 @@ export function SettingsView() {
                 id="setting-retention"
                 name="retention"
                 min="0"
-                class="col-span-2 w-full p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input col-span-2 w-full"
                 value={settings.retention}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -743,7 +751,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-auto-delete"
                 name="autoDelete"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.autoDelete}
                 onChange={handleInputChange}
@@ -758,7 +766,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-generate-thumbnails"
                 name="generateThumbnails"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.generateThumbnails}
                 onChange={handleInputChange}
@@ -773,7 +781,7 @@ export function SettingsView() {
               type="text"
               id="setting-db-path"
               name="dbPath"
-              class="col-span-2 p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+              class="input col-span-2"
               value={settings.dbPath}
               onChange={handleInputChange}
               disabled={!canModifySettings}
@@ -787,7 +795,7 @@ export function SettingsView() {
                 id="setting-db-backup-interval"
                 name="dbBackupIntervalMinutes"
                 min="0"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.dbBackupIntervalMinutes}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -803,7 +811,7 @@ export function SettingsView() {
                 id="setting-db-backup-retention"
                 name="dbBackupRetentionCount"
                 min="0"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.dbBackupRetentionCount}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -818,7 +826,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-db-post-backup-script"
                 name="dbPostBackupScript"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-2xl disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-2xl"
                 value={settings.dbPostBackupScript}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -836,7 +844,7 @@ export function SettingsView() {
             </div>
           )}
           
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.webInterface')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-live-layout-max-items" class="font-medium">Cameras per layout</label>
@@ -847,7 +855,7 @@ export function SettingsView() {
                 name="liveLayoutMaxItems"
                 min="1"
                 max="144"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.liveLayoutMaxItems}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -856,7 +864,7 @@ export function SettingsView() {
             </div>
           </div>
           {restartNotice && (
-            <div class="mb-4 rounded border border-yellow-300 bg-yellow-50 dark:bg-yellow-900/20 px-4 py-3 text-sm text-yellow-900 dark:text-yellow-100">
+            <div class="mb-4 rounded border border-warning/40 bg-warning-muted px-4 py-3 text-sm text-warning-muted-foreground">
               <strong>{t('settings.pendingRestartLabel')}</strong> {restartNotice}
             </div>
           )}
@@ -868,7 +876,7 @@ export function SettingsView() {
               name="webPort"
               min="1"
               max="65535"
-              class="col-span-2 p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+              class="input col-span-2"
               value={settings.webPort}
               onChange={handleInputChange}
               disabled={!canModifySettings}
@@ -887,7 +895,7 @@ export function SettingsView() {
                 min="2"
                 max="128"
                 placeholder={t('settings.threadPoolPlaceholder')}
-                class="w-full p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full"
                 value={settings.webThreadPoolSize}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -907,7 +915,7 @@ export function SettingsView() {
                 id="setting-max-streams"
                 name="maxStreams"
                 min="1"
-                class="w-full p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full"
                 value={settings.maxStreams}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -924,7 +932,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-auth-enabled"
                 name="authEnabled"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.authEnabled}
                 onChange={handleInputChange}
@@ -939,7 +947,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-demo-mode"
                 name="demoMode"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.demoMode}
                 onChange={handleInputChange}
@@ -956,7 +964,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-webrtc-disabled"
                 name="webrtcDisabled"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.webrtcDisabled}
                 onChange={handleInputChange}
@@ -973,7 +981,7 @@ export function SettingsView() {
                 id="setting-auth-timeout"
                 name="authTimeoutHours"
                 min="1"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.authTimeoutHours}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -989,7 +997,7 @@ export function SettingsView() {
                 id="setting-auth-absolute-timeout"
                 name="authAbsoluteTimeoutHours"
                 min="1"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.authAbsoluteTimeoutHours}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1005,7 +1013,7 @@ export function SettingsView() {
                 id="setting-trusted-device-days"
                 name="trustedDeviceDays"
                 min="0"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.trustedDeviceDays}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1020,7 +1028,7 @@ export function SettingsView() {
                 id="setting-trusted-proxy-cidrs"
                 name="trustedProxyCidrs"
                 rows="3"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-2xl disabled:opacity-60 disabled:cursor-not-allowed"
+                class="textarea w-full max-w-2xl"
                 value={settings.trustedProxyCidrs}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1060,7 +1068,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.sessionAndDeviceManagement')}</h3>
           <div class="mb-6">
             <h4 class="font-medium mb-2">{t('settings.activeSessions')}</h4>
@@ -1126,7 +1134,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.loginSecurity')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-force-mfa" class="font-medium">{t('settings.forceMfaOnLogin')}</label>
@@ -1135,7 +1143,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-force-mfa"
                 name="forceMfaOnLogin"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.forceMfaOnLogin}
                 onChange={handleInputChange}
@@ -1151,7 +1159,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-rate-limit-enabled"
                 name="loginRateLimitEnabled"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.loginRateLimitEnabled}
                 onChange={handleInputChange}
@@ -1168,7 +1176,7 @@ export function SettingsView() {
                 id="setting-rate-limit-max"
                 name="loginRateLimitMaxAttempts"
                 min="1"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.loginRateLimitMaxAttempts}
                 onChange={handleInputChange}
                 disabled={!canModifySettings || !settings.loginRateLimitEnabled}
@@ -1184,7 +1192,7 @@ export function SettingsView() {
                 id="setting-rate-limit-window"
                 name="loginRateLimitWindowSeconds"
                 min="10"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.loginRateLimitWindowSeconds}
                 onChange={handleInputChange}
                 disabled={!canModifySettings || !settings.loginRateLimitEnabled}
@@ -1194,7 +1202,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.memoryOptimization')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-buffer-size" class="font-medium">{t('settings.bufferSizeKb')}</label>
@@ -1203,7 +1211,7 @@ export function SettingsView() {
               id="setting-buffer-size"
               name="bufferSize"
               min="128"
-              class="col-span-2 p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+              class="input col-span-2"
               value={settings.bufferSize}
               onChange={handleInputChange}
               disabled={!canModifySettings}
@@ -1216,7 +1224,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-use-swap"
                 name="useSwap"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.useSwap}
                 onChange={handleInputChange}
@@ -1231,7 +1239,7 @@ export function SettingsView() {
               id="setting-swap-size"
               name="swapSize"
               min="32"
-              class="col-span-2 p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+              class="input col-span-2"
               value={settings.swapSize}
               onChange={handleInputChange}
               disabled={!canModifySettings}
@@ -1239,16 +1247,16 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
+          <div class="ui-card settings-group p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.detectionBasedRecording')}</h3>
           <div class="setting mb-4">
-            <p class="setting-description mb-2 text-gray-700 dark:text-gray-300">
+            <p class="setting-description mb-2 text-foreground">
               {t('settings.detectionBasedRecordingDescription')}
             </p>
-            <p class="setting-description mb-2 text-gray-700 dark:text-gray-300">
+            <p class="setting-description mb-2 text-foreground">
               <strong>{t('settings.motionDetectionLabel')}</strong> {t('settings.motionDetectionDescription')}
             </p>
-            <p class="setting-description mb-2 text-gray-700 dark:text-gray-300">
+            <p class="setting-description mb-2 text-foreground">
               <strong>{t('settings.optimizedMotionDetectionLabel')}</strong> {t('settings.optimizedMotionDetectionDescription')}
             </p>
           </div>
@@ -1260,7 +1268,7 @@ export function SettingsView() {
                 id="setting-detection-models-path"
                 name="detectionModelsPath"
                 placeholder="/var/lib/lightnvr/models"
-                class="w-full p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full"
                 value={settings.detectionModelsPath}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1275,7 +1283,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-api-detection-url"
                 name="apiDetectionUrl"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.apiDetectionUrl}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1290,7 +1298,7 @@ export function SettingsView() {
               <select
                 id="setting-api-detection-backend"
                 name="apiDetectionBackend"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="select"
                 value={settings.apiDetectionBackend}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1332,7 +1340,7 @@ export function SettingsView() {
                 name="defaultPreBuffer"
                 min="0"
                 max="60"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.defaultPreBuffer}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1349,7 +1357,7 @@ export function SettingsView() {
                 name="defaultPostBuffer"
                 min="0"
                 max="300"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.defaultPostBuffer}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1363,7 +1371,7 @@ export function SettingsView() {
               <select
                 id="setting-buffer-strategy"
                 name="bufferStrategy"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="select"
                 value={settings.bufferStrategy}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1382,7 +1390,7 @@ export function SettingsView() {
           </div>
 
           {/* go2rtc Settings */}
-          <div class="settings-group bg-card rounded-lg shadow p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
+          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.go2rtcIntegration')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.go2rtcIntegrationDescription')}
@@ -1394,7 +1402,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-go2rtc-enabled"
                 name="go2rtcEnabled"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.go2rtcEnabled}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1411,7 +1419,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-go2rtc-force-native-hls"
                 name="go2rtcForceNativeHls"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.go2rtcForceNativeHls}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1426,7 +1434,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-go2rtc-binary-path"
                 name="go2rtcBinaryPath"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.go2rtcBinaryPath}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1442,7 +1450,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-go2rtc-config-dir"
                 name="go2rtcConfigDir"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.go2rtcConfigDir}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1460,7 +1468,7 @@ export function SettingsView() {
                 name="go2rtcApiPort"
                 min="1"
                 max="65535"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.go2rtcApiPort}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1477,7 +1485,7 @@ export function SettingsView() {
                 name="go2rtcRtspPort"
                 min="1"
                 max="65535"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.go2rtcRtspPort}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1492,7 +1500,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-go2rtc-webrtc-enabled"
                 name="go2rtcWebrtcEnabled"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.go2rtcWebrtcEnabled}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1509,7 +1517,7 @@ export function SettingsView() {
                 name="go2rtcWebrtcListenPort"
                 min="1"
                 max="65535"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.go2rtcWebrtcListenPort}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1524,7 +1532,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-go2rtc-stun-enabled"
                 name="go2rtcStunEnabled"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.go2rtcStunEnabled}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1539,7 +1547,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-go2rtc-stun-server"
                 name="go2rtcStunServer"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.go2rtcStunServer}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1555,7 +1563,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-go2rtc-external-ip"
                 name="go2rtcExternalIp"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.go2rtcExternalIp}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1571,7 +1579,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-go2rtc-ice-servers"
                 name="go2rtcIceServers"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.go2rtcIceServers}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1585,7 +1593,7 @@ export function SettingsView() {
           </div>
 
           {/* MQTT Settings */}
-          <div class="settings-group bg-card rounded-lg shadow p-6 mb-6" data-settings-tab="mqtt" style={settingsTabStyle('mqtt')}>
+          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="mqtt" style={settingsTabStyle('mqtt')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.mqttEventStreaming')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.mqttEventStreamingDescription')}
@@ -1597,7 +1605,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-mqtt-enabled"
                 name="mqttEnabled"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.mqttEnabled}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1612,7 +1620,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-mqtt-broker-host"
                 name="mqttBrokerHost"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.mqttBrokerHost}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1630,7 +1638,7 @@ export function SettingsView() {
                 name="mqttBrokerPort"
                 min="1"
                 max="65535"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.mqttBrokerPort}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1645,7 +1653,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-mqtt-username"
                 name="mqttUsername"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.mqttUsername}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1661,7 +1669,7 @@ export function SettingsView() {
                 type="password"
                 id="setting-mqtt-password"
                 name="mqttPassword"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.mqttPassword}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1676,7 +1684,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-mqtt-client-id"
                 name="mqttClientId"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.mqttClientId}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1692,7 +1700,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-mqtt-topic-prefix"
                 name="mqttTopicPrefix"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.mqttTopicPrefix}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1708,7 +1716,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-mqtt-tls-enabled"
                 name="mqttTlsEnabled"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.mqttTlsEnabled}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1725,7 +1733,7 @@ export function SettingsView() {
                 name="mqttKeepalive"
                 min="10"
                 max="3600"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.mqttKeepalive}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1739,7 +1747,7 @@ export function SettingsView() {
               <select
                 id="setting-mqtt-qos"
                 name="mqttQos"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="select"
                 value={settings.mqttQos}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1757,7 +1765,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-mqtt-retain"
                 name="mqttRetain"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.mqttRetain}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1778,7 +1786,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-mqtt-ha-discovery"
                 name="mqttHaDiscovery"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.mqttHaDiscovery}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1795,7 +1803,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-mqtt-ha-discovery-prefix"
                 name="mqttHaDiscoveryPrefix"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.mqttHaDiscoveryPrefix}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1813,7 +1821,7 @@ export function SettingsView() {
                 name="mqttHaSnapshotInterval"
                 min="0"
                 max="300"
-                class="p-2 border border-input rounded bg-background text-foreground disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input"
                 value={settings.mqttHaSnapshotInterval}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1826,7 +1834,7 @@ export function SettingsView() {
           </div>
 
           {/* TURN Server Settings */}
-          <div class="settings-group bg-card rounded-lg shadow p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
+          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.webrtcTurnServer')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.webrtcTurnServerDescription')}
@@ -1838,7 +1846,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-turn-enabled"
                 name="turnEnabled"
-                class="h-4 w-4 text-primary focus:ring-primary border-gray-300 rounded disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 checked={settings.turnEnabled}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1853,7 +1861,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-turn-server-url"
                 name="turnServerUrl"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.turnServerUrl}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1871,7 +1879,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-turn-username"
                 name="turnUsername"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.turnUsername}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1886,7 +1894,7 @@ export function SettingsView() {
                 type="password"
                 id="setting-turn-password"
                 name="turnPassword"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.turnPassword}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1897,7 +1905,7 @@ export function SettingsView() {
           </div>
 
           {/* ONVIF Discovery Settings */}
-          <div class="settings-group bg-card rounded-lg shadow p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
+          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.onvifDiscovery')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.onvifDiscoveryDescription')}
@@ -1909,7 +1917,7 @@ export function SettingsView() {
                 type="checkbox"
                 id="setting-onvif-discovery-enabled"
                 name="onvifDiscoveryEnabled"
-                class="w-4 h-4 rounded focus:ring-2 disabled:opacity-60 disabled:cursor-not-allowed"
+                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
                 style={{accentColor: 'hsl(var(--primary))'}}
                 checked={settings.onvifDiscoveryEnabled}
                 onChange={handleInputChange}
@@ -1927,7 +1935,7 @@ export function SettingsView() {
                 name="onvifDiscoveryInterval"
                 min="30"
                 max="3600"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.onvifDiscoveryInterval}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1942,7 +1950,7 @@ export function SettingsView() {
                 type="text"
                 id="setting-onvif-discovery-network"
                 name="onvifDiscoveryNetwork"
-                class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
+                class="input w-full max-w-md"
                 value={settings.onvifDiscoveryNetwork}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
@@ -1960,7 +1968,7 @@ export function SettingsView() {
             <div class="settings-save-bar flex justify-end mt-6">
               <button
                 id="save-settings-btn"
-                class="px-6 py-2 bg-primary text-primary-foreground rounded hover:bg-primary/90 transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
+                class="btn btn-primary"
                 onClick={saveSettings}
               >
                 {t('settings.saveSettings')}

@@ -16,7 +16,7 @@ export function SystemInfo({ systemInfo, formatUptime }) {
   const { t } = useI18n();
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4">
+    <div className="ui-card p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.systemInformation')}</h3>
       <div className="space-y-2">
         <div className="flex justify-between">
@@ -37,7 +37,7 @@ export function SystemInfo({ systemInfo, formatUptime }) {
         </div>
         <div className="flex justify-between items-center">
           <span className="font-medium">{t('system.cpuUsage')}:</span>
-          <div className="w-32 bg-gray-200 rounded-full h-2.5 dark:bg-gray-700">
+          <div className="w-32 bg-secondary rounded-full h-2.5">
             <div
               className="h-2.5 rounded-full"
               style={{ backgroundColor: 'hsl(var(--primary))', width: `${systemInfo.cpu?.usage || 0}%` }}

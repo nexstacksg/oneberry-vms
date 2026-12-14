@@ -15,12 +15,12 @@ export function NetworkInfo({ systemInfo }) {
   const { t } = useI18n();
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4">
+    <div className="ui-card p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.networkInterfaces')}</h3>
       <div className="space-y-2">
         {systemInfo.network?.interfaces?.length ? (
           systemInfo.network.interfaces.map(iface => (
-            <div key={iface.name} className="mb-2 pb-2 border-b border-gray-100 dark:border-gray-700 last:border-0">
+            <div key={iface.name} className="mb-2 pb-2 border-b border-border last:border-0">
               <div className="flex justify-between">
                 <span className="font-medium">{iface.name}:</span>
                 <span>{iface.address || t('system.noIp')}</span>

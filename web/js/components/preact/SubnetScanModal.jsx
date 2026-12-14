@@ -19,7 +19,7 @@ const SCAN_API = '/api/discovery/subnet-scan';
 const POLL_INTERVAL_MS = 1000;
 
 const inputClass = 'w-full h-10 px-3 border border-input rounded-md bg-background text-foreground text-sm shadow-sm placeholder:text-muted-foreground/70 focus:outline-none focus:ring-2 focus:ring-primary/60 focus:border-primary disabled:opacity-60 disabled:cursor-not-allowed';
-const sectionLabelClass = 'text-[11px] font-medium uppercase tracking-wide text-muted-foreground';
+const sectionLabelClass = 'text-micro font-medium uppercase tracking-wide text-muted-foreground';
 const pillBase = 'inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs font-medium whitespace-nowrap';
 
 // Small inline icon (24x24 stroke paths)
@@ -51,11 +51,11 @@ const Spinner = ({ className = 'w-4 h-4' }) => (
 
 // Status pill colors by label (see deviceStatusLabel)
 const STATUS_STYLE = {
-  'Ready': 'border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400',
-  'Connected': 'border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400',
-  'Credentials Failed': 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
-  'Needs RTSP path': 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
-  'Camera busy': 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  'Ready': 'border-success/30 bg-success/10 text-success-muted-foreground',
+  'Connected': 'border-success/30 bg-success/10 text-success-muted-foreground',
+  'Credentials Failed': 'border-warning/30 bg-warning/10 text-warning-muted-foreground',
+  'Needs RTSP path': 'border-warning/30 bg-warning/10 text-warning-muted-foreground',
+  'Camera busy': 'border-warning/30 bg-warning/10 text-warning-muted-foreground',
   'Error': 'border-destructive/30 bg-destructive/10 text-destructive',
   'Connection failed': 'border-destructive/30 bg-destructive/10 text-destructive',
 };
@@ -90,7 +90,7 @@ function PasswordInput({ id, value, onInput, disabled, autoFocus }) {
 
 function Banner({ tone, icon, children }) {
   const tones = {
-    warning: 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300',
+    warning: 'border-warning/30 bg-warning/10 text-warning-muted-foreground',
     error: 'border-destructive/30 bg-destructive/10 text-destructive',
   };
   return (
@@ -126,7 +126,7 @@ function CredentialDialog({ request, onSubmit, onCancel }) {
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4" data-keyboard-nav-preserve>
-      <form className="bg-card text-card-foreground rounded-xl shadow-2xl w-full max-w-md overflow-hidden"
+      <form className="ui-dialog w-full max-w-md overflow-hidden"
         role="dialog" aria-modal="true" aria-labelledby="subnet-credential-title" onSubmit={submit}>
         <div className="flex items-center gap-3 px-6 pt-6">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10 text-primary">
@@ -157,15 +157,15 @@ function CredentialDialog({ request, onSubmit, onCancel }) {
           </div>
           {showApplyToOthers && (
             <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
-              <input type="checkbox" className="h-4 w-4 rounded border-input" checked={applyToOthers}
+              <input type="checkbox" className="checkbox checkbox-sm" checked={applyToOthers}
                 onChange={(event) => setApplyToOthers(event.currentTarget.checked)} />
               Use these credentials for other failed cameras
             </label>
           )}
         </div>
         <div className="flex justify-end gap-3 px-6 py-4 border-t border-border bg-muted/20">
-          <button type="button" className="btn-secondary" onClick={onCancel} disabled={busy}>Cancel</button>
-          <button type="submit" className="btn-primary inline-flex items-center gap-2" disabled={busy || !username}>
+          <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !username}>
             {busy ? <Spinner /> : <Icon name="plug" />}
             {busy ? 'Connecting…' : 'Connect'}
           </button>
@@ -399,7 +399,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
 
   return (
     <div className="content-modal-backdrop fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4" data-keyboard-nav-preserve>
-      <div className="bg-card text-card-foreground rounded-xl shadow-2xl w-full max-w-6xl max-h-[94vh] overflow-hidden flex flex-col"
+      <div className="ui-dialog w-full max-w-6xl max-h-[94vh] overflow-hidden flex flex-col"
         role="dialog" aria-modal="true" aria-labelledby="subnet-scan-title">
 
         {/* Header */}
@@ -425,7 +425,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
                 Subnet Scan
               </button>
             </div>
-            <button type="button" className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+            <button type="button" className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
               onClick={onClose} aria-label="Close">
               <Icon name="x" className="w-5 h-5" />
             </button>
@@ -478,7 +478,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
               <legend className={`${sectionLabelClass} mb-2`}>RTSP port</legend>
               <div className="flex items-center gap-2">
                 <label className="flex items-center gap-1.5 text-sm whitespace-nowrap cursor-pointer select-none">
-                  <input type="checkbox" className="h-4 w-4 rounded border-input" checked={useDefaultPort} disabled={scanning}
+                  <input type="checkbox" className="checkbox checkbox-sm" checked={useDefaultPort} disabled={scanning}
                     onChange={(event) => setUseDefaultPort(event.currentTarget.checked)} />
                   Default
                 </label>
@@ -492,11 +492,11 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
 
           <div className="mt-5 flex flex-col sm:flex-row sm:items-center gap-3">
             {scanning ? (
-              <button type="button" className="btn-secondary inline-flex items-center justify-center gap-2" onClick={cancelScan}>
+              <button type="button" className="btn btn-secondary" onClick={cancelScan}>
                 <Icon name="stop" /> Cancel Scan
               </button>
             ) : (
-              <button type="submit" id="subnet-scan-btn" className="btn-primary inline-flex items-center justify-center gap-2 min-w-[8rem] disabled:opacity-50 disabled:cursor-not-allowed" disabled={connecting}>
+              <button type="submit" id="subnet-scan-btn" className="btn btn-primary min-w-[8rem]" disabled={connecting}>
                 <Icon name="search" /> Scan
               </button>
             )}
@@ -524,7 +524,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
               </div>
               <div className="mt-3 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-muted-foreground">
                 <span className={`flex items-center gap-1.5 ${probingDone ? '' : 'text-foreground font-medium'}`}>
-                  {probingDone ? <Icon name="check" className="w-3.5 h-3.5 text-green-600" /> : <span className="w-1.5 h-1.5 rounded-full bg-primary" />}
+                  {probingDone ? <Icon name="check" className="w-3.5 h-3.5 text-success" /> : <span className="w-1.5 h-1.5 rounded-full bg-primary" />}
                   1. Discover devices · {scan.scannedHosts}/{scan.totalHosts} addresses
                 </span>
                 <span className={`flex items-center gap-1.5 ${probingDone ? 'text-foreground font-medium' : ''}`}>
@@ -577,7 +577,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
                   <thead className="bg-muted/50">
                     <tr className="text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">
                       <th className="w-10 px-4 py-3">
-                        <input type="checkbox" className="h-4 w-4 rounded border-input" aria-label="Select all" checked={allSelected}
+                        <input type="checkbox" className="checkbox checkbox-sm" aria-label="Select all" checked={allSelected}
                           disabled={selectableDevices.length === 0 || connecting || scanning} onChange={toggleAll} />
                       </th>
                       <th className="px-4 py-3">Device</th>
@@ -601,7 +601,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
                         <tr key={device.ip} data-ip={device.ip}
                           className={`transition-colors ${isSelected ? 'bg-primary/5' : 'hover:bg-muted/30'} ${!selectable && !connection ? 'text-muted-foreground' : ''}`}>
                           <td className="px-4 py-3 align-top">
-                            <input type="checkbox" className="h-4 w-4 rounded border-input" aria-label={`Select ${device.ip}`} checked={isSelected}
+                            <input type="checkbox" className="checkbox checkbox-sm" aria-label={`Select ${device.ip}`} checked={isSelected}
                               disabled={!selectable || connecting || scanning} onChange={() => toggleOne(device.ip)} />
                           </td>
                           <td className="px-4 py-3 align-top">
@@ -609,7 +609,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
                             <div className="text-xs text-muted-foreground">{modelKnown ? device.model : 'Model not reported'}</div>
                           </td>
                           <td className="px-4 py-3 align-top">
-                            <span className={`${pillBase} ${device.protocol === 'onvif' ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-400' : NEUTRAL_PILL}`}>
+                            <span className={`${pillBase} ${device.protocol === 'onvif' ? 'border-info/30 bg-info/10 text-info-muted-foreground' : NEUTRAL_PILL}`}>
                               {device.protocol === 'onvif' ? 'ONVIF' : 'RTSP'}
                             </span>
                           </td>
@@ -648,7 +648,7 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
               <ul className="divide-y divide-border text-sm">
                 {connectionSummary.map(([ip, result]) => (
                   <li key={ip} className="flex items-center gap-3 px-4 py-2">
-                    <span className={result.state === 'connected' ? 'text-green-600 dark:text-green-400' : 'text-destructive'}>
+                    <span className={result.state === 'connected' ? 'text-success' : 'text-destructive'}>
                       <Icon name={result.state === 'connected' ? 'check' : 'x'} />
                     </span>
                     <span className="font-mono w-32 flex-shrink-0">{ip}</span>
@@ -666,8 +666,8 @@ export function SubnetScanModal({ isOpen, onClose, onSwitchToKnownAddress, exist
             {connecting ? 'Connecting cameras…' : devices.length > 0 ? `${selectedCount} of ${selectableDevices.length} selected` : ''}
           </p>
           <div className="flex items-center gap-3">
-            <button type="button" className="btn-secondary" onClick={onClose}>Close</button>
-            <button type="button" id="subnet-connect-btn" className="btn-primary inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed disabled:shadow-none"
+            <button type="button" className="btn btn-secondary" onClick={onClose}>Close</button>
+            <button type="button" id="subnet-connect-btn" className="btn btn-primary"
               disabled={selectedCount === 0 || connecting || scanning} onClick={connectSelected}>
               {connecting ? <Spinner /> : <Icon name="plug" />}
               {connecting ? 'Connecting…' : `Connect Selected${selectedCount ? ` (${selectedCount})` : ''}`}

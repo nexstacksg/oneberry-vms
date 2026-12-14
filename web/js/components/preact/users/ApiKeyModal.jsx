@@ -38,7 +38,7 @@ export function ApiKeyModal({ currentUser, newApiKey, handleGenerateApiKey, copy
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={handleClose}>
-      <div className="bg-card text-card-foreground rounded-lg p-6 max-w-md w-full" onClick={stopPropagation}>
+      <div className="ui-card p-6 max-w-md w-full" onClick={stopPropagation}>
         <h2 className="text-xl font-bold mb-4">{t('users.apiKeyFor', { username: currentUser.username })}</h2>
 
         <div className="mb-6">
@@ -49,13 +49,13 @@ export function ApiKeyModal({ currentUser, newApiKey, handleGenerateApiKey, copy
               </label>
               <div className="flex">
                 <input
-                  className="w-full px-3 py-2 border border-input rounded-l-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                  className="input w-full rounded-l-md"
                   type="text"
                   value={newApiKey}
                   readOnly
                 />
                 <button
-                  className="btn-primary font-bold py-2 px-4 rounded-r"
+                  className="btn btn-primary"
                   onClick={copyApiKey}
                 >
                   {t('common.copy')}
@@ -71,7 +71,7 @@ export function ApiKeyModal({ currentUser, newApiKey, handleGenerateApiKey, copy
                 {t('users.generateApiKeyDescription')}
               </p>
               <button
-                className="btn-primary w-full font-bold py-2 px-4 rounded mb-4"
+                className="btn btn-primary w-full mb-4"
                 onClick={handleGenerateApiKey}
               >
                 {t('users.generateNewApiKey')}

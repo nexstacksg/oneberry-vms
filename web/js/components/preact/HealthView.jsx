@@ -74,7 +74,7 @@ function StreamCard({ stream, expanded, onToggle }) {
     const { t } = useI18n();
 
     return (
-        <div class="bg-card text-card-foreground rounded-lg shadow p-4 cursor-pointer hover:shadow-md transition-shadow"
+        <div class="ui-card p-4 cursor-pointer hover:shadow-md transition-shadow"
              onClick={onToggle}>
             {/* Header */}
             <div class="flex items-center justify-between mb-2">
@@ -173,7 +173,7 @@ export function HealthView() {
     return (
         <div>
             {/* Fleet Summary Bar */}
-            <div class="bg-card text-card-foreground rounded-lg shadow p-4 mb-6">
+            <div class="ui-card p-4 mb-6">
                 <div class="flex flex-wrap items-center gap-6">
                     <div class="flex items-center gap-2">
                         <span class="text-sm text-muted-foreground">{t('streamHealth.overallStatus')}:</span>

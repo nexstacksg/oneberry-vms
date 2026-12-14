@@ -269,7 +269,7 @@ export function LoginView() {
 
   return (
     <section id="login-page" className="page flex items-center justify-center min-h-screen">
-      <div className="login-container w-full max-w-md p-6 bg-card text-card-foreground rounded-lg shadow-lg">
+      <div className="ui-dialog login-container w-full max-w-md p-6">
         <div className="text-center mb-8">
           <h1 className="text-2xl font-bold">Oneberry</h1>
           <p className="text-muted-foreground">{t('login.subtitle')}</p>
@@ -289,7 +289,7 @@ export function LoginView() {
                   type="text"
                   id="username"
                   name="username"
-                  className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary bg-background text-foreground"
+                  className="input w-full"
                   placeholder={t('login.usernamePlaceholder')}
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
@@ -303,7 +303,7 @@ export function LoginView() {
                   type="password"
                   id="password"
                   name="password"
-                  className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary bg-background text-foreground"
+                  className="input w-full"
                   placeholder={t('login.passwordPlaceholder')}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -317,7 +317,7 @@ export function LoginView() {
                 <input
                     type="text"
                     id="totp-code-force"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary bg-background text-foreground text-center text-2xl tracking-widest"
+                    className="input w-full text-center text-2xl tracking-widest"
                     placeholder="000000"
                     value={forceMfaTotpCode}
                     onChange={(e) => setForceMfaTotpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
@@ -342,7 +342,7 @@ export function LoginView() {
             <div className="form-group">
               <button
                   type="submit"
-                  className="btn-primary w-full focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 focus:ring-offset-background disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="btn btn-primary w-full"
                   disabled={isPrimarySubmitDisabled}
               >
                 {isLoggingIn ? t('login.signingIn') : t('login.signIn')}
@@ -361,7 +361,7 @@ export function LoginView() {
               <input
                   type="text"
                   id="totp-code"
-                  className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary bg-background text-foreground text-center text-2xl tracking-widest"
+                  className="input w-full text-center text-2xl tracking-widest"
                   placeholder="000000"
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
@@ -386,7 +386,7 @@ export function LoginView() {
             <div className="form-group">
               <button
                   type="submit"
-                  className="btn-primary w-full focus:outline-none focus:ring-2 focus:ring-offset-2 dark:focus:ring-offset-gray-800 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="btn btn-primary w-full"
                   disabled={isLoggingIn || totpCode.length !== 6}
               >
                 {isLoggingIn ? t('login.verifying') : t('login.verify')}

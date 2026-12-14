@@ -98,7 +98,7 @@ export function TimelineRuler() {
         markers.push(
           <div
             key={`label-${timestamp}`}
-            className={`absolute top-0 -translate-x-1/2 whitespace-nowrap ${isMajorTick ? 'text-[10px] text-white/70' : 'text-[9px] text-white/45'}`}
+            className={`absolute top-0 -translate-x-1/2 whitespace-nowrap ${isMajorTick ? 'text-micro text-white/70' : 'text-micro text-white/45'}`}
             style={{ left: `${position}%` }}
           >
             {formattedTime}
@@ -113,7 +113,7 @@ export function TimelineRuler() {
   return (
     <div className="timeline-ruler relative w-full h-7 border-b border-white/10 bg-black/40 px-2 sm:px-3">
       {generateHourMarkers()}
-      <div className="absolute bottom-0 left-2 text-[10px] uppercase tracking-[0.22em] text-white/35">
+      <div className="absolute bottom-0 left-2 text-micro uppercase tracking-[0.22em] text-white/35">
         {formatTimelineWindowLabel(endHour - startHour)}
       </div>
     </div>

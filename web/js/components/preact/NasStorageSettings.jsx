@@ -91,13 +91,13 @@ function CameraPicker({ cameras, selected, disabled, onChange }) {
     onChange([...next]);
   };
   return (
-    <div data-testid="nas-backup-camera-picker" style={{ border: '1px solid hsl(var(--border))', borderRadius: '0.5rem', padding: '0.5rem', marginTop: '0.5rem' }}>
+    <div data-testid="nas-backup-camera-picker" style={{ border: '1px solid hsl(var(--border-color))', borderRadius: '0.5rem', padding: '0.5rem', marginTop: '0.5rem' }}>
       <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap' }}>
         <input type="search" class={inputClass} style={{ flex: '1 1 12rem', width: 'auto' }} placeholder="Search cameras"
           value={filter} disabled={disabled} onInput={(event) => setFilter(event.currentTarget.value)} />
-        <button type="button" class="btn-secondary" disabled={disabled}
+        <button type="button" class="btn btn-secondary" disabled={disabled}
           onClick={() => onChange([...new Set([...selected, ...shown])])}>Select shown</button>
-        <button type="button" class="btn-secondary" disabled={disabled}
+        <button type="button" class="btn btn-secondary" disabled={disabled}
           onClick={() => onChange(selected.filter((name) => !shown.includes(name)))}>Clear shown</button>
       </div>
       <div style={{ maxHeight: '14rem', overflowY: 'auto', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(12rem, 1fr))', gap: '0.25rem 1rem' }}>
@@ -134,7 +134,7 @@ function BackupStatus({ status }) {
   ];
   return (
     <div data-testid="nas-backup-status" data-state={status.state}
-      style={{ border: '1px solid hsl(var(--border))', borderRadius: '0.5rem', padding: '0.6rem 0.9rem', marginBottom: '1rem', background: 'hsl(var(--muted) / 0.25)' }}>
+      style={{ border: '1px solid hsl(var(--border-color))', borderRadius: '0.5rem', padding: '0.6rem 0.9rem', marginBottom: '1rem', background: 'hsl(var(--muted) / 0.25)' }}>
       <div style={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', gap: '0.2rem 1rem' }} class="text-sm">
         {items.map(([label, value]) => [
           <span key={`${label}-l`} class="text-muted-foreground">{label}</span>,
@@ -313,7 +313,7 @@ export function NasStorageSettings({ canModify }) {
   const toneStyle = {
     ok: { borderColor: 'hsl(142 70% 40% / 0.45)', background: 'hsl(142 70% 40% / 0.08)' },
     bad: { borderColor: 'hsl(0 75% 50% / 0.45)', background: 'hsl(0 75% 50% / 0.07)' },
-    muted: { borderColor: 'hsl(var(--border))', background: 'hsl(var(--muted) / 0.35)' },
+    muted: { borderColor: 'hsl(var(--border-color))', background: 'hsl(var(--muted) / 0.35)' },
   }[statusView.tone];
   const dotColor = { ok: 'hsl(142 70% 40%)', bad: 'hsl(0 75% 50%)', muted: 'hsl(var(--muted-foreground))' }[statusView.tone];
   const connectionChanged = enabled && (form.type !== saved.type || form.server.trim() !== saved.server || form.share.trim() !== saved.share
@@ -324,7 +324,7 @@ export function NasStorageSettings({ canModify }) {
   const noCamerasChosen = cameraMode === 'selected' && backup.cameras.length === 0;
 
   return (
-    <div class="settings-group bg-card text-card-foreground rounded-lg shadow p-4" data-testid="nas-settings">
+    <div class="ui-card settings-group p-4" data-testid="nas-settings">
       <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">Network Storage (NAS)</h3>
 
       <div data-testid="nas-status" data-state={enabled ? status.state : 'disabled'} data-role={enabled ? 'backup' : ''}
@@ -408,7 +408,7 @@ export function NasStorageSettings({ canModify }) {
         </div>
       </div>
 
-      <div class="text-sm text-muted-foreground" style={{ paddingTop: '0.75rem', borderTop: '1px solid hsl(var(--border))', marginBottom: '1rem' }}>
+      <div class="text-sm text-muted-foreground" style={{ paddingTop: '0.75rem', borderTop: '1px solid hsl(var(--border-color))', marginBottom: '1rem' }}>
         <span class="font-medium text-foreground">Backup settings.</span> Cameras always record to this server's disk; recordings are copied to the NAS in the background, so recording never depends on the NAS or the network.
       </div>
 
@@ -533,21 +533,21 @@ export function NasStorageSettings({ canModify }) {
 
       {canModify && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', justifyContent: 'flex-end' }}>
-          <button type="button" class="btn-secondary" data-testid="nas-test" disabled={missing || Boolean(busy)} onClick={testConnection}>
+          <button type="button" class="btn btn-secondary" data-testid="nas-test" disabled={missing || Boolean(busy)} onClick={testConnection}>
             {busy === 'test' ? 'Testing…' : 'Test connection'}
           </button>
           {enabled && (
-            <button type="button" class="btn-secondary" data-testid="nas-disconnect" disabled={Boolean(busy)} onClick={disconnect}>
+            <button type="button" class="btn btn-secondary" data-testid="nas-disconnect" disabled={Boolean(busy)} onClick={disconnect}>
               {busy === 'disconnect' ? 'Disconnecting…' : 'Disconnect'}
             </button>
           )}
           {enabled && optionsChanged && !connectionChanged && (
-            <button type="button" class="btn-primary" data-testid="nas-save-options" disabled={Boolean(busy) || noCamerasChosen} onClick={saveOptions}>
+            <button type="button" class="btn btn-primary" data-testid="nas-save-options" disabled={Boolean(busy) || noCamerasChosen} onClick={saveOptions}>
               {busy === 'options' ? 'Saving…' : 'Save'}
             </button>
           )}
           {(!enabled || connectionChanged) && (
-            <button type="button" class="btn-primary" data-testid="nas-connect" disabled={missing || Boolean(busy) || noCamerasChosen} onClick={connect}>
+            <button type="button" class="btn btn-primary" data-testid="nas-connect" disabled={missing || Boolean(busy) || noCamerasChosen} onClick={connect}>
               {busy === 'connect' ? 'Connecting…' : (enabled ? 'Save and reconnect' : 'Connect')}
             </button>
           )}

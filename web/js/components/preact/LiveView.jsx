@@ -573,11 +573,11 @@ function LiveEmptyState({ t, title, message, actionHref, actionLabel, actionOnCl
       </div>
 
       {actionOnClick && actionLabel ? (
-        <button type="button" className="btn-primary live-empty-action" onClick={actionOnClick}>
+        <button type="button" className="btn btn-primary live-empty-action" onClick={actionOnClick}>
           {actionLabel}
         </button>
       ) : actionHref && actionLabel && (
-        <a href={actionHref} className="btn-primary live-empty-action">
+        <a href={actionHref} className="btn btn-primary live-empty-action">
           {actionLabel}
         </a>
       )}
@@ -3001,19 +3001,19 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         targetId="live-page"
       />
 
-      <div className="page-header live-toolbar flex justify-between items-center mb-4 p-4 bg-card text-card-foreground rounded-lg shadow" style={{ position: 'relative', zIndex: 10, pointerEvents: 'auto' }}>
+      <div className="ui-card page-header live-toolbar flex justify-between items-center mb-4 p-4" style={{ position: 'relative', zIndex: 10, pointerEvents: 'auto' }}>
         <div className="flex items-center gap-3">
-          <h2 className="text-xl font-bold whitespace-nowrap">{t('live.liveView')}</h2>
+          <h2 className="ui-page-title whitespace-nowrap">{t('live.liveView')}</h2>
           {/* View-mode tab strip: WebRTC | HLS | MSE */}
-          <div className="inline-flex items-center bg-muted rounded-lg p-1 gap-1" style={{ position: 'relative', zIndex: 50 }}>
+          <div className="segmented" role="group" aria-label="Stream protocol" style={{ position: 'relative', zIndex: 50 }}>
             {isWebRTC ? (
-              <span className="px-3 py-1.5 rounded text-sm font-medium bg-primary text-primary-foreground select-none">
+              <span className="segmented-item is-active select-none" aria-current="true">
                 WebRTC
               </span>
             ) : !isWebRTCDisabled && (
               <a
                 href="/index.html"
-                className="px-3 py-1.5 rounded text-sm font-medium transition-colors no-underline text-muted-foreground hover:bg-background hover:text-foreground focus:outline-none"
+                className="segmented-item"
               >
                 WebRTC
               </a>
@@ -3021,13 +3021,15 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             {isWebRTC ? (
               <a
                 href="/hls.html"
-                className="px-3 py-1.5 rounded text-sm font-medium transition-colors no-underline text-muted-foreground hover:bg-background hover:text-foreground focus:outline-none"
+                className="segmented-item"
               >
                 {t('live.hlsShort')}
               </a>
             ) : (
               <button
-                className={`px-3 py-1.5 rounded text-sm font-medium transition-colors focus:outline-none ${!useMSE ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-background hover:text-foreground'}`}
+                type="button"
+                className="segmented-item"
+                aria-pressed={!useMSE}
                 onClick={() => {
                   if (useMSE) {
                     setUseMSE(false);
@@ -3044,13 +3046,15 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               isWebRTC ? (
                 <a
                   href="/hls.html?mode=mse"
-                  className="px-3 py-1.5 rounded text-sm font-medium transition-colors no-underline text-muted-foreground hover:bg-background hover:text-foreground focus:outline-none"
+                  className="segmented-item"
                 >
                   {t('live.mseShort')}
                 </a>
               ) : (
                 <button
-                  className={`px-3 py-1.5 rounded text-sm font-medium transition-colors focus:outline-none ${useMSE ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-background hover:text-foreground'}`}
+                  type="button"
+                  className="segmented-item"
+                  aria-pressed={useMSE}
                   onClick={() => {
                     if (!useMSE) {
                       setUseMSE(true);
@@ -3069,10 +3073,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         <div className="controls flex items-center space-x-2">
           {buildingTree.length > 0 && (
             <div className="flex items-center gap-1.5">
-              <label htmlFor="building-filter" className="text-sm whitespace-nowrap">{t('sidebar.buildings')}:</label>
+              <label htmlFor="building-filter" className="text-xs text-muted-foreground whitespace-nowrap">{t('sidebar.buildings')}</label>
               <select
                 id="building-filter"
-                className="px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                className="select"
                 value={selectedBuildingTag}
                 onChange={(e) => { setTagFilter(e.target.value); setCurrentPage(0); }}
               >
@@ -3086,10 +3090,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
           {selectedBuilding?.areas?.some((area) => area.tag) && (
             <div className="flex items-center gap-1.5">
-              <label htmlFor="area-filter" className="text-sm whitespace-nowrap">{t('streamsConfig.area')}:</label>
+              <label htmlFor="area-filter" className="text-xs text-muted-foreground whitespace-nowrap">{t('streamsConfig.area')}</label>
               <select
                 id="area-filter"
-                className="px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                className="select"
                 value={selectedAreaTag}
                 onChange={(e) => { setTagFilter(e.target.value || selectedBuildingTag); setCurrentPage(0); }}
               >
@@ -3125,7 +3129,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               <label htmlFor="stream-selector" className="text-sm whitespace-nowrap">{isWebRTC ? t('live.stream') : t('nav.streams')}:</label>
               <select
                 id="stream-selector"
-                className="px-3 py-2 border border-border rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                className="select"
                 value={selectedStream}
                 onChange={(e) => setSelectedStream(e.target.value)}
               >
@@ -3137,7 +3141,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           )}
 
           <button
-            className={`p-2 rounded-full focus:outline-none focus:ring-2 focus:ring-primary ${showLabels ? 'bg-secondary hover:bg-secondary/80 text-secondary-foreground' : 'bg-primary/20 hover:bg-primary/30 text-primary'}`}
+            type="button"
+            className="btn btn-ghost btn-circle"
+            aria-pressed={showLabels}
             onClick={() => setShowLabels(v => !v)}
             title={showLabels ? t('live.hideStreamLabels') : t('live.showStreamLabels')}
           >
@@ -3150,7 +3156,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           </button>
 
           <button
-            className={`p-2 rounded-full focus:outline-none focus:ring-2 focus:ring-primary ${showControls ? 'bg-secondary hover:bg-secondary/80 text-secondary-foreground' : 'bg-primary/20 hover:bg-primary/30 text-primary'}`}
+            type="button"
+            className="btn btn-ghost btn-circle"
+            aria-pressed={showControls}
             onClick={() => setShowControls(v => !v)}
             title={showControls ? t('live.hideStreamControls') : t('live.showStreamControls')}
           >
@@ -3170,7 +3178,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           </button>
 
           <button
-            className={`p-2 rounded-full focus:outline-none focus:ring-2 focus:ring-primary ${showDetections ? 'bg-secondary hover:bg-secondary/80 text-secondary-foreground' : 'bg-primary/20 hover:bg-primary/30 text-primary'}`}
+            type="button"
+            className="btn btn-ghost btn-circle"
+            aria-pressed={showDetections}
             onClick={() => setShowDetections(v => !v)}
             title={showDetections ? t('live.hideAllDetectionOverlays') : t('live.showAllDetectionOverlays')}
           >
@@ -3185,7 +3195,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
           {!isWorkspaceMode && orderedStreams.length > 1 && (
             <button
-              className={`p-2 rounded-full focus:outline-none focus:ring-2 focus:ring-primary ${reorderMode ? 'bg-primary text-primary-foreground hover:bg-primary/90' : 'bg-secondary hover:bg-secondary/80 text-secondary-foreground'}`}
+              type="button"
+            className="btn btn-ghost btn-circle"
+            aria-pressed={reorderMode}
               onClick={toggleReorderMode}
               title={reorderMode ? t('live.exitReorderMode') : t('live.dragToReorderCameras')}
             >
@@ -3201,7 +3213,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
           {reorderMode && (
             <button
-              className="p-2 rounded-full bg-secondary hover:bg-secondary/80 text-secondary-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+              className="btn btn-ghost btn-circle"
               onClick={resetOrder}
               title={t('live.resetCameraOrder')}
             >
@@ -3216,7 +3228,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
           <button
             id="fullscreen-btn"
-            className="p-2 rounded-full bg-secondary hover:bg-secondary/80 text-secondary-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+            className="btn btn-ghost btn-circle"
             onClick={() => toggleFullscreen()}
             title={isWebRTC ? t('live.toggleFullscreen') : t('timeline.fullscreen')}
           >
@@ -3548,13 +3560,13 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               <h3 id="close-tab-title">Save changes to "{activeLayout?.name || activeTabTitleRef.current || 'New Layout'}"?</h3>
               <p>This layout has unsaved changes. If you close it without saving, they are lost.</p>
               <div className="live-share-actions">
-                <button type="button" className="btn-secondary" data-testid="close-tab-cancel" onClick={() => setCloseTabPrompt(null)}>Cancel</button>
-                <button type="button" className="btn-secondary" data-testid="close-tab-discard" onClick={() => {
+                <button type="button" className="btn btn-secondary" data-testid="close-tab-cancel" onClick={() => setCloseTabPrompt(null)}>Cancel</button>
+                <button type="button" className="btn btn-secondary" data-testid="close-tab-discard" onClick={() => {
                   const { key } = closeTabPrompt;
                   setCloseTabPrompt(null);
                   closeLayoutTab(key, { force: true });
                 }}>Don't Save</button>
-                <button type="button" className="btn-primary" data-testid="close-tab-save" onClick={async () => {
+                <button type="button" className="btn btn-primary" data-testid="close-tab-save" onClick={async () => {
                   const { key } = closeTabPrompt;
                   const saved = await saveCurrentWorkspaceLayout();
                   if (!saved) return;
@@ -3596,8 +3608,8 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                 </ul>
               )}
               <div className="live-share-actions">
-                <button type="button" className="btn-secondary" onClick={() => setShareDialogOpen(false)}>Cancel</button>
-                <button type="button" className="btn-primary" data-testid="layout-share-save" onClick={saveShareSelection}>Save</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setShareDialogOpen(false)}>Cancel</button>
+                <button type="button" className="btn btn-primary" data-testid="layout-share-save" onClick={saveShareSelection}>Save</button>
               </div>
             </div>
           </div>
@@ -3921,7 +3933,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                       <div
                         style={{
                           position: 'absolute', top: 0, left: 0, right: 0, zIndex: 20,
-                          background: 'rgba(0,0,0,0.55)', color: '#fff',
+                          background: 'hsl(var(--overlay) / 0.55)', color: '#fff',
                           display: 'flex', alignItems: 'center', justifyContent: 'center',
                           padding: '6px 8px', cursor: 'grab', fontSize: '13px', gap: '6px',
                           userSelect: 'none',
@@ -4010,7 +4022,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         {!isWorkspaceMode && !isSingleStream && orderedStreams.length > maxStreams ? (
           <div className="pagination-controls flex justify-center items-center space-x-4 mt-4">
             <button
-              className="btn-primary focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50 disabled:cursor-not-allowed"
+              className="btn btn-primary"
               onClick={() => {
                 console.log('Changing to previous page');
                 setCurrentPage(Math.max(0, currentPage - 1));
@@ -4025,7 +4037,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             </span>
 
             <button
-              className="btn-primary focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50 disabled:cursor-not-allowed"
+              className="btn btn-primary"
               onClick={() => {
                 console.log('Changing to next page');
                 setCurrentPage(Math.min(orderedTotalPages - 1, currentPage + 1));

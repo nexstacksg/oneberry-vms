@@ -78,13 +78,13 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
   const { t } = useI18n();
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4 mb-4">
+    <div className="ui-card p-4 mb-4">
       <div className="flex justify-between items-center mb-4 pb-2 border-b border-border">
         <h3 className="text-lg font-semibold">{t('system.systemLogs')}</h3>
         <div className="flex space-x-2">
           <select
             id="log-level"
-            className="px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none bg-background text-foreground"
+            className="select"
             value={logLevel}
             onChange={e => {
               const newLevel = e.target.value;
@@ -99,7 +99,7 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
           </select>
           <select
             id="log-count"
-            className="px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none bg-background text-foreground"
+            className="select"
             value={logCount}
             onChange={e => setLogCount(parseInt(e.target.value, 10))}
           >
@@ -110,7 +110,7 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
           </select>
           <select
             id="polling-interval"
-            className="px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none bg-background text-foreground"
+            className="select"
             value={pollingInterval}
             onChange={e => {
               const newInterval = parseInt(e.target.value, 10);
@@ -126,14 +126,14 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
           </select>
           <button
             id="refresh-logs-btn"
-            className="btn-primary focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 dark:focus:ring-offset-gray-800"
+            className="btn btn-primary"
             onClick={loadLogs}
           >
             {t('common.refresh')}
           </button>
           <button
             id="clear-logs-btn"
-            className="btn-danger focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 dark:focus:ring-offset-gray-800"
+            className="btn btn-danger"
             onClick={clearLogs}
           >
             {t('system.clearLogs')}
@@ -148,7 +148,7 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
             <div key={index} className="log-entry mb-1 last:mb-0">
               <span className="text-muted-foreground">{log.timestamp}</span>
               <span className="mx-2">{formatLogLevel(log.level, t)}</span>
-              <span className={`log-message ${log.level === 'error' ? 'text-red-600 dark:text-red-400' : ''}`}>
+              <span className={`log-message ${log.level === 'error' ? 'text-danger' : ''}`}>
                 {log.message}
               </span>
             </div>

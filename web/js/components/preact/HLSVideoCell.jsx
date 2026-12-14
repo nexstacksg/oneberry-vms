@@ -683,7 +683,7 @@ export function HLSVideoCell({
             fontSize: '10px',
             padding: '1px 4px',
             borderRadius: '3px',
-            backgroundColor: hlsMode === 'go2rtc' ? 'rgba(0, 150, 255, 0.7)' : 'rgba(100, 100, 100, 0.7)',
+            backgroundColor: hlsMode === 'go2rtc' ? 'hsl(var(--info) / 0.7)' : 'hsl(var(--data-motion) / 0.7)',
             color: 'white'
           }}
         >
@@ -702,7 +702,7 @@ export function HLSVideoCell({
           display: 'flex',
           gap: '10px',
           zIndex: 30,
-          backgroundColor: 'rgba(0, 0, 0, 0.5)',
+          backgroundColor: 'hsl(var(--overlay) / 0.5)',
           padding: '5px',
           borderRadius: '4px'
         }}
@@ -723,7 +723,7 @@ export function HLSVideoCell({
             color: 'white',
             cursor: 'pointer'
           }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
           onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <SnapshotButton
@@ -749,7 +749,7 @@ export function HLSVideoCell({
             alignItems: 'center',
             justifyContent: 'center'
           }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
           onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -772,7 +772,7 @@ export function HLSVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
             onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
             {showDetections ? (
@@ -795,7 +795,7 @@ export function HLSVideoCell({
             title={showPTZControls ? t('live.hidePtzControls') : t('live.showPtzControls')}
             onClick={() => setShowPTZControls(!showPTZControls)}
             style={{
-              backgroundColor: showPTZControls ? 'rgba(59, 130, 246, 0.8)' : 'transparent',
+              backgroundColor: showPTZControls ? 'hsl(var(--on-overlay) / 0.25)' : 'transparent',
               border: 'none',
               padding: '5px',
               borderRadius: '4px',
@@ -803,7 +803,7 @@ export function HLSVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)')}
+            onMouseOver={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
             onMouseOut={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'transparent')}
           >
             {/* PTZ/Joystick icon */}
@@ -829,7 +829,7 @@ export function HLSVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
             onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
             {/* Refresh/reload icon */}
@@ -858,7 +858,7 @@ export function HLSVideoCell({
             cursor: 'pointer',
             transition: 'background-color 0.2s ease'
           }}
-          onMouseOver={(event) => (event.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)')}
+          onMouseOver={(event) => (event.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
           onMouseOut={(event) => (event.currentTarget.style.backgroundColor = 'transparent')}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 640 640" fill="white" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -879,7 +879,7 @@ export function HLSVideoCell({
             color: 'white',
             cursor: 'pointer'
           }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
           onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
@@ -920,7 +920,7 @@ export function HLSVideoCell({
             flexDirection: 'column',
             justifyContent: 'center',
             alignItems: 'center',
-            backgroundColor: 'rgba(0, 0, 0, 0.7)',
+            backgroundColor: 'hsl(var(--overlay) / 0.7)',
             color: 'white',
             zIndex: 5,
             textAlign: 'center',
@@ -938,7 +938,7 @@ export function HLSVideoCell({
               maxWidth: '300px',
               padding: '20px',
               borderRadius: '8px',
-              backgroundColor: 'rgba(0, 0, 0, 0.5)'
+              backgroundColor: 'hsl(var(--overlay) / 0.5)'
             }}
           >
             <div
@@ -951,7 +951,7 @@ export function HLSVideoCell({
                 height: '40px',
                 lineHeight: '40px',
                 borderRadius: '50%',
-                backgroundColor: 'rgba(220, 38, 38, 0.8)',
+                backgroundColor: 'hsl(var(--danger) / 0.8)',
                 textAlign: 'center'
               }}
             >
@@ -971,18 +971,18 @@ export function HLSVideoCell({
               onClick={handleRetry}
               style={{
                 padding: '8px 20px',
-                backgroundColor: '#2563eb',
-                color: 'white',
+                backgroundColor: 'hsl(var(--on-overlay))',
+                color: 'hsl(var(--overlay))',
                 borderRadius: '4px',
                 border: 'none',
                 cursor: 'pointer',
                 fontWeight: 'bold',
                 fontSize: '14px',
-                boxShadow: '0 2px 4px rgba(0, 0, 0, 0.2)',
+                boxShadow: '0 2px 4px hsl(var(--overlay) / 0.2)',
                 transition: 'background-color 0.2s ease'
               }}
-              onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#1d4ed8'}
-              onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#2563eb'}
+              onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.85)'}
+              onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay))'}
             >
               {t('common.retry')}
             </button>
@@ -1003,7 +1003,7 @@ export function HLSVideoCell({
             display: 'flex',
             justifyContent: 'center',
             alignItems: 'center',
-            backgroundColor: 'rgba(0, 0, 0, 0.5)',
+            backgroundColor: 'hsl(var(--overlay) / 0.5)',
             zIndex: 25,
             cursor: 'pointer'
           }}

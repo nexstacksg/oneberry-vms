@@ -132,13 +132,13 @@ export function RestartModal({ isOpen, onClose, onConfirm, isRestarting }) {
       className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
       onClick={handleBackgroundClick}
     >
-      <div className="bg-card text-card-foreground rounded-lg shadow-xl p-6 max-w-md w-full mx-4 transform transition-all duration-300 ease-out">
+      <div className="ui-dialog p-6 max-w-md w-full mx-4 transform transition-all duration-300 ease-out">
         {!isRestarting ? (
           // Confirmation state
           <>
             <div className="flex items-center mb-4">
-              <div className="flex-shrink-0 w-12 h-12 rounded-full bg-yellow-100 dark:bg-yellow-900/30 flex items-center justify-center mr-4">
-                <svg className="w-6 h-6 text-yellow-600 dark:text-yellow-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <div className="flex-shrink-0 w-12 h-12 rounded-full bg-warning-muted flex items-center justify-center mr-4">
+                <svg className="w-6 h-6 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                 </svg>
               </div>
@@ -160,7 +160,7 @@ export function RestartModal({ isOpen, onClose, onConfirm, isRestarting }) {
                 {t('common.cancel')}
               </button>
               <button
-                className="btn-warning focus:outline-none focus:ring-2 focus:ring-offset-2"
+                className="btn btn-warning"
                 onClick={onConfirm}
               >
                 {t('system.restart')}
@@ -190,7 +190,7 @@ export function RestartModal({ isOpen, onClose, onConfirm, isRestarting }) {
 
               {reconnectAttempts >= maxReconnectAttempts && (
                 <button
-                  className="mt-4 px-4 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors"
+                  className="btn btn-primary mt-4"
                   onClick={() => window.location.reload()}
                 >
                   {t('system.refreshPage')}

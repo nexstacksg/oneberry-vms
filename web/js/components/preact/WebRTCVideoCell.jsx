@@ -2808,8 +2808,8 @@ export function WebRTCVideoCell({
             justifyContent: isTimelineFullscreenControls ? 'flex-end' : undefined,
             zIndex: isTimelineFullscreenControls ? 35 : 5,
             background: isTimelineFullscreenControls
-              ? 'linear-gradient(to top, rgba(0, 0, 0, 0.62), rgba(0, 0, 0, 0.18), rgba(0, 0, 0, 0))'
-              : 'rgba(0, 0, 0, 0.5)',
+              ? 'linear-gradient(to top, hsl(var(--overlay) / 0.62), hsl(var(--overlay) / 0.18), hsl(var(--overlay) / 0))'
+              : 'hsl(var(--overlay) / 0.5)',
             padding: isTimelineFullscreenControls ? '8px 16px 10px' : '5px',
             borderRadius: isTimelineFullscreenControls ? 0 : '4px'
           }}
@@ -2829,7 +2829,7 @@ export function WebRTCVideoCell({
               padding: '5px',
               borderRadius: '4px'
             }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
             onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
               <SnapshotButton
@@ -2858,7 +2858,7 @@ export function WebRTCVideoCell({
             alignItems: 'center',
             justifyContent: 'center'
           }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
           onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -2874,7 +2874,7 @@ export function WebRTCVideoCell({
             title={audioEnabled ? t('live.muteCameraAudio') : t('live.unmuteCameraAudio')}
             onClick={() => setAudioEnabled(!audioEnabled)}
             style={{
-              backgroundColor: audioEnabled ? 'rgba(34, 197, 94, 0.8)' : 'transparent',
+              backgroundColor: audioEnabled ? 'hsl(var(--success) / 0.8)' : 'transparent',
               border: 'none',
               padding: '5px',
               borderRadius: '4px',
@@ -2882,7 +2882,7 @@ export function WebRTCVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => !audioEnabled && (e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)')}
+            onMouseOver={(e) => !audioEnabled && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
             onMouseOut={(e) => !audioEnabled && (e.currentTarget.style.backgroundColor = 'transparent')}
           >
             {/* Speaker icon - different icon based on muted state */}
@@ -2935,7 +2935,7 @@ export function WebRTCVideoCell({
               onTouchEnd={talkMode === 'ptt' ? (e) => { e.preventDefault(); stopTalking(); } : undefined}
               onClick={talkMode === 'toggle' ? handleTalkToggle : undefined}
               style={{
-                backgroundColor: isTalking ? 'rgba(239, 68, 68, 0.8)' : 'transparent',
+                backgroundColor: isTalking ? 'hsl(var(--danger) / 0.8)' : 'transparent',
                 border: 'none',
                 padding: '5px',
                 borderRadius: '4px',
@@ -2944,7 +2944,7 @@ export function WebRTCVideoCell({
                 transition: 'background-color 0.2s ease',
                 position: 'relative'
               }}
-              onMouseOver={(e) => !isTalking && (e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)')}
+              onMouseOver={(e) => !isTalking && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
               onMouseOut={(e) => !isTalking && (e.currentTarget.style.backgroundColor = 'transparent')}
             >
               {/* Microphone icon */}
@@ -2963,7 +2963,7 @@ export function WebRTCVideoCell({
                     transform: 'translateX(-50%)',
                     width: '20px',
                     height: '3px',
-                    backgroundColor: 'rgba(0, 0, 0, 0.3)',
+                    backgroundColor: 'hsl(var(--overlay) / 0.3)',
                     borderRadius: '2px',
                     overflow: 'hidden'
                   }}
@@ -2972,7 +2972,7 @@ export function WebRTCVideoCell({
                     style={{
                       width: `${audioLevel}%`,
                       height: '100%',
-                      backgroundColor: audioLevel > 70 ? '#22c55e' : audioLevel > 30 ? '#eab308' : '#ef4444',
+                      backgroundColor: audioLevel > 70 ? 'hsl(var(--success))' : audioLevel > 30 ? 'hsl(var(--warning))' : 'hsl(var(--danger))',
                       transition: 'width 0.05s ease-out'
                     }}
                   />
@@ -2996,7 +2996,7 @@ export function WebRTCVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
             onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
             {showDetections ? (
@@ -3019,7 +3019,7 @@ export function WebRTCVideoCell({
             title={showPTZControls ? t('live.hidePtzControls') : t('live.showPtzControls')}
             onClick={() => setShowPTZControls(!showPTZControls)}
             style={{
-              backgroundColor: showPTZControls ? 'rgba(59, 130, 246, 0.8)' : 'transparent',
+              backgroundColor: showPTZControls ? 'hsl(var(--on-overlay) / 0.25)' : 'transparent',
               border: 'none',
               padding: '5px',
               borderRadius: '4px',
@@ -3027,7 +3027,7 @@ export function WebRTCVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)')}
+            onMouseOver={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
             onMouseOut={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'transparent')}
           >
             {/* PTZ/Joystick icon */}
@@ -3053,7 +3053,7 @@ export function WebRTCVideoCell({
               cursor: 'pointer',
               transition: 'background-color 0.2s ease'
             }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
             onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
             {/* Refresh/reload icon */}
@@ -3083,7 +3083,7 @@ export function WebRTCVideoCell({
             cursor: 'pointer',
             transition: 'background-color 0.2s ease'
           }}
-          onMouseOver={(event) => (event.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)')}
+          onMouseOver={(event) => (event.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
           onMouseOut={(event) => (event.currentTarget.style.backgroundColor = 'transparent')}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 640 640" fill="white" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3105,7 +3105,7 @@ export function WebRTCVideoCell({
             color: 'white',
             cursor: 'pointer'
           }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'rgba(255, 255, 255, 0.2)'}
+          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
           onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
@@ -3144,7 +3144,7 @@ export function WebRTCVideoCell({
             position: 'absolute',
             bottom: '60px',
             right: '10px',
-            backgroundColor: 'rgba(239, 68, 68, 0.9)',
+            backgroundColor: 'hsl(var(--danger) / 0.9)',
             color: 'white',
             padding: '8px 12px',
             borderRadius: '4px',
@@ -3187,7 +3187,7 @@ export function WebRTCVideoCell({
             flexDirection: 'column',
             justifyContent: 'center',
             alignItems: 'center',
-            backgroundColor: 'rgba(0, 0, 0, 0.7)',
+            backgroundColor: 'hsl(var(--overlay) / 0.7)',
             color: 'white',
             zIndex: 10,
             textAlign: 'center',
@@ -3209,7 +3209,7 @@ export function WebRTCVideoCell({
               maxWidth: '300px',
               padding: '20px',
               borderRadius: '8px',
-              backgroundColor: 'rgba(0, 0, 0, 0.5)'
+              backgroundColor: 'hsl(var(--overlay) / 0.5)'
             }}
           >
             <div
@@ -3222,7 +3222,7 @@ export function WebRTCVideoCell({
                 height: '40px',
                 lineHeight: '40px',
                 borderRadius: '50%',
-                backgroundColor: 'rgba(220, 38, 38, 0.8)',
+                backgroundColor: 'hsl(var(--danger) / 0.8)',
                 textAlign: 'center'
               }}
             >
@@ -3264,19 +3264,19 @@ export function WebRTCVideoCell({
               }}
               style={{
                 padding: '8px 20px',
-                backgroundColor: '#2563eb',
-                color: 'white',
+                backgroundColor: 'hsl(var(--on-overlay))',
+                color: 'hsl(var(--overlay))',
                 borderRadius: '4px',
                 border: 'none',
                 cursor: 'pointer',
                 fontWeight: 'bold',
                 fontSize: '14px',
-                boxShadow: '0 2px 4px rgba(0, 0, 0, 0.2)',
+                boxShadow: '0 2px 4px hsl(var(--overlay) / 0.2)',
                 transition: 'background-color 0.2s ease',
                 pointerEvents: 'auto'
               }}
-              onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#1d4ed8'}
-              onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#2563eb'}
+              onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.85)'}
+              onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay))'}
             >
               {t('common.retry')}
             </button>

@@ -2182,9 +2182,9 @@ export function StreamsView() {
 
   const getDiscoveryStatusClass = (device) => {
     const status = String(device?.status || '').toLowerCase();
-    if (status.includes('valid')) return 'bg-emerald-50 text-emerald-700 border-emerald-200';
-    if (status.includes('rtsp')) return 'bg-blue-50 text-blue-700 border-blue-200';
-    if (status.includes('discover')) return 'bg-green-50 text-green-700 border-green-200';
+    if (status.includes('valid')) return 'bg-success-muted text-success-muted-foreground border-success/40';
+    if (status.includes('rtsp')) return 'bg-info-muted text-info-muted-foreground border-info/40';
+    if (status.includes('discover')) return 'bg-success-muted text-success-muted-foreground border-success/40';
     return 'bg-muted text-muted-foreground border-border';
   };
 
@@ -2197,7 +2197,7 @@ export function StreamsView() {
             type="text"
             id="onvif-username"
             name="username"
-            className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+            className="input w-full"
             placeholder="admin"
             value={onvifCredentials.username}
             onChange={handleCredentialChange}
@@ -2210,7 +2210,7 @@ export function StreamsView() {
               type={showDiscoveryPassword ? 'text' : 'password'}
               id="onvif-password"
               name="password"
-              className="w-full rounded-md border border-input bg-background px-3 py-2 pr-11 text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-primary"
+              className="input w-full"
               placeholder="password"
               value={onvifCredentials.password}
               onChange={handleCredentialChange}
@@ -2262,9 +2262,9 @@ export function StreamsView() {
         key={profile.token || `${profile.name || 'profile'}-${index}`}
         className={`rounded-md border p-3 ${
           isPrimaryVariant
-            ? 'border-emerald-200 bg-emerald-50/40'
+            ? 'border-success/40 bg-success/40'
             : isSecondaryVariant
-              ? 'border-blue-200 bg-blue-50/40'
+              ? 'border-info/40 bg-info/40'
               : 'border-border bg-background'
         }`}
       >
@@ -2272,11 +2272,11 @@ export function StreamsView() {
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <div className="font-medium text-sm">{profile.name}</div>
-              <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+              <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-micro font-medium ${
                 role === 'primary'
-                  ? 'border-emerald-200 bg-emerald-100 text-emerald-700'
+                  ? 'border-success/40 bg-success-muted text-success-muted-foreground'
                   : role === 'secondary'
-                    ? 'border-blue-200 bg-blue-100 text-blue-700'
+                    ? 'border-info/40 bg-info-muted text-info-muted-foreground'
                     : 'border-border bg-muted text-muted-foreground'
               }`}>
                 {roleLabel}
@@ -2465,28 +2465,28 @@ export function StreamsView() {
   const renderStreamDetailChips = (stream) => (
     <div className="grid gap-2 text-sm sm:grid-cols-2">
       <div className="rounded-md bg-muted/35 px-3 py-2">
-        <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('common.enabled')}</div>
+        <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('common.enabled')}</div>
         <div className="mt-1 font-medium" style={{color: stream.enabled ? 'hsl(var(--success))' : 'hsl(var(--danger))'}}>
           {stream.enabled ? t('common.yes') : t('common.no')}
         </div>
       </div>
       <div className="rounded-md bg-muted/35 px-3 py-2">
-        <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('streams.streaming')}</div>
+        <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.streaming')}</div>
         <div className="mt-1 font-medium" style={{color: stream.streaming_enabled ? 'hsl(var(--success))' : 'hsl(var(--muted-foreground))'}}>
           {stream.streaming_enabled ? t('common.active') : t('streams.off')}
         </div>
       </div>
       <div className="rounded-md bg-muted/35 px-3 py-2">
-        <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('streams.codec')}</div>
+        <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.codec')}</div>
         <div className="mt-1 font-medium">{stream.codec || t('streams.notAvailable')}</div>
       </div>
       <div className="rounded-md bg-muted/35 px-3 py-2">
-        <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('streams.priority')}</div>
+        <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.priority')}</div>
         <div className="mt-1 font-medium">{stream.priority || t('streams.notAvailable')}</div>
       </div>
       {stream.record && (
         <div className="rounded-md bg-muted/35 px-3 py-2 sm:col-span-2">
-          <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('streams.segment')}</div>
+          <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.segment')}</div>
           <div className="mt-1 font-medium">
             {stream.segment_duration
               ? (stream.segment_duration >= 60 ? `${Math.round(stream.segment_duration / 60)}min` : `${stream.segment_duration}s`)
@@ -2516,7 +2516,7 @@ export function StreamsView() {
               {canModifyStreams && selectionMode && (
                 <input
                   type="checkbox"
-                  className="h-4 w-4 flex-shrink-0 rounded cursor-pointer"
+                  className="checkbox checkbox-sm flex-shrink-0"
                   checked={selectedStreams.has(stream.name)}
                   onClick={(event) => event.stopPropagation()}
                   onChange={(event) => toggleSelect(event, stream.name)}
@@ -2564,18 +2564,18 @@ export function StreamsView() {
 
         <div className="mt-4 space-y-3">
           <div>
-            <div className="mb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('common.url')}</div>
+            <div className="mb-1 text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('common.url')}</div>
             <div onClick={(event) => event.stopPropagation()}>
               {renderUrlValue(stream, 'max-w-full')}
             </div>
           </div>
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('streams.recording')}</div>
+              <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.recording')}</div>
               <div className="mt-1 text-sm font-medium">{getRecordingSummary(stream)}</div>
             </div>
             <div>
-              <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{t('streams.detection')}</div>
+              <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.detection')}</div>
               <div className="mt-1 text-sm font-medium">
                 {stream.detection_based_recording
                   ? (stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled'))
@@ -2615,7 +2615,7 @@ export function StreamsView() {
 
   return (
     <section id="streams-page" className="page">
-      <div className="page-header flex justify-between items-center mb-4 p-4 bg-card text-card-foreground rounded-lg shadow">
+      <div className="ui-card page-header flex justify-between items-center mb-4 p-4">
         <h2 className="text-xl font-bold">{t('nav.streams')}</h2>
         <div className="controls flex items-center space-x-2">
           {!canModifyStreams && userRole && (
@@ -2647,7 +2647,7 @@ export function StreamsView() {
                 <>
                   <button
                       id="discover-onvif-btn"
-                      className="btn-secondary focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
+                      className="btn btn-secondary"
                       onClick={openOnvifModal}
                       title={t('streams.discoverNetworkCamerasTitle')}
                   >
@@ -2655,7 +2655,7 @@ export function StreamsView() {
                   </button>
                   <button
                       id="subnet-scan-open-btn"
-                      className="btn-secondary focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
+                      className="btn btn-secondary"
                       onClick={() => setSubnetScanVisible(true)}
                       title="Scan an IP range for ONVIF and RTSP cameras"
                   >
@@ -2663,7 +2663,7 @@ export function StreamsView() {
                   </button>
                   <button
                       id="add-stream-btn"
-                      className="btn-primary focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
+                      className="btn btn-primary"
                       onClick={openAddStreamModal}
                       title={t('streams.addCameraManuallyTitle')}
                   >
@@ -2722,7 +2722,7 @@ export function StreamsView() {
               loadingMessage={t('streams.loadingStreams')}
               emptyMessage={canModifyStreams ? t('streams.noStreamsConfiguredYetAdd') : t('streams.noStreamsConfiguredYet')}
           >
-        <div className="streams-container bg-card text-card-foreground rounded-lg shadow overflow-hidden">
+        <div className="ui-card streams-container overflow-hidden">
           {/* Bulk action toolbar — visible in selection mode */}
           {canModifyStreams && selectionMode && (
             <div className="flex items-center gap-3 px-4 py-2 border-b border-border">
@@ -2798,7 +2798,7 @@ export function StreamsView() {
                 data-testid="streams-search"
                 autoComplete="off"
                 spellCheck={false}
-                className="streams-search-input h-9 w-full rounded-md border border-input bg-background pl-9 pr-9 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/60"
+                className="input streams-search-input w-full"
               />
               {streamSearch && (
                 <button
@@ -2858,7 +2858,7 @@ export function StreamsView() {
                   <th className="w-8 px-3 py-3">
                     <input
                       type="checkbox"
-                      className="w-4 h-4 rounded cursor-pointer"
+                      className="checkbox checkbox-sm"
                       checked={selectedStreams.size > 0 && selectedStreams.size === (visibleStreams || []).length}
                       ref={el => { if (el) el.indeterminate = selectedStreams.size > 0 && selectedStreams.size < (visibleStreams || []).length; }}
                       onChange={toggleSelectAll}
@@ -2929,7 +2929,7 @@ export function StreamsView() {
                         <td className="w-8 px-3 py-4" onClick={e => e.stopPropagation()}>
                           <input
                             type="checkbox"
-                            className="w-4 h-4 rounded cursor-pointer"
+                            className="checkbox checkbox-sm"
                             checked={selectedStreams.has(stream.name)}
                             onChange={e => toggleSelect(e, stream.name)}
                           />
@@ -3239,7 +3239,7 @@ export function StreamsView() {
       />
       {onvifModalVisible && (
         <div id="onvif-modal" className="content-modal-backdrop fixed inset-0 bg-black/60 flex items-center justify-center z-50 transition-opacity duration-300 p-4">
-          <div className="bg-card text-card-foreground rounded-lg shadow-xl w-full max-w-[1440px] max-h-[94vh] overflow-hidden flex flex-col">
+          <div className="ui-dialog w-full max-w-[1440px] max-h-[94vh] overflow-hidden flex flex-col">
             <div className="flex items-start justify-between gap-4 p-5 border-b border-border">
               <div>
                 <h3 className="text-lg font-semibold">{t('streams.cameraDiscovery')}</h3>
@@ -3247,7 +3247,7 @@ export function StreamsView() {
               </div>
               <button
                 type="button"
-                className="text-2xl leading-none text-muted-foreground hover:text-foreground"
+                className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
                 onClick={() => {
                   setOnvifModalVisible(false);
                   setIsDiscovering(false);
@@ -3268,7 +3268,7 @@ export function StreamsView() {
                     <input
                       type="text"
                       id="onvif-network-override"
-                      className="px-3 py-2 border border-input rounded-md bg-background text-foreground w-full max-w-sm text-sm focus:outline-none focus:ring-2 focus:ring-primary"
+                      className="input w-full max-w-sm"
                       value={onvifNetworkOverride}
                       onChange={(e) => setOnvifNetworkOverride(e.target.value)}
                       disabled
@@ -3282,7 +3282,7 @@ export function StreamsView() {
                 <div className={`inline-flex h-10 items-center rounded-md border px-3 text-sm font-medium ${
                   isDiscovering
                     ? 'border-primary/25 bg-primary/10 text-primary'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : 'border-success/40 bg-success-muted text-success-muted-foreground'
                 }`}>
                   {isDiscovering ? (
                     <span className="flex items-center">
@@ -3319,7 +3319,7 @@ export function StreamsView() {
                       <input
                         type="checkbox"
                         data-testid="discovery-select-all"
-                        className="h-4 w-4 rounded border-input accent-primary"
+                        className="checkbox checkbox-sm"
                         checked={allDiscoveredChecked}
                         disabled={isBatchConnecting || isCheckingCredentials}
                         onChange={toggleAllDiscoveryChecked}
@@ -3382,7 +3382,7 @@ export function StreamsView() {
                               type="checkbox"
                               data-testid="discovery-device-checkbox"
                               data-ip={device.ip_address}
-                              className="mt-1 h-4 w-4 flex-shrink-0 rounded border-input accent-primary disabled:cursor-not-allowed disabled:opacity-40"
+                              className="checkbox checkbox-sm mt-1 flex-shrink-0 disabled:cursor-not-allowed disabled:opacity-40"
                               checked={isChecked}
                               disabled={!checkable || isBatchConnecting || isCheckingCredentials}
                               title={checkable
@@ -3423,7 +3423,7 @@ export function StreamsView() {
                               {batchResult && batchResult.state !== 'connecting' && (
                                 <p
                                   data-testid="discovery-batch-result"
-                                  className={`mt-2 text-xs ${batchResult.state === 'connected' ? 'text-emerald-600' : 'text-destructive'}`}
+                                  className={`mt-2 text-xs ${batchResult.state === 'connected' ? 'text-success' : 'text-destructive'}`}
                                 >
                                   {batchResult.state === 'connected' ? `Connected as ${batchResult.name}` : batchResult.message}
                                 </p>
@@ -3435,8 +3435,8 @@ export function StreamsView() {
                                 <span
                                   data-testid="discovery-login-badge"
                                   className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${
-                                    loginCheck.state === 'ok' ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                      : loginCheck.state === 'failed' ? 'border-red-200 bg-red-50 text-red-700'
+                                    loginCheck.state === 'ok' ? 'border-success/40 bg-success-muted text-success-muted-foreground'
+                                      : loginCheck.state === 'failed' ? 'border-danger/40 bg-danger-muted text-danger-muted-foreground'
                                         : 'border-border bg-muted text-muted-foreground'
                                   }`}
                                 >
@@ -3478,7 +3478,7 @@ export function StreamsView() {
                     <button
                       type="button"
                       id="discovery-check-credentials-btn"
-                      className="btn-secondary mt-4 w-full focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50"
+                      className="btn btn-secondary mt-4 w-full"
                       disabled={isCheckingCredentials || isBatchConnecting || !onvifCredentials.username || credentialCheckCandidates.length === 0}
                       title={credentialCheckCandidates.length === 0 ? 'No new ONVIF cameras to check' : undefined}
                       onClick={checkCredentialsOnDiscoveredDevices}
@@ -3515,7 +3515,7 @@ export function StreamsView() {
                             <li key={device.ip_address} className="flex items-center justify-between gap-3">
                               <span className="font-mono text-foreground">{device.ip_address}</span>
                               <span className={`text-xs ${
-                                result?.state === 'connected' ? 'text-emerald-600'
+                                result?.state === 'connected' ? 'text-success'
                                   : result?.state === 'failed' ? 'text-destructive'
                                     : 'text-muted-foreground'
                               }`}>
@@ -3531,7 +3531,7 @@ export function StreamsView() {
                       <button
                         type="button"
                         id="discovery-connect-selected-btn"
-                        className="btn-primary mt-4 w-full focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50"
+                        className="btn btn-primary mt-4 w-full"
                         disabled={isBatchConnecting || !onvifCredentials.username}
                         onClick={connectCheckedDiscoveredDevices}
                       >
@@ -3539,7 +3539,7 @@ export function StreamsView() {
                       </button>
                       <button
                         type="button"
-                        className="btn-secondary mt-2 w-full focus:outline-none"
+                        className="btn btn-secondary mt-2 w-full"
                         disabled={isBatchConnecting}
                         onClick={() => setCheckedDiscoveryIps([])}
                       >
@@ -3571,7 +3571,7 @@ export function StreamsView() {
                         <p className="text-xs text-muted-foreground">Uses the camera login above.</p>
                         <button
                           type="button"
-                          className="btn-primary w-full focus:outline-none focus:ring-2 focus:ring-primary"
+                          className="btn btn-primary w-full"
                           disabled={isLoadingProfiles}
                           onClick={() => testOnvifConnection(selectedDevice)}
                         >
@@ -3599,7 +3599,7 @@ export function StreamsView() {
                           </div>
                           <button
                             type="button"
-                            className="btn-primary mt-4 w-full focus:outline-none focus:ring-2 focus:ring-primary disabled:opacity-50"
+                            className="btn btn-primary mt-4 w-full"
                             disabled={!selectedProfile}
                             onClick={openSelectedDiscoveryStream}
                           >
@@ -3638,7 +3638,7 @@ export function StreamsView() {
             <div className="flex justify-end p-4 border-t border-border">
               <button
                 id="onvif-close-btn"
-                className="px-4 py-2 bg-secondary text-secondary-foreground rounded hover:bg-secondary/80 transition-colors"
+                className="btn btn-secondary"
                 onClick={() => {
                   setOnvifModalVisible(false);
                   setIsDiscovering(false);
@@ -3655,7 +3655,7 @@ export function StreamsView() {
 
       {showCustomNameInput && (
         <div id="custom-name-modal" className="content-modal-backdrop fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 transition-opacity duration-300">
-          <div className="bg-card text-card-foreground rounded-lg shadow-xl max-w-md w-full">
+          <div className="ui-dialog max-w-md w-full">
             <div className="flex justify-between items-center p-4 border-b border-border">
               <h3 className="text-lg font-medium">{t('streams.streamName')}</h3>
               <span
@@ -3675,7 +3675,7 @@ export function StreamsView() {
                 <input
                     type="text"
                     id="custom-stream-name"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none bg-background text-foreground"
+                    className="input w-full"
                     value={customStreamName}
                     onChange={(e) => setCustomStreamName(e.target.value)}
                 />
@@ -3688,7 +3688,7 @@ export function StreamsView() {
                   <label htmlFor="onvif-stream-resolution" className="block text-sm font-medium mb-1">{t('streams.resolution')}</label>
                   <select
                     id="onvif-stream-resolution"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={onvifResolution}
                     onChange={(e) => setOnvifResolution(e.target.value)}
                   >
@@ -3704,7 +3704,7 @@ export function StreamsView() {
                   <label htmlFor="onvif-stream-fps" className="block text-sm font-medium mb-1">{t('streams.fps')}</label>
                   <select
                     id="onvif-stream-fps"
-                    className="w-full px-3 py-2 border border-input rounded-md shadow-sm focus:outline-none focus:ring-2 focus:ring-primary bg-background text-foreground"
+                    className="select w-full"
                     value={onvifFps}
                     onChange={(e) => setOnvifFps(e.target.value)}
                   >
@@ -3720,7 +3720,7 @@ export function StreamsView() {
             </div>
             <div className="flex justify-end p-4 border-t border-border space-x-2">
               <button
-                  className="px-4 py-2 bg-secondary text-secondary-foreground rounded hover:bg-secondary/80 transition-colors"
+                  className="btn btn-secondary"
                   onClick={() => {
                     setShowCustomNameInput(false);
                     setSelectedProfile(null);
@@ -3731,7 +3731,7 @@ export function StreamsView() {
                 {t('common.cancel')}
               </button>
               <button
-                  className="btn-primary focus:outline-none focus:ring-2 focus:ring-primary"
+                  className="btn btn-primary"
                   onClick={submitOnvifDevice}
                   type="button"
                   disabled={!customStreamName.trim() || isAddingStream}
@@ -3740,9 +3740,9 @@ export function StreamsView() {
                   <span className="flex items-center">
                     {t('common.adding')}
                     <span className="ml-1 flex space-x-1">
-                      <span className="animate-pulse delay-0 h-1.5 w-1.5 bg-white rounded-full"></span>
-                      <span className="animate-pulse delay-150 h-1.5 w-1.5 bg-white rounded-full"></span>
-                      <span className="animate-pulse delay-300 h-1.5 w-1.5 bg-white rounded-full"></span>
+                      <span className="animate-pulse delay-0 h-1.5 w-1.5 bg-card rounded-full"></span>
+                      <span className="animate-pulse delay-150 h-1.5 w-1.5 bg-card rounded-full"></span>
+                      <span className="animate-pulse delay-300 h-1.5 w-1.5 bg-card rounded-full"></span>
                     </span>
                   </span>
                 ) : t('streams.addStream')}

@@ -132,7 +132,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="bg-card text-card-foreground rounded-lg p-6 max-w-md w-full" onClick={stopPropagation}>
+      <div className="ui-card p-6 max-w-md w-full" onClick={stopPropagation}>
         <h2 className="text-xl font-bold mb-4">{t('users.mfaSetupNamed', { username: user.username })}</h2>
 
         {error && (
@@ -148,7 +148,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
             <p className="mb-4 text-sm text-muted-foreground">
               {t('users.mfaDescription')}
             </p>
-            <button className="btn-primary w-full" onClick={handleSetup}>
+            <button className="btn btn-primary w-full" onClick={handleSetup}>
               {t('users.setupTwoFactorAuthentication')}
             </button>
           </div>
@@ -159,7 +159,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
             <div className="mb-4 p-3 rounded-lg badge-success">
               {t('users.twoFactorEnabled')}
             </div>
-            <button className="btn-danger w-full" onClick={handleDisable}>
+            <button className="btn btn-danger w-full" onClick={handleDisable}>
               {t('users.disableTwoFactorAuthentication')}
             </button>
           </div>
@@ -170,7 +170,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
             <p className="mb-3 text-sm">
               {t('users.scanQrCode')}
             </p>
-            <div className="flex justify-center mb-3 bg-white p-2 rounded">
+            <div className="ui-card flex justify-center mb-3 p-2">
               <canvas ref={canvasRef}></canvas>
             </div>
             <div className="mb-4">
@@ -183,7 +183,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
               <label className="block text-sm font-medium mb-1">{t('users.enterVerificationCode')}</label>
               <input
                 type="text"
-                className="w-full px-3 py-2 border border-input rounded-md bg-background text-foreground focus:outline-none focus:ring-2 focus:ring-primary text-center text-xl tracking-widest mb-3"
+                className="input w-full text-center text-xl tracking-widest mb-3"
                 placeholder="000000"
                 value={verifyCode}
                 onChange={(e) => setVerifyCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
@@ -193,7 +193,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
               />
               <button
                 type="submit"
-                className="btn-primary w-full"
+                className="btn btn-primary w-full"
                 disabled={verifyCode.length !== 6}
               >
                 {t('users.verifyAndEnable')}
@@ -214,7 +214,7 @@ export function TotpSetupModal({ user, onClose, onSuccess, getAuthHeaders }) {
         )}
 
         <div className="flex justify-end mt-4">
-          <button className="btn-secondary" onClick={onClose}>
+          <button className="btn btn-secondary" onClick={onClose}>
             {step === 'enabled' ? t('common.done') : t('common.close')}
           </button>
         </div>

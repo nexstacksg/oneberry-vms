@@ -1,10 +1,10 @@
 import { useI18n } from '../../../i18n.js';
 
 const CATEGORY_STYLES = {
-  'Application': 'bg-blue-500/10 text-blue-700 dark:text-blue-300',
-  'OS': 'bg-violet-500/10 text-violet-700 dark:text-violet-300',
-  'Service': 'bg-amber-500/10 text-amber-700 dark:text-amber-300',
-  'Library': 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+  'Application': 'bg-info/10 text-info-muted-foreground',
+  'OS': 'bg-secondary text-foreground',
+  'Service': 'bg-warning/10 text-warning-muted-foreground',
+  'Library': 'bg-success/10 text-success-muted-foreground'
 };
 
 function CategoryBadge({ category, t }) {
@@ -21,7 +21,7 @@ export function VersionsTable({ versions }) {
   const { t } = useI18n();
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4" data-testid="versions-panel">
+    <div className="ui-card p-4" data-testid="versions-panel">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between mb-4">
         <div>
           <h3 className="text-lg font-semibold">{t('system.versions')}</h3>

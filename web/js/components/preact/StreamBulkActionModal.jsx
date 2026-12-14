@@ -31,13 +31,13 @@ export function StreamBulkActionModal({ action, streamNames, onClose, onConfirm,
 
   return (
     <div class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 transition-opacity duration-300">
-      <div class="bg-card text-card-foreground rounded-lg shadow-xl max-w-md w-full">
+      <div class="ui-dialog max-w-md w-full">
 
         {/* Header */}
         <div class="flex justify-between items-center p-4 border-b border-border">
           <h3 class="text-lg font-medium">{title}</h3>
           {!isWorking && (
-            <button type="button" class="text-2xl cursor-pointer border-none bg-transparent" onClick={onClose}>×</button>
+            <button type="button" class="btn btn-ghost btn-circle btn-sm text-lg leading-none" onClick={onClose}>×</button>
           )}
         </div>
 
@@ -55,9 +55,9 @@ export function StreamBulkActionModal({ action, streamNames, onClose, onConfirm,
             <>
               {/* Icon — green check for enable, warning triangle for disable/delete */}
               <div class={`flex items-center justify-center mb-4 ${
-                isDelete  ? 'text-red-600 dark:text-red-500'
-                : isEnable ? 'text-green-600 dark:text-green-400'
-                :             'text-yellow-600 dark:text-yellow-400'
+                isDelete  ? 'text-danger'
+                : isEnable ? 'text-success'
+                :             'text-warning'
               }`}>
                 {isEnable ? (
                   <svg class="w-12 h-12" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
@@ -100,17 +100,17 @@ export function StreamBulkActionModal({ action, streamNames, onClose, onConfirm,
               <div class="flex justify-center space-x-3">
                 <button
                   type="button"
-                  class="px-4 py-2 bg-secondary text-secondary-foreground rounded hover:bg-secondary/80 transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+                  class="btn btn-secondary"
                   onClick={onClose}
                 >
                   {t('common.cancel')}
                 </button>
                 <button
                   type="button"
-                  class={`px-4 py-2 text-white rounded transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 ${
-                    isDelete  ? 'bg-red-600 hover:bg-red-700 focus:ring-red-500'
-                    : isEnable ? 'bg-green-600 hover:bg-green-700 focus:ring-green-500'
-                    :             'bg-yellow-600 hover:bg-yellow-700 focus:ring-yellow-500'
+                  class={`px-4 py-2 text-danger-foreground rounded transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 ${
+                    isDelete  ? 'bg-danger hover:bg-danger/90 focus:ring-danger'
+                    : isEnable ? 'bg-success hover:bg-success/90 focus:ring-ring'
+                    :             'bg-warning hover:bg-warning/90 focus:ring-ring'
                   }`}
                   onClick={onConfirm}
                 >

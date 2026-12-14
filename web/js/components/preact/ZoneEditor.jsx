@@ -142,7 +142,7 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       // Draw grid using the current theme's border colour
-      ctx.strokeStyle = getThemeColor('--border', '#e5e7eb');
+      ctx.strokeStyle = getThemeColor('--border-color', '#e5e7eb');
       ctx.lineWidth = 1;
       for (let i = 0; i < canvas.width; i += 50) {
         ctx.beginPath();
@@ -471,7 +471,7 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-[60] p-4">
-      <div className="bg-card text-card-foreground rounded-lg shadow-xl w-full max-w-7xl max-h-[95vh] overflow-hidden flex flex-col">
+      <div className="ui-dialog w-full max-w-7xl max-h-[95vh] overflow-hidden flex flex-col">
         {/* Header */}
         <div className="flex justify-between items-center p-6 border-b border-border">
           <div>
@@ -482,7 +482,7 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
           </div>
           <button
             onClick={onClose}
-            className="text-muted-foreground hover:text-foreground transition-colors p-2 rounded-full hover:bg-muted"
+            className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
             aria-label={t('common.close')}
             title={t('common.close')}
           >
@@ -536,7 +536,7 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
                 </div>
               )}
               {imageLoaded && snapshotError && (
-                <div className="absolute top-4 left-4 bg-[hsl(var(--warning-muted))] border border-[hsl(var(--warning))] text-[hsl(var(--warning-muted-foreground))] px-3 py-2 rounded text-sm">
+                <div className="absolute top-4 left-4 bg-warning-muted border border-warning text-warning-muted-foreground px-3 py-2 rounded text-sm">
                   ⚠️ {t('zoneEditor.snapshotUnavailable')}
                 </div>
               )}
@@ -547,30 +547,36 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
               <div className="flex space-x-2">
                 <button
                   onClick={() => setEditMode('draw')}
-                  className={`px-4 py-2 rounded ${editMode === 'draw' ? 'bg-primary text-primary-foreground' : 'bg-background'}`}
+                  type="button"
+                  className="btn btn-sm"
+                  aria-pressed={editMode === 'draw'}
                 >
-                  ✏️ {t('zoneEditor.drawZone')}
+                  {t('zoneEditor.drawZone')}
                 </button>
                 <button
                   onClick={() => setEditMode('edit')}
-                  className={`px-4 py-2 rounded ${editMode === 'edit' ? 'bg-primary text-primary-foreground' : 'bg-background'}`}
+                  type="button"
+                  className="btn btn-sm"
+                  aria-pressed={editMode === 'edit'}
                 >
-                  ✋ {t('zoneEditor.selectZone')}
+                  {t('zoneEditor.selectZone')}
                 </button>
                 <button
                   onClick={() => setEditMode('delete')}
-                  className={`px-4 py-2 rounded ${editMode === 'delete' ? 'bg-[hsl(var(--danger))] text-[hsl(var(--danger-foreground))]' : 'bg-background'}`}
+                  type="button"
+                  className="btn btn-sm"
+                  aria-pressed={editMode === 'delete'}
                 >
-                  🗑️ {t('common.delete')}
+                  {t('common.delete')}
                 </button>
               </div>
               
               {currentZone && (
                 <div className="flex space-x-2">
-                  <button onClick={completeZone} className="btn-success">
+                  <button onClick={completeZone} className="btn btn-success">
                     {t('zoneEditor.completeZoneWithPoints', { count: currentZone.polygon.length })}
                   </button>
-                  <button onClick={cancelZone} className="btn-secondary">
+                  <button onClick={cancelZone} className="btn btn-secondary">
                     {t('common.cancel')}
                   </button>
                 </div>
@@ -600,7 +606,7 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
                   type="text"
                   value={zone.name}
                   onChange={(e) => updateZoneProperty(index, 'name', e.target.value)}
-                  className="w-full mb-2 px-2 py-1 border border-input rounded bg-background text-foreground"
+                  className="input input-sm w-full mb-2"
                   placeholder={t('zoneEditor.zoneNamePlaceholder')}
                 />
                 
@@ -634,10 +640,10 @@ export function ZoneEditor({ streamName, zones = [], onZonesChange, onClose }) {
 
         {/* Footer */}
         <div className="flex justify-end space-x-3 p-6 border-t border-border">
-          <button onClick={onClose} className="btn-secondary">
+          <button onClick={onClose} className="btn btn-secondary">
             {t('common.cancel')}
           </button>
-          <button onClick={handleSave} className="btn-primary">
+          <button onClick={handleSave} className="btn btn-primary">
             {t('zoneEditor.saveZones')}
           </button>
         </div>

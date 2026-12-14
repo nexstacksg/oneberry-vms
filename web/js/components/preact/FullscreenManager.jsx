@@ -29,7 +29,7 @@ function showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows) {
   Object.assign(overlay.style, {
     position: 'absolute',
     bottom: '20px', left: '20px', top: 'auto', right: 'auto',
-    background: 'rgba(0,0,0,0.65)',
+    background: 'hsl(var(--overlay) / 0.65)',
     padding: '8px',
     borderRadius: '8px',
     zIndex: '9999',
@@ -52,11 +52,11 @@ function showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows) {
       Object.assign(cell.style, {
         aspectRatio: '16/9',
         background: !stream
-          ? 'rgba(255,255,255,0.05)'
+          ? 'hsl(var(--on-overlay) / 0.05)'
           : isCurrent
-            ? 'rgba(255,255,255,0.65)'
-            : 'rgba(255,255,255,0.18)',
-        border: `1px solid ${isCurrent ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.25)'}`,
+            ? 'hsl(var(--on-overlay) / 0.65)'
+            : 'hsl(var(--on-overlay) / 0.18)',
+        border: `1px solid ${isCurrent ? 'hsl(var(--on-overlay) / 0.9)' : 'hsl(var(--on-overlay) / 0.25)'}`,
         borderRadius: '2px',
         boxSizing: 'border-box',
       });
@@ -316,7 +316,7 @@ export function FullscreenButton({ isFullscreen, onToggle }) {
   return (
     <button 
       id="fullscreen-btn"
-      className="fullscreen-btn px-3 py-2 bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 focus:ring-offset-background"
+      className="btn btn-primary fullscreen-btn"
       onClick={onToggle}
     >
       <svg 

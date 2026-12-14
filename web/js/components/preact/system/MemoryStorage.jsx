@@ -43,7 +43,7 @@ export function MemoryStorage({ systemInfo, formatBytes }) {
   // These variables ensure the slivers add up to 100% of the combined usage bar
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4">
+    <div className="ui-card p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.memoryAndStorage')}</h3>
       <div className="space-y-4">
         <div>
@@ -65,7 +65,7 @@ export function MemoryStorage({ systemInfo, formatBytes }) {
             <span>{t('system.combinedMemory', { used: formatBytes(combinedMemoryUsed), total: formatBytes(totalSystemMemory) })}</span>
             <span>{t('system.percentOfTotalMemory', { percent: combinedMemoryPercent })}</span>
           </div>
-          <div className="w-full bg-gray-200 rounded-full h-2.5 dark:bg-gray-700 overflow-hidden">
+          <div className="w-full bg-secondary rounded-full h-2.5 overflow-hidden">
             <div className="flex h-full" style={{ width: `${combinedMemoryPercent}%` }}>
               <div className="h-2.5" style={{ width: `${lightNvrSlicePercent}%`, backgroundColor: 'hsl(var(--primary))' }}></div>
               <div className="h-2.5" style={{ width: `${go2rtcSlicePercent}%`, backgroundColor: 'hsl(var(--success))' }}></div>
@@ -82,7 +82,7 @@ export function MemoryStorage({ systemInfo, formatBytes }) {
               {' '}({systemMemoryUsedPercent}%)
             </span>
           </div>
-          <div className="w-full bg-gray-200 rounded-full h-2.5 dark:bg-gray-700">
+          <div className="w-full bg-secondary rounded-full h-2.5">
             <div
               className="h-2.5 rounded-full"
               style={{
@@ -100,7 +100,7 @@ export function MemoryStorage({ systemInfo, formatBytes }) {
               {systemInfo.disk?.total ? formatBytes(systemInfo.disk.total) : '0'}
             </span>
           </div>
-          <div className="w-full bg-gray-200 rounded-full h-2.5 dark:bg-gray-700">
+          <div className="w-full bg-secondary rounded-full h-2.5">
             <div
               className="h-2.5 rounded-full"
               style={{
@@ -119,7 +119,7 @@ export function MemoryStorage({ systemInfo, formatBytes }) {
               {systemInfo.systemDisk?.total ? formatBytes(systemInfo.systemDisk.total) : '0'}
             </span>
           </div>
-          <div className="w-full bg-gray-200 rounded-full h-2.5 dark:bg-gray-700">
+          <div className="w-full bg-secondary rounded-full h-2.5">
             <div
               className="h-2.5 rounded-full"
               style={{

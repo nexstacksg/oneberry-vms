@@ -238,7 +238,7 @@ export function DownloadButton() {
 
   return (
     <button
-      className="download-btn px-4 py-2 bg-primary text-primary-foreground rounded hover:bg-primary/90 transition-colors"
+      className="btn btn-primary download-btn"
       onClick={downloadSnapshot}
     >
       {t('common.download')}

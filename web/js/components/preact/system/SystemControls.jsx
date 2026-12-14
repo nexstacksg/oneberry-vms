@@ -37,13 +37,13 @@ export function SystemControls({ onRestartConfirm, isRestarting, canControlSyste
 
   return (
     <>
-      <div className="page-header flex justify-between items-center mb-4 p-4 bg-card text-card-foreground rounded-lg shadow">
+      <div className="ui-card page-header flex justify-between items-center mb-4 p-4">
         <h2 className="text-xl font-bold">{t('system.system')}</h2>
         <div className="controls space-x-2">
           {canControlSystem && (
             <button
               id="restart-btn"
-              className="btn-warning focus:outline-none focus:ring-2 focus:ring-offset-2 dark:focus:ring-offset-gray-800 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="btn btn-warning"
               style={{ '--tw-ring-color': 'hsl(var(--warning))' }}
               onClick={handleRestartClick}
               disabled={isRestarting}

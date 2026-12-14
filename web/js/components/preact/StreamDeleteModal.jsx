@@ -84,7 +84,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
       {items.map((item) => (
         <li key={item} class="flex items-start gap-2 text-sm text-muted-foreground leading-5">
           <span
-            class={`mt-1.5 h-1.5 w-1.5 rounded-full flex-shrink-0 ${tone === 'danger' ? 'bg-red-500' : 'bg-amber-500'}`}
+            class={`mt-1.5 h-1.5 w-1.5 rounded-full flex-shrink-0 ${tone === 'danger' ? 'bg-danger' : 'bg-warning'}`}
             aria-hidden="true"
           ></span>
           <span>{item}</span>
@@ -109,8 +109,8 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
         <div
           class={`flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-lg ${
             tone === 'danger'
-              ? 'bg-red-500/10 text-red-600 dark:text-red-400'
-              : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+              ? 'bg-danger/10 text-danger'
+              : 'bg-warning/10 text-warning'
           }`}
           aria-hidden="true"
         >
@@ -123,10 +123,10 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
               <div class="flex flex-wrap items-center gap-2">
                 <h4 class="text-base font-semibold leading-6">{title}</h4>
                 <span
-                  class={`inline-flex items-center rounded-full px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.08em] ${
+                  class={`inline-flex items-center rounded-full px-2.5 py-1 text-micro font-semibold uppercase tracking-[0.08em] ${
                     tone === 'danger'
-                      ? 'bg-red-500/10 text-red-600 dark:text-red-400'
-                      : 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                      ? 'bg-danger/10 text-danger'
+                      : 'bg-warning/10 text-warning-muted-foreground'
                   }`}
                 >
                   {action}
@@ -137,7 +137,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
 
             <button
               type="button"
-              class={`inline-flex h-10 items-center justify-center rounded-md px-4 text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 dark:focus:ring-offset-gray-900 disabled:cursor-not-allowed disabled:opacity-50 ${buttonClass}`}
+              class={`inline-flex h-10 items-center justify-center rounded-md px-4 text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${buttonClass}`}
               onClick={onAction}
               disabled={isLoading}
             >
@@ -163,15 +163,15 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
         role="dialog"
         aria-modal="true"
         aria-labelledby="stream-delete-modal-title"
-        class="w-full max-w-2xl overflow-hidden rounded-xl border border-border bg-card text-card-foreground shadow-2xl"
+        class="ui-dialog w-full max-w-2xl overflow-hidden"
       >
         <div class="flex items-start justify-between gap-4 border-b border-border px-6 py-5">
           <div class="flex min-w-0 items-start gap-3">
             <div
               class={`flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-lg ${
                 isConfirmDelete
-                  ? 'bg-red-500/10 text-red-600 dark:text-red-400'
-                  : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                  ? 'bg-danger/10 text-danger'
+                  : 'bg-warning/10 text-warning'
               }`}
               aria-hidden="true"
             >
@@ -206,7 +206,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
           {!isLoading && (
             <button
               type="button"
-              class="inline-flex h-9 w-9 items-center justify-center rounded-md border border-transparent bg-transparent text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 dark:focus:ring-offset-gray-900"
+              class="btn btn-ghost btn-circle btn-sm text-lg leading-none"
               onClick={onClose}
               aria-label={t('common.close')}
             >
@@ -244,7 +244,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
                   description: t('streams.disableStreamExplanation'),
                   details: disableEffects,
                   buttonLabel: t('common.disable'),
-                  buttonClass: 'bg-amber-600 text-white hover:bg-amber-700 focus:ring-amber-500',
+                  buttonClass: 'bg-warning text-warning-foreground hover:bg-warning/90 focus:ring-ring',
                   tone: 'warning',
                   onAction: handleDisable,
                   icon: (
@@ -260,7 +260,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
                   description: t('streams.deleteStreamExplanation'),
                   details: deleteEffects,
                   buttonLabel: t('common.delete'),
-                  buttonClass: 'border border-red-500/40 bg-transparent text-red-600 hover:bg-red-500/10 focus:ring-red-500 dark:text-red-400',
+                  buttonClass: 'border border-danger/40 bg-transparent text-danger hover:bg-danger/10 focus:ring-danger',
                   tone: 'danger',
                   onAction: showDeleteConfirmation,
                   icon: (
@@ -273,9 +273,9 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
             </div>
           ) : (
             <div>
-              <div class="rounded-lg border border-red-500/20 bg-red-500/5 px-5 py-4">
+              <div class="rounded-lg border border-danger/20 bg-danger/5 px-5 py-4">
                 <div class="flex items-start gap-4">
-                  <div class="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full bg-red-500/10 text-red-600 dark:text-red-400">
+                  <div class="flex h-11 w-11 flex-shrink-0 items-center justify-center rounded-full bg-danger/10 text-danger">
                     <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v3.75m0 3.75h.008v.008H12v-.008z" />
                       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.29 3.86 1.82 18a2 2 0 0 0 1.72 3h16.92a2 2 0 0 0 1.72-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
@@ -300,7 +300,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
               <div class="mt-6 flex flex-col-reverse gap-3 border-t border-border pt-5 sm:flex-row sm:justify-end">
                 <button
                   type="button"
-                  class="inline-flex h-10 items-center justify-center rounded-md border border-border px-4 text-sm font-medium transition-colors hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 dark:focus:ring-offset-gray-900 disabled:cursor-not-allowed disabled:opacity-50"
+                  class="inline-flex h-10 items-center justify-center rounded-md border border-border px-4 text-sm font-medium transition-colors hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                   onClick={() => setIsConfirmDelete(false)}
                   disabled={isLoading}
                 >
@@ -308,7 +308,7 @@ export function StreamDeleteModal({ streamId, streamName, onClose, onDisable, on
                 </button>
                 <button
                   type="button"
-                  class="inline-flex h-10 items-center justify-center rounded-md bg-red-600 px-4 text-sm font-medium text-white transition-colors hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 dark:focus:ring-offset-gray-900 disabled:cursor-not-allowed disabled:opacity-50"
+                  class="btn btn-danger"
                   onClick={handleDelete}
                   disabled={isLoading}
                 >

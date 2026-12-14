@@ -109,7 +109,7 @@ export function CalendarPicker({ value, onChange }) {
         <button
           type="button"
           onClick={prevDay}
-          className="flex h-10 w-10 items-center justify-center rounded-md border border-slate-300 bg-white text-slate-700 shadow-sm transition-colors hover:bg-slate-50"
+          className="btn btn-secondary btn-square"
           title="Previous day"
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
@@ -120,7 +120,7 @@ export function CalendarPicker({ value, onChange }) {
         <button
           type="button"
           onClick={() => setOpen(o => !o)}
-          className="flex h-10 flex-1 items-center justify-between gap-2 rounded-md border border-slate-300 bg-white px-3 text-sm text-slate-950 shadow-sm transition-colors hover:bg-slate-50"
+          className="btn btn-secondary flex-1 justify-between"
           data-testid="date-display"
           data-value={selected}
         >
@@ -136,7 +136,7 @@ export function CalendarPicker({ value, onChange }) {
         <button
           type="button"
           onClick={nextDay}
-          className="flex h-10 w-10 items-center justify-center rounded-md border border-slate-300 bg-white text-slate-700 shadow-sm transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+          className="btn btn-secondary btn-square"
           title="Next day"
           disabled={selectedIsTodayOrFuture}
         >
@@ -149,7 +149,7 @@ export function CalendarPicker({ value, onChange }) {
       {/* Dropdown calendar */}
       {open && (
         <div
-          className="absolute z-50 mt-1 w-72 rounded-lg border border-slate-200 bg-white p-3 text-slate-950 shadow-xl"
+          className="ui-dialog absolute z-50 mt-1 w-72 p-3 text-foreground"
           style={{ left: 0 }}
         >
           {/* Month / Year header */}
@@ -198,12 +198,12 @@ export function CalendarPicker({ value, onChange }) {
                   onClick={() => pick(cellDate)}
                   disabled={isFuture}
                   className={[
-                    'py-1 rounded-md transition-colors disabled:cursor-not-allowed disabled:text-slate-300',
+                    'py-1 rounded-md transition-colors disabled:cursor-not-allowed disabled:text-muted-foreground',
                     isSel
-                      ? 'bg-red-600 text-white font-bold'
+                      ? 'bg-danger text-danger-foreground font-bold'
                       : isToday
-                        ? 'bg-slate-100 text-slate-950 font-medium'
-                        : 'text-slate-700 hover:bg-slate-100',
+                        ? 'bg-muted text-foreground font-medium'
+                        : 'text-foreground hover:bg-accent',
                   ].join(' ')}
                 >
                   {day}
@@ -217,7 +217,7 @@ export function CalendarPicker({ value, onChange }) {
             <button
               type="button"
               onClick={goToday}
-              className="text-xs px-3 py-1 rounded bg-secondary text-secondary-foreground hover:bg-accent transition-colors"
+              className="btn btn-secondary btn-sm"
             >
               Today
             </button>

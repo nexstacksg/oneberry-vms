@@ -115,14 +115,14 @@ export function TagsOverlay({ recording, onClose, onTagsChanged }) {
   return (
     <div ref={overlayRef}
       data-keyboard-nav-preserve
-      class="absolute z-50 bg-card border border-border rounded-lg shadow-lg p-3 w-64"
+      class="ui-dialog absolute z-50 p-3 w-64"
       style={{ minWidth: '240px' }}
     >
       <div class="flex items-center justify-between mb-2">
         <span class="text-sm font-medium flex items-center gap-1">
           <TagIcon className="w-3.5 h-3.5" /> Recording Tags
         </span>
-        <button class="text-muted-foreground hover:text-foreground text-xs" onClick={onClose}>✕</button>
+        <button class="btn btn-ghost btn-circle btn-sm text-lg leading-none" onClick={onClose}>✕</button>
       </div>
 
       {/* Current tags */}
@@ -136,7 +136,7 @@ export function TagsOverlay({ recording, onClose, onTagsChanged }) {
         <input
           ref={inputRef}
           type="text"
-          class="w-full text-sm px-2 py-1.5 border border-input rounded-md bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+          class="input w-full"
           placeholder="Add a tag..."
           value={inputValue}
           onInput={(e) => { setInputValue(e.target.value); setShowSuggestions(true); }}
@@ -145,7 +145,7 @@ export function TagsOverlay({ recording, onClose, onTagsChanged }) {
           disabled={saving}
         />
         {showSuggestions && suggestions.length > 0 && (
-          <div class="absolute left-0 right-0 mt-1 max-h-32 overflow-y-auto bg-card border border-border rounded-md shadow-lg z-[60]">
+          <div class="ui-dialog absolute left-0 right-0 mt-1 max-h-32 overflow-y-auto z-[60]">
             {suggestions.slice(0, 10).map(tag => (
               <button
                 key={tag}
@@ -263,14 +263,14 @@ export function BulkTagsOverlay({ recordings, selectedRecordings, onClose, onTag
 
   return (
     <div ref={overlayRef}
-      class="absolute z-50 bg-card border border-border rounded-lg shadow-lg p-3 w-72"
+      class="ui-dialog absolute z-50 p-3 w-72"
       style={{ minWidth: '280px' }}
     >
       <div class="flex items-center justify-between mb-2">
         <span class="text-sm font-medium flex items-center gap-1">
           <TagIcon className="w-3.5 h-3.5" /> Recording Tags ({selectedIds.length} recordings)
         </span>
-        <button class="text-muted-foreground hover:text-foreground text-xs" onClick={onClose}>✕</button>
+        <button class="btn btn-ghost btn-circle btn-sm text-lg leading-none" onClick={onClose}>✕</button>
       </div>
 
       {/* Tag list with tri-state checkboxes */}
@@ -286,7 +286,7 @@ export function BulkTagsOverlay({ recordings, selectedRecordings, onClose, onTag
                 ref={(el) => { if (el) el.indeterminate = state === 'some'; }}
                 onChange={() => handleTagToggle(tag)}
                 disabled={saving}
-                class="w-4 h-4 rounded"
+                class="checkbox checkbox-sm"
                 style={{ accentColor: 'hsl(var(--primary))' }}
               />
               <span class="truncate">{tag}</span>
@@ -300,7 +300,7 @@ export function BulkTagsOverlay({ recordings, selectedRecordings, onClose, onTag
         <input
           ref={inputRef}
           type="text"
-          class="w-full text-sm px-2 py-1.5 border border-input rounded-md bg-background text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+          class="input w-full"
           placeholder="Add new tag..."
           value={inputValue}
           onInput={(e) => { setInputValue(e.target.value); setShowSuggestions(true); }}
@@ -309,7 +309,7 @@ export function BulkTagsOverlay({ recordings, selectedRecordings, onClose, onTag
           disabled={saving}
         />
         {showSuggestions && suggestions.length > 0 && (
-          <div class="absolute left-0 right-0 mt-1 max-h-32 overflow-y-auto bg-card border border-border rounded-md shadow-lg z-[60]">
+          <div class="ui-dialog absolute left-0 right-0 mt-1 max-h-32 overflow-y-auto z-[60]">
             {suggestions.slice(0, 10).map(tag => (
               <button
                 key={tag}

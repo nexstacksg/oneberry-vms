@@ -76,7 +76,7 @@ const Toast = ({ id, message, type, onRemove }) => {
     padding: '10px 15px',
     borderRadius: '4px',
     marginBottom: '10px',
-    boxShadow: '0 3px 10px rgba(0,0,0,0.2)',
+    boxShadow: '0 3px 10px hsl(var(--overlay) / 0.2)',
     minWidth: '250px',
     textAlign: 'left',
     color: getToastForegroundColor(type),
@@ -89,7 +89,7 @@ const Toast = ({ id, message, type, onRemove }) => {
     alignItems: 'center',
     justifyContent: 'space-between',
     pointerEvents: 'auto', // Make the toast clickable
-    border: '1px solid rgba(255,255,255,0.1)'
+    border: '1px solid hsl(var(--on-overlay) / 0.1)'
   };
   
   const closeButtonStyle = {

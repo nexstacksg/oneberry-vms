@@ -17,7 +17,7 @@ export function StreamStorage({ systemInfo, formatBytes }) {
   // Check if stream storage information is available
   if (!systemInfo.streamStorage || !Array.isArray(systemInfo.streamStorage) || systemInfo.streamStorage.length === 0) {
     return (
-      <div className="bg-card text-card-foreground rounded-lg shadow p-4">
+      <div className="ui-card p-4">
         <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">Stream Storage</h3>
         <div className="text-muted-foreground text-center py-4">
           {t('system.noStreamStorageInformationAvailable')}
@@ -64,7 +64,7 @@ export function StreamStorage({ systemInfo, formatBytes }) {
   };
 
   return (
-    <div className="bg-card text-card-foreground rounded-lg shadow p-4">
+    <div className="ui-card p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.streamStorage')}</h3>
 
       <div className="space-y-4">

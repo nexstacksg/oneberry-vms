@@ -73,7 +73,7 @@ export function UsersTable({ users, onEdit, onDelete, onApiKey, onMfa }) {
   };
 
   return (
-    <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+    <div className="ui-card overflow-hidden">
       <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
         <div>
           <h3 className="text-base font-semibold text-card-foreground">Users</h3>
@@ -102,7 +102,7 @@ export function UsersTable({ users, onEdit, onDelete, onApiKey, onMfa }) {
               >
                 <span className="inline-flex items-center gap-1">
                   {label}
-                  <span className="inline-flex flex-col leading-none text-[0.6rem]">
+                  <span className="inline-flex flex-col leading-none text-micro">
                     <span className={sortColumn === key && sortDirection === 'asc' ? 'opacity-100' : 'opacity-30'}>▲</span>
                     <span className={sortColumn === key && sortDirection === 'desc' ? 'opacity-100' : 'opacity-30'}>▼</span>
                   </span>
@@ -167,7 +167,7 @@ export function UsersTable({ users, onEdit, onDelete, onApiKey, onMfa }) {
               <td className="px-4 py-3">
                 <div className="flex justify-end gap-1">
                   <button
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg transition-colors text-[hsl(var(--primary))] hover:bg-[hsl(var(--primary)_/_0.1)]"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg transition-colors text-primary hover:bg-primary/10"
                     onClick={(e) => handleEdit(user, e)}
                     title={t('users.editUser')}
                     aria-label={t('users.editUser')}
@@ -177,7 +177,7 @@ export function UsersTable({ users, onEdit, onDelete, onApiKey, onMfa }) {
                     </svg>
                   </button>
                   <button
-                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg transition-colors text-[hsl(var(--danger))] hover:bg-[hsl(var(--danger)_/_0.1)]"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-lg transition-colors text-danger hover:bg-danger/10"
                     onClick={(e) => handleDelete(user, e)}
                     title={t('users.deleteUser')}
                     aria-label={t('users.deleteUser')}

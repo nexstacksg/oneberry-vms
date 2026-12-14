@@ -20,7 +20,7 @@ const FOCUSABLE_SELECTORS = [
 const FOCUSABLE_SELECTOR_QUERY = FOCUSABLE_SELECTORS.join(',');
 const INPUT_CLASS = 'w-full rounded-2xl border border-input bg-background px-4 py-3 text-sm text-foreground shadow-sm transition focus:border-primary/60 focus:outline-none focus:ring-4 focus:ring-primary/10';
 const SELECT_CLASS = `${INPUT_CLASS} appearance-none`;
-const TEXTAREA_CLASS = `${INPUT_CLASS} min-h-[144px] resize-y font-mono text-[13px] leading-6`;
+const TEXTAREA_CLASS = `${INPUT_CLASS} min-h-[144px] resize-y font-mono text-sm leading-6`;
 const CHECKBOX_CLASS = 'mt-1 h-4 w-4 rounded border-border text-primary focus:ring-primary';
 const normalizeGroupName = (value) => value.trim().replace(/,/g, ' ').replace(/\s+/g, ' ');
 const joinGroupTags = (tags) => tags.filter(Boolean).join(', ');
@@ -35,7 +35,7 @@ function SectionCard({ eyebrow, title, description, children, className = '' }) 
   return (
     <section className={`rounded-[24px] border border-border bg-background/70 p-5 shadow-sm ${className}`}>
       <div className="mb-4">
-        <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">
+        <p className="mb-2 text-micro font-semibold uppercase tracking-[0.18em] text-primary">
           {eyebrow}
         </p>
         <h3 className="text-base font-semibold text-foreground">{title}</h3>
@@ -138,7 +138,7 @@ function UserGroupPicker({ groups, selectedTags, onChange }) {
             <p className="mt-1 text-xs leading-5 text-muted-foreground">{t('users.selectExistingGroupsHelp')}</p>
           </div>
           {selectedTags.length > 0 && (
-            <button type="button" className="btn-secondary text-sm" onClick={() => updateTags([])}>
+            <button type="button" className="btn btn-secondary" onClick={() => updateTags([])}>
               {t('users.clearUserGroups')}
             </button>
           )}
@@ -209,14 +209,14 @@ function UserGroupPicker({ groups, selectedTags, onChange }) {
             maxLength={64}
             autoComplete="off"
           />
-          <button type="button" className="btn-secondary whitespace-nowrap" onClick={handleAddGroup}>
+          <button type="button" className="btn btn-secondary whitespace-nowrap" onClick={handleAddGroup}>
             {t('users.addGroup')}
           </button>
         </div>
         <p className="mt-2 text-xs leading-5 text-muted-foreground">{t('users.createUserGroupInlineHelp')}</p>
       </div>
 
-      <div className="rounded-2xl border border-border bg-card p-4">
+      <div className="ui-card p-4">
         <div className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">
           {t('users.selectedUserGroups')}
         </div>
@@ -364,7 +364,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
           role="dialog"
           aria-modal="true"
           aria-labelledby="add-user-modal-title"
-          className="relative my-4 flex max-h-[calc(100vh-2rem)] w-full max-w-5xl flex-col overflow-hidden rounded-[28px] border border-border/80 bg-card text-card-foreground shadow-2xl"
+          className="ui-dialog relative my-4 flex max-h-[calc(100vh-2rem)] w-full max-w-5xl flex-col overflow-hidden rounded-[28px] border-border/80"
           onClick={stopPropagation}
           onKeyDown={handleDialogKeyDown}
           ref={dialogRef}
@@ -388,7 +388,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
 
               <button
                 type="button"
-                className="inline-flex h-11 w-11 items-center justify-center rounded-full border border-border bg-background/80 text-muted-foreground transition hover:border-primary/30 hover:text-primary focus:outline-none focus:ring-2 focus:ring-primary"
+                className="btn btn-ghost btn-circle btn-sm text-lg leading-none"
                 onClick={onClose}
                 aria-label={t('common.close')}
               >
@@ -548,7 +548,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                     description={emailPreview}
                   >
                     <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-1">
-                      <div className="rounded-2xl border border-border bg-card px-4 py-3">
+                      <div className="ui-card px-4 py-3">
                         <div className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">
                           Role
                         </div>
@@ -557,7 +557,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                         </div>
                       </div>
 
-                      <div className="rounded-2xl border border-border bg-card px-4 py-3">
+                      <div className="ui-card px-4 py-3">
                         <div className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">
                           Status
                         </div>
@@ -577,7 +577,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                         </div>
                       </div>
 
-                      <div className="rounded-2xl border border-border bg-card px-4 py-3 sm:col-span-2 xl:col-span-1">
+                      <div className="ui-card px-4 py-3 sm:col-span-2 xl:col-span-1">
                         <div className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">
                           Stream scope
                         </div>
@@ -599,7 +599,7 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                         </div>
                       </div>
 
-                      <div className="rounded-2xl border border-border bg-card px-4 py-3 sm:col-span-2 xl:col-span-1">
+                      <div className="ui-card px-4 py-3 sm:col-span-2 xl:col-span-1">
                         <div className="text-xs font-semibold uppercase tracking-[0.16em] text-muted-foreground">
                           Login networks
                         </div>
@@ -637,14 +637,14 @@ ${t('users.allowedLoginCidrsPlaceholderTail')}`;
                 <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
                   <button
                     type="button"
-                    className="btn-secondary"
+                    className="btn btn-secondary"
                     onClick={onClose}
                   >
                     {t('common.cancel')}
                   </button>
                   <button
                     type="submit"
-                    className="btn-primary"
+                    className="btn btn-primary"
                   >
                     {t('users.addUser')}
                   </button>

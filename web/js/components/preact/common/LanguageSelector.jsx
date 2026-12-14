@@ -22,7 +22,7 @@ export default function LanguageSelector({ mobile = false }) {
   );
 
   const baseClasses = "no-underline rounded transition-colors";
-  const activeClass = 'text-[hsl(var(--card-foreground))] hover:bg-[hsl(var(--primary)/0.8)] hover:text-[hsl(var(--primary-foreground))]';
+  const activeClass = 'text-card-foreground hover:bg-primary/80 hover:text-primary-foreground';
 
   const currentLocale = availableLocales.find((item) => item.code === locale) || availableLocales[0];
 
@@ -33,7 +33,7 @@ export default function LanguageSelector({ mobile = false }) {
       </div>
       <ul
         tabIndex={-1}
-        className="rounded transition-colors dropdown-content menu bg-[hsl(var(--card))]"
+        className="rounded transition-colors dropdown-content menu bg-card"
         style={{ width: 'max-content', border: '1px solid hsl(var(--primary)/0.8)' }}
       >
         {availableLocales.map((item) => (

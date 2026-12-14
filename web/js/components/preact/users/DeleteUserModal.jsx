@@ -28,7 +28,7 @@ export function DeleteUserModal({ currentUser, handleDeleteUser, onClose }) {
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50" onClick={onClose}>
-      <div className="bg-card text-card-foreground rounded-lg p-6 max-w-md w-full" onClick={stopPropagation}>
+      <div className="ui-card p-6 max-w-md w-full" onClick={stopPropagation}>
         <h2 className="text-xl font-bold mb-4">{t('users.deleteUser')}</h2>
 
         <p className="mb-6">
@@ -37,13 +37,13 @@ export function DeleteUserModal({ currentUser, handleDeleteUser, onClose }) {
 
         <div className="flex justify-end">
           <button
-            className="btn-secondary mr-2"
+            className="btn btn-secondary mr-2"
             onClick={onClose}
           >
             {t('common.cancel')}
           </button>
           <button
-            className="btn-danger"
+            className="btn btn-danger"
             onClick={handleDeleteClick}
           >
             {t('users.deleteUser')}

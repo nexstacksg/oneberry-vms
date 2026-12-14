@@ -8,7 +8,7 @@ function GroupCard({ group, selected, onSelect }) {
       type="button"
       className={`min-w-[12rem] rounded-xl border p-4 text-left transition ${
         selected
-          ? 'border-primary bg-primary/10 text-foreground shadow-md shadow-primary/10'
+          ? 'border-primary bg-primary/10 text-foreground'
           : 'border-border bg-card text-card-foreground shadow-sm hover:border-primary/40 hover:bg-muted/35'
       }`}
       onClick={() => onSelect(group.key)}
@@ -26,7 +26,7 @@ function GroupCard({ group, selected, onSelect }) {
           {group.users.length}
         </span>
       </div>
-      <div className="mt-4 grid grid-cols-2 gap-2 text-[11px]">
+      <div className="mt-4 grid grid-cols-2 gap-2 text-micro">
         <span className="rounded-md bg-background px-2 py-1 text-muted-foreground">
           {t('users.groupActiveCount', { count: group.activeCount })}
         </span>
@@ -49,7 +49,7 @@ export function UserGroupsPanel({ groups, totalUsers, activeUserCount, adminUser
   };
 
   return (
-    <section className="mb-5 rounded-xl border border-border bg-card p-4 shadow-sm">
+    <section className="ui-card mb-5 p-4">
       <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
           <h3 className="text-sm font-semibold uppercase tracking-wide text-foreground">
@@ -62,7 +62,7 @@ export function UserGroupsPanel({ groups, totalUsers, activeUserCount, adminUser
         {selectedGroup !== ALL_USERS_GROUP_KEY && (
           <button
             type="button"
-            className="btn-secondary inline-flex min-h-9 items-center rounded-lg px-3 text-sm"
+            className="btn btn-secondary min-h-9"
             onClick={() => onSelectGroup(ALL_USERS_GROUP_KEY)}
           >
             {t('users.clearGroupFilter')}

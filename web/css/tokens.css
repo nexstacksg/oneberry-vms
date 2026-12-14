@@ -1,0 +1,225 @@
+/*
+ * Oneberry design tokens — the single source for colour, type, radius,
+ * elevation and motion. Everything else (Tailwind utilities, daisyUI
+ * components, page stylesheets, inline styles) reads from here.
+ *
+ * Themes: dark is the default (a video wall reads best on a dark ground).
+ * <html data-theme="light"> switches to the light set; there is no JS
+ * colour maths — the inline head script only restores the saved choice.
+ *
+ * Colours are HSL channel triplets ("220 10% 6%") so they work both as
+ * hsl(var(--x)) and with alpha, hsl(var(--x) / 0.5). Tailwind maps them to
+ * utilities in tailwind.config.js (bg-card, text-muted-foreground, …).
+ *
+ * Colour rules
+ * - The interface is neutral ("ink"). The primary action is ink-on-paper:
+ *   near-white in dark, near-black in light. One primary per view.
+ * - Colour carries meaning only:
+ *     status   success / warning / danger / info
+ *     data     data-person / data-vehicle / data-motion (detections, charts)
+ * - Red (danger) is reserved for errors, alarms, recording and destructive
+ *   actions. Never use it for decoration or emphasis.
+ */
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces: page → card → popover / raised */
+  --background: 220 10% 6%;
+  --foreground: 220 14% 96%;
+  --card: 216 10% 10%;
+  --card-foreground: 220 14% 96%;
+  --popover: 216 10% 12%;
+  --popover-foreground: 220 14% 96%;
+
+  /* Ink primary: the one filled action per view */
+  --primary: 220 14% 96%;
+  --primary-foreground: 220 10% 6%;
+
+  /* Neutral fills: secondary = raised/selected, muted = subtle well, accent = hover */
+  --secondary: 216 10% 17%;
+  --secondary-foreground: 220 14% 96%;
+  --muted: 216 10% 13%;
+  --muted-foreground: 217 7% 66%;
+  --subtle-foreground: 219 5% 55%;
+  --accent: 216 10% 15%;
+  --accent-foreground: 220 14% 96%;
+
+  --border-color: 216 9% 17%;
+  --input: 216 9% 22%;
+  --ring: 220 10% 70%;
+
+  /* Status */
+  --success: 158 64% 52%;
+  --success-foreground: 220 10% 6%;
+  --success-muted: 158 40% 13%;
+  --success-muted-foreground: 156 72% 72%;
+  --warning: 43 96% 56%;
+  --warning-foreground: 220 10% 6%;
+  --warning-muted: 43 50% 13%;
+  --warning-muted-foreground: 46 97% 72%;
+  --danger: 0 91% 71%;
+  --danger-foreground: 220 10% 6%;
+  --danger-muted: 0 45% 15%;
+  --danger-muted-foreground: 0 94% 82%;
+  --info: 213 94% 68%;
+  --info-foreground: 220 10% 6%;
+  --info-muted: 215 45% 15%;
+  --info-muted-foreground: 213 97% 80%;
+  --destructive: var(--danger);
+  --destructive-foreground: var(--danger-foreground);
+
+  /* Data (detections, charts) — kept clear of the status hues */
+  --data-person: 255 92% 76%;
+  --data-person-foreground: 252 95% 85%;
+  --data-vehicle: 199 92% 60%;
+  --data-vehicle-foreground: 199 95% 74%;
+  --data-motion: 218 7% 45%;
+  --data-motion-foreground: 217 7% 66%;
+
+  /* Chrome drawn over live video stays dark in both themes */
+  --overlay: 220 13% 4%;
+  --on-overlay: 0 0% 100%;
+
+  --shadow-color: 220 40% 2%;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --background: 220 14% 97%;
+  --foreground: 220 15% 9%;
+  --card: 0 0% 100%;
+  --card-foreground: 220 15% 9%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 220 15% 9%;
+
+  --primary: 220 13% 10%;
+  --primary-foreground: 0 0% 98%;
+
+  --secondary: 220 13% 91%;
+  --secondary-foreground: 220 15% 9%;
+  --muted: 220 14% 95%;
+  --muted-foreground: 218 8% 36%;
+  --subtle-foreground: 219 7% 44%;
+  --accent: 220 14% 93%;
+  --accent-foreground: 220 15% 9%;
+
+  --border-color: 220 13% 88%;
+  --input: 220 12% 82%;
+  --ring: 220 10% 40%;
+
+  --success: 161 94% 30%;
+  --success-foreground: 0 0% 100%;
+  --success-muted: 152 76% 93%;
+  --success-muted-foreground: 163 94% 22%;
+  --warning: 32 95% 44%;
+  --warning-foreground: 0 0% 100%;
+  --warning-muted: 48 96% 91%;
+  --warning-muted-foreground: 26 90% 30%;
+  --danger: 0 72% 51%;
+  --danger-foreground: 0 0% 100%;
+  --danger-muted: 0 86% 96%;
+  --danger-muted-foreground: 0 74% 38%;
+  --info: 221 83% 53%;
+  --info-foreground: 0 0% 100%;
+  --info-muted: 214 95% 94%;
+  --info-muted-foreground: 224 76% 40%;
+
+  --data-person: 262 83% 58%;
+  --data-person-foreground: 263 70% 45%;
+  --data-vehicle: 200 98% 39%;
+  --data-vehicle-foreground: 201 96% 32%;
+  --data-motion: 220 9% 52%;
+  --data-motion-foreground: 218 8% 36%;
+
+  --shadow-color: 220 30% 20%;
+}
+
+:root {
+  /* Type */
+  --font-sans: 'Geist', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Type roles: size / line-height. Weight and tracking go with the role. */
+  /* Stage: the always-dark surface around video (player console, fullscreen
+     timeline, tile chrome). It does not follow the theme, because video
+     reads best on near-black in both themes. */
+  --stage: 220 18% 6%;
+  --stage-bar: 220 18% 9%;
+  --stage-raised: 220 16% 13%;
+  --stage-raised-hover: 220 16% 18%;
+  --stage-border: 0 0% 100% / 0.08;
+  --stage-foreground: 220 20% 93%;
+  --stage-muted: 218 9% 59%;
+
+  --text-micro: 0.6875rem;     /* 11px  dense overlays only: video tiles, timeline ticks */
+  --text-micro-lh: 0.875rem;
+  --text-caption: 0.75rem;     /* 12px  hints, meta, table headers */
+  --text-caption-lh: 1rem;
+  --text-label: 0.8125rem;     /* 13px  controls, table cells, labels */
+  --text-label-lh: 1.25rem;
+  --text-body: 0.875rem;       /* 14px  body copy */
+  --text-body-lh: 1.375rem;
+  --text-heading: 1rem;        /* 16px  section headings (600) */
+  --text-heading-lh: 1.5rem;
+  --text-title: 1.375rem;      /* 22px  page titles (600, tight) */
+  --text-title-lh: 1.75rem;
+  --text-display: 1.875rem;    /* 30px  hero numbers (600, tabular) */
+  --text-display-lh: 2.25rem;
+  --tracking-tight: -0.025em;
+  --tracking-snug: -0.015em;
+
+  /* Radius */
+  --radius-sm: 0.375rem;   /* 6px  chips inside controls, tags */
+  --radius: 0.5rem;        /* 8px  inputs, small controls */
+  --radius-lg: 0.75rem;    /* 12px video tiles, menus */
+  --radius-xl: 1rem;       /* 16px cards, panels, modals */
+  --radius-pill: 999px;    /* buttons, segmented controls, badges */
+
+  /* Control sizes */
+  --control-sm: 1.75rem;   /* 28px */
+  --control-md: 2.25rem;   /* 36px */
+  --control-lg: 2.75rem;   /* 44px — touch */
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px hsl(var(--shadow-color) / 0.12);
+  --shadow-md: 0 4px 12px -2px hsl(var(--shadow-color) / 0.18), 0 1px 3px hsl(var(--shadow-color) / 0.1);
+  --shadow-lg: 0 16px 40px -8px hsl(var(--shadow-color) / 0.35), 0 2px 6px hsl(var(--shadow-color) / 0.15);
+
+  /* Motion */
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* daisyUI v5 reads these; its own themes are disabled */
+  --color-base-100: hsl(var(--background));
+  --color-base-200: hsl(var(--card));
+  --color-base-300: hsl(var(--secondary));
+  --color-base-content: hsl(var(--foreground));
+  --color-primary: hsl(var(--primary));
+  --color-primary-content: hsl(var(--primary-foreground));
+  --color-secondary: hsl(var(--secondary));
+  --color-secondary-content: hsl(var(--secondary-foreground));
+  --color-accent: hsl(var(--accent));
+  --color-accent-content: hsl(var(--accent-foreground));
+  --color-neutral: hsl(var(--secondary));
+  --color-neutral-content: hsl(var(--secondary-foreground));
+  --color-info: hsl(var(--info));
+  --color-info-content: hsl(var(--info-foreground));
+  --color-success: hsl(var(--success));
+  --color-success-content: hsl(var(--success-foreground));
+  --color-warning: hsl(var(--warning));
+  --color-warning-content: hsl(var(--warning-foreground));
+  --color-error: hsl(var(--danger));
+  --color-error-content: hsl(var(--danger-foreground));
+  --radius-selector: var(--radius-sm);
+  --radius-field: var(--radius);
+  --radius-box: var(--radius-xl);
+  --size-selector: 0.25rem;
+  --size-field: 0.225rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+}

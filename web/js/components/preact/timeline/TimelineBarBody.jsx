@@ -102,22 +102,22 @@ export function TimelineBarBody({
   return (
     <>
       {dateLabel && (
-        <div className={`border-b border-white/10 bg-black/40 text-center uppercase tracking-[0.24em] text-white/55 ${compact ? 'px-2 py-0.5 text-[10px]' : 'px-2 py-1 text-[11px] sm:px-3'}`}>
+        <div className={`border-b border-white/10 bg-black/40 text-center uppercase tracking-[0.24em] text-white/55 ${compact ? 'px-2 py-0.5 text-micro' : 'px-2 py-1 text-micro sm:px-3'}`}>
           {dateLabel}
         </div>
       )}
 
       <div className={compact ? 'px-2 pb-1.5 pt-1.5' : 'px-2 pb-2 pt-2 sm:px-3'}>
         {isLoading ? (
-          <div className={`flex items-center justify-center px-3 text-white/55 ${compact ? 'h-14 text-[11px]' : 'h-20 text-sm'}`}>
+          <div className={`flex items-center justify-center px-3 text-white/55 ${compact ? 'h-14 text-micro' : 'h-20 text-sm'}`}>
             {loadingText}
           </div>
         ) : error ? (
-          <div className={`flex items-center justify-center px-3 text-red-200 ${compact ? 'h-14 text-[11px]' : 'h-20 text-sm'}`}>
+          <div className={`flex items-center justify-center px-3 text-danger ${compact ? 'h-14 text-micro' : 'h-20 text-sm'}`}>
             {errorText}
           </div>
         ) : segments.length === 0 ? (
-          <div className={`flex items-center justify-center px-3 text-white/45 ${compact ? 'h-14 text-[11px]' : 'h-20 text-sm'}`}>
+          <div className={`flex items-center justify-center px-3 text-white/45 ${compact ? 'h-14 text-micro' : 'h-20 text-sm'}`}>
             {emptyText}
           </div>
         ) : (

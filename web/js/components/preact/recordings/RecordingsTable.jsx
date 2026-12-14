@@ -30,7 +30,7 @@ function TagCell({ recording, onTagsChanged }) {
       <div className="relative">
         <div className="flex flex-wrap gap-1 items-center">
           {(recording.tags || []).map((tag, idx) => (
-            <span key={idx} className="inline-flex items-center px-1.5 py-0 rounded-full text-[10px] bg-primary/10 text-primary border border-primary/20">
+            <span key={idx} className="inline-flex items-center px-1.5 py-0 rounded-full text-micro bg-primary/10 text-primary border border-primary/20">
               {tag}
             </span>
           ))}
@@ -86,7 +86,7 @@ function ColumnConfigDropdown({ hiddenColumns, toggleColumn }) {
         </svg>
       </button>
       {open && (
-        <div className="absolute right-0 mt-1 w-48 bg-card border border-border rounded-lg shadow-lg z-50 py-1">
+        <div className="ui-dialog absolute right-0 mt-1 w-48 z-50 py-1">
           <div className="px-3 py-1.5 text-xs font-semibold text-muted-foreground uppercase tracking-wider border-b border-border">
             {t('recordings.visibleColumns')}
           </div>
@@ -96,7 +96,7 @@ function ColumnConfigDropdown({ hiddenColumns, toggleColumn }) {
                 type="checkbox"
                 checked={!hiddenColumns[col.key]}
                 onChange={() => toggleColumn(col.key)}
-                className="w-3.5 h-3.5 rounded"
+                className="checkbox checkbox-sm"
                 style={{ accentColor: 'hsl(var(--primary))' }}
               />
               {t(col.labelKey)}
@@ -158,7 +158,7 @@ export function RecordingsTable({
     );
 
   return (
-    <div className="recordings-container bg-card text-card-foreground rounded-lg shadow overflow-hidden w-full">
+    <div className="ui-card recordings-container overflow-hidden w-full">
       {/* Toolbar: batch actions + column config.
           Own overflow-x-auto context so the sidebar width never compresses the
           button row — the toolbar scrolls horizontally rather than wrapping
@@ -191,7 +191,7 @@ export function RecordingsTable({
                 </div>
                 {selectedCount > 0 && clearSelections && (
                   <button
-                    className="btn-secondary text-xs px-2 py-1"
+                    className="btn btn-secondary btn-sm"
                     onClick={clearSelections}
                     title={t('recordings.clearSelectedTitle')}>
                     {t('recordings.clearSelected')}
@@ -199,18 +199,18 @@ export function RecordingsTable({
                 )}
               </div>
               <button
-                className="btn-danger text-xs px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="btn btn-danger btn-sm"
                 disabled={selectedCount === 0}
                 onClick={() => openDeleteModal('selected')}>
                 {t('recordings.deleteSelected')}
               </button>
               <button
-                className="btn-danger text-xs px-2 py-1"
+                className="btn btn-danger btn-sm"
                 onClick={() => openDeleteModal('all')}>
                 {t('recordings.deleteAllFiltered')}
               </button>
               <button
-                className="btn-primary text-xs px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="btn btn-primary btn-sm"
                 disabled={selectedCount === 0}
                 onClick={() => openDownloadModal && openDownloadModal()}
                 title={t('recordings.downloadSelectedTitle')}>
@@ -218,7 +218,7 @@ export function RecordingsTable({
               </button>
               <div className="relative inline-block">
                 <button
-                  className="btn-secondary text-xs px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
+                  className="btn btn-secondary btn-sm"
                   disabled={selectedCount === 0}
                   onClick={() => setShowBulkTags(!showBulkTags)}
                   title={t('recordings.manageTagsTitle')}>
@@ -235,7 +235,7 @@ export function RecordingsTable({
               </div>
               {viewSelectedInTimeline && (
                 <button
-                  className="btn-secondary text-xs px-2 py-1 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="btn btn-secondary btn-sm"
                   disabled={selectedCount === 0}
                   onClick={viewSelectedInTimeline}
                   title={t('live.viewInTimeline')}>
@@ -262,7 +262,7 @@ export function RecordingsTable({
                     checked={selectAll}
                     onChange={toggleSelectAll}
                     aria-label={t('recordings.selectAll')}
-                    className="w-4 h-4 rounded focus:ring-2"
+                    className="checkbox checkbox-sm"
                     style={{accentColor: 'hsl(var(--primary))'}}
                   />
                 </th>
@@ -340,7 +340,7 @@ export function RecordingsTable({
                       type="checkbox"
                       checked={!!selectedRecordings[recording.id]}
                       onChange={() => toggleRecordingSelection(recording.id)}
-                      className="w-4 h-4 rounded focus:ring-2" style={{accentColor: 'hsl(var(--primary))'}}
+                      className="checkbox checkbox-sm" style={{accentColor: 'hsl(var(--primary))'}}
                     />
                   </td>
                 )}
@@ -353,7 +353,7 @@ export function RecordingsTable({
                 )}
                 {isColumnVisible('capture_method') && (
                   <td className="px-6 py-4 whitespace-nowrap" data-label={t('recordings.columnCaptureMethod')}>
-                    <span className="inline-flex w-fit items-center px-2 py-0.5 rounded-full text-[10px] bg-muted text-muted-foreground border border-border">
+                    <span className="inline-flex w-fit items-center px-2 py-0.5 rounded-full text-micro bg-muted text-muted-foreground border border-border">
                       {formatUtils.formatCaptureMethod(recording.capture_method)}
                     </span>
                   </td>

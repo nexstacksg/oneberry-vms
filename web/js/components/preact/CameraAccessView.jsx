@@ -225,7 +225,7 @@ function AccessGroupModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="mx-auto my-8 w-full max-w-6xl rounded-lg bg-card text-card-foreground shadow-2xl border border-border overflow-hidden">
+      <div className="ui-dialog mx-auto my-8 w-full max-w-6xl overflow-hidden">
         <div className="flex items-start justify-between gap-4 border-b border-border px-6 py-5">
           <div>
             <h3 className="text-xl font-semibold">
@@ -239,7 +239,7 @@ function AccessGroupModal({
                 : t('cameraAccess.userGroupHelp')}
             </p>
           </div>
-          <button type="button" className="text-2xl leading-none text-muted-foreground hover:text-foreground" onClick={onClose}>
+          <button type="button" className="btn btn-ghost btn-circle btn-sm text-lg leading-none" onClick={onClose}>
             ×
           </button>
         </div>
@@ -254,7 +254,7 @@ function AccessGroupModal({
                   </label>
                   <select
                     id="linked-camera-group"
-                    className="w-full rounded-md border border-input bg-background px-3 py-2 text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                    className="select w-full"
                     value={linkedCameraGroupTag}
                     onChange={(e) => handleCameraGroupSelect(e.currentTarget.value)}
                   >
@@ -279,7 +279,7 @@ function AccessGroupModal({
               </label>
               <input
                 id="group-tag"
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                className="input w-full"
                 type="text"
                 value={groupTag}
                 onInput={(e) => {
@@ -311,7 +311,7 @@ function AccessGroupModal({
           <div className="mt-6 flex items-center justify-between gap-3">
             <div className="relative w-full max-w-md">
               <input
-                className="w-full rounded-md border border-input bg-background pl-10 pr-3 py-2 text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+                className="input w-full"
                 type="search"
                 value={search}
                 onInput={(e) => setSearch(e.currentTarget.value)}
@@ -322,7 +322,7 @@ function AccessGroupModal({
                 <path d="m20 20-3.5-3.5" strokeLinecap="round" />
               </svg>
             </div>
-            <button type="button" className="btn-secondary whitespace-nowrap" onClick={toggleAllVisible} disabled={filteredItems.length === 0}>
+            <button type="button" className="btn btn-secondary whitespace-nowrap" onClick={toggleAllVisible} disabled={filteredItems.length === 0}>
               {selectAllVisible ? t('cameraAccess.clearVisible') : t('cameraAccess.selectVisible')}
             </button>
           </div>
@@ -373,7 +373,7 @@ function AccessGroupModal({
                                 <div className="flex flex-wrap gap-1">
                                   {formatGroupTags(item.tags).length > 0
                                     ? formatGroupTags(item.tags).map((tag) => (
-                                      <span key={`${item.name}-${tag.tag}`} className={`${getGroupTypeClass(tag.tag)} text-[11px]`}>
+                                      <span key={`${item.name}-${tag.tag}`} className={`${getGroupTypeClass(tag.tag)} text-micro`}>
                                         {tag.label}
                                       </span>
                                     ))
@@ -386,7 +386,7 @@ function AccessGroupModal({
                                 <div className="flex flex-wrap gap-1">
                                   {formatGroupTags(item.allowed_tags).length > 0
                                     ? formatGroupTags(item.allowed_tags).map((tag) => (
-                                      <span key={`${item.id}-${tag.tag}`} className={`${getGroupTypeClass(tag.tag)} text-[11px]`}>
+                                      <span key={`${item.id}-${tag.tag}`} className={`${getGroupTypeClass(tag.tag)} text-micro`}>
                                         {tag.label}
                                       </span>
                                     ))
@@ -417,10 +417,10 @@ function AccessGroupModal({
           )}
 
           <div className="mt-6 flex items-center justify-end gap-3">
-            <button type="button" className="btn-secondary" onClick={onClose}>
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
               {t('common.cancel')}
             </button>
-            <button type="submit" className="btn-primary" disabled={isSaving}>
+            <button type="submit" className="btn btn-primary" disabled={isSaving}>
               {isSaving ? t('common.saving') : t('cameraAccess.saveGroup')}
             </button>
           </div>
@@ -445,7 +445,7 @@ function AccessGroupDeleteDialog({ state, onClose, onConfirm, isDeleting }) {
         if (e.target === e.currentTarget && !isDeleting) onClose();
       }}
     >
-      <div className="w-full max-w-lg rounded-lg border border-border bg-card text-card-foreground shadow-2xl">
+      <div className="ui-dialog w-full max-w-lg">
         <div className="border-b border-border px-6 py-5">
           <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
             {t('cameraAccess.deleteGroup')}
@@ -468,10 +468,10 @@ function AccessGroupDeleteDialog({ state, onClose, onConfirm, isDeleting }) {
           </div>
         </div>
         <div className="flex justify-end gap-3 border-t border-border px-6 py-4">
-          <button type="button" className="btn-secondary" onClick={onClose} disabled={isDeleting}>
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={isDeleting}>
             {t('common.cancel')}
           </button>
-          <button type="button" className="btn-danger" onClick={onConfirm} disabled={isDeleting}>
+          <button type="button" className="btn btn-danger" onClick={onConfirm} disabled={isDeleting}>
             {isDeleting ? t('common.deleting') : t('cameraAccess.deleteGroup')}
           </button>
         </div>
@@ -617,7 +617,7 @@ export function CameraAccessView() {
   }, [userGroups, streams]);
 
   const renderPageHeader = (actionButton = null) => (
-    <div className="page-header mb-5 rounded-xl border border-border bg-card p-4 text-card-foreground shadow-sm">
+    <div className="ui-card page-header mb-5 p-4">
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0 flex-1">
           <h2 className="text-2xl font-semibold tracking-tight">{t('cameraAccess.title')}</h2>
@@ -630,15 +630,15 @@ export function CameraAccessView() {
           <div className="grid w-full grid-cols-3 overflow-hidden rounded-lg border border-border bg-background text-center shadow-sm sm:w-auto">
             <div className="min-w-0 px-3 py-2 sm:min-w-[5.75rem]">
               <div className="text-lg font-semibold leading-none">{cameraGroups.length}</div>
-              <div className="mt-1 text-[11px] uppercase text-muted-foreground">{t('cameraAccess.cameraGroups')}</div>
+              <div className="mt-1 text-micro uppercase text-muted-foreground">{t('cameraAccess.cameraGroups')}</div>
             </div>
             <div className="min-w-0 border-x border-border px-3 py-2 sm:min-w-[5.75rem]">
               <div className="text-lg font-semibold leading-none">{userGroups.length}</div>
-              <div className="mt-1 text-[11px] uppercase text-muted-foreground">{t('cameraAccess.userGroups')}</div>
+              <div className="mt-1 text-micro uppercase text-muted-foreground">{t('cameraAccess.userGroups')}</div>
             </div>
             <div className="min-w-0 px-3 py-2 sm:min-w-[5.75rem]">
-              <div className="text-lg font-semibold leading-none text-[hsl(var(--success))]">{cameraGroupStats}</div>
-              <div className="mt-1 text-[11px] uppercase text-muted-foreground">{t('cameraAccess.linkedUsers')}</div>
+              <div className="text-lg font-semibold leading-none text-success">{cameraGroupStats}</div>
+              <div className="mt-1 text-micro uppercase text-muted-foreground">{t('cameraAccess.linkedUsers')}</div>
             </div>
           </div>
           {actionButton}
@@ -918,7 +918,7 @@ export function CameraAccessView() {
     return (
       <div>
         {renderPageHeader()}
-        <div className="border border-red-400 bg-red-100 px-4 py-3 rounded relative dark:bg-red-900 dark:border-red-600 dark:text-red-200">
+        <div className="border border-danger bg-danger-muted px-4 py-3 rounded relative">
           <h4 className="font-bold mb-2">{t('users.accessDenied')}</h4>
           <p>{t('cameraAccess.adminOnly')}</p>
         </div>
@@ -931,13 +931,13 @@ export function CameraAccessView() {
       <div>
         {renderPageHeader(
           <button
-            className="btn-primary inline-flex min-h-10 items-center justify-center rounded-lg px-4 font-semibold shadow-sm"
+            className="btn btn-primary min-h-10"
             onClick={() => { refetchStreams(); refetchUsers(); }}
           >
             {t('common.retry')}
           </button>
         )}
-        <div className="rounded-lg border border-red-400 bg-red-100 px-4 py-3 text-red-700 dark:bg-red-900 dark:border-red-600 dark:text-red-200">
+        <div className="rounded-lg border border-danger bg-danger-muted px-4 py-3 text-danger-muted-foreground">
           <h4 className="mb-2 font-bold">{t('cameraAccess.errorLoading')}</h4>
           <p>{streamsError?.message || usersError?.message || t('cameraAccess.errorLoadingDescription')}</p>
         </div>
@@ -950,13 +950,13 @@ export function CameraAccessView() {
       {renderPageHeader(
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           <button
-            className="btn-secondary inline-flex min-h-10 items-center justify-center rounded-lg px-4 text-sm font-semibold leading-none shadow-sm sm:self-center sm:whitespace-nowrap"
+            className="btn btn-secondary min-h-10 leading-none sm:self-center sm:whitespace-nowrap"
             onClick={() => { refetchStreams(); refetchUsers(); }}
           >
             {t('common.refresh')}
           </button>
           <button
-            className="btn-primary inline-flex min-h-10 items-center justify-center rounded-lg px-4 text-sm font-semibold leading-none shadow-sm sm:self-center sm:whitespace-nowrap"
+            className="btn btn-primary min-h-10 leading-none sm:self-center sm:whitespace-nowrap"
             onClick={() => handleOpenCreate(activeTab)}
           >
             {activeTab === 'camera' ? t('cameraAccess.newCameraGroup') : t('cameraAccess.newUserGroup')}
@@ -964,7 +964,7 @@ export function CameraAccessView() {
         </div>
       )}
 
-      <section className="mb-5 rounded-xl border border-border bg-card p-4 shadow-sm">
+      <section className="ui-card mb-5 p-4">
         <div className="mb-4 flex flex-col gap-3 xl:flex-row xl:items-start xl:justify-between">
           <div>
             <h3 className="text-sm font-semibold uppercase tracking-wide text-foreground">
@@ -979,7 +979,7 @@ export function CameraAccessView() {
 
           <div className="relative w-full md:w-[28rem]">
             <input
-              className="w-full rounded-md border border-input bg-background pl-10 pr-3 py-2.5 text-foreground focus:outline-none focus:ring-2 focus:ring-primary"
+              className="input w-full"
               type="search"
               value={searchTerm}
               onInput={(e) => setSearchTerm(e.currentTarget.value)}
@@ -997,7 +997,7 @@ export function CameraAccessView() {
             type="button"
             className={`min-w-[12rem] rounded-xl border p-4 text-left transition ${
               activeTab === 'camera'
-                ? 'border-primary bg-primary/10 text-foreground shadow-md shadow-primary/10'
+                ? 'border-primary bg-primary/10 text-foreground'
                 : 'border-border bg-card text-card-foreground shadow-sm hover:border-primary/40 hover:bg-muted/35'
             }`}
             onClick={() => setActiveTab('camera')}
@@ -1015,7 +1015,7 @@ export function CameraAccessView() {
                 {cameraGroups.length}
               </span>
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-2 text-[11px]">
+            <div className="mt-4 grid grid-cols-2 gap-2 text-micro">
               <span className="rounded-md bg-background px-2 py-1 text-muted-foreground">
                 {streams.length} {t('cameraAccess.cameraCount').toLowerCase()}
               </span>
@@ -1029,7 +1029,7 @@ export function CameraAccessView() {
             type="button"
             className={`min-w-[12rem] rounded-xl border p-4 text-left transition ${
               activeTab === 'user'
-                ? 'border-primary bg-primary/10 text-foreground shadow-md shadow-primary/10'
+                ? 'border-primary bg-primary/10 text-foreground'
                 : 'border-border bg-card text-card-foreground shadow-sm hover:border-primary/40 hover:bg-muted/35'
             }`}
             onClick={() => setActiveTab('user')}
@@ -1047,7 +1047,7 @@ export function CameraAccessView() {
                 {userGroups.length}
               </span>
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-2 text-[11px]">
+            <div className="mt-4 grid grid-cols-2 gap-2 text-micro">
               <span className="rounded-md bg-background px-2 py-1 text-muted-foreground">
                 {users.length} {t('cameraAccess.userCount').toLowerCase()}
               </span>
@@ -1059,7 +1059,7 @@ export function CameraAccessView() {
         </div>
       </section>
 
-      <div className="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+      <div className="ui-card overflow-hidden">
         <div className="grid gap-0 xl:grid-cols-[minmax(0,1.55fr)_24rem]">
           <div className="border-b border-border xl:border-b-0 xl:border-r">
             <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
@@ -1072,7 +1072,7 @@ export function CameraAccessView() {
                 </p>
               </div>
               <button
-                className="btn-primary inline-flex min-h-10 items-center justify-center rounded-lg px-4 font-semibold shadow-sm"
+                className="btn btn-primary min-h-10"
                 onClick={() => handleOpenCreate(activeTab)}
               >
                 {activeTab === 'camera' ? t('cameraAccess.newCameraGroup') : t('cameraAccess.newUserGroup')}
@@ -1116,7 +1116,7 @@ export function CameraAccessView() {
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-2">
                                 <span className="truncate text-base font-semibold">{group.label}</span>
-                                <span className={`${getGroupTypeClass(group.tag)} text-[11px]`}>
+                                <span className={`${getGroupTypeClass(group.tag)} text-micro`}>
                                   {typeLabel}
                                 </span>
                               </div>
@@ -1148,7 +1148,7 @@ export function CameraAccessView() {
                               {isReadOnlyLocationScope ? (
                                 <a
                                   href="streams.html"
-                                  className="btn-secondary no-underline"
+                                  className="btn btn-secondary"
                                   onClick={(e) => e.stopPropagation()}
                                 >
                                   {t('cameraAccess.manageCameras')}
@@ -1157,7 +1157,7 @@ export function CameraAccessView() {
                                 <>
                                   <button
                                     type="button"
-                                    className="btn-secondary"
+                                    className="btn btn-secondary"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleOpenEdit(activeTab, group.tag);
@@ -1167,7 +1167,7 @@ export function CameraAccessView() {
                                   </button>
                                   <button
                                     type="button"
-                                    className="btn-secondary text-red-600 hover:text-red-700"
+                                    className="btn btn-secondary text-danger"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleDeleteGroup(activeTab, group);
@@ -1195,7 +1195,7 @@ export function CameraAccessView() {
 
           <aside className="bg-muted/15 px-6 py-5">
             <div className="sticky top-5">
-              <div className="rounded-lg border border-border bg-card p-5 shadow-sm">
+              <div className="ui-card p-5">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <div className="text-xs uppercase tracking-wide text-muted-foreground">
@@ -1206,7 +1206,7 @@ export function CameraAccessView() {
                       </h3>
                     </div>
                     {selectedGroup && (
-                      <span className={`${getGroupTypeClass(selectedGroup.tag)} text-[11px]`}>
+                      <span className={`${getGroupTypeClass(selectedGroup.tag)} text-micro`}>
                         {getAccessTagTypeLabel(selectedGroup.tag, {
                           building: t('cameraAccess.scopeBuilding'),
                           area: t('cameraAccess.scopeArea'),
@@ -1274,15 +1274,15 @@ export function CameraAccessView() {
 
                       <div className="flex flex-col gap-2">
                         {activeTab === 'camera' && isLocationTag(selectedGroup.tag) ? (
-                          <a href="streams.html" className="btn-primary text-center no-underline">
+                          <a href="streams.html" className="btn btn-primary text-center">
                             {t('cameraAccess.manageCameras')}
                           </a>
                         ) : (
                           <>
-                            <button type="button" className="btn-primary" onClick={() => handleOpenEdit(activeTab, selectedGroup.tag)}>
+                            <button type="button" className="btn btn-primary" onClick={() => handleOpenEdit(activeTab, selectedGroup.tag)}>
                               {t('cameraAccess.editGroup')}
                             </button>
-                            <button type="button" className="btn-secondary text-red-600 hover:text-red-700" onClick={() => handleDeleteGroup(activeTab, selectedGroup)}>
+                            <button type="button" className="btn btn-secondary text-danger" onClick={() => handleDeleteGroup(activeTab, selectedGroup)}>
                               {t('cameraAccess.deleteGroup')}
                             </button>
                           </>

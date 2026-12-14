@@ -22,7 +22,7 @@ function FilterSection({ title, badge, isExpanded, onToggle, children }) {
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold text-foreground">{title}</span>
           {badge && (
-            <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-primary/10 text-primary font-medium">
+            <span className="px-1.5 py-0.5 text-micro rounded-full bg-primary/10 text-primary font-medium">
               {badge}
             </span>
           )}
@@ -45,7 +45,7 @@ function FilterSection({ title, badge, isExpanded, onToggle, children }) {
 
 function SelectedValues({ values, onRemove, formatValue = (value) => value, emptyText, t }) {
   if (!values.length) {
-    return <p className="text-[11px] text-muted-foreground">{emptyText}</p>;
+    return <p className="text-micro text-muted-foreground">{emptyText}</p>;
   }
 
   return (
@@ -156,7 +156,7 @@ export function FiltersSidebar({
   return (
     <aside
       id="filters-sidebar"
-      className="filters-sidebar bg-card text-card-foreground rounded-lg shadow md:sticky md:top-4 md:self-start transition-all duration-300 w-full md:w-64"
+      className="ui-card filters-sidebar md:sticky md:top-4 md:self-start transition-all duration-300 w-full md:w-64"
     >
       <div className="flex items-center justify-between px-3 py-2.5 border-b border-border">
         <h3 className="text-sm font-bold text-foreground uppercase tracking-wider">{t('recordings.filters')}</h3>
@@ -177,7 +177,7 @@ export function FiltersSidebar({
           <FilterSection title={t('recordings.dateRange')} badge={dateRangeBadge} isExpanded={sections.dateRange} onToggle={() => toggleSection('dateRange')}>
             <select
               id="date-range-select"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               value={filters.dateRange}
               onChange={handleDateRangeChange}
             >
@@ -194,11 +194,11 @@ export function FiltersSidebar({
                   <label htmlFor="start-date" className="block text-xs font-medium text-muted-foreground mb-1">{t('recordings.start')}</label>
                   <div className="flex gap-1.5">
                     <input type="date" id="start-date"
-                      className="flex-1 p-1.5 text-sm border border-input rounded-md bg-background text-foreground"
+                      className="input flex-1"
                       value={filters.startDate}
                       onChange={(e) => setFilters((prev) => ({ ...prev, startDate: e.target.value }))} />
                     <input type="time" id="start-time"
-                      className="w-24 p-1.5 text-sm border border-input rounded-md bg-background text-foreground"
+                      className="input w-24"
                       value={filters.startTime}
                       onChange={(e) => setFilters((prev) => ({ ...prev, startTime: e.target.value }))} />
                   </div>
@@ -207,11 +207,11 @@ export function FiltersSidebar({
                   <label htmlFor="end-date" className="block text-xs font-medium text-muted-foreground mb-1">{t('recordings.end')}</label>
                   <div className="flex gap-1.5">
                     <input type="date" id="end-date"
-                      className="flex-1 p-1.5 text-sm border border-input rounded-md bg-background text-foreground"
+                      className="input flex-1"
                       value={filters.endDate}
                       onChange={(e) => setFilters((prev) => ({ ...prev, endDate: e.target.value }))} />
                     <input type="time" id="end-time"
-                      className="w-24 p-1.5 text-sm border border-input rounded-md bg-background text-foreground"
+                      className="input w-24"
                       value={filters.endTime}
                       onChange={(e) => setFilters((prev) => ({ ...prev, endTime: e.target.value }))} />
                   </div>
@@ -224,7 +224,7 @@ export function FiltersSidebar({
             <FilterSection title={t('sidebar.buildings')} badge={getCountBadge(filters.buildings || [])} isExpanded={sections.building} onToggle={() => toggleSection('building')}>
               <select
                 id="building-filter"
-                className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+                className="select w-full"
                 defaultValue=""
                 onChange={(e) => {
                   if (e.target.value) addMultiFilterValue('buildings', e.target.value);
@@ -248,7 +248,7 @@ export function FiltersSidebar({
           <FilterSection title={t('nav.streams')} badge={getCountBadge(filters.streamIds)} isExpanded={sections.stream} onToggle={() => toggleSection('stream')}>
             <select
               id="stream-filter"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               defaultValue=""
               onChange={(e) => {
                 if (e.target.value) addMultiFilterValue('streamIds', e.target.value);
@@ -271,7 +271,7 @@ export function FiltersSidebar({
           <FilterSection title={t('recordings.detections')} badge={typeBadge} isExpanded={sections.recordingType} onToggle={() => toggleSection('recordingType')}>
             <select
               id="detection-filter"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               value={filters.recordingType}
               onChange={(e) => setFilters((prev) => ({ ...prev, recordingType: e.target.value }))}
             >
@@ -284,7 +284,7 @@ export function FiltersSidebar({
           <FilterSection title={t('recordings.detectionObjects')} badge={getCountBadge(filters.detectionLabels)} isExpanded={sections.detectionObject} onToggle={() => toggleSection('detectionObject')}>
             <select
               id="detection-label-filter"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               defaultValue=""
               onChange={(e) => {
                 if (e.target.value) addMultiFilterValue('detectionLabels', e.target.value);
@@ -307,7 +307,7 @@ export function FiltersSidebar({
           <FilterSection title={t('recordings.captureMethodLabel')} badge={getCountBadge(filters.captureMethods)} isExpanded={sections.captureMethod} onToggle={() => toggleSection('captureMethod')}>
             <select
               id="capture-method-filter"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               defaultValue=""
               onChange={(e) => {
                 if (e.target.value) addMultiFilterValue('captureMethods', e.target.value);
@@ -331,7 +331,7 @@ export function FiltersSidebar({
           <FilterSection title={t('recordings.recordingTags')} badge={getCountBadge(filters.tags)} isExpanded={sections.tag} onToggle={() => toggleSection('tag')}>
             <select
               id="tag-filter"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               defaultValue=""
               onChange={(e) => {
                 if (e.target.value) addMultiFilterValue('tags', e.target.value);
@@ -354,7 +354,7 @@ export function FiltersSidebar({
           <FilterSection title={t('recordings.protected')} badge={protectedBadge} isExpanded={sections.protectedStatus} onToggle={() => toggleSection('protectedStatus')}>
             <select
               id="protected-filter"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               value={filters.protectedStatus}
               onChange={(e) => setFilters((prev) => ({ ...prev, protectedStatus: e.target.value }))}
             >
@@ -368,7 +368,7 @@ export function FiltersSidebar({
             <label htmlFor="page-size" className="block text-xs font-medium text-muted-foreground mb-1">{t('recordings.itemsPerPage')}</label>
             <select
               id="page-size"
-              className="w-full p-2 text-sm border border-input rounded-md bg-background text-foreground"
+              className="select w-full"
               value={pagination.showAll ? 'all' : pagination.pageSize.toString()}
               onChange={(e) => {
                 const paginationLimit = urlUtils.parsePaginationLimit(e.target.value);
@@ -391,14 +391,14 @@ export function FiltersSidebar({
         <div className="flex gap-2 pt-2">
           <button
             id="apply-filters-btn"
-            className="btn-primary flex-1 text-sm py-2"
+            className="btn btn-primary flex-1"
             onClick={applyFilters}
           >
             {t('recordings.apply')}
           </button>
           <button
             id="reset-filters-btn"
-            className="btn-secondary flex-1 text-sm py-2"
+            className="btn btn-secondary flex-1"
             onClick={resetFilters}
           >
             {t('recordings.reset')}

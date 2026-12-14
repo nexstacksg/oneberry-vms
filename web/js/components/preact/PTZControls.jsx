@@ -81,7 +81,7 @@ function DirectionButton({ direction, onMouseDown, onMouseUp, onMouseLeave, disa
         height: '40px',
         borderRadius: '50%',
         border: 'none',
-        backgroundColor: 'rgba(59, 130, 246, 0.8)',
+        backgroundColor: 'hsl(var(--on-overlay) / 0.25)',
         color: 'white',
         fontSize: '16px',
         cursor: disabled ? 'not-allowed' : 'pointer',
@@ -169,7 +169,7 @@ export function PTZControls({ stream, isVisible = true, onClose }) {
         position: 'absolute',
         bottom: '60px',
         left: '10px',
-        backgroundColor: 'rgba(0, 0, 0, 0.75)',
+        backgroundColor: 'hsl(var(--overlay) / 0.75)',
         borderRadius: '8px',
         padding: '12px',
         zIndex: 10,
@@ -222,7 +222,7 @@ export function PTZControls({ stream, isVisible = true, onClose }) {
             height: '40px',
             borderRadius: '50%',
             border: 'none',
-            backgroundColor: 'rgba(107, 114, 128, 0.8)',
+            backgroundColor: 'hsl(var(--data-motion) / 0.8)',
             color: 'white',
             fontSize: '10px',
             cursor: 'pointer'
@@ -289,7 +289,7 @@ export function PTZControls({ stream, isVisible = true, onClose }) {
               padding: '6px',
               borderRadius: '4px',
               border: 'none',
-              backgroundColor: 'rgba(59, 130, 246, 0.8)',
+              backgroundColor: 'hsl(var(--on-overlay) / 0.25)',
               color: 'white',
               fontSize: '12px',
               cursor: 'pointer'
@@ -307,7 +307,7 @@ export function PTZControls({ stream, isVisible = true, onClose }) {
 
       {/* Error message */}
       {error && (
-        <div style={{ color: '#ef4444', fontSize: '11px', textAlign: 'center' }}>
+        <div style={{ color: 'hsl(var(--danger))', fontSize: '11px', textAlign: 'center' }}>
           {error}
         </div>
       )}

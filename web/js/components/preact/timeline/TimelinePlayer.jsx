@@ -1011,7 +1011,7 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false,
             <input
               type="checkbox"
               id="timeline-detection-overlay"
-              className="tl-visually-hidden"
+              className="checkbox checkbox-sm tl-visually-hidden"
               checked={detectionOverlayEnabled}
               onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
             />
@@ -1131,7 +1131,7 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false,
           {showFullscreenPrompt && (
             <div
               className="absolute inset-0 flex items-center justify-center cursor-pointer rounded-lg"
-              style={{ zIndex: 10, backgroundColor: 'rgba(0, 0, 0, 0.65)' }}
+              style={{ zIndex: 10, backgroundColor: 'hsl(var(--overlay) / 0.65)' }}
               onClick={async () => {
                 setShowFullscreenPrompt(false);
                 await handleToggleFullscreen();
@@ -1146,7 +1146,7 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false,
               </div>
               <button
                 className="absolute top-2 right-2 w-7 h-7 flex items-center justify-center rounded-full text-lg leading-none"
-                style={{ backgroundColor: 'rgba(0, 0, 0, 0.4)', color: 'rgba(255, 255, 255, 0.7)' }}
+                style={{ backgroundColor: 'hsl(var(--overlay) / 0.4)', color: 'hsl(var(--on-overlay) / 0.7)' }}
                 onClick={(e) => { e.stopPropagation(); setShowFullscreenPrompt(false); }}
                 aria-label={t('timeline.exitFullscreen')}
               >×</button>

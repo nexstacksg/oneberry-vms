@@ -102,22 +102,22 @@ export function DeleteConfirmationModal(props) {
       onClick={handleBackgroundClick}
       onKeyDown={handleKeyDown}
     >
-      <div class="bg-card text-card-foreground rounded-lg shadow-xl p-6 max-w-md mx-auto">
+      <div class="ui-dialog p-6 max-w-md mx-auto">
         <div class="mb-4">
-          <h3 class="text-lg font-semibold text-gray-900 dark:text-white">{title}</h3>
+          <h3 class="text-lg font-semibold text-foreground">{title}</h3>
         </div>
 
-        <p class="text-gray-600 dark:text-gray-300 mb-6">{message}</p>
+        <p class="text-muted-foreground mb-6">{message}</p>
 
         <div class="flex justify-end space-x-3">
           <button
-            class="px-4 py-2 bg-gray-200 text-gray-800 rounded hover:bg-gray-300 transition-colors dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
+            class="btn btn-secondary"
             onClick={onClose}
           >
             Cancel
           </button>
           <button
-            class="px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700 transition-colors"
+            class="btn btn-danger"
             onClick={onConfirm}
           >
             Delete
@@ -166,10 +166,10 @@ export function ConfirmDialog({ isOpen, onClose, onConfirm, title, message, conf
       className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
       onClick={handleBackdropClick}
     >
-      <div className="bg-card text-card-foreground rounded-lg shadow-xl p-6 max-w-md w-full mx-4">
+      <div className="ui-dialog p-6 max-w-md w-full mx-4">
         <div className="flex items-start mb-4">
-          <div className="flex-shrink-0 w-10 h-10 rounded-full bg-amber-100 dark:bg-amber-900/30 flex items-center justify-center mr-3 mt-0.5">
-            <svg className="w-5 h-5 text-amber-600 dark:text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <div className="flex-shrink-0 w-10 h-10 rounded-full bg-warning-muted flex items-center justify-center mr-3 mt-0.5">
+            <svg className="w-5 h-5 text-warning" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
             </svg>
           </div>
@@ -178,13 +178,13 @@ export function ConfirmDialog({ isOpen, onClose, onConfirm, title, message, conf
         <p className="text-sm text-muted-foreground mb-6 ml-12">{message}</p>
         <div className="flex justify-end space-x-3">
           <button
-            className="px-4 py-2 border border-border rounded-md text-sm font-medium hover:bg-muted transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary dark:focus:ring-offset-gray-800"
+            className="px-4 py-2 border border-border rounded-md text-sm font-medium hover:bg-muted transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary"
             onClick={onClose}
           >
             Cancel
           </button>
           <button
-            className="px-4 py-2 bg-primary text-primary-foreground rounded-md text-sm font-medium hover:bg-primary/90 transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2 dark:focus:ring-offset-gray-800"
+            className="btn btn-primary"
             onClick={handleConfirm}
           >
             {confirmLabel}
@@ -250,13 +250,13 @@ export function SnapshotPreviewModal({ isOpen, onClose, imageData, streamName, o
       className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50"
       onClick={handleBackgroundClick}
     >
-      <div className="modal-content bg-card text-card-foreground rounded-lg shadow-xl max-w-4xl max-h-[90vh] flex flex-col transform transition-all duration-300 ease-out scale-95 opacity-0" style={{ width: '90%' }}>
+      <div className="ui-dialog modal-content max-w-4xl max-h-[90vh] flex flex-col transform transition-all duration-300 ease-out scale-95 opacity-0" style={{ width: '90%' }}>
         <div className="flex justify-between items-center p-4 border-b border-border">
-          <h3 id="snapshot-preview-title" className="text-lg font-semibold text-gray-900 dark:text-white">
+          <h3 id="snapshot-preview-title" className="text-lg font-semibold text-foreground">
             {streamName ? `Snapshot: ${streamName}` : 'Snapshot'}
           </h3>
           <button
-            className="close text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200"
+            className="btn btn-ghost btn-circle btn-sm text-lg leading-none close"
             onClick={onClose}
           >
             ✕
@@ -273,14 +273,14 @@ export function SnapshotPreviewModal({ isOpen, onClose, imageData, streamName, o
         <div className="p-4 border-t border-border flex justify-end space-x-2">
           <button
             id="snapshot-download-btn"
-            className="btn-primary"
+            className="btn btn-primary"
             onClick={onDownload}
           >
             Download
           </button>
           <button
             id="snapshot-close-btn"
-            className="px-4 py-2 bg-gray-200 text-gray-800 rounded hover:bg-gray-300 transition-colors dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
+            className="btn btn-secondary"
             onClick={onClose}
           >
             Close
@@ -962,8 +962,8 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
       className="fixed inset-0 bg-black bg-opacity-75 flex items-center justify-center z-50"
       onClick={handleBackgroundClick}
     >
-      <div className="modal-content flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-white/10 bg-[#070a12] text-white shadow-2xl transform transition-all duration-300 ease-out scale-95 opacity-0 md:w-[92%]">
-        <div className="flex flex-shrink-0 items-center justify-between border-b border-white/10 bg-[#0b0f18] px-4 py-3">
+      <div className="modal-content flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-white/10 bg-overlay text-white shadow-2xl transform transition-all duration-300 ease-out scale-95 opacity-0 md:w-[92%]">
+        <div className="flex flex-shrink-0 items-center justify-between border-b border-white/10 bg-overlay px-4 py-3">
           <h3 id="video-preview-title" className="mr-3 truncate text-base font-semibold tracking-tight text-white">
             {title || 'Video'}
           </h3>
@@ -976,7 +976,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto bg-[#070a12]">
+        <div className="min-h-0 flex-1 overflow-y-auto bg-overlay">
           <div className="px-3 pt-3">
             <div className="relative flex justify-center">
               <div
@@ -1019,18 +1019,18 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
             </div>
           </div>
 
-          <div className="mx-3 mb-3 overflow-hidden rounded-xl border border-white/10 bg-[#05070d]/96 shadow-[0_12px_36px_rgba(0,0,0,0.32)]">
+          <div className="mx-3 mb-3 overflow-hidden rounded-xl border border-white/10 bg-overlay/95 shadow-[0_12px_36px_rgba(0,0,0,0.32)]">
             <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
               <div className="min-w-0">
-                <div className="font-mono text-[12px] font-semibold tabular-nums tracking-[0.12em] text-sky-200">
+                <div className="font-mono text-xs font-semibold tabular-nums tracking-[0.12em] text-info">
                   {formatUtils.formatDuration(currentPlaybackSeconds)}
                   {absolutePlaybackTimestamp > 0 ? ` • ${formatPlaybackClockLabel(absolutePlaybackTimestamp)}` : ''}
                 </div>
-                <div className="text-[10px] uppercase tracking-[0.22em] text-white/35">
+                <div className="text-micro uppercase tracking-[0.22em] text-white/35">
                   Recording timeline
                 </div>
               </div>
-              <div className="text-[10px] uppercase tracking-[0.22em] text-white/55">
+              <div className="text-micro uppercase tracking-[0.22em] text-white/55">
                 {formatUtils.formatDuration(totalDurationSeconds)}
               </div>
             </div>
@@ -1038,7 +1038,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
             <div className="px-3 py-2">
               <div
                 ref={playbackTimelineRef}
-                className="relative h-11 overflow-hidden rounded-xl border border-white/10 bg-gradient-to-b from-[#121417] via-[#0d0f12] to-[#07080a] shadow-inner touch-none"
+                className="relative h-11 overflow-hidden rounded-xl border border-white/10 bg-overlay shadow-inner touch-none"
                 onPointerDown={handlePlaybackTimelinePointerDown}
                 onPointerMove={handlePlaybackTimelinePointerMove}
                 onPointerUp={endPlaybackTimelineScrub}
@@ -1052,16 +1052,16 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                 />
 
                 <div
-                  className="absolute inset-y-0 left-0 bg-gradient-to-r from-emerald-500/18 via-sky-400/20 to-sky-300/22"
+                  className="absolute inset-y-0 left-0 bg-gradient-to-r from-success/18 via-info/20 to-info/22"
                   style={{ width: `${playbackProgressPercent}%` }}
                 />
 
-                <div className="absolute inset-x-0 bottom-0 h-[2px] bg-gradient-to-r from-emerald-500/40 via-emerald-300/70 to-emerald-500/40" />
+                <div className="absolute inset-x-0 bottom-0 h-[2px] bg-gradient-to-r from-success/40 via-success/70 to-success/40" />
 
                 {timelineDetectionMarkers.map((marker) => (
                   <div
                     key={marker.key}
-                    className="absolute top-1/2 z-10 h-5 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-amber-300 shadow-[0_0_8px_rgba(252,211,77,0.55)]"
+                    className="absolute top-1/2 z-10 h-5 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-warning"
                     style={{ left: `${marker.left}%` }}
                     title={marker.label}
                   />
@@ -1074,21 +1074,21 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                     transform: 'translateX(-50%)'
                   }}
                 >
-                  <div className="mx-auto h-4 w-[2px] rounded-full bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.75)]" />
-                  <div className="mt-0.5 -translate-x-1/2 rounded-sm border border-amber-300/30 bg-amber-500/90 px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.12em] text-black shadow-lg">
+                  <div className="mx-auto h-4 w-[2px] rounded-full bg-warning" />
+                  <div className="mt-0.5 -translate-x-1/2 rounded-sm border border-warning/30 bg-warning/90 px-1.5 py-0.5 text-micro font-semibold tracking-[0.12em] text-black shadow-lg">
                     {formatUtils.formatDuration(currentPlaybackSeconds)}
                   </div>
                 </div>
               </div>
 
-              <div className="mt-2 flex items-center justify-between gap-2 text-[10px] uppercase tracking-[0.22em] text-white/45">
+              <div className="mt-2 flex items-center justify-between gap-2 text-micro uppercase tracking-[0.22em] text-white/45">
                 <span>{recordingStartTimestamp > 0 ? formatPlaybackClockLabel(recordingStartTimestamp) : 'Start'}</span>
                 <span>{recordingEndTimestamp > 0 ? formatPlaybackClockLabel(recordingEndTimestamp) : 'End'}</span>
               </div>
             </div>
           </div>
 
-          <div id="recordings-controls" className="relative z-10 mx-3 mb-3 rounded-xl border border-white/10 bg-[#0b0f18] p-3 text-white shadow-[0_12px_36px_rgba(0,0,0,0.28)]">
+          <div id="recordings-controls" className="relative z-10 mx-3 mb-3 rounded-xl border border-white/10 bg-overlay p-3 text-white shadow-[0_12px_36px_rgba(0,0,0,0.28)]">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
               <h3 className="text-xs font-semibold uppercase tracking-[0.2em] text-white/55">
                 Playback controls
@@ -1116,9 +1116,9 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                       key={speed}
                       className={`speed-btn px-2.5 py-1.5 rounded-full ${
                         speed === currentSpeed
-                          ? 'bg-emerald-500 text-black'
-                          : 'border border-white/10 bg-white/8 text-white/75 hover:bg-white/14 hover:text-white'
-                      } text-xs font-medium transition-all focus:outline-none focus:ring-2 focus:ring-green-500 focus:ring-opacity-50`}
+                          ? 'bg-success text-black'
+                          : 'border border-white/10 bg-white/8 text-white/75 hover:bg-white/14 hover:text-success-foreground'
+                      } text-xs font-medium transition-all focus:outline-none focus:ring-2 focus:ring-ring focus:ring-opacity-50`}
                       data-speed={speed}
                       onClick={() => handleSpeedChange(speed)}
                     >
@@ -1127,7 +1127,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                   ))}
                 </div>
 
-                <div id="current-speed-indicator" className="mt-2 text-center text-xs font-medium text-emerald-300">
+                <div id="current-speed-indicator" className="mt-2 text-center text-xs font-medium text-success">
                   Current Speed: {currentSpeed}× {currentSpeed === 1.0 ? '(Normal)' : ''}
                 </div>
               </div>
@@ -1143,7 +1143,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                     <input
                       type="checkbox"
                       id="detection-overlay-checkbox"
-                      className="h-4 w-4 rounded border-white/20 bg-white/10 accent-primary focus:ring-2 focus:ring-primary"
+                      className="checkbox checkbox-sm border-white/20"
                       checked={detectionOverlayEnabled}
                       onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
                       disabled={detections.length === 0}
@@ -1182,7 +1182,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
 
                   <div id="detection-status-indicator" className={`text-center text-xs ${
                     detections.length > 0
-                      ? 'font-medium text-emerald-300'
+                      ? 'font-medium text-success'
                       : 'text-white/50'
                   }`}>
                     {detectionStatus}
@@ -1195,7 +1195,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
             <div className="mt-3 flex flex-wrap justify-center gap-2 border-t border-white/10 pt-3">
               {/* Snapshot */}
               <button
-                className="px-3 py-1.5 bg-secondary text-secondary-foreground rounded hover:bg-secondary/80 transition-colors flex items-center text-xs"
+                className="btn btn-secondary btn-sm"
                 onClick={handleSnapshot}
                 title="Take Snapshot"
               >
@@ -1208,7 +1208,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
               {/* Download */}
               {downloadUrl && (
                 <a
-                  className="px-3 py-1.5 bg-primary text-primary-foreground rounded hover:bg-primary/90 transition-colors flex items-center text-xs"
+                  className="btn btn-primary btn-sm"
                   href={downloadUrl}
                   download={`video-${nowMilliseconds()}.mp4`}
                 >
@@ -1230,7 +1230,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                 const timelineUrl = `timeline.html?stream=${encodeURIComponent(recordingData.stream)}&date=${date}&time=${time}`;
                 return (
                   <a
-                    className="px-3 py-1.5 bg-secondary text-secondary-foreground rounded hover:bg-secondary/80 transition-colors flex items-center text-xs"
+                    className="btn btn-secondary btn-sm"
                     href={timelineUrl}
                     title="View this stream at this point in time in the Timeline view"
                   >
@@ -1246,7 +1246,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                 <button
                   className={`px-3 py-1.5 rounded transition-colors flex items-center text-xs ${
                     isProtected
-                      ? 'bg-yellow-500 text-white hover:bg-yellow-600'
+                      ? 'bg-warning text-warning-foreground hover:bg-warning/90'
                       : 'bg-secondary text-secondary-foreground hover:bg-secondary/80'
                   }`}
                   onClick={handleToggleProtection}
@@ -1265,7 +1265,7 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
               {/* Delete */}
               {recordingId && (
                 <button
-                  className="px-3 py-1.5 bg-red-600 text-white rounded hover:bg-red-700 transition-colors flex items-center text-xs"
+                  className="btn btn-danger btn-sm"
                   onClick={() => setShowDeleteConfirm(true)}
                   title="Delete Recording"
                 >

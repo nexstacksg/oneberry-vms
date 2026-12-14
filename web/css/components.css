@@ -1,67 +1,506 @@
 @reference "tailwindcss";
 @config "../tailwind.config.js";
 
-/* Toast Notifications - Tailwind-based */
-
-/* 
- * This file contains Tailwind-compatible styles for toast notifications.
- * Using @apply to leverage Tailwind's utility classes while maintaining
- * the component-based structure.
+/*
+ * Shared component styles. Every control in the app renders through these
+ * classes, either directly or via the Preact components in js/components/ui/.
+ *
+ * daisyUI provides structure for .btn, .input, .select, .textarea,
+ * .checkbox, .radio, .toggle, .range, .badge, .tabs, .menu and .loading.
+ * Its rules live in nested cascade layers, so the rules below only set
+ * daisyUI's own custom properties (plus a few typography properties).
+ * They are unlayered so they win over daisyUI, while Tailwind utilities on
+ * the same element (padding, width …) still apply.
  */
 
+/* ── Buttons ─────────────────────────────────────────────────────────── */
+/* .btn                 secondary look (default)
+ * .btn-primary         ink fill: the one main action of a view
+ * .btn-secondary       raised neutral
+ * .btn-ghost           text-only, for toolbars and tertiary actions
+ * .btn-danger|-error   destructive (tinted, solid on hover)
+ * .btn-success|-warning|-info  rare status-coloured actions
+ * .btn-sm .btn-xs .btn-lg      sizes;  .btn-circle .btn-square  icon buttons
+ */
+.btn {
+  --btn-color: hsl(var(--secondary));
+  --btn-fg: hsl(var(--secondary-foreground));
+  --btn-border: hsl(var(--border-color));
+  --btn-shadow: 0 0 #0000;
+  --btn-noise: none;
+  --btn-p: 0.875rem;
+  --fontsize: var(--text-label);
+  --radius-field: var(--radius-pill);
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  text-decoration: none;
+  outline-color: hsl(var(--ring));
+}
+
+.btn-primary {
+  --btn-color: hsl(var(--primary));
+  --btn-fg: hsl(var(--primary-foreground));
+  --btn-border: hsl(var(--primary));
+  font-weight: 600;
+}
+
+.btn-secondary {
+  --btn-color: hsl(var(--secondary));
+  --btn-fg: hsl(var(--secondary-foreground));
+  --btn-border: hsl(var(--border-color));
+}
+
+.btn-ghost {
+  --btn-color: hsl(var(--accent));
+  --btn-fg: hsl(var(--muted-foreground));
+}
+
+.btn-ghost:hover {
+  --btn-fg: hsl(var(--foreground));
+}
+
+.btn-danger,
+.btn-error {
+  --btn-color: hsl(var(--danger-muted));
+  --btn-fg: hsl(var(--danger-muted-foreground));
+  --btn-border: hsl(var(--danger) / 0.35);
+}
+
+.btn-success {
+  --btn-color: hsl(var(--success));
+  --btn-fg: hsl(var(--success-foreground));
+  --btn-border: hsl(var(--success));
+}
+
+.btn-warning {
+  --btn-color: hsl(var(--warning));
+  --btn-fg: hsl(var(--warning-foreground));
+  --btn-border: hsl(var(--warning));
+}
+
+.btn-info {
+  --btn-color: hsl(var(--info));
+  --btn-fg: hsl(var(--info-foreground));
+  --btn-border: hsl(var(--info));
+}
+
+/* Hover and press.
+   daisyUI darkens a hovered button by mixing in black, which barely shows on
+   dark surfaces. Mixing toward the text colour instead lightens buttons in
+   dark and darkens them in light, so hover reads in both themes. The ink
+   primary is already the text colour, so it mixes toward the page. Danger
+   sets its own hover below (more specific, it comes later in the file). */
+.btn {
+  transition-property: color, background-color, border-color, box-shadow, translate;
+  transition-duration: var(--duration-fast);
+  transition-timing-function: var(--ease-out);
+}
+
+@media (hover: hover) {
+  .btn:hover:not(:disabled, [disabled], .btn-disabled) {
+    --btn-bg: color-mix(in oklab, var(--btn-color), hsl(var(--foreground)) 12%);
+    --btn-border: color-mix(in oklab, var(--btn-color), hsl(var(--foreground)) 24%);
+  }
+
+  .btn-primary:hover:not(:disabled, [disabled], .btn-disabled) {
+    --btn-bg: color-mix(in oklab, var(--btn-color), hsl(var(--background)) 16%);
+    --btn-border: color-mix(in oklab, var(--btn-color), hsl(var(--background)) 16%);
+  }
+}
+
+/* A short push down on press, so a click feels answered. */
+.btn:active:not(:disabled, [disabled], .btn-disabled) {
+  translate: 0 1px;
+}
+
+.btn.btn-danger:hover:not(:disabled, [disabled], .btn-disabled),
+.btn.btn-error:hover:not(:disabled, [disabled], .btn-disabled) {
+  --btn-bg: hsl(var(--danger));
+  --btn-fg: hsl(var(--danger-foreground));
+  --btn-border: hsl(var(--danger));
+}
+
+/* Pressed / selected toggle buttons */
+.btn[aria-pressed="true"],
+.btn.is-active {
+  --btn-color: hsl(var(--secondary));
+  --btn-fg: hsl(var(--foreground));
+  --btn-border: hsl(var(--ring) / 0.5);
+}
+
+.btn-sm { --btn-p: 0.75rem; --fontsize: var(--text-caption); }
+.btn-xs { --btn-p: 0.5rem; --fontsize: var(--text-caption); }
+.btn-lg { --btn-p: 1.25rem; --fontsize: var(--text-body); }
+.btn-circle,
+.btn-square { --btn-p: 0; }
+
+.btn:disabled,
+.btn[disabled],
+.btn-disabled {
+  opacity: 0.55;
+}
+
+/* ── Form fields ─────────────────────────────────────────────────────── */
+/* daisyUI gives fields a fixed 20rem width; keep their natural width so
+   Tailwind width utilities (w-full, max-w-md …) decide. :where() keeps this
+   at zero specificity, so those utilities win. */
+@layer utilities {
+  :where(.input, .select, .textarea) {
+    width: auto;
+  }
+}
+
+.input,
+.select,
+.textarea {
+  --input-color: hsl(var(--input));
+  --size: var(--control-md);
+  --radius-field: var(--radius);
+  background-color: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-size: var(--text-label);
+}
+
+.input:hover,
+.select:hover,
+.textarea:hover {
+  --input-color: hsl(var(--ring) / 0.6);
+}
+
+.input:focus,
+.input:focus-within,
+.select:focus,
+.select:focus-within,
+.textarea:focus {
+  --input-color: hsl(var(--ring));
+  outline: 2px solid hsl(var(--ring) / 0.35);
+  outline-offset: 0;
+}
+
+.input:disabled,
+.select:disabled,
+.textarea:disabled,
+.input[disabled],
+.select[disabled] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.input-sm,
+.select-sm { --size: var(--control-sm); font-size: var(--text-caption); }
+
+.checkbox,
+.radio,
+.toggle {
+  --input-color: hsl(var(--input));
+}
+
+.checkbox:checked,
+.radio:checked,
+.toggle:checked {
+  --input-color: hsl(var(--primary));
+  color: hsl(var(--primary));
+}
+
+.checkbox:checked {
+  background-color: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+}
+
+.range {
+  color: hsl(var(--primary));
+  --range-thumb: hsl(var(--primary-foreground));
+}
+
+/* Field: label + control + hint/error */
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+
+.field-label {
+  font-size: var(--text-label);
+  font-weight: 500;
+  color: hsl(var(--foreground));
+}
+
+.field-hint {
+  font-size: var(--text-caption);
+  color: hsl(var(--muted-foreground));
+}
+
+.field-error {
+  font-size: var(--text-caption);
+  color: hsl(var(--danger));
+}
+
+/* ── Surfaces ────────────────────────────────────────────────────────── */
+.ui-card {
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  border: 1px solid hsl(var(--border-color));
+  border-radius: var(--radius-xl);
+}
+
+.ui-dialog {
+  background: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+  border: 1px solid hsl(var(--border-color));
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+}
+
+.ui-backdrop {
+  background: hsl(var(--overlay) / 0.6);
+}
+
+.ui-section-title {
+  font-size: var(--text-heading);
+  line-height: var(--text-heading-lh);
+  font-weight: 600;
+  letter-spacing: var(--tracking-snug);
+}
+
+.ui-page-title {
+  font-size: var(--text-title);
+  line-height: var(--text-title-lh);
+  font-weight: 600;
+  letter-spacing: var(--tracking-tight);
+}
+
+/* ── Badges, chips, status ───────────────────────────────────────────── */
+.badge {
+  --badge-color: hsl(var(--secondary));
+  --badge-bg: hsl(var(--secondary));
+  --badge-fg: hsl(var(--secondary-foreground));
+  --radius-selector: var(--radius-pill);
+  border-color: transparent;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.badge-muted   { --badge-bg: hsl(var(--muted)); --badge-fg: hsl(var(--muted-foreground)); }
+.badge-success { --badge-bg: hsl(var(--success-muted)); --badge-fg: hsl(var(--success-muted-foreground)); }
+.badge-warning { --badge-bg: hsl(var(--warning-muted)); --badge-fg: hsl(var(--warning-muted-foreground)); }
+.badge-danger,
+.badge-error   { --badge-bg: hsl(var(--danger-muted)); --badge-fg: hsl(var(--danger-muted-foreground)); }
+.badge-info    { --badge-bg: hsl(var(--info-muted)); --badge-fg: hsl(var(--info-muted-foreground)); }
+.badge-person  { --badge-bg: hsl(var(--data-person) / 0.16); --badge-fg: hsl(var(--data-person-foreground)); }
+.badge-vehicle { --badge-bg: hsl(var(--data-vehicle) / 0.16); --badge-fg: hsl(var(--data-vehicle-foreground)); }
+.badge-motion  { --badge-bg: hsl(var(--data-motion) / 0.18); --badge-fg: hsl(var(--data-motion-foreground)); }
+
+/* Legacy badge classes used without .badge */
+.badge-success:not(.badge),
+.badge-warning:not(.badge),
+.badge-danger:not(.badge),
+.badge-info:not(.badge),
+.badge-muted:not(.badge) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem 0.5rem;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  background: var(--badge-bg);
+  color: var(--badge-fg);
+}
+
+.status-dot {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 999px;
+  flex: none;
+  background: hsl(var(--data-motion));
+}
+.status-dot.is-success { background: hsl(var(--success)); }
+.status-dot.is-warning { background: hsl(var(--warning)); }
+.status-dot.is-danger  { background: hsl(var(--danger)); }
+.status-dot.is-info    { background: hsl(var(--info)); }
+.status-dot.is-muted   { background: hsl(var(--subtle-foreground)); }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  height: 1.5rem;
+  padding: 0 0.25rem 0 0.625rem;
+  border-radius: var(--radius-pill);
+  background: hsl(var(--secondary));
+  color: hsl(var(--secondary-foreground));
+  font-size: var(--text-caption);
+}
+
+/* ── Segmented control (protocol, grid size, date range …) ──────────── */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: hsl(var(--muted));
+  border: 1px solid hsl(var(--border-color));
+}
+
+.segmented-item {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 1.625rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--text-caption);
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--duration-fast) var(--ease-out), color var(--duration-fast) var(--ease-out);
+}
+
+.segmented-item:hover {
+  color: hsl(var(--foreground));
+}
+
+.segmented-item[aria-pressed="true"],
+.segmented-item[aria-selected="true"],
+.segmented-item[aria-current="page"],
+.segmented-item.is-active {
+  background: hsl(var(--secondary));
+  color: hsl(var(--foreground));
+  box-shadow: var(--shadow-sm);
+}
+
+/* ── Tabs (underline) ────────────────────────────────────────────────── */
+.ui-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem;
+  border-bottom: 1px solid hsl(var(--border-color));
+}
+
+.ui-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 2.25rem;
+  padding: 0 0.75rem;
+  border: 0;
+  background: transparent;
+  color: hsl(var(--muted-foreground));
+  font-size: var(--text-label);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  box-shadow: inset 0 -2px 0 transparent;
+  transition: color var(--duration-fast) var(--ease-out), box-shadow var(--duration-fast) var(--ease-out);
+}
+
+.ui-tab:hover {
+  color: hsl(var(--foreground));
+}
+
+.ui-tab[aria-selected="true"],
+.ui-tab[aria-current="page"],
+.ui-tab.is-active {
+  color: hsl(var(--foreground));
+  box-shadow: inset 0 -2px 0 hsl(var(--primary));
+}
+
+/* ── Tables ──────────────────────────────────────────────────────────── */
+.ui-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-table thead {
+  background: hsl(var(--muted));
+}
+
+.ui-table th {
+  padding: 0.625rem 0.75rem;
+  text-align: left;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: hsl(var(--subtle-foreground));
+  white-space: nowrap;
+}
+
+.ui-table td {
+  padding: 0.75rem;
+  border-top: 1px solid hsl(var(--border-color));
+}
+
+.ui-table tbody tr:hover {
+  background: hsl(var(--accent) / 0.6);
+}
+
+/* ── Menus and loaders ───────────────────────────────────────────────── */
+.menu {
+  --menu-active-bg: hsl(var(--secondary));
+  --menu-active-fg: hsl(var(--foreground));
+  font-size: var(--text-label);
+}
+
+.loading {
+  color: hsl(var(--muted-foreground));
+}
+
+/* ── Toast notifications ─────────────────────────────────────────────── */
 .toast-container {
-    @apply fixed top-5 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2.5 w-full max-w-[450px] pointer-events-none;
+  @apply fixed top-5 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2.5 w-full max-w-[450px] pointer-events-none;
 }
 
 .toast {
-    @apply py-3.5 px-4.5 rounded-lg shadow-lg w-full flex items-center opacity-0 -translate-y-5 transition-all duration-300 pointer-events-auto font-medium;
+  @apply py-3 px-4 rounded-xl w-full flex items-center opacity-0 -translate-y-5 transition-all duration-300 pointer-events-auto font-medium;
+  background: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+  border: 1px solid hsl(var(--border-color));
+  box-shadow: var(--shadow-lg);
 }
 
 .toast.visible {
-    @apply opacity-100 translate-y-0;
+  @apply opacity-100 translate-y-0;
 }
 
-.toast-success {
-    @apply bg-green-500 text-white border-l-[6px] border-green-600;
-}
-
-.toast-error {
-    @apply bg-red-500 text-white border-l-[6px] border-red-700;
-}
+.toast-success .toast-icon { color: hsl(var(--success)); }
+.toast-error .toast-icon { color: hsl(var(--danger)); }
+.toast-error { border-color: hsl(var(--danger) / 0.4); }
 
 .toast-icon {
-    @apply mr-3 flex-shrink-0;
+  @apply mr-3 flex-shrink-0;
+}
+
+.toast-icon svg {
+  fill: currentColor;
 }
 
 .toast-message {
-    @apply flex-grow text-sm leading-relaxed;
+  @apply flex-grow text-sm leading-relaxed;
 }
 
 .toast-close {
-    @apply ml-3 cursor-pointer opacity-70 transition-opacity duration-200 flex-shrink-0 hover:opacity-100;
+  @apply ml-3 cursor-pointer opacity-70 transition-opacity duration-200 flex-shrink-0 hover:opacity-100;
 }
 
-/* SVG icons for toasts */
-.toast-success .toast-icon svg,
-.toast-error .toast-icon svg {
-    @apply fill-white;
-}
-
-/* Modal Styles - Tailwind-based */
-/* 
- * Styles for modal components using Tailwind's utility classes
- */
-
+/* ── Legacy modal transitions ────────────────────────────────────────── */
 .modal-content {
-    transition: all 0.3s ease-out;
+  transition: all 0.3s ease-out;
 }
 
 .modal-content.scale-95 {
-    transform: scale(0.95);
-    opacity: 0;
+  transform: scale(0.95);
+  opacity: 0;
 }
 
 .modal-content.scale-100 {
-    transform: scale(1);
-    opacity: 1;
+  transform: scale(1);
+  opacity: 1;
 }

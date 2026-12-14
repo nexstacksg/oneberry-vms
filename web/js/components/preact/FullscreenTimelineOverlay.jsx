@@ -693,7 +693,7 @@ export function FullscreenTimelineOverlay({
   return (
     <div
       ref={rootRef}
-      className={`fullscreen-timeline-overlay tl-theme cursor-default text-white ${isDocked ? 'is-docked w-full' : 'border-t border-white/10 bg-[#05070d]'}`}
+      className={`fullscreen-timeline-overlay tl-theme cursor-default text-white ${isDocked ? 'is-docked w-full' : 'border-t border-white/10 bg-overlay'}`}
       style={{
         pointerEvents: 'auto',
         position: isDocked ? 'relative' : 'fixed',

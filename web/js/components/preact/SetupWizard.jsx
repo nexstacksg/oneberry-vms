@@ -83,7 +83,7 @@ function StorageStep({ form, onChange }) {
       <Field label="Recordings storage path" hint="Absolute path where video files are written.">
         <input
           type="text"
-          class="w-full p-2 border border-input rounded bg-background text-foreground"
+          class="input w-full"
           value={form.storagePath}
           onInput={e => onChange('storagePath', e.target.value)}
           placeholder="/var/lib/lightnvr/recordings"
@@ -93,7 +93,7 @@ function StorageStep({ form, onChange }) {
         <input
           type="number"
           min="0"
-          class="w-full p-2 border border-input rounded bg-background text-foreground"
+          class="input w-full"
           value={form.maxStorageSize}
           onInput={e => onChange('maxStorageSize', e.target.value)}
         />
@@ -101,7 +101,7 @@ function StorageStep({ form, onChange }) {
       <Field label="Database path" hint="SQLite database file location.">
         <input
           type="text"
-          class="w-full p-2 border border-input rounded bg-background text-foreground"
+          class="input w-full"
           value={form.dbPath}
           onInput={e => onChange('dbPath', e.target.value)}
           placeholder="/var/lib/lightnvr/lightnvr.db"
@@ -146,7 +146,7 @@ function PerformanceStep({ form, onChange, cpuCores }) {
           type="number"
           min="2"
           max="128"
-          class="w-full p-2 border border-input rounded bg-background text-foreground"
+          class="input w-full"
           value={form.threadPoolSize}
           onInput={e => onChange('threadPoolSize', e.target.value)}
           placeholder={recommended.toString()}
@@ -159,7 +159,7 @@ function PerformanceStep({ form, onChange, cpuCores }) {
         <input
           type="number"
           min="1"
-          class="w-full p-2 border border-input rounded bg-background text-foreground"
+          class="input w-full"
           value={form.maxStreams}
           onInput={e => onChange('maxStreams', e.target.value)}
         />
@@ -285,7 +285,7 @@ export function SetupWizard({ onClose }) {
 
   return (
     <div data-testid="setup-wizard" class="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div class="bg-card text-card-foreground rounded-2xl shadow-2xl w-full max-w-lg p-8">
+      <div class="ui-dialog w-full max-w-lg p-8">
         {step === 0 && <WelcomeStep />}
         {step === 1 && <StorageStep     form={form} onChange={handleChange} />}
         {step === 2 && <PerformanceStep form={form} onChange={handleChange} cpuCores={cpuCores} />}
@@ -305,7 +305,7 @@ export function SetupWizard({ onClose }) {
           )}
           {!isConfirmStep && (
             <button
-              class="px-6 py-2 rounded bg-primary text-primary-foreground hover:bg-primary/90 transition-colors disabled:opacity-50"
+              class="btn btn-primary"
               onClick={handleNext}
               disabled={saving}
             >
@@ -314,7 +314,7 @@ export function SetupWizard({ onClose }) {
           )}
           {isConfirmStep && (
             <button
-              class="px-6 py-2 rounded bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
+              class="btn btn-primary"
               onClick={handleComplete}
             >
               Go to Dashboard
