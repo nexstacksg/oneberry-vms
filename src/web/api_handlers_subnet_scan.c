@@ -6,6 +6,7 @@
  *
  *   IP range ──► probe ──┬─ ONVIF: unicast WS-Discovery (onvif_discovery)
  *                        └─ RTSP:  TCP connect + OPTIONS check
+ *            ──► RTSP responders without a discovery reply: check ONVIF over HTTP(S)
  *            ──► authenticate (worker pool)
  *                        ├─ ONVIF: GetProfiles with the credentials
  *                        └─ RTSP:  known vendor stream paths (discovery_find_rtsp_stream)
@@ -339,6 +340,35 @@ static void authenticate_device(subnet_device_t *device, const char *username, c
     }
 }
 
+// Manual add can try the supplied login directly. For a subnet scan, first
+// confirm an ONVIF service before sending a shared login to a web port.
+static bool try_direct_onvif(subnet_device_t *device, int port, bool manual,
+                             const char *username, const char *password, const volatile bool *cancel) {
+    const int ports[] = {port, 443};
+    int attempts = port == PROBE_HOST_DEFAULT_ONVIF_PORT ? 2 : 1;
+    uint32_t ip = ntohl(inet_addr(device->ip));
+    for (int i = 0; i < attempts && !*cancel; i++) {
+        bool open = false;
+        probe_tcp_batch(ip, ip, ports[i], &open);
+        if (!open || *cancel) continue;
+
+        subnet_device_t candidate = *device;
+        candidate.onvif = true;
+        candidate.onvif_port = ports[i];
+        snprintf(candidate.onvif_url, sizeof(candidate.onvif_url), "%s://%s:%d/onvif/device_service",
+                 ports[i] == 443 ? "https" : "http", device->ip, ports[i]);
+        if (!manual && !onvif_probe_device_service(candidate.onvif_url)) continue;
+        if (*cancel) break;
+
+        authenticate_device(&candidate, username, password, cancel);
+        if (candidate.auth != AUTH_ERROR) {
+            *device = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void *auth_worker(void *arg) {
     (void)arg;
     for (;;) {
@@ -355,7 +385,11 @@ static void *auth_worker(void *arg) {
         memcpy(password, g_scan.password, sizeof(password));
         pthread_mutex_unlock(&g_scan.lock);
 
-        authenticate_device(&device, username, password, &g_scan.cancel_requested);
+        bool handled = !device.onvif && try_direct_onvif(&device, PROBE_HOST_DEFAULT_ONVIF_PORT,
+                                                        false, username, password, &g_scan.cancel_requested);
+        if (!handled && !g_scan.cancel_requested) {
+            authenticate_device(&device, username, password, &g_scan.cancel_requested);
+        }
         wipe(password, sizeof(password));
 
         pthread_mutex_lock(&g_scan.lock);
@@ -943,24 +977,8 @@ static bool probe_one_host(subnet_device_t *device, int onvif_port, const char *
         return true;
     }
 
-    // No WS-Discovery answer: try ONVIF directly if the web port is open
-    bool open = false;
-    probe_tcp_batch(ip, ip, onvif_port, &open);
-    if (open) {
-        device->onvif = true;
-        device->onvif_port = onvif_port;
-        snprintf(device->onvif_url, sizeof(device->onvif_url), "http://%s:%d/onvif/device_service",
-                 device->ip, onvif_port);
-        authenticate_device(device, username, password, &never_cancel);
-        if (device->auth != AUTH_ERROR) {
-            return true;
-        }
-        // Not ONVIF after all (some other web server): fall back to RTSP
-        device->onvif = false;
-        device->onvif_port = 0;
-        device->onvif_url[0] = '\0';
-        device->message[0] = '\0';
-        device->auth = AUTH_PENDING;
+    if (try_direct_onvif(device, onvif_port, true, username, password, &never_cancel)) {
+        return true;
     }
 
     char server[64] = {0};

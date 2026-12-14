@@ -61,7 +61,7 @@ static size_t write_callback(void *contents, size_t size, size_t nmemb, void *us
 enum { SOAP_FAIL_NONE = 0, SOAP_FAIL_TRANSPORT, SOAP_FAIL_AUTH, SOAP_FAIL_OTHER };
 static __thread int g_soap_failure;
 
-static char* send_soap_request(const char *device_url, const char *soap_action, const char *request_body,
+static char* send_soap_request(const char *device_url, bool discovery_probe, const char *request_body,
                               const char *username, const char *password) {
     CURL *curl;
     CURLcode res;
@@ -129,12 +129,6 @@ static char* send_soap_request(const char *device_url, const char *soap_action, 
     
     // Set up the HTTP headers
     headers = curl_slist_append(headers, "Content-Type: application/soap+xml; charset=utf-8");
-    if (soap_action) {
-        char soap_action_header[256];
-        sprintf(soap_action_header, "SOAPAction: %s", soap_action);
-        headers = curl_slist_append(headers, soap_action_header);
-    }
-    
     // Set up CURL options.  Do not enable libcurl's wire logging here: the
     // outgoing SOAP envelope can contain a WS-Security credential header.
     curl_easy_setopt(curl, CURLOPT_URL, device_url);
@@ -142,13 +136,17 @@ static char* send_soap_request(const char *device_url, const char *soap_action, 
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, soap_envelope);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, discovery_probe ? 2L : 10L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L);
     
     // Perform the request
     res = curl_easy_perform(curl);
+    if (discovery_probe && res != CURLE_OK) {
+        log_debug("ONVIF probe failed: %s", curl_easy_strerror(res));
+        goto cleanup;
+    }
     if (res != CURLE_OK) {
         log_error("CURL failed: %s", curl_easy_strerror(res));
 
@@ -318,7 +316,7 @@ static char* get_media_service_url(const char *device_url, const char *username,
             "<IncludeCapability>false</IncludeCapability>"
         "</GetServices>";
     
-    char *response = send_soap_request(device_url, NULL, request_body, username, password);
+    char *response = send_soap_request(device_url, false, request_body, username, password);
     if (!response) {
         log_error("Failed to get services");
         return NULL;
@@ -434,13 +432,27 @@ static int xml_child_int(ezxml_t parent, const char *name) {
     return node ? atoi(ezxml_txt(node)) : -1;
 }
 
+static const char *clock_request =
+    "<GetSystemDateAndTime xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>";
+
+bool onvif_probe_device_service(const char *device_url) {
+    char *response = send_soap_request(device_url, true, clock_request, NULL, NULL);
+    if (!response) return false;
+
+    ezxml_t xml = ezxml_parse_str(response, strlen(response));
+    ezxml_t result = find_child(find_soap_body(xml), "GetSystemDateAndTimeResponse");
+    bool valid = result && !*ezxml_error(xml) && find_child(result, "SystemDateAndTime");
+    if (xml) ezxml_free(xml);
+    free(response);
+    return valid;
+}
+
 // Ask the camera for its UTC time (GetSystemDateAndTime needs no login) and
 // make following WS-Security timestamps on this thread use the camera's
 // clock. Many cameras reject a login whose timestamp is a few minutes off.
 static void sync_camera_clock(const char *device_url) {
     onvif_set_camera_clock_offset(0);
-    const char *request_body = "<GetSystemDateAndTime xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>";
-    char *response = send_soap_request(device_url, NULL, request_body, NULL, NULL);
+    char *response = send_soap_request(device_url, false, clock_request, NULL, NULL);
     if (!response) {
         return;
     }
@@ -512,7 +524,7 @@ static int read_device_profiles(const char *device_url, const char *username, co
     log_info("Getting profiles for ONVIF device: %s (Media URL: %s)", safe_device_url, safe_media_url);
     
     const char *request_body = "<GetProfiles xmlns=\"http://www.onvif.org/ver10/media/wsdl\"/>";
-    char *response = send_soap_request(media_url, NULL, request_body, username, password);
+    char *response = send_soap_request(media_url, false, request_body, username, password);
     if (!response) {
         log_error("Failed to get profiles");
         free(media_url);
@@ -780,7 +792,7 @@ static int get_media_stream_url(const char *media_url, const char *username, con
         "</GetStreamUri>",
         profile_token);
     
-    char *response = send_soap_request(media_url, NULL, request_body, username, password);
+    char *response = send_soap_request(media_url, false, request_body, username, password);
     if (!response) {
         log_error("Failed to get stream URI");
         return -1;

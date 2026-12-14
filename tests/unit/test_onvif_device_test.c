@@ -15,7 +15,7 @@
 #include "unity.h"
 #include "video/onvif_device_management.h"
 
-typedef enum { FAKE_OK, FAKE_PROFILES_NOT_AUTHORIZED } fake_mode_t;
+typedef enum { FAKE_OK, FAKE_PROFILES_NOT_AUTHORIZED, FAKE_WEB_PAGE } fake_mode_t;
 
 static int listen_fd = -1;
 static unsigned short device_port;
@@ -69,7 +69,14 @@ static void handle(int fd) {
     }
 
     char body[4096];
-    if (strstr(request, "GetServices")) {
+    if (mode == FAKE_WEB_PAGE) {
+        respond(fd, 200, "<html><body>Camera login</body></html>");
+    } else if (strstr(request, "GetSystemDateAndTime")) {
+        snprintf(body, sizeof(body),
+                 "%s<tds:GetSystemDateAndTimeResponse><tds:SystemDateAndTime/>"
+                 "</tds:GetSystemDateAndTimeResponse>%s", ENVELOPE_START, ENVELOPE_END);
+        respond(fd, 200, body);
+    } else if (strstr(request, "GetServices")) {
         snprintf(body, sizeof(body),
                  "%s<tds:GetServicesResponse><tds:Service>"
                  "<tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace>"
@@ -119,6 +126,14 @@ void tearDown(void) {}
 
 static void device_url(char *out, size_t size) {
     snprintf(out, size, "http://127.0.0.1:%u/onvif/device_service", device_port);
+}
+
+void test_direct_probe_requires_onvif_response(void) {
+    char url[256];
+    device_url(url, sizeof(url));
+    TEST_ASSERT_TRUE(onvif_probe_device_service(url));
+    mode = FAKE_WEB_PAGE;
+    TEST_ASSERT_FALSE(onvif_probe_device_service(url));
 }
 
 void test_plain_rtsp_fallback_url(void) {
@@ -185,6 +200,7 @@ int main(void) {
     pthread_create(&server_thread, NULL, serve, NULL);
 
     UNITY_BEGIN();
+    RUN_TEST(test_direct_probe_requires_onvif_response);
     RUN_TEST(test_plain_rtsp_fallback_url);
     RUN_TEST(test_rejected_credentials_are_reported_as_auth_failure);
     RUN_TEST(test_unreachable_device_is_reported_as_unreachable);

@@ -110,6 +110,12 @@ void test_url_build_onvif_service_url_rtsp_to_http_with_device_service(void) {
     TEST_ASSERT_EQUAL_STRING("http://camera:8080/onvif/device_service", url);
 }
 
+void test_discovered_https_port_with_plain_rtsp_video(void) {
+    char url[256];
+    TEST_ASSERT_EQUAL_INT(0, url_build_onvif_device_service_url("rtsp://camera:554/live", 443, url, sizeof(url)));
+    TEST_ASSERT_EQUAL_STRING("https://camera:443/onvif/device_service", url);
+}
+
 void test_url_build_onvif_service_url_rtsps_maps_to_https(void) {
     char url[256];
     TEST_ASSERT_EQUAL_INT(0, url_build_onvif_service_url("rtsps://camera:322/live", 0, "/onvif/ptz_service", url, sizeof(url)));
@@ -311,6 +317,7 @@ int main(void) {
     RUN_TEST(test_url_build_onvif_device_service_url_overrides_port_and_strips_credentials);
     RUN_TEST(test_url_build_onvif_device_service_url_preserves_https_scheme);
     RUN_TEST(test_url_build_onvif_service_url_rtsp_to_http_with_device_service);
+    RUN_TEST(test_discovered_https_port_with_plain_rtsp_video);
     RUN_TEST(test_url_build_onvif_service_url_rtsps_maps_to_https);
     RUN_TEST(test_url_build_onvif_service_url_rtsp_port_554_maps_to_80);
     RUN_TEST(test_url_build_onvif_service_url_explicit_onvif_port_overrides_mapping);

@@ -423,14 +423,15 @@ int url_build_onvif_service_url(const char *url, int onvif_port,
      *   rtsps  -> https   (RTSP over TLS -> HTTPS)
      *   https  -> https   (preserve)
      *   http   -> http    (preserve)
-     *   rtsp / onvif / anything else -> http
+     *   rtsp -> https for discovered ONVIF port 443, otherwise http
      */
     if (curl_url_get(handle, CURLUPART_SCHEME, &scheme, 0) != CURLUE_OK || !scheme) {
         goto cleanup;
     }
     {
         const char *target_scheme =
-            (strcasecmp(scheme, "rtsps") == 0 || strcasecmp(scheme, "https") == 0)
+            (strcasecmp(scheme, "rtsps") == 0 || strcasecmp(scheme, "https") == 0 ||
+             (onvif_port == 443 && strcasecmp(scheme, "rtsp") == 0))
             ? "https" : "http";
         if (curl_url_set(handle, CURLUPART_SCHEME, target_scheme, 0) != CURLUE_OK) {
             goto cleanup;

@@ -219,6 +219,10 @@ target_link_options(test_go2rtc_override_status PRIVATE
 add_layer3_test(test_onvif_transport CI_UNIT CI_SANITIZER)
 target_link_options(test_onvif_transport PRIVATE "-Wl,--wrap=_log_message_ctx" "-Wl,--wrap=send")
 set_tests_properties(test_onvif_transport PROPERTIES TIMEOUT 20)
+add_layer3_test(test_subnet_onvif_fallback CI_UNIT CI_SANITIZER)
+target_link_options(test_subnet_onvif_fallback PRIVATE
+    "-Wl,--wrap=connect" "-Wl,--wrap=onvif_probe_device_service"
+    "-Wl,--wrap=get_scan_device_profiles" "-Wl,--wrap=discovery_find_rtsp_stream")
 add_layer3_test(test_onvif_scan_range CI_UNIT CI_SANITIZER)
 target_link_options(test_onvif_scan_range PRIVATE "-Wl,--wrap=sendto" "-Wl,--wrap=recvfrom" "-Wl,--wrap=poll")
 add_layer3_test(test_onvif_device_test CI_UNIT CI_SANITIZER)

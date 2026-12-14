@@ -10,6 +10,10 @@
 
 #include "video/onvif_discovery.h"
 #include <stddef.h>
+#include <stdbool.h>
+
+/** Check for an ONVIF time response without sending credentials. */
+bool onvif_probe_device_service(const char *device_url);
 
 /**
  * Get ONVIF device profiles

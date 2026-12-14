@@ -38,8 +38,8 @@ int url_extract_credentials(const char *url, char *username,
 /**
  * Build an ONVIF service URL from an existing stream/device URL.
  *
- * Maps transport schemes to their HTTP equivalent: rtsps → https, everything
- * else (rtsp, onvif, …) → http; existing http/https schemes are preserved.
+ * Use HTTPS for RTSPS streams and RTSP streams with explicit ONVIF port 443.
+ * Preserve HTTP/HTTPS inputs and default other schemes to HTTP.
  * Maps standard transport ports to ONVIF web ports when @p onvif_port is not
  * explicitly set: RTSP 554 → HTTP 80, RTSPS 322 → HTTPS 443.  All other
  * ports are passed through unchanged.  Credentials, query parameters, and
