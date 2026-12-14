@@ -511,6 +511,8 @@ int register_all_libuv_handlers(http_server_handle_t server) {
     http_server_register_handler(server, "/api/discovery/subnet-scan", "GET", handle_get_subnet_scan);
     http_server_register_handler(server, "/api/discovery/subnet-scan", "DELETE", handle_delete_subnet_scan);
     http_server_register_handler(server, "/api/discovery/subnet-scan/authenticate", "POST", handle_post_subnet_scan_authenticate);
+    http_server_register_handler(server, "/api/discovery/networks", "GET", handle_get_discovery_networks);
+    http_server_register_handler(server, "/api/discovery/probe-host", "POST", handle_post_discovery_probe_host);
     http_server_register_handler(server, "/api/discovery/rtsp/validate", "POST", handle_post_validate_rtsp_device);
 
     // Recordings API (backend-agnostic handlers)

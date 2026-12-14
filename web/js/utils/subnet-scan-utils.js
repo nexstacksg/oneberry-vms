@@ -72,13 +72,14 @@ export function validatePort(value) {
  * Connection results (connecting/connected/failed) take precedence.
  */
 export function deviceStatusLabel(device, connection) {
-  if (connection?.state === 'connecting') return 'Connecting…';
-  if (connection?.state === 'connected') return 'Connected';
-  if (connection?.state === 'failed') return 'Connection failed';
-  if (device.alreadyAdded) return 'Already Added';
+  if (connection?.state === 'connecting') return 'Adding…';
+  if (connection?.state === 'connected') return 'Added';
+  if (connection?.state === 'failed') return 'Could not add';
+  if (device.alreadyAdded) return 'Added';
   switch (device.authStatus) {
     case 'ready': return 'Ready';
-    case 'credentials_failed': return 'Credentials Failed';
+    case 'login_required': return 'Login required';
+    case 'credentials_failed': return 'Login failed';
     case 'needs_rtsp_path': return 'Needs RTSP path';
     case 'busy': return 'Camera busy';
     case 'error': return 'Error';
@@ -94,7 +95,18 @@ export function isDeviceSelectable(device, connection) {
   if (device.alreadyAdded || connection?.state === 'connected' || connection?.state === 'connecting') {
     return false;
   }
-  return device.authStatus === 'ready' || device.authStatus === 'credentials_failed';
+  return device.authStatus === 'ready' || requiresLogin(device);
+}
+
+export function requiresLogin(device) {
+  return device.authStatus === 'credentials_failed' || device.authStatus === 'login_required';
+}
+
+// A server snapshot contains no credentials. A previous login cannot be reused
+// until the current dialog has authenticated this camera.
+export function restoreScanDevice(device) {
+  if (device.alreadyAdded || !['ready', 'needs_rtsp_path'].includes(device.authStatus)) return device;
+  return { ...device, authStatus: 'login_required', message: 'Enter the camera login to use this saved result.' };
 }
 
 /** Ports column, e.g. "80/554" for ONVIF, "554" for RTSP */
@@ -128,8 +140,10 @@ export function makeCameraName(device, takenNames) {
  * @param {Object} options
  * @param {{username: string, password: string}} options.commonCredentials
  * @param {Object<string, {username: string, password: string}>} [options.deviceCredentials]
- *        credentials already confirmed for specific cameras (by IP); used instead of the common ones
+ *        confirmed credentials keyed by IP, updated on successful retries
  * @param {string[]} options.existingNames   current camera names
+ * @param {Object<string, string>} [options.deviceNames]  names chosen in the list (by IP);
+ *        a free name is made up for cameras without one
  * @param {Function} options.authenticate     (ip, {username, password}) => Promise<device>
  * @param {Function} options.createStream     (payload) => Promise<any>; throws on failure
  * @param {Function} options.requestCredentials (device, errorMessage) =>
@@ -141,6 +155,7 @@ export async function connectSelectedDevices(devices, {
   commonCredentials,
   deviceCredentials = {},
   existingNames = [],
+  deviceNames = {},
   authenticate,
   createStream,
   requestCredentials,
@@ -148,6 +163,7 @@ export async function connectSelectedDevices(devices, {
 }) {
   const results = {};
   const takenNames = new Set(existingNames.map(name => String(name).toLowerCase()));
+  Object.values(deviceNames).forEach(name => takenNames.add(String(name).trim().toLowerCase()));
   let sharedCredentials = null; // "use these credentials for other failed cameras"
 
   const report = (ip, state, message = '', extra = {}) => {
@@ -165,15 +181,15 @@ export async function connectSelectedDevices(devices, {
       continue;
     }
 
-    // Credentials failed during the scan: try shared ones, then ask the user
-    if (device.authStatus === 'credentials_failed') {
+    // Reauthenticate restored rows and failed logins before using their URLs.
+    if (requiresLogin(device)) {
       let lastError = device.message || 'The common username and password did not work for this camera';
       let resolved = false;
 
       if (sharedCredentials) {
         try {
           const retried = await authenticate(device.ip, sharedCredentials);
-          if (retried.authStatus === 'ready') {
+          if (retried.authStatus === 'ready' || retried.authStatus === 'needs_rtsp_path') {
             device = retried;
             credentials = sharedCredentials;
             resolved = true;
@@ -193,7 +209,7 @@ export async function connectSelectedDevices(devices, {
         const tryCredentials = { username: entered.username, password: entered.password };
         try {
           const retried = await authenticate(device.ip, tryCredentials);
-          if (retried.authStatus === 'ready') {
+          if (retried.authStatus === 'ready' || retried.authStatus === 'needs_rtsp_path') {
             device = retried;
             credentials = tryCredentials;
             if (entered.applyToOthers) sharedCredentials = tryCredentials;
@@ -210,14 +226,23 @@ export async function connectSelectedDevices(devices, {
         report(device.ip, 'failed', 'Authentication failed', { device });
         continue;
       }
+      deviceCredentials[device.ip] = credentials;
+      if (device.authStatus === 'needs_rtsp_path') {
+        report(device.ip, 'needs_rtsp_path', device.message, { device });
+        continue;
+      }
     }
 
+    if (device.alreadyAdded) {
+      report(device.ip, 'skipped', 'Already added', { device });
+      continue;
+    }
     if (device.authStatus !== 'ready' || !device.streamUrl) {
       report(device.ip, 'failed', device.message || 'No working video stream was found for this camera', { device });
       continue;
     }
 
-    const name = makeCameraName(device, takenNames);
+    const name = String(deviceNames[device.ip] || '').trim() || makeCameraName(device, takenNames);
     const payload = buildDiscoveredStreamPayload({
       name,
       streamUrl: device.streamUrl,
@@ -226,6 +251,8 @@ export async function connectSelectedDevices(devices, {
       password: credentials?.password || '',
       isOnvif: device.protocol === 'onvif' && device.onvifLogin === true,
       onvifProfile: device.profileToken || '',
+      onvifPort: device.onvifPort,
+      preserveLogin: device.typedPath === true,
       width: device.width || 0,
       height: device.height || 0,
     });

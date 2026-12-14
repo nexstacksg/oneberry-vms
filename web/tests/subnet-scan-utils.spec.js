@@ -5,6 +5,7 @@ import {
   ipToNumber,
   isDeviceSelectable,
   makeCameraName,
+  restoreScanDevice,
   validateIpRange,
   validatePort,
 } from '../js/utils/subnet-scan-utils.js';
@@ -69,12 +70,12 @@ describe('discovered device statuses', () => {
   });
   it('lets credential failures be selected (credentials are asked on connect)', () => {
     const device = onvifDevice('172.16.3.215', { authStatus: 'credentials_failed' });
-    expect(deviceStatusLabel(device)).toBe('Credentials Failed');
+    expect(deviceStatusLabel(device)).toBe('Login failed');
     expect(isDeviceSelectable(device)).toBe(true);
   });
   it('never lets an already-added camera be selected', () => {
     const device = onvifDevice('172.16.3.235', { alreadyAdded: true });
-    expect(deviceStatusLabel(device)).toBe('Already Added');
+    expect(deviceStatusLabel(device)).toBe('Added');
     expect(isDeviceSelectable(device)).toBe(false);
   });
   it('does not select devices without a usable stream', () => {
@@ -84,9 +85,9 @@ describe('discovered device statuses', () => {
   });
   it('shows connection progress over the scan status', () => {
     const device = onvifDevice('172.16.3.201');
-    expect(deviceStatusLabel(device, { state: 'connecting' })).toBe('Connecting…');
-    expect(deviceStatusLabel(device, { state: 'connected' })).toBe('Connected');
-    expect(deviceStatusLabel(device, { state: 'failed' })).toBe('Connection failed');
+    expect(deviceStatusLabel(device, { state: 'connecting' })).toBe('Adding…');
+    expect(deviceStatusLabel(device, { state: 'connected' })).toBe('Added');
+    expect(deviceStatusLabel(device, { state: 'failed' })).toBe('Could not add');
     expect(isDeviceSelectable(device, { state: 'connected' })).toBe(false);
   });
   it('makes unique camera names', () => {
@@ -124,6 +125,54 @@ describe('connectSelectedDevices', () => {
     expect(created[0].onvif_profile).toBe('Profile_1');
     expect(created[2].isOnvif).toBe(false);
     expect(options.requestCredentials).not.toHaveBeenCalled();
+  });
+
+  it('requires a fresh login for restored rows and preserves the authenticated port', async () => {
+    const ready = onvifDevice('192.168.1.22', { onvifPort: 8080 });
+    const restored = restoreScanDevice(ready);
+    expect(deviceStatusLabel(restored)).toBe('Login required');
+    expect(restoreScanDevice({ ...ready, authStatus: 'needs_rtsp_path' }).authStatus).toBe('login_required');
+    expect(restoreScanDevice({ ...ready, alreadyAdded: true }).alreadyAdded).toBe(true);
+    const { options, created } = setup({
+      commonCredentials: undefined,
+      requestCredentials: jest.fn(async () => ({ username: 'viewer', password: 'fresh' })),
+      authenticate: jest.fn(async () => ready),
+    });
+    await connectSelectedDevices([restored], options);
+    expect(options.authenticate).toHaveBeenCalledTimes(1);
+    expect(created[0]).toMatchObject({ onvif_port: 8080, onvif_password: 'fresh' });
+  });
+
+  it('keeps the corrected login for manual paths and continues the batch', async () => {
+    const failed = rtspDevice('192.168.1.22', { authStatus: 'credentials_failed' });
+    const other = rtspDevice('192.168.1.23', { authStatus: 'credentials_failed' });
+    const { options, created } = setup({
+      deviceCredentials: {},
+      requestCredentials: jest.fn().mockResolvedValueOnce({ username: 'viewer', password: 'fresh', applyToOthers: true })
+        .mockResolvedValue(null),
+      authenticate: jest.fn(async (ip) => rtspDevice(ip, { authStatus: 'needs_rtsp_path', streamUrl: '' })),
+    });
+    const results = await connectSelectedDevices([failed, other, rtspDevice('192.168.1.24')], options);
+    expect(options.requestCredentials).toHaveBeenCalledTimes(1);
+    expect(results[failed.ip].state).toBe('needs_rtsp_path');
+    expect(results[other.ip].state).toBe('needs_rtsp_path');
+    expect(created).toHaveLength(1);
+    await connectSelectedDevices([rtspDevice(failed.ip, {
+      typedPath: true, subStreamUrl: 'rtsp://tile:own@192.168.1.22/sub',
+    })], options);
+    expect(created[1]).toMatchObject({
+      url: 'rtsp://viewer:fresh@192.168.1.22:554/live', secondary_url: 'rtsp://tile:own@192.168.1.22/sub',
+    });
+  });
+
+  it('uses the names chosen in the list and makes up the rest', async () => {
+    const { options, created } = setup({
+      existingNames: ['hikvision-172-16-3-205'],
+      deviceNames: { '172.16.3.201': '  Front gate ' },
+    });
+    const results = await connectSelectedDevices([onvifDevice('172.16.3.201'), onvifDevice('172.16.3.205')], options);
+    expect(created.map(payload => payload.name)).toEqual(['Front gate', 'hikvision-172-16-3-205-2']);
+    expect(results['172.16.3.201'].name).toBe('Front gate');
   });
 
   it('keeps going when one camera fails', async () => {

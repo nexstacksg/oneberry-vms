@@ -27,6 +27,35 @@ bool ip_is_private_lan(uint32_t ip) {
            (ip & 0xFFFF0000u) == 0xA9FE0000u;     // 169.254.0.0/16
 }
 
+bool lan_endpoint_matches(const char *url, const char *ip, bool rtsp) {
+    uint32_t address;
+    if (!url || parse_ipv4(ip, &address) != 0 || !ip_is_private_lan(address)) return false;
+
+    const char *host;
+    if (strncmp(url, rtsp ? "rtsp://" : "http://", 7) == 0) {
+        host = url + 7;
+    } else if (strncmp(url, rtsp ? "rtsps://" : "https://", 8) == 0) {
+        host = url + 8;
+    } else {
+        return false;
+    }
+
+    // Match the complete authority. Never follow an advertised hostname or userinfo.
+    size_t len = strlen(ip);
+    if (strncmp(host, ip, len) != 0) return false;
+    const char *end = host + len;
+    if (*end == ':') {
+        ++end;
+        unsigned int port = 0;
+        while (*end >= '0' && *end <= '9') {
+            port = port * 10u + (unsigned int)(*end++ - '0');
+            if (port > 65535u) return false;
+        }
+        if (port == 0) return false;
+    }
+    return *end == '/' || *end == '\0' || *end == '?';
+}
+
 static int check_range(uint32_t first, uint32_t last, char *error, size_t error_size) {
     if (first > last) {
         set_error(error, error_size, "Start IP must not be greater than End IP");

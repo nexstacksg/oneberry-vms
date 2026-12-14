@@ -9,7 +9,6 @@ class StreamsPage {
   // Selectors
   get pageTitle() { return '.page-header h2'; }
   get addStreamButton() { return '#add-stream-btn'; }
-  get discoverOnvifButton() { return '#discover-onvif-btn'; }
   get streamsTable() { return '#streams-table'; }
   get streamRows() { return '#streams-table tbody tr'; }
   get streamNameCells() { return '#streams-table tbody tr td:nth-child(2)'; }

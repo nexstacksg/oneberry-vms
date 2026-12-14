@@ -134,10 +134,33 @@
 .btn-circle,
 .btn-square { --btn-p: 0; }
 
+/* Disabled: one flat look for every variant, readable in both themes.
+   daisyUI's own disabled rule fades the text to 20% and our unlayered .btn
+   variables override only part of it (a disabled primary kept its ink text on
+   daisyUI's faint grey), so set every colour here instead of adding opacity
+   on top. Subtle text on muted is ≥4.5:1 in light and dark; the border is
+   mixed toward the text so the button's edge still shows. */
 .btn:disabled,
 .btn[disabled],
 .btn-disabled {
-  opacity: 0.55;
+  --btn-bg: hsl(var(--muted));
+  --btn-fg: hsl(var(--subtle-foreground));
+  --btn-border: color-mix(in oklab, hsl(var(--border-color)), hsl(var(--muted-foreground)) 35%);
+  --btn-shadow: 0 0 #0000;
+  --btn-noise: none;
+  background-color: var(--btn-bg);
+  color: var(--btn-fg);
+  border-color: var(--btn-border);
+  box-shadow: none;
+  opacity: 1;
+}
+
+/* Text-only buttons stay text-only when disabled */
+.btn-ghost:disabled,
+.btn-ghost[disabled],
+.btn-ghost.btn-disabled {
+  --btn-bg: transparent;
+  --btn-border: transparent;
 }
 
 /* ── Form fields ─────────────────────────────────────────────────────── */

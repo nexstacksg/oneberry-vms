@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <curl/curl.h>
 #include "utils/poll_wait.h"
+#include "utils/ip_range.h"
 
 #include "video/onvif_discovery.h"
 #include "video/onvif_discovery_messages.h"
@@ -135,7 +136,7 @@ int get_discovered_onvif_devices(onvif_device_info_t *devices, int max_devices) 
 // socket. Cameras answer to the port the probe came from, and multicast
 // neither leaves nor re-enters a Docker bridge, so unicast probes on one
 // socket are what find cameras when LightNVR runs in a container.
-static int probe_hosts_for_onvif(uint32_t first_host, uint32_t last_host, bool send_group_probes,
+static int probe_hosts_for_onvif(uint32_t first_host, uint32_t last_host, bool send_group_probes, bool restrict_to_range,
                                  onvif_device_info_t *devices, int max_devices) {
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
@@ -164,17 +165,21 @@ static int probe_hosts_for_onvif(uint32_t first_host, uint32_t last_host, bool s
         }
     }
 
-    // Broadcast and multicast still help when running on the host network
-    uint32_t group_targets[2] = { last_host + 1, 0 };
-    inet_pton(AF_INET, "239.255.255.250", &group_targets[1]);
-    group_targets[1] = ntohl(group_targets[1]);
-    for (int i = 0; send_group_probes && i < 2; i++) {
+    if (send_group_probes) {
+        // A scan's last address need not be followed by a broadcast address.
+        if (!restrict_to_range) {
+            generate_uuid(uuid, sizeof(uuid));
+            int len = snprintf(message, sizeof(message), ONVIF_DISCOVERY_MSG, uuid);
+            dest.sin_addr.s_addr = htonl(last_host + 1);
+            sendto(sock, message, (size_t)len, 0, (struct sockaddr *)&dest, sizeof(dest));
+        }
         generate_uuid(uuid, sizeof(uuid));
         int len = snprintf(message, sizeof(message), ONVIF_DISCOVERY_MSG, uuid);
-        dest.sin_addr.s_addr = htonl(group_targets[i]);
+        inet_pton(AF_INET, "239.255.255.250", &dest.sin_addr);
         sendto(sock, message, (size_t)len, 0, (struct sockaddr *)&dest, sizeof(dest));
     }
-    log_info("Sent ONVIF discovery probes to %d hosts plus broadcast and multicast", sent);
+    log_info("Sent ONVIF discovery probes to %d hosts%s", sent,
+             !send_group_probes ? "" : restrict_to_range ? " plus multicast" : " plus broadcast and multicast");
 
     int count = 0;
     char buffer[16384];
@@ -192,10 +197,14 @@ static int probe_hosts_for_onvif(uint32_t first_host, uint32_t last_host, bool s
             break;
         }
 
-        struct sockaddr_in from;
+        struct sockaddr_in from = {0};
         socklen_t from_len = sizeof(from);
         ssize_t n = recvfrom(sock, buffer, sizeof(buffer) - 1, 0, (struct sockaddr *)&from, &from_len);
         if (n <= 0) {
+            continue;
+        }
+        uint32_t reply_ip = ntohl(from.sin_addr.s_addr);
+        if (restrict_to_range && (reply_ip < first_host || reply_ip > last_host)) {
             continue;
         }
         buffer[n] = '\0';
@@ -207,15 +216,12 @@ static int probe_hosts_for_onvif(uint32_t first_host, uint32_t last_host, bool s
         if (parse_device_info(buffer, &info) != 0) {
             continue;
         }
-        if (info.ip_address[0] == '\0') {
+        if (restrict_to_range) {
+            // Authenticate only the in-range sender, at an endpoint on its own address.
+            ip_to_string(reply_ip, info.ip_address, sizeof(info.ip_address));
+            if (!lan_endpoint_matches(info.device_service, info.ip_address, false)) continue;
+        } else if (info.ip_address[0] == '\0') {
             snprintf(info.ip_address, sizeof(info.ip_address), "%s", inet_ntoa(from.sin_addr));
-        }
-        // Range scans only report devices inside the requested range
-        if (!send_group_probes) {
-            uint32_t reply_ip = ntohl(from.sin_addr.s_addr);
-            if (reply_ip < first_host || reply_ip > last_host) {
-                continue;
-            }
         }
 
         bool duplicate = false;
@@ -308,7 +314,7 @@ int discover_onvif_devices(const char *network, onvif_device_info_t *devices,
     
     // If no candidates found, probe every host directly (plus broadcast and multicast)
     if (candidate_count == 0) {
-        count = probe_hosts_for_onvif(network_addr + 1, broadcast - 1, true, devices, max_devices);
+        count = probe_hosts_for_onvif(network_addr + 1, broadcast - 1, true, false, devices, max_devices);
         if (count < 0) {
             return -1;
         }
@@ -563,11 +569,11 @@ static size_t onvif_curl_write_callback(void *contents, size_t size, size_t nmem
 
 // Probe every address in [first, last] (host byte order) with a unicast
 // WS-Discovery probe and return the ONVIF devices that answer from inside
-// that range. Used by the subnet scan.
-int discover_onvif_devices_in_range(uint32_t first, uint32_t last,
+// that range. A multicast probe can also find cameras within the same range.
+int discover_onvif_devices_in_range(uint32_t first, uint32_t last, bool include_multicast,
                                     onvif_device_info_t *devices, int max_devices) {
     if (!devices || max_devices <= 0 || first > last) {
         return -1;
     }
-    return probe_hosts_for_onvif(first, last, false, devices, max_devices);
+    return probe_hosts_for_onvif(first, last, include_multicast, true, devices, max_devices);
 }

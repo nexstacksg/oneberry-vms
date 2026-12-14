@@ -15,8 +15,17 @@ export class StreamsPage extends BasePage {
   }
 
   get addStreamButton(): Locator {
-    // Use specific ID from StreamsView.tsx
-    return this.page.locator('#add-stream-btn, button:has-text("Add Stream")').first();
+    // The one "Add Camera" button in StreamsView.jsx
+    return this.page.locator('#add-stream-btn, button:has-text("Add Camera")').first();
+  }
+
+  // Add Camera dialog (AddCameraDialog.jsx): discovery first, manual entry behind a link
+  get addCameraDialog(): Locator {
+    return this.page.locator('#add-camera-dialog');
+  }
+
+  get addCameraCloseButton(): Locator {
+    return this.addCameraDialog.locator('button[aria-label="Close"]').first();
   }
 
   get streamsList(): Locator {
@@ -133,173 +142,50 @@ export class StreamsPage extends BasePage {
   }
 
   /**
-   * Click add stream button to open modal/form
+   * Open the Add Camera dialog
    */
   async clickAddStream(): Promise<void> {
-    // Wait for button to be ready
     await this.addStreamButton.waitFor({ state: 'visible', timeout: 5000 });
-    await sleep(500);
     await this.addStreamButton.click();
-    await this.addStreamModal.waitFor({ state: 'visible', timeout: 5000 });
-    // Wait for the stream form to appear by waiting for name input
-    await this.streamNameInput.waitFor({ state: 'visible', timeout: 5000 });
-    await sleep(300);
+    await this.addCameraDialog.waitFor({ state: 'visible', timeout: 5000 });
   }
 
   /**
-   * Add a new stream via the UI
+   * Add a camera by RTSP URL through Add Camera > Enter address manually.
+   * Only name and URL are asked when adding; other settings keep their
+   * defaults and are changed in Edit.
    */
-  async addStream(config: {
-    name: string;
-    url: string;
-    enabled?: boolean;
-    resolution?: string;
-    fps?: string | number;
-  }): Promise<void> {
+  async addStream(config: { name: string; url: string }): Promise<void> {
     await this.clickAddStream();
+    await this.addCameraDialog.locator('#add-camera-manual-link').click();
+    await this.addCameraDialog.locator('#add-camera-use-url').check();
+    await this.addCameraDialog.locator('#add-camera-manual-name').fill(config.name);
+    await this.addCameraDialog.locator('#add-camera-main-url').fill(config.url);
 
-    // Clear and fill the form fields
-    await this.streamNameInput.clear();
-    await this.streamNameInput.fill(config.name);
+    const isPostStreams = (response: any) =>
+      response.request().method() === 'POST' && /\/api\/streams(\?|$)/.test(response.url());
+    const submit = this.addCameraDialog.locator('#add-camera-submit');
+    const created = this.page.waitForResponse(isPostStreams, { timeout: 60000 });
+    await submit.click();
 
-    // Wait for name input to be updated
-    await this.page.waitForFunction(
-      (name) => {
-        const input = document.querySelector('#stream-name') as HTMLInputElement;
-        return input && input.value === name;
-      },
-      config.name,
-      { timeout: 5000 }
-    );
-
-    await this.streamUrlInput.clear();
-    await this.streamUrlInput.fill(config.url);
-
-    // Wait for URL input to be updated
-    await this.page.waitForFunction(
-      (url) => {
-        const input = document.querySelector('#stream-url') as HTMLInputElement;
-        return input && input.value === url;
-      },
-      config.url,
-      { timeout: 5000 }
-    );
-
-    if (config.enabled !== undefined) {
-      // Scope to the modal to avoid conflicts with other modals
-      const enabledCheckbox = this.addStreamModal.locator('#stream-enabled, input[name="enabled"]').first();
-      if (config.enabled) {
-        await enabledCheckbox.check({ force: true });
-      } else {
-        await enabledCheckbox.uncheck({ force: true });
-      }
+    // The URL is tested before adding; if the test fails, the button turns
+    // into "Add anyway"
+    const outcome = await Promise.race([
+      created.then(() => 'created'),
+      this.addCameraDialog.locator('#add-camera-submit:has-text("Add anyway")')
+        .waitFor({ state: 'visible', timeout: 45000 }).then(() => 'untested'),
+    ]);
+    if (outcome === 'untested') {
+      await submit.click();
     }
-
-    if (config.resolution !== undefined) {
-      await this.streamResolutionSelect.selectOption(config.resolution);
-    }
-
-    if (config.fps !== undefined) {
-      await this.streamFpsSelect.selectOption(String(config.fps));
-    }
-
-    await sleep(250);
-
-    // Wait for the save button to be enabled and visible
-    await this.saveButton.waitFor({ state: 'visible', timeout: 5000 });
-
-    // Wait for React state to update - this is critical for the mutation to work
-    await sleep(500);
-
-    // Ensure button is in viewport and clickable
-    await this.saveButton.scrollIntoViewIfNeeded();
-
-    // Check if button is enabled
-    const isEnabled = await this.saveButton.isEnabled();
-    console.log(`Save button enabled: ${isEnabled}`);
-    if (!isEnabled) {
-      await this.page.screenshot({ path: `test-results/stream-button-disabled-${config.name}.png` });
-      throw new Error('Save button is disabled');
-    }
-
-    // Use Promise.all to wait for the response while clicking save
-    // This is the standard Playwright pattern to avoid race conditions
-    const responseFilter = (response: any) => {
-      const url = response.url();
-      const method = response.request().method();
-      const isPostStreams = method === 'POST' && (url.endsWith('/api/streams') || url.match(/\/api\/streams(\?|$)/));
-      if (isPostStreams) {
-        console.log(`Detected POST response from: ${url} with status: ${response.status()}`);
-      }
-      return isPostStreams;
-    };
-
-    // Use 40s timeout - leaves budget for retries within the extended test timeout (120s)
-    const responseTimeout = 40000;
-
-    console.log(`Clicking save button for stream: ${config.name}`);
-    let response;
-    try {
-      [response] = await Promise.all([
-        this.page.waitForResponse(responseFilter, { timeout: responseTimeout }),
-        this.saveButton.click(),
-      ]);
-      console.log(`Received response with status: ${response.status()}`);
-    } catch (e) {
-      // These rejection values come from Playwright's click/waitForResponse APIs.
-      // Keep the Error assumption scoped to that diagnostic boundary.
-      // First attempt failed - retry the click once in case it didn't register
-      console.warn(`First save attempt failed for ${config.name}, retrying: ${(e as Error).message}`);
-      try {
-        await this.saveButton.scrollIntoViewIfNeeded();
-        [response] = await Promise.all([
-          this.page.waitForResponse(responseFilter, { timeout: responseTimeout }),
-          this.saveButton.click({ force: true }),
-        ]);
-        console.log(`Retry succeeded with response status: ${response.status()}`);
-      } catch (retryError) {
-        // Both attempts failed - capture diagnostics
-        console.error(`Failed to create stream ${config.name} after retry:`, retryError);
-        try {
-          await this.page.screenshot({ path: `test-results/stream-add-failed-${config.name}.png` });
-        } catch (screenshotError) {
-          console.error('Failed to take screenshot (page may be closed):', (screenshotError as Error).message);
-        }
-
-        const logs = await this.page.evaluate(() => {
-          return (window as any).__testLogs || 'No logs captured';
-        }).catch(() => 'Unable to capture logs');
-        console.log('Browser console logs:', logs);
-
-        throw new Error(`Failed to create stream: ${(retryError as Error).message}`);
-      }
-    }
-
+    const response = await created;
     if (!response.ok()) {
       const body = await response.text().catch(() => 'Unable to read response body');
       throw new Error(`Stream creation failed with status ${response.status()}: ${body}`);
     }
-
-    // Wait for the modal to close - this indicates the save was successful
-    // The modal closing is triggered by the onSuccess callback in the mutation
-    // Note: The modal is unmounted (detached) from DOM, not just hidden
-    try {
-      await this.addStreamModal.waitFor({ state: 'detached', timeout: 5000 });
-    } catch (e) {
-      // Modal might have already closed, check if it's still visible
-      const modalVisible = await this.addStreamModal.isVisible().catch(() => false);
-      if (modalVisible) {
-        try {
-          await this.page.screenshot({ path: `test-results/stream-modal-stuck-${config.name}.png` });
-        } catch (screenshotError) {
-          console.error('Failed to take screenshot (page may be closed):', (screenshotError as Error).message);
-        }
-        throw new Error(`Modal did not close after successful save - UI may be stuck`);
-      }
-      // If modal is not visible, it closed successfully
-    }
-
-    // Wait for the streams list to be refreshed (React Query refetch)
+    await this.addCameraDialog.locator('[data-testid="add-camera-manual-added"]').waitFor({ state: 'visible', timeout: 10000 });
+    await this.addCameraCloseButton.click();
+    await this.addCameraDialog.waitFor({ state: 'detached', timeout: 5000 });
     await sleep(1000);
   }
 

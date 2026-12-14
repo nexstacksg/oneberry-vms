@@ -20,9 +20,29 @@
  */
 int parse_network(const char *network, uint32_t *base_addr, uint32_t *subnet_mask);
 
+/** One IPv4 network the server is on */
+typedef struct {
+    char interface_name[32];
+    char address[16];      /* the server's own address, e.g. "192.168.1.20" */
+    char network[32];      /* CIDR, e.g. "192.168.1.0/24" */
+    int prefix_len;
+    uint32_t ip;           /* the server's address, host byte order */
+} local_network_t;
+
+/**
+ * List the server's IPv4 networks that can carry cameras: skips loopback,
+ * interfaces that are down, Docker/VM bridges, and Docker's own bridge
+ * network when running inside a container.
+ *
+ * @param out Array to fill
+ * @param max_networks Size of `out`
+ * @return Number of networks found, or -1 on error
+ */
+int detect_local_interfaces(local_network_t *out, int max_networks);
+
 /**
  * Detect local networks
- * 
+ *
  * @param networks Array to store detected networks
  * @param max_networks Maximum number of networks to detect
  * @return Number of networks detected, or -1 on error

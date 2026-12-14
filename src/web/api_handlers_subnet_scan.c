@@ -18,6 +18,7 @@
 
 #include <arpa/inet.h>
 #include <cjson/cJSON.h>
+#include <netdb.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -41,6 +42,7 @@
 #include "utils/ip_range.h"
 #include "video/onvif_device_management.h"
 #include "video/onvif_discovery.h"
+#include "video/onvif_discovery_network.h"
 #include "video/onvif_soap.h"
 #include "utils/poll_wait.h"
 
@@ -55,6 +57,8 @@
 #define SUBNET_SCAN_MAX_AUTH_WORKERS 8
 #define SUBNET_SCAN_CONNECT_TIMEOUT_MS 800
 #define SUBNET_SCAN_OPTIONS_TIMEOUT_MS 1500
+#define SUBNET_SCAN_MAX_NETWORKS 16
+#define PROBE_HOST_DEFAULT_ONVIF_PORT 80
 
 typedef enum {
     AUTH_PENDING = 0,
@@ -97,6 +101,7 @@ typedef struct {
     uint32_t last;
     int rtsp_port;
     int concurrency;
+    bool multicast;                     /* also send the multicast ONVIF probe */
     int total_hosts;
     int scanned_hosts;
     int processed;                      /* devices authenticated so far */
@@ -135,13 +140,15 @@ static void wipe(void *buffer, size_t size) {
 typedef struct {
     uint32_t first;
     uint32_t last;
+    bool multicast;
     onvif_device_info_t devices[SUBNET_SCAN_MAX_DEVICES];
     int count;
 } onvif_probe_job_t;
 
 static void *onvif_probe_thread(void *arg) {
     onvif_probe_job_t *job = arg;
-    job->count = discover_onvif_devices_in_range(job->first, job->last, job->devices, SUBNET_SCAN_MAX_DEVICES);
+    job->count = discover_onvif_devices_in_range(job->first, job->last, job->multicast,
+                                                 job->devices, SUBNET_SCAN_MAX_DEVICES);
     return NULL;
 }
 
@@ -216,8 +223,8 @@ static int onvif_port_from_url(const char *url) {
     const char *slash = strchr(host, '/');
     const char *colon = strchr(host, ':');
     if (colon && (!slash || colon < slash)) {
-        int port = atoi(colon + 1);
-        if (port > 0 && port <= 65535) return port;
+        long port = strtol(colon + 1, NULL, 10);
+        if (port > 0 && port <= 65535) return (int)port;
     }
     return strncmp(url, "https", 5) == 0 ? 443 : 80;
 }
@@ -238,7 +245,7 @@ static void authenticate_onvif(subnet_device_t *device, const char *username, co
                                const volatile bool *cancel) {
     onvif_profile_t profiles[16];
     onvif_clear_last_fault();
-    int count = get_onvif_device_profiles(device->onvif_url, username, password, profiles, 16);
+    int count = get_scan_device_profiles(device->onvif_url, device->ip, username, password, profiles, 16);
     if (count > 0) {
         int main_index = -1, sub_index = -1;
         for (int i = 0; i < count; i++) {
@@ -282,7 +289,7 @@ static void authenticate_onvif(subnet_device_t *device, const char *username, co
         if (device->auth == AUTH_OK) {
             snprintf(device->message, sizeof(device->message), "%s",
                      "ONVIF login was rejected, so the camera connects over RTSP (no ONVIF features such as PTZ)");
-        } else if (device->auth != AUTH_PENDING) {
+        } else if (device->auth == AUTH_ERROR || device->auth == AUTH_CREDENTIALS_FAILED) {
             device->auth = AUTH_CREDENTIALS_FAILED;
             snprintf(device->message, sizeof(device->message), "%s",
                      "The camera rejected the username or password (for ONVIF, some cameras keep a separate ONVIF user list)");
@@ -376,6 +383,7 @@ static void *subnet_scan_thread(void *arg) {
     pthread_mutex_lock(&g_scan.lock);
     uint32_t first = g_scan.first, last = g_scan.last;
     int rtsp_port = g_scan.rtsp_port, concurrency = g_scan.concurrency;
+    bool multicast = g_scan.multicast;
     pthread_mutex_unlock(&g_scan.lock);
 
     // ONVIF probing runs alongside the RTSP port check
@@ -385,6 +393,7 @@ static void *subnet_scan_thread(void *arg) {
     if (onvif_job) {
         onvif_job->first = first;
         onvif_job->last = last;
+        onvif_job->multicast = multicast;
         onvif_started = pthread_create(&onvif_tid, NULL, onvif_probe_thread, onvif_job) == 0;
     }
 
@@ -424,7 +433,8 @@ static void *subnet_scan_thread(void *arg) {
             subnet_device_t device = { .rtsp_port = rtsp_port, .auth = AUTH_PENDING };
             subnet_device_t *target = existing ? existing : &device;
             target->onvif = true;
-            snprintf(target->ip, sizeof(target->ip), "%s", info->ip_address);
+            if (strlen(info->ip_address) >= sizeof(target->ip)) continue;
+            memcpy(target->ip, info->ip_address, strlen(info->ip_address) + 1);
             snprintf(target->brand, sizeof(target->brand), "%s", is_known(info->manufacturer) ? info->manufacturer : "Unknown");
             snprintf(target->model, sizeof(target->model), "%s", is_known(info->model) ? info->model : "Unknown");
             snprintf(target->onvif_url, sizeof(target->onvif_url), "%s",
@@ -572,6 +582,7 @@ static cJSON *scan_status_json_locked(void) {
     cJSON_AddStringToObject(root, "startIp", start);
     cJSON_AddStringToObject(root, "endIp", end);
     cJSON_AddNumberToObject(root, "rtspPort", g_scan.rtsp_port);
+    cJSON_AddBoolToObject(root, "multicast", g_scan.multicast);
     cJSON_AddNumberToObject(root, "totalHosts", g_scan.total_hosts);
     cJSON_AddNumberToObject(root, "scannedHosts", g_scan.scanned_hosts);
     cJSON_AddNumberToObject(root, "candidates", g_scan.device_count);
@@ -626,6 +637,7 @@ void handle_post_subnet_scan(const http_request_t *req, http_response_t *res) {
     const cJSON *password_json = cJSON_GetObjectItem(body, "password");
     const cJSON *port_json = cJSON_GetObjectItem(body, "rtspPort");
     const cJSON *concurrency_json = cJSON_GetObjectItem(body, "concurrency");
+    const cJSON *multicast_json = cJSON_GetObjectItem(body, "multicast");
 
     uint32_t first = 0, last = 0;
     char error[160] = {0};
@@ -661,6 +673,8 @@ void handle_post_subnet_scan(const http_request_t *req, http_response_t *res) {
         return;
     }
 
+    bool multicast = cJSON_IsTrue(multicast_json);
+
     pthread_mutex_lock(&g_scan.lock);
     if (g_scan.running) {
         pthread_mutex_unlock(&g_scan.lock);
@@ -679,6 +693,7 @@ void handle_post_subnet_scan(const http_request_t *req, http_response_t *res) {
     g_scan.last = last;
     g_scan.rtsp_port = rtsp_port;
     g_scan.concurrency = concurrency;
+    g_scan.multicast = multicast;
     g_scan.total_hosts = (int)(last - first + 1);
     g_scan.scanned_hosts = 0;
     g_scan.processed = 0;
@@ -695,8 +710,9 @@ void handle_post_subnet_scan(const http_request_t *req, http_response_t *res) {
     char start_text[16], end_text[16];
     ip_to_string(first, start_text, sizeof(start_text));
     ip_to_string(last, end_text, sizeof(end_text));
-    log_info("Subnet scan started: %s - %s (%d hosts), RTSP port %d, concurrency %d",
-             start_text, end_text, (int)(last - first + 1), rtsp_port, concurrency);
+    log_info("Subnet scan started: %s - %s (%d hosts), RTSP port %d, concurrency %d%s",
+             start_text, end_text, (int)(last - first + 1), rtsp_port, concurrency,
+             multicast ? ", with multicast ONVIF probe" : "");
 
     pthread_t tid;
     pthread_attr_t attr;
@@ -804,5 +820,229 @@ void handle_post_subnet_scan_authenticate(const http_request_t *req, http_respon
     cJSON *item = device_to_json(&device, streams, stream_count < 0 ? 0 : stream_count);
     free(streams);
     pthread_mutex_unlock(&g_scan.lock);
+    send_json(res, 200, item);
+}
+
+/* ---------------------------------------------------------------------------
+ * Networks the server can scan (Add Camera > Auto)
+ * ------------------------------------------------------------------------ */
+
+/* What Auto scans on one network: the whole network when it is small enough
+ * for one scan, otherwise the /24 around the server's own address.
+ * Discovery and authentication are limited to that scan range. */
+static void add_network_json(cJSON *array, const char *source, const char *interface_name,
+                             const char *address, const char *network, int prefix_len, uint32_t ip) {
+    cJSON *item = cJSON_CreateObject();
+    if (!item) return;
+
+    char scan_cidr[40];
+    bool clamped = prefix_len < 22;
+    if (clamped) {
+        char base[16];
+        ip_to_string(ip & 0xFFFFFF00u, base, sizeof(base));
+        snprintf(scan_cidr, sizeof(scan_cidr), "%s/24", base);
+    } else {
+        snprintf(scan_cidr, sizeof(scan_cidr), "%s", network);
+    }
+
+    uint32_t first = 0, last = 0;
+    char error[160] = {0};
+    bool scannable = ip_range_parse_cidr(scan_cidr, &first, &last, error, sizeof(error)) == 0;
+
+    cJSON_AddStringToObject(item, "source", source);
+    cJSON_AddStringToObject(item, "interface", interface_name);
+    cJSON_AddStringToObject(item, "address", address);
+    cJSON_AddStringToObject(item, "network", network);
+    cJSON_AddStringToObject(item, "scanCidr", scan_cidr);
+    cJSON_AddBoolToObject(item, "clamped", clamped);
+    cJSON_AddBoolToObject(item, "scannable", scannable);
+    cJSON_AddNumberToObject(item, "hostCount", scannable ? (double)(last - first + 1) : 0);
+    if (!scannable) cJSON_AddStringToObject(item, "reason", error);
+    cJSON_AddItemToArray(array, item);
+}
+
+void handle_get_discovery_networks(const http_request_t *req, http_response_t *res) {
+    if (!httpd_check_admin_privileges(req, res)) {
+        return;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *array = root ? cJSON_AddArrayToObject(root, "networks") : NULL;
+    if (!array) {
+        cJSON_Delete(root);
+        http_response_set_json_error(res, 500, "Out of memory");
+        return;
+    }
+
+    // A discovery network set in Settings comes first: it is how a server in
+    // a Docker bridge container is told where the cameras are
+    const char *configured = g_config.onvif_discovery_network;
+    if (configured[0] && strcmp(configured, "auto") != 0) {
+        char address[32];
+        const char *slash = strchr(configured, '/');
+        size_t len = slash ? (size_t)(slash - configured) : strlen(configured);
+        if (len < sizeof(address)) {
+            memcpy(address, configured, len);
+            address[len] = '\0';
+            struct in_addr parsed;
+            char *end = NULL;
+            long prefix = slash ? strtol(slash + 1, &end, 10) : 24;
+            if (slash && (end == slash + 1 || *end)) prefix = -1;
+            if (inet_pton(AF_INET, address, &parsed) == 1 && prefix >= 0 && prefix <= 32) {
+                add_network_json(array, "settings", "", address, configured, (int)prefix, ntohl(parsed.s_addr));
+            }
+        }
+    }
+
+    local_network_t networks[SUBNET_SCAN_MAX_NETWORKS];
+    int count = detect_local_interfaces(networks, SUBNET_SCAN_MAX_NETWORKS);
+    for (int i = 0; i < count; i++) {
+        add_network_json(array, "interface", networks[i].interface_name, networks[i].address,
+                         networks[i].network, networks[i].prefix_len, networks[i].ip);
+    }
+    cJSON_AddBoolToObject(root, "inContainer", access("/.dockerenv", F_OK) == 0);
+    send_json(res, 200, root);
+}
+
+/* ---------------------------------------------------------------------------
+ * One camera at a known address (Add Camera > Enter address manually)
+ * ------------------------------------------------------------------------ */
+
+static int resolve_ipv4(const char *host, char *ip, size_t ip_size) {
+    struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *result = NULL;
+    if (getaddrinfo(host, NULL, &hints, &result) != 0 || !result) {
+        return -1;
+    }
+    const struct sockaddr_in *addr = (const struct sockaddr_in *)result->ai_addr;
+    inet_ntop(AF_INET, &addr->sin_addr, ip, (socklen_t)ip_size);
+    freeaddrinfo(result);
+    return 0;
+}
+
+/* Find what answers at one address and log in to it, the same way a scan
+ * does for each camera it finds: ONVIF first (WS-Discovery, then the usual
+ * device_service URL for cameras with discovery turned off), else RTSP with
+ * the known vendor paths. Returns false when nothing camera-like answered. */
+static bool probe_one_host(subnet_device_t *device, int onvif_port, const char *username, const char *password) {
+    static const volatile bool never_cancel = false;
+    uint32_t ip = 0;
+    struct in_addr parsed;
+    if (inet_pton(AF_INET, device->ip, &parsed) != 1) return false;
+    ip = ntohl(parsed.s_addr);
+
+    onvif_device_info_t found[4];
+    int count = discover_onvif_devices_in_range(ip, ip, false, found, 4);
+    if (count > 0) {
+        device->onvif = true;
+        snprintf(device->brand, sizeof(device->brand), "%s", is_known(found[0].manufacturer) ? found[0].manufacturer : "Unknown");
+        snprintf(device->model, sizeof(device->model), "%s", is_known(found[0].model) ? found[0].model : "Unknown");
+        snprintf(device->onvif_url, sizeof(device->onvif_url), "%s",
+                 found[0].device_service[0] ? found[0].device_service : found[0].endpoint);
+        device->onvif_port = onvif_port_from_url(device->onvif_url);
+        authenticate_device(device, username, password, &never_cancel);
+        return true;
+    }
+
+    // No WS-Discovery answer: try ONVIF directly if the web port is open
+    bool open = false;
+    probe_tcp_batch(ip, ip, onvif_port, &open);
+    if (open) {
+        device->onvif = true;
+        device->onvif_port = onvif_port;
+        snprintf(device->onvif_url, sizeof(device->onvif_url), "http://%s:%d/onvif/device_service",
+                 device->ip, onvif_port);
+        authenticate_device(device, username, password, &never_cancel);
+        if (device->auth != AUTH_ERROR) {
+            return true;
+        }
+        // Not ONVIF after all (some other web server): fall back to RTSP
+        device->onvif = false;
+        device->onvif_port = 0;
+        device->onvif_url[0] = '\0';
+        device->message[0] = '\0';
+        device->auth = AUTH_PENDING;
+    }
+
+    char server[64] = {0};
+    if (discovery_rtsp_options_check(device->ip, device->rtsp_port, SUBNET_SCAN_OPTIONS_TIMEOUT_MS,
+                                     server, sizeof(server)) != 1) {
+        return false;
+    }
+    if (strcasestr(server, "hikvision")) snprintf(device->brand, sizeof(device->brand), "Hikvision");
+    else if (strcasestr(server, "dahua")) snprintf(device->brand, sizeof(device->brand), "Dahua");
+    else if (strcasestr(server, "axis")) snprintf(device->brand, sizeof(device->brand), "Axis");
+    authenticate_device(device, username, password, &never_cancel);
+    return true;
+}
+
+void handle_post_discovery_probe_host(const http_request_t *req, http_response_t *res) {
+    if (!httpd_check_admin_privileges(req, res)) {
+        return;
+    }
+    cJSON *body = httpd_parse_json_body(req);
+    if (!body) {
+        http_response_set_json_error(res, 400, "Invalid JSON request");
+        return;
+    }
+    const cJSON *host_json = cJSON_GetObjectItem(body, "host");
+    const cJSON *username_json = cJSON_GetObjectItem(body, "username");
+    const cJSON *password_json = cJSON_GetObjectItem(body, "password");
+    const cJSON *rtsp_port_json = cJSON_GetObjectItem(body, "rtspPort");
+    const cJSON *onvif_port_json = cJSON_GetObjectItem(body, "onvifPort");
+
+    char host[256] = {0}, username[64] = {0}, password[128] = {0};
+    bool valid = cJSON_IsString(host_json) && host_json->valuestring[0] &&
+                 strlen(host_json->valuestring) < sizeof(host) &&
+                 (!username_json || (cJSON_IsString(username_json) && strlen(username_json->valuestring) < sizeof(username))) &&
+                 (!password_json || (cJSON_IsString(password_json) && strlen(password_json->valuestring) < sizeof(password)));
+    int rtsp_port = cJSON_IsNumber(rtsp_port_json) ? rtsp_port_json->valueint : SUBNET_SCAN_DEFAULT_RTSP_PORT;
+    int onvif_port = cJSON_IsNumber(onvif_port_json) ? onvif_port_json->valueint : PROBE_HOST_DEFAULT_ONVIF_PORT;
+    if (rtsp_port < 1 || rtsp_port > 65535 || onvif_port < 1 || onvif_port > 65535) valid = false;
+    if (valid) {
+        snprintf(host, sizeof(host), "%s", host_json->valuestring);
+        if (username_json) snprintf(username, sizeof(username), "%s", username_json->valuestring);
+        if (password_json) {
+            snprintf(password, sizeof(password), "%s", password_json->valuestring);
+            wipe(password_json->valuestring, strlen(password_json->valuestring));
+        }
+    }
+    cJSON_Delete(body);
+    if (!valid) {
+        wipe(password, sizeof(password));
+        http_response_set_json_error(res, 400, "A host (and valid ports, username and password) is required");
+        return;
+    }
+
+    subnet_device_t device = { .rtsp_port = rtsp_port, .auth = AUTH_PENDING };
+    snprintf(device.brand, sizeof(device.brand), "Unknown");
+    snprintf(device.model, sizeof(device.model), "Unknown");
+    if (resolve_ipv4(host, device.ip, sizeof(device.ip)) != 0) {
+        wipe(password, sizeof(password));
+        http_response_set_json_error(res, 404, "Could not find that address on the network");
+        return;
+    }
+
+    struct in_addr resolved;
+    if (inet_pton(AF_INET, device.ip, &resolved) != 1 || !ip_is_private_lan(ntohl(resolved.s_addr))) {
+        wipe(password, sizeof(password));
+        http_response_set_json_error(res, 400, "Discovery requires a private LAN address. For remote cameras use a full RTSP URL.");
+        return;
+    }
+
+    bool answered = probe_one_host(&device, onvif_port, username, password);
+    wipe(password, sizeof(password));
+    log_info("Camera probe for %s: %s", device.ip, answered ? auth_status_name(device.auth) : "no camera answered");
+    if (!answered) {
+        char message[160];
+        snprintf(message, sizeof(message),
+                 "No camera answered at %s (ONVIF port %d, RTSP port %d)", device.ip, onvif_port, rtsp_port);
+        http_response_set_json_error(res, 404, message);
+        return;
+    }
+
+    stream_config_t *streams = calloc((size_t)g_config.max_streams, sizeof(stream_config_t));
+    int stream_count = streams ? get_all_stream_configs(streams, g_config.max_streams) : 0;
+    cJSON *item = device_to_json(&device, streams, stream_count < 0 ? 0 : stream_count);
+    free(streams);
     send_json(res, 200, item);
 }

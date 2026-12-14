@@ -16,6 +16,9 @@
  */
 bool ip_is_private_lan(uint32_t ip);
 
+/** Only accept camera endpoints on the responding LAN address, with an optional port. */
+bool lan_endpoint_matches(const char *url, const char *ip, bool rtsp);
+
 /**
  * Parse and validate an inclusive start/end IPv4 range.
  *

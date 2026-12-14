@@ -25,6 +25,10 @@ int get_onvif_device_profiles(const char *device_url, const char *username,
                              const char *password, onvif_profile_t *profiles, 
                              int max_profiles);
 
+/** Scan requests must keep device, media and stream URLs on the responding LAN address. */
+int get_scan_device_profiles(const char *device_url, const char *ip, const char *username,
+                             const char *password, onvif_profile_t *profiles, int max_profiles);
+
 /**
  * Get ONVIF stream URL for a specific profile
  * 

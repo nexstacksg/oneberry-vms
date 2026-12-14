@@ -5,13 +5,14 @@
  */
 
 /**
- * Put username/password into a stream URL (replacing any already there).
+ * Put username/password into a stream URL. Typed URLs may have their own login.
  * @param {string} url
  * @param {string} username
  * @param {string} password
+ * @param {boolean} [preserveLogin] Keep an embedded login as a pair.
  * @returns {string}
  */
-export function applyCredentialsToStreamUrl(url, username, password) {
+export function applyCredentialsToStreamUrl(url, username, password, preserveLogin = false) {
   const rawUrl = String(url || '').trim();
   const user = String(username || '').trim();
   const pass = String(password || '');
@@ -21,8 +22,9 @@ export function applyCredentialsToStreamUrl(url, username, password) {
 
   try {
     const parsed = new URL(rawUrl);
-    if (user) parsed.username = user;
-    if (pass) parsed.password = pass;
+    if (preserveLogin && (parsed.username || parsed.password)) return rawUrl;
+    parsed.username = user;
+    parsed.password = pass;
     return parsed.toString();
   } catch {
     const protocolMatch = rawUrl.match(/^([a-z][a-z0-9+.-]*:\/\/)(.*)$/i);
@@ -44,6 +46,8 @@ export function applyCredentialsToStreamUrl(url, username, password) {
  * @param {string} [options.password]
  * @param {boolean} [options.isOnvif]      ONVIF login works for this camera
  * @param {string} [options.onvifProfile]  ONVIF profile token
+ * @param {number} [options.onvifPort] Discovered device service port
+ * @param {boolean} [options.preserveLogin] Preserve credentials in typed URLs
  * @param {number} [options.width]         0 = auto-detect
  * @param {number} [options.height]        0 = auto-detect
  * @param {number} [options.fps]           0 = auto-detect
@@ -57,6 +61,8 @@ export function buildDiscoveredStreamPayload({
   password = '',
   isOnvif = false,
   onvifProfile = '',
+  onvifPort = 0,
+  preserveLogin = false,
   width = 0,
   height = 0,
   fps = 0,
@@ -65,8 +71,8 @@ export function buildDiscoveredStreamPayload({
     name: String(name || '').trim(),
     // ONVIF profiles expose the media endpoint as `stream_uri`, while our
     // backend `Stream` model expects this value under the generic `url` field.
-    url: applyCredentialsToStreamUrl(streamUrl, username, password),
-    secondary_url: secondaryUrl ? applyCredentialsToStreamUrl(secondaryUrl, username, password) : '',
+    url: applyCredentialsToStreamUrl(streamUrl, username, password, preserveLogin),
+    secondary_url: secondaryUrl ? applyCredentialsToStreamUrl(secondaryUrl, username, password, preserveLogin) : '',
     enabled: true,
     streaming_enabled: true,
     width,
@@ -85,6 +91,6 @@ export function buildDiscoveredStreamPayload({
     onvif_username: isOnvif ? username : '',
     onvif_password: isOnvif ? password : '',
     onvif_profile: isOnvif ? onvifProfile : '',
-    onvif_port: 0,
+    onvif_port: isOnvif ? onvifPort : 0,
   };
 }

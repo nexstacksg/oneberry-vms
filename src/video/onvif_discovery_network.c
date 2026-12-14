@@ -88,124 +88,90 @@ int parse_network(const char *network, uint32_t *base_addr, uint32_t *subnet_mas
     return 0;
 }
 
-// Detect local networks
-int detect_local_networks(char networks[][64], int max_networks) {
+/* Name of a container/VM bridge that never carries the camera LAN */
+static bool is_virtual_interface_name(const char *name) {
+    return name && (strstr(name, "docker") || strstr(name, "veth") ||
+                    strstr(name, "br-") || strstr(name, "lxc") ||
+                    strstr(name, "virbr") || strstr(name, "cni") ||
+                    strstr(name, "flannel") || strstr(name, "podman"));
+}
+
+int detect_local_interfaces(local_network_t *out, int max_networks) {
     struct ifaddrs *ifaddr, *ifa;
-    int family, s;
-    char host[NI_MAXHOST];
-    int count = 0;
-    
-    log_info("Starting network interface detection");
-    
+
+    if (!out || max_networks <= 0) {
+        return -1;
+    }
     if (getifaddrs(&ifaddr) == -1) {
         log_error("Failed to get interface addresses: %s", strerror(errno));
         return -1;
     }
-    
-    // Walk through linked list, maintaining head pointer so we can free list later
+
+    bool in_docker = access("/.dockerenv", F_OK) == 0;
+    int count = 0;
     for (ifa = ifaddr; ifa != NULL && count < max_networks; ifa = ifa->ifa_next) {
-        if (ifa->ifa_addr == NULL) {
+        if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET || !ifa->ifa_netmask) {
             continue;
         }
-        
-        family = ifa->ifa_addr->sa_family;
-        
-        // Log all interfaces for debugging
-        if (ifa->ifa_name) {
-            log_info("Found interface: %s, family: %d", ifa->ifa_name, family);
+        if ((ifa->ifa_flags & IFF_LOOPBACK) || !(ifa->ifa_flags & IFF_UP)) {
+            continue;
         }
-        
-        // Only consider IPv4 addresses
-        if (family == AF_INET) {
-            // Get IP address for logging
-            s = getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in),
-                           host, NI_MAXHOST, NULL, 0, NI_NUMERICHOST);
-            if (s != 0) {
-                log_error("Failed to get IP address: %s", gai_strerror(s));
-                continue;
-            }
-            
-            log_info("IPv4 interface: %s, IP: %s, flags: 0x%x", 
-                    ifa->ifa_name, host, ifa->ifa_flags);
-            
-            // Skip loopback interfaces
-            if (ifa->ifa_flags & IFF_LOOPBACK) {
-                log_info("Skipping loopback interface: %s", ifa->ifa_name);
-                continue;
-            }
-            
-            // Skip interfaces that are not up
-            if (!(ifa->ifa_flags & IFF_UP)) {
-                log_info("Skipping interface that is not up: %s", ifa->ifa_name);
-                continue;
-            }
-            
-            // Skip Docker and virtual interfaces
-            if (ifa->ifa_name && (strstr(ifa->ifa_name, "docker") ||
-                strstr(ifa->ifa_name, "veth") ||
-                strstr(ifa->ifa_name, "br-") ||
-                strstr(ifa->ifa_name, "lxc"))) {
-                log_info("Skipping Docker/virtual interface: %s", ifa->ifa_name);
-                continue;
-            }
-            
-            // Get IP address
-            s = getnameinfo(ifa->ifa_addr, sizeof(struct sockaddr_in),
-                           host, NI_MAXHOST, NULL, 0, NI_NUMERICHOST);
-            if (s != 0) {
-                log_error("Failed to get IP address: %s", gai_strerror(s));
-                continue;
-            }
-            
-            // Get netmask
-            struct sockaddr_in *netmask = (struct sockaddr_in *)ifa->ifa_netmask;
-            if (!netmask) {
-                continue;
-            }
-            
-            // Calculate prefix length from netmask
-            uint32_t mask = ntohl(netmask->sin_addr.s_addr);
-            int prefix_len = 0;
-            while (mask & 0x80000000) {
-                prefix_len++;
-                mask <<= 1;
-            }
-            
-            // Calculate network address
-            struct sockaddr_in *addr = (struct sockaddr_in *)ifa->ifa_addr;
-            uint32_t ip = ntohl(addr->sin_addr.s_addr);
-            uint32_t network = ip & ntohl(netmask->sin_addr.s_addr);
+        if (is_virtual_interface_name(ifa->ifa_name)) {
+            log_debug("Skipping Docker/virtual interface: %s", ifa->ifa_name);
+            continue;
+        }
 
-            // Inside a Docker container the interface is just "eth0" on
-            // Docker's own bridge, so the name checks above miss it. Scanning
-            // it only finds the container and the Docker host, which answer
-            // RTSP on go2rtc's 8554 and look like cameras. Docker allocates
-            // bridges from 172.17.0.0-172.31.255.255; camera LANs need an
-            // explicit discovery network in that case.
-            if (access("/.dockerenv", F_OK) == 0 &&
-                ip >= 0xAC110000u && ip <= 0xAC1FFFFFu) {
-                log_info("Skipping Docker bridge network on %s (%s); set the discovery "
-                         "network in Settings to scan the camera LAN", ifa->ifa_name, host);
-                continue;
-            }
-            
-            // Convert network address to string
-            struct in_addr network_addr;
-            network_addr.s_addr = htonl(network);
-            
-            // Format network in CIDR notation
-            snprintf(networks[count], 64, "%s/%d", inet_ntoa(network_addr), prefix_len);
-            
-            log_info("Detected network: %s (interface: %s)", networks[count], ifa->ifa_name);
-            count++;
+        uint32_t ip = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+        uint32_t mask = ntohl(((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr);
+        int prefix_len = 0;
+        for (uint32_t m = mask; m & 0x80000000u; m <<= 1) {
+            prefix_len++;
         }
+
+        // Inside a Docker container the interface is just "eth0" on
+        // Docker's own bridge, so the name checks above miss it. Scanning
+        // it only finds the container and the Docker host, which answer
+        // RTSP on go2rtc's 8554 and look like cameras. Docker allocates
+        // bridges from 172.17.0.0-172.31.255.255; camera LANs need an
+        // explicit discovery network in that case.
+        if (in_docker && ip >= 0xAC110000u && ip <= 0xAC1FFFFFu) {
+            log_debug("Skipping Docker bridge network on %s", ifa->ifa_name);
+            continue;
+        }
+
+        local_network_t *entry = &out[count];
+        memset(entry, 0, sizeof(*entry));
+        safe_strcpy(entry->interface_name, ifa->ifa_name ? ifa->ifa_name : "", sizeof(entry->interface_name), 0);
+        struct in_addr addr = { .s_addr = htonl(ip) };
+        inet_ntop(AF_INET, &addr, entry->address, sizeof(entry->address));
+        struct in_addr net = { .s_addr = htonl(ip & mask) };
+        char net_text[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &net, net_text, sizeof(net_text));
+        snprintf(entry->network, sizeof(entry->network), "%s/%d", net_text, prefix_len);
+        entry->prefix_len = prefix_len;
+        entry->ip = ip;
+        count++;
     }
-    
+
     freeifaddrs(ifaddr);
-    
+    return count;
+}
+
+// Detect local networks (CIDR strings), skipping loopback, down, Docker and
+// other virtual interfaces
+int detect_local_networks(char networks[][64], int max_networks) {
+    local_network_t found[16];
+    int limit = max_networks < 16 ? max_networks : 16;
+    int count = detect_local_interfaces(found, limit);
+    if (count < 0) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        snprintf(networks[i], 64, "%s", found[i].network);
+        log_info("Detected network: %s (interface: %s)", found[i].network, found[i].interface_name);
+    }
     if (count == 0) {
         log_warn("No suitable network interfaces found");
     }
-    
     return count;
 }

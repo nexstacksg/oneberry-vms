@@ -99,8 +99,23 @@ void test_ip_to_string(void) {
     TEST_ASSERT_EQUAL_STRING("172.16.3.215", buffer);
 }
 
+void test_camera_endpoint_must_belong_to_lan_responder(void) {
+    const char *sender = "192.168.1.2";
+    TEST_ASSERT_TRUE(lan_endpoint_matches("http://192.168.1.2:8080/onvif/device_service", sender, false));
+    TEST_ASSERT_TRUE(lan_endpoint_matches("https://192.168.1.2/media", sender, false));
+    TEST_ASSERT_TRUE(lan_endpoint_matches("rtsp://192.168.1.2:554/main", sender, true));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("http://192.168.1.20/media", sender, false));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("http://192.168.1.2:80@other.invalid/", sender, false));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("http://192.168.1.2:65536/", sender, false));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("http://203.0.113.1/", "203.0.113.1", false));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("http://127.0.0.1/", "127.0.0.1", false));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("rtsp://192.168.1.3/live", sender, true));
+    TEST_ASSERT_FALSE(lan_endpoint_matches("http://192.168.1.2/main", sender, true));
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_camera_endpoint_must_belong_to_lan_responder);
     RUN_TEST(test_full_slash24_range_is_valid);
     RUN_TEST(test_single_address_range_is_valid);
     RUN_TEST(test_invalid_address_is_rejected);

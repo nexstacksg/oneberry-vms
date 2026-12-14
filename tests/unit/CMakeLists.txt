@@ -125,6 +125,9 @@ add_layer1_test(test_storage_pressure CI_UNIT CI_SANITIZER)
 # Layer 1: subnet-scan IP range validation (pure logic)
 add_layer1_test(test_ip_range)
 
+# Layer 2: server networks listed for Add Camera > Auto (getifaddrs)
+add_layer2_test(test_local_networks)
+
 # ====================================================================
 # Layer 2: test_storage_retention_sqlite
 # Integration test — runs real SQL queries via db_core / db_recordings.
@@ -216,6 +219,8 @@ target_link_options(test_go2rtc_override_status PRIVATE
 add_layer3_test(test_onvif_transport CI_UNIT CI_SANITIZER)
 target_link_options(test_onvif_transport PRIVATE "-Wl,--wrap=_log_message_ctx" "-Wl,--wrap=send")
 set_tests_properties(test_onvif_transport PROPERTIES TIMEOUT 20)
+add_layer3_test(test_onvif_scan_range CI_UNIT CI_SANITIZER)
+target_link_options(test_onvif_scan_range PRIVATE "-Wl,--wrap=sendto" "-Wl,--wrap=recvfrom" "-Wl,--wrap=poll")
 add_layer3_test(test_onvif_device_test CI_UNIT CI_SANITIZER)
 set_tests_properties(test_onvif_device_test PROPERTIES TIMEOUT 60)
 target_link_options(test_onvif_poll_recovery PRIVATE

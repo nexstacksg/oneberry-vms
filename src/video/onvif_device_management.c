@@ -20,6 +20,7 @@
 
 #include "ezxml.h"
 #include "video/onvif_device_management.h"
+#include "utils/ip_range.h"
 #include "video/onvif_soap.h"
 #include "video/stream_manager.h"
 #include "core/config.h"
@@ -474,10 +475,11 @@ static void sync_camera_clock(const char *device_url) {
     free(response);
 }
 
-// Get ONVIF device profiles
-int get_onvif_device_profiles(const char *device_url, const char *username, 
-                             const char *password, onvif_profile_t *profiles, 
-                             int max_profiles) {
+static int get_media_stream_url(const char *media_url, const char *username, const char *password,
+                                const char *profile_token, char *stream_url, size_t url_size);
+
+static int read_device_profiles(const char *device_url, const char *username, const char *password,
+                                onvif_profile_t *profiles, int max_profiles, const char *scan_ip) {
     if (!profiles || max_profiles <= 0) {
         log_error("Invalid parameters for get_onvif_device_profiles");
         return -1;
@@ -494,6 +496,11 @@ int get_onvif_device_profiles(const char *device_url, const char *username,
         return 0;
     }
     
+    if (scan_ip && !lan_endpoint_matches(media_url, scan_ip, false)) {
+        free(media_url);
+        return -1;
+    }
+
     char safe_device_url[MAX_URL_LENGTH];
     char safe_media_url[MAX_URL_LENGTH];
     if (url_redact_for_logging(device_url, safe_device_url, sizeof(safe_device_url)) != 0) {
@@ -663,8 +670,11 @@ int get_onvif_device_profiles(const char *device_url, const char *username,
         }
         
         // Get the stream URI for this profile
-        get_onvif_stream_url(device_url, username, password, profiles[i].token, 
-                            profiles[i].stream_uri, sizeof(profiles[i].stream_uri));
+        get_media_stream_url(media_url, username, password, profiles[i].token,
+                             profiles[i].stream_uri, sizeof(profiles[i].stream_uri));
+        if (scan_ip && !lan_endpoint_matches(profiles[i].stream_uri, scan_ip, true)) {
+            profiles[i].stream_uri[0] = '\0';
+        }
     }
     
     // Clean up
@@ -722,6 +732,17 @@ int get_onvif_video_source_token(const char *device_url, const char *username,
     return 0;
 }
 
+int get_onvif_device_profiles(const char *device_url, const char *username, const char *password,
+                              onvif_profile_t *profiles, int max_profiles) {
+    return read_device_profiles(device_url, username, password, profiles, max_profiles, NULL);
+}
+
+int get_scan_device_profiles(const char *device_url, const char *ip, const char *username,
+                             const char *password, onvif_profile_t *profiles, int max_profiles) {
+    if (!lan_endpoint_matches(device_url, ip, false)) return -1;
+    return read_device_profiles(device_url, username, password, profiles, max_profiles, ip);
+}
+
 // Get ONVIF stream URL for a specific profile
 int get_onvif_stream_url(const char *device_url, const char *username, 
                         const char *password, const char *profile_token, 
@@ -738,6 +759,13 @@ int get_onvif_stream_url(const char *device_url, const char *username,
     }
     log_info("Getting stream URL for ONVIF device: %s, profile: %s", safe_device_url, profile_token);
     
+    int result = get_media_stream_url(media_url, username, password, profile_token, stream_url, url_size);
+    free(media_url);
+    return result;
+}
+
+static int get_media_stream_url(const char *media_url, const char *username, const char *password,
+                                const char *profile_token, char *stream_url, size_t url_size) {
     // Create request body for GetStreamUri
     char request_body[512];
     snprintf(request_body, sizeof(request_body),
@@ -755,7 +783,6 @@ int get_onvif_stream_url(const char *device_url, const char *username,
     char *response = send_soap_request(media_url, NULL, request_body, username, password);
     if (!response) {
         log_error("Failed to get stream URI");
-        free(media_url);
         return -1;
     }
     
@@ -764,7 +791,6 @@ int get_onvif_stream_url(const char *device_url, const char *username,
     if (!xml) {
         log_error("Failed to parse XML response");
         free(response);
-        free(media_url);
         return -1;
     }
     
@@ -788,7 +814,6 @@ int get_onvif_stream_url(const char *device_url, const char *username,
         log_error("Stream URI not found in response");
         ezxml_free(xml);
         free(response);
-        free(media_url);
         return -1;
     }
     
@@ -803,13 +828,9 @@ int get_onvif_stream_url(const char *device_url, const char *username,
     // Copy the URI to the output parameter
     safe_strcpy(stream_url, uri, url_size, 0);
     
-    (void)username;
-    (void)password;
-    
     // Clean up
     ezxml_free(xml);
     free(response);
-    free(media_url);
     
     return 0;
 }

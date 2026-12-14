@@ -126,35 +126,43 @@ test.describe('Streams Page @ui @streams', () => {
   });
 
   test.describe('Stream Operations', () => {
-    test('should open add stream modal', async ({ page }) => {
+    test('should open the Add Camera dialog on discovery without scanning', async ({ page }) => {
       const streamsPage = new StreamsPage(page);
+      let scanStarted = false;
+      await page.route('**/api/discovery/subnet-scan', (route) => {
+        if (route.request().method() === 'POST') scanStarted = true;
+        return route.continue();
+      });
       await streamsPage.goto({ waitForNetworkIdle: true });
-      
+
       await streamsPage.clickAddStream();
-      
-      // Modal should be visible
-      await expect(streamsPage.addStreamModal).toBeVisible();
-      await expect(streamsPage.streamNameInput).toBeVisible();
-      await expect(streamsPage.streamUrlInput).toBeVisible();
-      await expect(streamsPage.streamResolutionSelect).toBeVisible();
-      await expect(streamsPage.streamFpsSelect).toBeVisible();
-      
+
+      const dialog = streamsPage.addCameraDialog;
+      await expect(dialog.locator('#add-camera-scan-btn')).toBeVisible();
+      await expect(dialog.locator('#add-camera-username')).toHaveValue('admin');
+      await expect(dialog.locator('#add-camera-manual-link')).toBeVisible();
+      // Settings such as resolution and FPS are only in Edit
+      await expect(dialog.locator('#stream-resolution, #stream-fps')).toHaveCount(0);
+      await sleep(1000);
+      expect(scanStarted).toBe(false);
+
+      await dialog.locator('#add-camera-manual-link').click();
+      await expect(dialog.locator('#add-camera-host')).toBeVisible();
+      await expect(dialog.locator('#add-camera-manual-name')).toBeVisible();
+
       await page.screenshot({ path: 'test-results/streams-add-modal.png' });
     });
 
-    test('should close add stream modal on cancel', async ({ page }) => {
+    test('should close the Add Camera dialog', async ({ page }) => {
       const streamsPage = new StreamsPage(page);
       await streamsPage.goto({ waitForNetworkIdle: true });
-      
+
       await streamsPage.clickAddStream();
-      await expect(streamsPage.addStreamModal).toBeVisible();
-      
-      await streamsPage.cancelButton.click();
-      await sleep(500);
-      
-      // Modal should be hidden
-      await expect(streamsPage.addStreamModal).not.toBeVisible();
-      
+      await expect(streamsPage.addCameraDialog).toBeVisible();
+
+      await streamsPage.addCameraCloseButton.click();
+      await expect(streamsPage.addCameraDialog).toHaveCount(0);
+
       await page.screenshot({ path: 'test-results/streams-modal-cancel.png' });
     });
 
@@ -171,9 +179,6 @@ test.describe('Streams Page @ui @streams', () => {
       await streamsPage.addStream({
         name: testStreamName,
         url: 'rtsp://localhost:18554/test_pattern',
-        enabled: false,
-        resolution: '1280x720',
-        fps: 15
       });
 
       // Track this stream for cleanup
@@ -184,10 +189,6 @@ test.describe('Streams Page @ui @streams', () => {
       // Verify stream appears in list
       const streamExists = await streamsPage.streamExists(testStreamName);
       expect(streamExists).toBeTruthy();
-
-      const createdRow = streamsPage.getStreamByName(testStreamName);
-      await expect(createdRow).toContainText('1280x720');
-      await expect(createdRow).toContainText('15');
 
       await page.screenshot({ path: 'test-results/streams-add-new.png' });
     });
