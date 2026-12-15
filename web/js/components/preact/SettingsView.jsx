@@ -7,7 +7,7 @@ import { useState, useEffect } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
 import { useQuery, useMutation, fetchJSON } from '../../query-client.js';
-import { ThemeToggle } from '../ui/index.js';
+import { Tabs, ThemeToggle } from '../ui/index.js';
 import { NasStorageSettings } from './NasStorageSettings.jsx';
 import { CloudStorageSettings } from './CloudStorageSettings.jsx';
 import { validateSession } from '../../utils/auth-utils.js';
@@ -562,21 +562,14 @@ export function SettingsView() {
           )}
 
           {/* One tab per area; all tabs are one form, saved together */}
-          <div class="settings-tabs" role="tablist" aria-label={t('settings.title')} data-testid="settings-tabs">
-            {SETTINGS_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                id={`settings-tab-${tab.id}`}
-                aria-selected={activeSettingsTab === tab.id}
-                class={`settings-tab ${activeSettingsTab === tab.id ? 'is-active' : ''}`}
-                onClick={() => selectSettingsTab(tab.id)}
-              >
-                {t(tab.label)}
-              </button>
-            ))}
-          </div>
+          <Tabs
+            variant="page"
+            label={t('settings.title')}
+            testId="settings-tabs"
+            value={activeSettingsTab}
+            onChange={selectSettingsTab}
+            items={SETTINGS_TABS.map((tab) => ({ value: tab.id, label: t(tab.label), id: `settings-tab-${tab.id}` }))}
+          />
 
           {showThemeCustomization && (
             <div class="ui-card settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>

@@ -9,6 +9,7 @@ import { StreamCard } from './list/StreamCard.jsx';
 import { useState, useEffect, useMemo } from 'preact/hooks';
 import { showStatusMessage } from '../ToastContainer.jsx';
 import { ContentLoader } from '../LoadingIndicator.jsx';
+import { Tabs } from '../../ui/index.js';
 import { StreamDeleteModal } from './StreamDeleteModal.jsx';
 import { StreamBulkActionModal } from './StreamBulkActionModal.jsx';
 import { StreamConfigModal } from './config/StreamConfigModal.jsx';
@@ -377,40 +378,17 @@ export function StreamsView() {
           )}
         </div>
       </div>
-      <div className="mb-4 border-b border-border" role="tablist" aria-label={t('nav.streams')}>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            id="streams-tab"
-            role="tab"
-            aria-selected={activeTab === 'streams'}
-            aria-controls="streams-panel"
-            className={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
-              activeTab === 'streams'
-                ? 'bg-card text-card-foreground border border-border border-b-0 -mb-px'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-            onClick={() => setActiveTab('streams')}
-          >
-            {t('nav.streams')}
-          </button>
-          <button
-            type="button"
-            id="health-tab"
-            role="tab"
-            aria-selected={activeTab === 'health'}
-            aria-controls="health-panel"
-            className={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
-              activeTab === 'health'
-                ? 'bg-card text-card-foreground border border-border border-b-0 -mb-px'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-            onClick={() => setActiveTab('health')}
-          >
-            {t('nav.health')}
-          </button>
-        </div>
-      </div>
+      <Tabs
+        variant="page"
+        class="mb-4"
+        label={t('nav.streams')}
+        value={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { value: 'streams', label: t('nav.streams'), id: 'streams-tab', controls: 'streams-panel' },
+          { value: 'health', label: t('nav.health'), id: 'health-tab', controls: 'health-panel' },
+        ]}
+      />
 
       {activeTab === 'health' ? (
         <div role="tabpanel" id="health-panel" aria-labelledby="health-tab">

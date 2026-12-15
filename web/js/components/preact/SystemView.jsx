@@ -6,6 +6,7 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
+import { Tabs } from '../ui/index.js';
 import { useQuery, useMutation, fetchJSON } from '../../query-client.js';
 import { validateSession } from '../../utils/auth-utils.js';
 import { useI18n } from '../../i18n.js';
@@ -266,42 +267,17 @@ export function SystemView() {
         loadingMessage={t('system.loadingSystemInformation')}
         emptyMessage={t('system.systemInformationUnavailable')}
       >
-        <div className="mb-4 border-b border-border" role="tablist" aria-label={t('system.sections')}>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              id="system-tab"
-              role="tab"
-              data-testid="system-tab"
-              aria-selected={activeTab === 'system'}
-              aria-controls="system-panel"
-              className={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
-                activeTab === 'system'
-                  ? 'bg-card text-card-foreground border border-border border-b-0 -mb-px'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-              onClick={() => setActiveTab('system')}
-            >
-              {t('system.system')}
-            </button>
-            <button
-              type="button"
-              id="versions-tab"
-              role="tab"
-              data-testid="versions-tab"
-              aria-selected={activeTab === 'versions'}
-              aria-controls="versions-panel"
-              className={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
-                activeTab === 'versions'
-                  ? 'bg-card text-card-foreground border border-border border-b-0 -mb-px'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-              onClick={() => setActiveTab('versions')}
-            >
-              {t('system.versions')}
-            </button>
-          </div>
-        </div>
+        <Tabs
+          variant="page"
+          class="mb-4"
+          label={t('system.sections')}
+          value={activeTab}
+          onChange={setActiveTab}
+          items={[
+            { value: 'system', label: t('system.system'), id: 'system-tab', controls: 'system-panel', testId: 'system-tab' },
+            { value: 'versions', label: t('system.versions'), id: 'versions-tab', controls: 'versions-panel', testId: 'versions-tab' },
+          ]}
+        />
 
         {activeTab === 'system' ? (
           <div role="tabpanel" id="system-panel" aria-labelledby="system-tab">

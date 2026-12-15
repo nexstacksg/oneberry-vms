@@ -37,26 +37,31 @@ export function SegmentedControl({ options, value, onChange, label, disabled = f
 }
 
 /**
- * Tabs: underline tabs for switching views within a page. Items are
- * { value, label, href? }.
+ * Tabs: switch views within a page. Items are
+ * { value, label, href?, onClick?, id?, controls?, testId? }; an item with href
+ * renders as a link (for views that are separate pages), and controls is the id
+ * of the panel the tab shows. variant "underline" suits dialogs; "page" is the
+ * filled bar at the top of a page.
  */
-export function Tabs({ items, value, onChange, label, className, class: klass }) {
+export function Tabs({ items, value, onChange, label, variant = 'underline', testId, className, class: klass }) {
+  const isPage = variant === 'page';
+  const tabProps = (item) => ({
+    id: item.id,
+    role: 'tab',
+    'aria-selected': item.value === value,
+    'aria-controls': item.controls,
+    'data-testid': item.testId,
+    class: isPage ? 'page-tab' : 'ui-tab',
+  });
   return (
-    <div role="tablist" aria-label={label} class={cx('ui-tabs', klass, className)}>
+    <div role="tablist" aria-label={label} data-testid={testId} class={cx(isPage ? 'page-tabs' : 'ui-tabs', klass, className)}>
       {items.map((item) =>
         item.href ? (
-          <a key={item.value} href={item.href} role="tab" aria-selected={item.value === value} class="ui-tab" onClick={item.onClick}>
+          <a key={item.value} href={item.href} {...tabProps(item)} onClick={item.onClick}>
             {item.label}
           </a>
         ) : (
-          <button
-            key={item.value}
-            type="button"
-            role="tab"
-            aria-selected={item.value === value}
-            class="ui-tab"
-            onClick={() => onChange?.(item.value)}
-          >
+          <button key={item.value} type="button" {...tabProps(item)} onClick={() => onChange?.(item.value)}>
             {item.label}
           </button>
         )

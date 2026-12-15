@@ -9,6 +9,7 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { showVideoModal, DeleteConfirmationModal, ModalContext } from './UI.jsx';
 import { BatchDownloadModal } from './BatchDownloadModal.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
+import { Tabs } from '../ui/index.js';
 import { clearThumbnailQueue } from '../../request-queue.js';
 import { useI18n } from '../../i18n.js';
 
@@ -894,47 +895,24 @@ export function RecordingsView() {
 
   return (
     <section id="recordings-page" class="page">
-      {/* Sub-navigation tabs — matches System page style */}
-      <div class="mb-4 border-b border-border" role="tablist" aria-label={t('recordings.views')}>
-        <div class="flex gap-2">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'table'}
-            class={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
-              viewMode === 'table'
-                ? 'bg-card text-card-foreground border border-border border-b-0 -mb-px'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-            onClick={() => handleViewModeChange('table')}
-          >
-            {t('recordings.table')}
-          </button>
-          {thumbnailsEnabled && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'grid'}
-              class={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
-                viewMode === 'grid'
-                  ? 'bg-card text-card-foreground border border-border border-b-0 -mb-px'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-              onClick={() => handleViewModeChange('grid')}
-            >
-              {t('recordings.grid')}
-            </button>
-          )}
-          {/* Timeline is a separate page — styled as a tab link for visual consistency */}
-          <a
-            href="timeline.html"
-            class="rounded-t-lg px-4 py-2 text-sm font-medium transition-colors text-muted-foreground hover:text-foreground"
-            onClick={(event) => navigateToAppPage('timeline.html', event)}
-          >
-            {t('nav.timeline')}
-          </a>
-        </div>
-      </div>
+      {/* Timeline is a separate page, shown here as one more tab */}
+      <Tabs
+        variant="page"
+        class="mb-4"
+        label={t('recordings.views')}
+        value={viewMode}
+        onChange={handleViewModeChange}
+        items={[
+          { value: 'table', label: t('recordings.table') },
+          ...(thumbnailsEnabled ? [{ value: 'grid', label: t('recordings.grid') }] : []),
+          {
+            value: 'timeline',
+            label: t('nav.timeline'),
+            href: 'timeline.html',
+            onClick: (event) => navigateToAppPage('timeline.html', event),
+          },
+        ]}
+      />
 
       <div class="recordings-layout flex flex-col md:flex-row gap-4 w-full">
         {!collapsed && (

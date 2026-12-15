@@ -145,15 +145,6 @@
         @apply flex-col items-stretch gap-3 p-3;
     }
 
-    #recordings-page [role="tablist"] .flex {
-        @apply overflow-x-auto;
-        scrollbar-width: none;
-    }
-
-    #recordings-page [role="tablist"] .flex::-webkit-scrollbar {
-        display: none;
-    }
-
     .recordings-layout {
         @apply gap-3;
     }

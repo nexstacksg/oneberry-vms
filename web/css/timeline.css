@@ -21,10 +21,6 @@
     box-shadow: 0 14px 34px -32px hsl(var(--shadow-color) / 0.5);
 }
 
-.timeline-view-tabs {
-    flex-shrink: 0;
-}
-
 .timeline-player-toolbar {
     position: relative;
     z-index: 2;
@@ -414,21 +410,6 @@
 
     .timeline-review-header-row {
         align-items: stretch;
-    }
-
-    .timeline-view-tabs {
-        width: 100%;
-        overflow-x: auto;
-        scrollbar-width: none;
-    }
-
-    .timeline-view-tabs::-webkit-scrollbar {
-        display: none;
-    }
-
-    .timeline-view-tabs > a {
-        flex: 1 0 auto;
-        text-align: center;
     }
 
     .timeline-filter-bar {

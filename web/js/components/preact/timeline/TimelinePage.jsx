@@ -13,6 +13,7 @@ import { TimelineBarBody } from './TimelineBarBody.jsx';
 import { BatchDownloadModal } from '../BatchDownloadModal.jsx';
 import { showStatusMessage } from '../ToastContainer.jsx';
 import { LoadingIndicator } from '../LoadingIndicator.jsx';
+import { Tabs } from '../../ui/index.js';
 import { useQuery } from '../../../query-client.js';
 import { useI18n } from '../../../i18n.js';
 import { navigateToAppPage } from '../../../utils/navigation-utils.js';
@@ -1345,46 +1346,41 @@ export function TimelinePage() {
 
   return (
     <div className="timeline-page timeline-review-page w-full pb-8">
-      <div className="mb-3 border-b border-border" role="tablist" aria-label={t('recordings.views')}>
-        <div className="timeline-view-tabs flex gap-2">
-          <a
-            href={returnUrl || 'recordings.html'}
-            role="tab"
-            aria-selected="false"
-            className="rounded-t-lg px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
-            onClick={(event) => {
+      <Tabs
+        variant="page"
+        class="mb-4"
+        label={t('recordings.views')}
+        value="timeline"
+        items={[
+          {
+            value: 'table',
+            label: t('recordings.table'),
+            href: returnUrl || 'recordings.html',
+            onClick: (event) => {
               try { localStorage.setItem('recordings_view_mode', 'table'); } catch(e) {}
               navigateToAppPage(returnUrl || 'recordings.html', event);
-            }}
-          >
-            {t('recordings.table')}
-          </a>
-          <a
-            href="recordings.html"
-            role="tab"
-            aria-selected="false"
-            className="rounded-t-lg px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
-            onClick={(event) => {
+            },
+          },
+          {
+            value: 'grid',
+            label: t('recordings.grid'),
+            href: 'recordings.html',
+            onClick: (event) => {
               try { localStorage.setItem('recordings_view_mode', 'grid'); } catch(e) {}
               navigateToAppPage('recordings.html', event);
-            }}
-          >
-            {t('recordings.grid')}
-          </a>
-          <a
-            href="timeline.html"
-            role="tab"
-            aria-selected="true"
-            className="rounded-t-lg border border-border border-b-0 bg-card px-4 py-2 -mb-px text-sm font-medium text-card-foreground transition-colors"
-            onClick={(event) => {
+            },
+          },
+          {
+            value: 'timeline',
+            label: t('nav.timeline'),
+            href: 'timeline.html',
+            onClick: (event) => {
               event.preventDefault();
               event.stopPropagation();
-            }}
-          >
-            {t('nav.timeline')}
-          </a>
-        </div>
-      </div>
+            },
+          },
+        ]}
+      />
 
       {idsMode ? (
       <div className="ui-card timeline-review-header mb-3 px-4 py-3">
