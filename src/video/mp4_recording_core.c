@@ -34,6 +34,7 @@
 
 #include "core/logger.h"
 #include "core/config.h"
+#include "video/stream_profile.h"
 #include "core/url_utils.h"
 #include "core/path_utils.h"
 #include "core/shutdown_coordinator.h"
@@ -102,27 +103,11 @@ volatile sig_atomic_t shutdown_in_progress = 0;
 static void *mp4_recording_thread(void *arg);
 
 #define RECORDING_QUALITY_LOW  "low"
-#define GO2RTC_LOW_QUALITY_SUFFIX "__low"
 
 static bool stream_uses_low_quality_recording(const stream_config_t *config) {
     return config &&
            config->secondary_url[0] != '\0' &&
            strcmp(config->recording_quality, RECORDING_QUALITY_LOW) == 0;
-}
-
-static void get_recording_input_source_name(const stream_config_t *config,
-                                            char *buffer,
-                                            size_t buffer_size) {
-    if (!config || !buffer || buffer_size == 0) {
-        return;
-    }
-
-    if (stream_uses_low_quality_recording(config)) {
-        snprintf(buffer, buffer_size, "%s%s", config->name, GO2RTC_LOW_QUALITY_SUFFIX);
-    } else {
-        strncpy(buffer, config->name, buffer_size - 1);
-        buffer[buffer_size - 1] = '\0';
-    }
 }
 
 static void get_recording_input_url(const stream_config_t *config,
@@ -422,13 +407,15 @@ static void *mp4_recording_thread(void *arg) {
 
     // Check if this stream is using go2rtc for recording
     char actual_url[MAX_PATH_LENGTH];
-    char recording_source_name[MAX_STREAM_NAME + sizeof(GO2RTC_LOW_QUALITY_SUFFIX)];
+    char recording_source_name[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
     bool using_go2rtc = false;
 
     // Forward declarations for go2rtc integration
     extern bool go2rtc_integration_is_using_go2rtc_for_recording(const char *stream_name);
 
-    get_recording_input_source_name(&ctx->config, recording_source_name, sizeof(recording_source_name));
+    stream_profile_role_t role = stream_uses_low_quality_recording(&ctx->config)
+        ? PROFILE_SECONDARY : PROFILE_MAIN;
+    stream_profile_alias(ctx->config.name, role, recording_source_name, sizeof(recording_source_name));
 
     // Try to get the go2rtc RTSP URL for this stream
     if (go2rtc_integration_is_using_go2rtc_for_recording(stream_name)) {

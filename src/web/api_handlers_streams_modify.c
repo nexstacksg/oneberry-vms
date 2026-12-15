@@ -93,11 +93,11 @@ typedef struct {
     bool onvif_test_performed;                 // Whether ONVIF test was performed
     bool onvif_test_success;                   // Whether ONVIF test succeeded
     bool original_detection_based_recording;   // Original detection state
-    bool has_detection_based_recording;        // Whether detection_based_recording was provided
+    bool has_detection_based_recording;        // Whether detection_based_recording changed
     bool detection_based_recording_value;      // Value of detection_based_recording
-    bool has_detection_model;                  // Whether detection_model was provided
-    bool has_detection_threshold;              // Whether detection_threshold was provided
-    bool has_detection_interval;               // Whether detection_interval was provided
+    bool has_detection_model;                  // Whether detection_model changed
+    bool has_detection_threshold;              // Whether detection_threshold changed
+    bool has_detection_interval;               // Whether detection_interval changed
     bool has_detection_url;                    // Whether detection_url was provided
     bool has_record;                           // Whether record flag was provided
     bool has_streaming_enabled;                // Whether streaming_enabled flag was provided
@@ -299,6 +299,8 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
     stream_state_manager_t *state = get_stream_state_by_name(task->config.name);
     if (state) {
         pthread_mutex_lock(&state->mutex);
+        safe_strcpy(state->config.secondary_url, task->config.secondary_url,
+                    sizeof(state->config.secondary_url), 0);
         state->config.width = task->config.width;
         state->config.height = task->config.height;
         state->config.fps = task->config.fps;
@@ -596,6 +598,10 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
                     log_info("Successfully force restarted HLS stream for %s", task->config.name);
                 }
             }
+        }
+    } else if (strcmp(task->original_secondary_url, task->config.secondary_url) != 0) {
+        if (!go2rtc_stream_update_secondary(&task->config)) {
+            log_error("Failed to update secondary relay for %s", task->config.name);
         }
     } else if (task->config_changed) {
         log_info("Configuration changed for stream %s but restart not required", task->config.name);
@@ -1803,20 +1809,18 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
             strncpy(config.secondary_url, secondary_url->valuestring, sizeof(config.secondary_url) - 1);
             config.secondary_url[sizeof(config.secondary_url) - 1] = '\0';
             config_changed = true;
-            requires_restart = true;
             char safe_original_secondary_url[MAX_URL_LENGTH];
             char safe_new_secondary_url[MAX_URL_LENGTH];
             redact_url_for_log(original_secondary_url, safe_original_secondary_url, sizeof(safe_original_secondary_url));
             redact_url_for_log(config.secondary_url, safe_new_secondary_url, sizeof(safe_new_secondary_url));
-            log_info("Secondary URL changed from '%s' to '%s' - restart required",
+            log_info("Secondary URL changed from '%s' to '%s'",
                      safe_original_secondary_url, safe_new_secondary_url);
         }
     } else if (secondary_url && cJSON_IsNull(secondary_url)) {
         if (config.secondary_url[0] != '\0') {
             config.secondary_url[0] = '\0';
             config_changed = true;
-            requires_restart = true;
-            log_info("Secondary URL cleared - restart required");
+            log_info("Secondary URL cleared");
         }
     }
 
@@ -1951,8 +1955,10 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         // record can be toggled dynamically, don't set non_dynamic_config_changed
     }
 
+    // The Streams form submits all settings. Only actual changes require a restart.
     cJSON *segment_duration = cJSON_GetObjectItem(stream_json, "segment_duration");
-    if (segment_duration && cJSON_IsNumber(segment_duration)) {
+    if (segment_duration && cJSON_IsNumber(segment_duration) &&
+        config.segment_duration != segment_duration->valueint) {
         config.segment_duration = segment_duration->valueint;
         config_changed = true;
         non_dynamic_config_changed = true;
@@ -1963,7 +1969,8 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     bool has_detection_based_recording = false;
     // Save the previous detection state BEFORE we overwrite it
     bool original_detection_based_recording = config.detection_based_recording;
-    if (detection_based_recording_json && cJSON_IsBool(detection_based_recording_json)) {
+    if (detection_based_recording_json && cJSON_IsBool(detection_based_recording_json) &&
+        config.detection_based_recording != cJSON_IsTrue(detection_based_recording_json)) {
         detection_based_recording_value = cJSON_IsTrue(detection_based_recording_json);
         has_detection_based_recording = true;
         config.detection_based_recording = detection_based_recording_value;
@@ -1973,7 +1980,8 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *detection_model_json = cJSON_GetObjectItem(stream_json, "detection_model");
     bool has_detection_model = false;
-    if (detection_model_json && cJSON_IsString(detection_model_json)) {
+    if (detection_model_json && cJSON_IsString(detection_model_json) &&
+        strcmp(config.detection_model, detection_model_json->valuestring) != 0) {
         char detection_model_value[256];
         safe_strcpy(detection_model_value, detection_model_json->valuestring, sizeof(detection_model_value), 0);
         has_detection_model = true;
@@ -1984,7 +1992,8 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *detection_threshold_json = cJSON_GetObjectItem(stream_json, "detection_threshold");
     bool has_detection_threshold = false;
-    if (detection_threshold_json && cJSON_IsNumber(detection_threshold_json)) {
+    if (detection_threshold_json && cJSON_IsNumber(detection_threshold_json) &&
+        config.detection_threshold != (float)(detection_threshold_json->valuedouble / 100.0)) {
         // Convert from percentage (0-100) to float (0.0-1.0)
         has_detection_threshold = true;
         config.detection_threshold = (float)(detection_threshold_json->valuedouble / 100.0);
@@ -1994,7 +2003,8 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
     cJSON *detection_interval_json = cJSON_GetObjectItem(stream_json, "detection_interval");
     bool has_detection_interval = false;
-    if (detection_interval_json && cJSON_IsNumber(detection_interval_json)) {
+    if (detection_interval_json && cJSON_IsNumber(detection_interval_json) &&
+        config.detection_interval != detection_interval_json->valueint) {
         has_detection_interval = true;
         config.detection_interval = detection_interval_json->valueint;
         config_changed = true;
@@ -2002,14 +2012,16 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     }
 
     cJSON *pre_detection_buffer = cJSON_GetObjectItem(stream_json, "pre_detection_buffer");
-    if (pre_detection_buffer && cJSON_IsNumber(pre_detection_buffer)) {
+    if (pre_detection_buffer && cJSON_IsNumber(pre_detection_buffer) &&
+        config.pre_detection_buffer != pre_detection_buffer->valueint) {
         config.pre_detection_buffer = pre_detection_buffer->valueint;
         config_changed = true;
         non_dynamic_config_changed = true;
     }
 
     cJSON *post_detection_buffer = cJSON_GetObjectItem(stream_json, "post_detection_buffer");
-    if (post_detection_buffer && cJSON_IsNumber(post_detection_buffer)) {
+    if (post_detection_buffer && cJSON_IsNumber(post_detection_buffer) &&
+        config.post_detection_buffer != post_detection_buffer->valueint) {
         config.post_detection_buffer = post_detection_buffer->valueint;
         config_changed = true;
         non_dynamic_config_changed = true;
@@ -2630,7 +2642,13 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     task->original_backchannel_enabled = original_backchannel_enabled;
     task->original_enabled = original_enabled;
     task->config_changed = config_changed;
-    task->requires_restart = requires_restart;
+    // Keep the legacy restart for low recording and YAML-managed sources.
+    // A dynamic secondary edit alone must not interrupt main viewing or recording.
+    bool secondary_changed = strcmp(original_secondary_url, config.secondary_url) != 0;
+    task->requires_restart = requires_restart || (secondary_changed &&
+        (!g_config.go2rtc_enabled || !original_enabled || !config.enabled ||
+         config.go2rtc_source_override[0] || recording_quality_changed ||
+         strcmp(config.recording_quality, "low") == 0 || non_dynamic_config_changed));
     task->is_running = is_running;
     task->onvif_test_performed = onvif_test_performed;
     task->onvif_test_success = onvif_test_success;

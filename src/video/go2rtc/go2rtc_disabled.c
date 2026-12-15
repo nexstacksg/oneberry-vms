@@ -117,6 +117,7 @@ int go2rtc_process_probe_version(const char *path,
 bool go2rtc_stream_init(const char *binary_path, const char *config_dir, int api_port) {
     UNUSED(binary_path); UNUSED(config_dir); UNUSED(api_port); return false;
 }
+bool go2rtc_stream_update_secondary(const stream_config_t *config) { UNUSED(config); return true; }
 bool go2rtc_stream_register(const char *stream_id, const char *stream_url,
                             const char *secondary_stream_url,
                             const char *username, const char *password,

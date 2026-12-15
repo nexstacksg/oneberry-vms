@@ -17,6 +17,23 @@ static char config_dir[128];
 static char registered_name[MAX_STREAM_NAME + 8];
 static char registered_sources[4][2048];
 static int source_count;
+static int writes, removals, detaches;
+
+bool __wrap_go2rtc_api_stream_exists(const char *name) {
+    return strcmp(name, "gate__low__h264") == 0;
+}
+
+bool __wrap_go2rtc_api_remove_stream(const char *name) {
+    TEST_ASSERT_TRUE(strcmp(name, "gate__low") == 0 || strcmp(name, "gate__low__h264") == 0);
+    removals++;
+    return true;
+}
+
+bool __wrap_go2rtc_api_delete_preload(const char *name) {
+    TEST_ASSERT_EQUAL_STRING("gate__low", name);
+    detaches++;
+    return true;
+}
 static bool registration_succeeds;
 static stream_config_t camera_config;
 
@@ -25,6 +42,7 @@ bool __wrap_go2rtc_api_add_stream_multi(const char *name, const char **sources,
                                        int count) {
     TEST_ASSERT_LESS_OR_EQUAL_INT(4, count);
     snprintf(registered_name, sizeof(registered_name), "%s", name);
+    writes++;
     source_count = count;
     for (int i = 0; i < count; i++) {
         snprintf(registered_sources[i], sizeof(registered_sources[i]), "%s", sources[i]);
@@ -211,8 +229,27 @@ void test_substream_reports_registration_failure(void) {
         "rtsp://camera/sub", NULL, NULL, STREAM_PROTOCOL_TCP));
 }
 
+static void test_secondary_change_never_writes_main(void) {
+    stream_config_t config = {.name = "gate", .secondary_url = "rtsp://camera/low",
+                              .protocol = STREAM_PROTOCOL_TCP};
+    writes = removals = detaches = 0;
+    TEST_ASSERT_TRUE(go2rtc_stream_update_secondary(&config));
+    TEST_ASSERT_EQUAL_STRING("gate__low", registered_name);
+    TEST_ASSERT_EQUAL_INT(1, source_count);
+    strcpy(config.secondary_url, "rtsp://camera/other");
+    TEST_ASSERT_TRUE(go2rtc_stream_update_secondary(&config));
+    TEST_ASSERT_EQUAL_STRING("gate__low", registered_name);
+    TEST_ASSERT_NOT_NULL(strstr(registered_sources[0], "/other"));
+    config.secondary_url[0] = '\0';
+    TEST_ASSERT_TRUE(go2rtc_stream_update_secondary(&config));
+    TEST_ASSERT_EQUAL_INT(2, writes);
+    TEST_ASSERT_EQUAL_INT(4, removals);
+    TEST_ASSERT_EQUAL_INT(3, detaches);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_secondary_change_never_writes_main);
     RUN_TEST(test_substream_keeps_video_fallback_after_h264_main_registration);
     RUN_TEST(test_substream_fallback_respects_hardware_opt_in_and_udp);
     RUN_TEST(test_hardware_preview_keeps_original_and_software_fallback);

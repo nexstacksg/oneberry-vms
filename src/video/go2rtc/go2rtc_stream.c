@@ -33,6 +33,7 @@
 #include "video/go2rtc/go2rtc_transcode.h"
 #include "video/go2rtc/dns_cleanup.h"
 #include "core/config.h"
+#include "video/stream_profile.h"
 #include "core/logger.h"
 #include "core/url_utils.h"
 #include "utils/strings.h"
@@ -43,7 +44,6 @@
 
 // Buffer sizes
 #define URL_BUFFER_SIZE 2048
-#define SECONDARY_STREAM_SUFFIX "__low"
 // On-demand H.264 conversion of a go2rtc stream, for browsers that cannot
 // play the camera's own codec over WebRTC
 #define H264_STREAM_SUFFIX "__h264"
@@ -62,18 +62,7 @@ static time_t g_ready_cache_time = 0;
 #define READY_CACHE_TTL_SEC 5  // Cache result for 5 seconds
 
 static bool build_secondary_stream_id(const char *stream_id, char *buffer, size_t buffer_size) {
-    if (!stream_id || !buffer || buffer_size == 0) {
-        return false;
-    }
-
-    int written = snprintf(buffer, buffer_size, "%s%s", stream_id, SECONDARY_STREAM_SUFFIX);
-    if (written < 0 || (size_t)written >= buffer_size) {
-        log_error("Secondary go2rtc stream id is too long for stream %s", stream_id);
-        buffer[0] = '\0';
-        return false;
-    }
-
-    return true;
+    return stream_profile_alias(stream_id, PROFILE_SECONDARY, buffer, buffer_size);
 }
 
 bool go2rtc_stream_init(const char *binary_path, const char *config_dir, int api_port) {
@@ -576,6 +565,46 @@ static bool go2rtc_stream_register_with_lifecycle(const char *stream_id, const c
         protocol, record_audio, codec, live_audio_fallback, true);
     go2rtc_lifecycle_end(&guard, result);
     return result;
+}
+
+bool go2rtc_stream_update_secondary(const stream_config_t *config) {
+    char alias[URL_BUFFER_SIZE];
+    if (!config || config->go2rtc_source_override[0] ||
+        !build_secondary_stream_id(config->name, alias, sizeof(alias))) {
+        return false;
+    }
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true, &guard)) {
+        return false;
+    }
+
+    bool ok = g_initialized && go2rtc_stream_is_ready();
+    if (ok) {
+        char variant[URL_BUFFER_SIZE + sizeof(H264_STREAM_SUFFIX)];
+        snprintf(variant, sizeof(variant), "%s%s", alias, H264_STREAM_SUFFIX);
+        if (go2rtc_api_stream_exists(variant)) {
+            ok = go2rtc_api_remove_stream(variant);
+        }
+    }
+    if (ok) {
+        // Detach the old preload before replacing its producer (#620).
+        go2rtc_api_delete_preload(alias);
+        if (config->secondary_url[0]) {
+            ok = go2rtc_stream_register_locked(alias, config->secondary_url,
+                config->onvif_username[0] ? config->onvif_username : NULL,
+                config->onvif_password[0] ? config->onvif_password : NULL,
+                false, config->protocol, false, NULL, false, false);
+            if (ok && config->enabled && config->streaming_enabled &&
+                !config->privacy_mode && g_config.go2rtc_warm_low_streams &&
+                !go2rtc_api_preload_stream_async(alias)) {
+                log_warn("Failed to queue secondary warmup for %s", alias);
+            }
+        } else {
+            ok = go2rtc_api_remove_stream(alias);
+        }
+    }
+    go2rtc_lifecycle_end(&guard, ok);
+    return ok;
 }
 
 bool go2rtc_stream_register(const char *stream_id, const char *stream_url,

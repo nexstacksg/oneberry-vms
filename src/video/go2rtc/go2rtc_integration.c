@@ -33,6 +33,7 @@
 #include "video/go2rtc/go2rtc_api.h"
 #include "core/logger.h"
 #include "core/config.h"
+#include "video/stream_profile.h"
 #include "core/url_utils.h"
 #include "core/shutdown_coordinator.h"  // For is_shutdown_initiated
 #include "utils/strings.h"
@@ -46,10 +47,6 @@
 
 // Tracking for streams using go2rtc
 #define MAX_TRACKED_STREAMS MAX_STREAMS
-
-// Suffix used by go2rtc_stream.c when registering the low-quality secondary
-// stream as a separate go2rtc source (e.g. "cam1" -> "cam1__low").
-#define GO2RTC_SECONDARY_STREAM_SUFFIX "__low"
 
 typedef struct {
     char stream_name[MAX_STREAM_NAME];
@@ -803,14 +800,14 @@ static void queue_live_view_preload_if_needed(const stream_config_t *config) {
     // [go2rtc] warm_low_streams = false leaves the low stream to be pulled only
     // while somebody watches it.
     if (config->secondary_url[0] != '\0') {
-        char secondary_id[MAX_STREAM_NAME];
-        int written = snprintf(secondary_id, sizeof(secondary_id), "%s%s",
-                               config->name, GO2RTC_SECONDARY_STREAM_SUFFIX);
-        if (written > 0 && written < (int)sizeof(secondary_id) && !g_config.go2rtc_warm_low_streams) {
+        char secondary_id[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
+        bool valid = stream_profile_alias(config->name, PROFILE_SECONDARY,
+                                          secondary_id, sizeof(secondary_id));
+        if (valid && !g_config.go2rtc_warm_low_streams) {
             // go2rtc remembers preloads in its config file: take out the one
             // an earlier run left there
             go2rtc_api_remove_preload_async(secondary_id);
-        } else if (written > 0 && written < (int)sizeof(secondary_id)) {
+        } else if (valid) {
             if (!go2rtc_api_preload_stream_async(secondary_id)) {
                 log_warn("Failed to queue live-view warmup preload for low-quality stream %s",
                          secondary_id);

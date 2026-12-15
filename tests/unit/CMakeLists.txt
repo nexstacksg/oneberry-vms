@@ -142,6 +142,10 @@ add_layer1_test(test_storage_pressure_extended CI_UNIT CI_SANITIZER)
 add_layer1_test(test_signal_safe CI_UNIT CI_SANITIZER)
 target_link_options(test_signal_safe PRIVATE "-Wl,--wrap=write")
 add_layer1_test(test_detection_result_structures CI_UNIT CI_SANITIZER)
+add_layer1_test(test_stream_profile CI_UNIT CI_SANITIZER)
+target_sources(test_stream_profile PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/video/stream_profile.c)
+
 add_layer1_test(test_stream_frame_rate CI_UNIT CI_SANITIZER)
 target_sources(test_stream_frame_rate PRIVATE
     ${CMAKE_SOURCE_DIR}/src/video/stream_frame_rate.c)
@@ -500,6 +504,9 @@ if(ENABLE_GO2RTC)
         FAKE_GO2RTC_PATH="$<TARGET_FILE:fake_go2rtc_server>"
     )
     target_link_options(test_go2rtc_substream_registration PRIVATE
+        "-Wl,--wrap=go2rtc_api_stream_exists"
+        "-Wl,--wrap=go2rtc_api_remove_stream"
+        "-Wl,--wrap=go2rtc_api_delete_preload"
         "-Wl,--wrap=go2rtc_api_add_stream"
         "-Wl,--wrap=go2rtc_api_add_stream_multi"
         "-Wl,--wrap=get_stream_config_by_name"

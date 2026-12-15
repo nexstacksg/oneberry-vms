@@ -1,0 +1,283 @@
+"""Measure synthetic streams through a private relay or a disposable LightNVR backend."""
+import argparse
+import base64
+import configparser
+import json
+import os
+import shutil
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from contextlib import ExitStack
+
+HOST = "127.0.0.1"
+NAMES = ("single", "dual", "dual__low")
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def stop(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=4)
+    except ProcessLookupError:
+        pass
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def launch(stack, cwd, *args):
+    proc = subprocess.Popen(args, cwd=cwd, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    stack.callback(stop, proc)
+    return proc
+
+
+def streams(api):
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://{HOST}:{api}/api/streams", timeout=2) as response:
+        return json.load(response)
+
+
+def relay(stack, cwd, sources):
+    api, rtsp = port(), port()
+    path = cwd / f"{api}.yaml"
+    path.write_text(f'api:\n  listen: "{HOST}:{api}"\nrtsp:\n  listen: "{HOST}:{rtsp}"\n'
+                    'webrtc:\n  listen: ""\nstreams:\n' +
+                    "".join(f"  {n}: {json.dumps(source)}\n" for n, source in sources.items()))
+    proc = launch(stack, cwd, "go2rtc", "-config", str(path))
+    for _ in range(50):
+        if proc.poll() is not None:
+            raise RuntimeError("test relay exited")
+        try:
+            data = streams(api)
+            if set(sources).issubset(data):
+                return proc, api, f"rtsp://{HOST}:{rtsp}"
+        except OSError:
+            pass
+        time.sleep(.1)
+    raise TimeoutError("test relay startup")
+
+
+def sample(proc, api, upstream):
+    info = streams(api)
+    origin = streams(upstream)
+    root = Path(f"/proc/{proc.pid}")
+    ticks = (root / "stat").read_text().split()
+    return dict(cpu=sum(map(int, ticks[13:15])) / os.sysconf("SC_CLK_TCK"),
+                rss_kib=int((root / "statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 1024,
+                fds=len(list((root / "fd").iterdir())),
+                consumers=[len(info[n].get("consumers") or []) for n in NAMES],
+                upstream=[len(origin[n].get("consumers") or []) for n in NAMES],
+                received=sum(p.get("bytes_recv", 0) for n in NAMES for p in info[n].get("producers") or []))
+
+
+def measure(proc, api, upstream, seconds):
+    start = time.monotonic()
+    first = sample(proc, api, upstream)
+    time.sleep(seconds)
+    last = sample(proc, api, upstream)
+    elapsed = time.monotonic() - start
+    last["cpu_pct"] = round(100 * (last.pop("cpu") - first["cpu"]) / elapsed, 2)
+    last["rx_kbps"] = round(.008 * (last.pop("received") - first["received"]) / elapsed)
+    return last
+
+
+def check_secondary(api, url):
+    """Replace, remove and restore the low alias with a live main consumer."""
+    def main_id():
+        return streams(api)["dual"]["producers"][0]["id"]
+
+    original = main_id()
+    for source in ("single", None, "dual__low"):
+        query = {"src": "dual__low"} if not source else {
+            "name": "dual__low", "src": f"{url}/{source}"}
+        request = urllib.request.Request(
+            f"http://{HOST}:{api}/api/streams?" + urllib.parse.urlencode(query),
+            method="PUT" if source else "DELETE")
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=3):
+            pass
+        current = streams(api)
+        if main_id() != original or ("dual__low" in current) != bool(source):
+            raise RuntimeError("relay lifecycle mismatch")
+        if source and current["dual__low"]["producers"][0]["url"] != query["src"]:
+            raise RuntimeError("stale secondary source")
+    print("Secondary replacement, removal and restore kept the main producer ID")
+
+
+def wait_for(check, label, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if check():
+                return
+        except (OSError, KeyError, IndexError):
+            pass
+        time.sleep(.25)
+    raise TimeoutError(label)
+
+
+def probe(path):
+    return json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+        "-show_entries", "stream=codec_type,codec_name,start_time,duration:"
+        "packet=stream_index,pts_time,data_hash", "-of", "json", path]))
+
+
+def inspect_segments(directory, media, audio):
+    for name in NAMES[:2]:
+        # Exclude the open file and the initial partial segment.
+        files = sorted((directory / name).rglob("*.mp4"))[1:-1]
+        if len(files) < 2:
+            raise RuntimeError(f"Too few completed segments for {name}")
+        # Packet order survives remuxing even when HEVC presentation order differs.
+        source = probe(media / f"{name}.mkv")
+        hashes = [p["data_hash"] for p in source["packets"] if p["stream_index"] == 0]
+        if len(set(hashes)) != len(hashes):
+            raise RuntimeError("Fixture packets must identify unique frame positions")
+        position = {digest: i for i, digest in enumerate(hashes)}
+        previous = None
+        breaks = 0
+        for path in files:
+            result = probe(path)
+            tracks = result["streams"]
+            if [t["codec_type"] for t in tracks] != (["video", "audio"] if audio else ["video"]):
+                raise RuntimeError(f"Unexpected tracks for {name}")
+            video = [p for p in result["packets"] if p["stream_index"] == 0]
+            for packet in video:
+                index = position[packet["data_hash"]]
+                if previous is not None and index != (previous + 1) % len(hashes):
+                    breaks += 1
+                previous = index
+            pts = sorted(float(p["pts_time"]) for p in video)
+            gap = max(b - a for a, b in zip(pts, pts[1:]))
+            print(name, "frames", len(pts), "max video PTS step ms", round(gap * 1000, 2),
+                  "tracks", [t["codec_name"] for t in tracks])
+            if audio:
+                start = [float(t["start_time"]) for t in tracks]
+                end = [t0 + float(t["duration"]) for t0, t in zip(start, tracks)]
+                print("absolute A/V start and end differences ms",
+                      round(abs(start[1] - start[0]) * 1000, 2),
+                      round(abs(end[1] - end[0]) * 1000, 2))
+        print(name, "video sequence breaks including segment boundaries", breaks)
+
+
+def run_backend(stack, cwd, upstream, url, disable_audio):
+    # Use a fresh database and random ports. The managed relay uses /go2rtc.
+    cfg = configparser.ConfigParser(inline_comment_prefixes=(";",))
+    cfg.read_string(Path("config/lightnvr-test.ini").read_text().replace("/tmp/lightnvr-test", str(cwd)))
+    web = cfg["web"]
+    web.update({"port": str(port()), "audio_disabled": str(disable_audio).lower()})
+    relay_cfg = cfg["go2rtc"]
+    relay_cfg.update({"binary_path": shutil.which("go2rtc"), "api_port": str(port()),
+                      "rtsp_port": str(port()), "webrtc_port": str(port())})
+    api = relay_cfg["api_port"] + "/go2rtc"
+    ini = cwd / "test.ini"
+    with ini.open("w") as output:
+        cfg.write(output)
+    proc = launch(stack, Path.cwd(), "./build/Debug/bin/lightnvr", "-c", str(ini))
+    auth = base64.b64encode(f'{web["username"]}:{web["password"]}'.encode()).decode()
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def camera(name="", data=None):
+        if proc.poll() is not None:
+            raise RuntimeError("Test backend exited")
+        endpoint = f'http://{HOST}:{web["port"]}/api/streams'
+        req = urllib.request.Request(endpoint + ("/" + name if name else ""),
+                                     data=json.dumps(data).encode() if data else None,
+                                     method=("PUT" if name else "POST") if data else "GET",
+                                     headers={"Authorization": "Basic " + auth,
+                                              "Content-Type": "application/json"})
+        with client.open(req, timeout=10) as response:
+            return json.load(response)
+
+    wait_for(lambda: streams(api) is not None and camera() is not None, "backend startup", 45)
+    for name in NAMES[:2]:
+        camera(data=dict(name=name, url=f"{url}/{name}", record=False, record_audio=True,
+                         enabled=True, streaming_enabled=True, segment_duration=10,
+                         codec="h264" if name == "single" else "h265",
+                         secondary_url=f"{url}/dual__low" if name == "dual" else ""))
+
+    for recording, seconds in ((False, 10), (True, 35)):
+        if recording:
+            for name in NAMES[:2]:
+                camera(name, {"record": True})
+        expected = [1 + int(recording), 1 + int(recording), 1]
+        wait_for(lambda: sample(proc, api, upstream)["consumers"] == expected, "relay consumers")
+        time.sleep(5)
+        last = measure(proc, api, upstream, seconds)
+        print("record", recording, last, flush=True)
+        if last["consumers"] != expected or last["upstream"] != [1, 1, 1]:
+            raise RuntimeError("Unexpected session count")
+
+    inspect_segments(Path(cfg["storage"]["mp4_path"]), cwd / "media", not disable_audio)
+    # Replay the restart-sensitive settings sent unchanged by the Streams form.
+    saved = camera("dual")
+    fields = ("segment_duration", "detection_based_recording", "detection_model",
+              "detection_threshold", "detection_interval", "pre_detection_buffer",
+              "post_detection_buffer", "record", "record_audio", "streaming_enabled")
+    unchanged = {k: saved[k] for k in fields}
+    main = streams(api)["dual"]["producers"][0]
+    for source in ("single", "", "dual__low"):
+        target = f"{url}/{source}" if source else ""
+        camera("dual", dict(unchanged, secondary_url=target))
+
+        def applied():
+            state = streams(api)
+            low = state.get("dual__low")
+            if not target:
+                return low is None
+            return low and low["producers"][0].get("url") == target
+
+        wait_for(applied, "secondary relay update")
+        current = streams(api)["dual"]["producers"][0]
+        if current.get("id") != main["id"] or (camera("dual").get("secondary_url") or "") != target:
+            raise RuntimeError("Secondary edit interrupted main or failed to persist")
+    print("Secondary updates preserved the main producer")
+
+
+def run(backend=False, disable_audio=False):
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        cwd = Path(directory)
+        subprocess.run(["bash", str(Path(__file__).with_name("ingestion-fixtures.sh")),
+                        str(cwd / "media")], check=True)
+        _, upstream, url = relay(stack, cwd, {n: [] for n in NAMES})
+        for name in NAMES:
+            launch(stack, cwd, "ffmpeg", "-v", "error", "-re", "-stream_loop", "-1",
+                   "-i", str(cwd / "media" / f"{name}.mkv"), "-c", "copy",
+                   "-rtsp_transport", "tcp", "-f", "rtsp", f"{url}/{name}")
+        if backend:
+            run_backend(stack, cwd, upstream, url, disable_audio)
+            return
+        proc, api, local = relay(stack, cwd, {n: f"{url}/{n}" for n in NAMES})
+        for index, name in enumerate(("idle", *NAMES)):
+            if name == "dual__low":
+                check_secondary(api, url)
+            if index:
+                launch(stack, cwd, "ffmpeg", "-v", "error", "-rtsp_transport", "tcp",
+                       "-i", f"{local}/{name}", "-map", "0", "-c", "copy", "-f", "null", "-")
+                time.sleep(4)
+            last = measure(proc, api, upstream, 5)
+            print(name, last, flush=True)
+            expected = [int(i < index) for i in range(len(NAMES))]
+            if last["consumers"] != expected or last["upstream"] != expected:
+                raise RuntimeError("unexpected session count")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backend", action="store_true", help="run in a disposable Compose container")
+    parser.add_argument("--disable-audio", action="store_true", help="check global audio suppression with --backend")
+    options = parser.parse_args()
+    if options.disable_audio and not options.backend:
+        parser.error("--disable-audio requires --backend")
+    run(options.backend, options.disable_audio)
