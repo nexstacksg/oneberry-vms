@@ -15,7 +15,7 @@ import { ModalProvider } from '../components/preact/UI.jsx';
 import { RecordingsView } from '../components/preact/RecordingsView.jsx';
 import { SettingsView } from '../components/preact/SettingsView.jsx';
 import { SetupWizard } from '../components/preact/SetupWizard.jsx';
-import { StreamsView } from '../components/preact/StreamsView.jsx';
+import { StreamsView } from '../components/preact/streams/StreamsView.jsx';
 import { SystemView } from '../components/preact/SystemView.jsx';
 import { TimelinePage } from '../components/preact/timeline/TimelinePage.jsx';
 import { ToastContainer } from '../components/preact/ToastContainer.jsx';

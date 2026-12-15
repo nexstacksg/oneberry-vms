@@ -4,10 +4,10 @@
  */
 
 import { useState, useRef, useEffect } from 'preact/hooks';
-import { getGo2rtcBaseUrl, getGo2rtcBaseUrlSync } from '../../utils/settings-utils.js';
-import { nowMilliseconds } from '../../utils/date-utils.js';
-import { useI18n } from '../../i18n.js';
-import { Button, Dialog, DialogFooter } from '../ui/index.js';
+import { getGo2rtcBaseUrl, getGo2rtcBaseUrlSync } from '../../../utils/settings-utils.js';
+import { nowMilliseconds } from '../../../utils/date-utils.js';
+import { useI18n } from '../../../i18n.js';
+import { Button, Dialog, DialogFooter } from '../../ui/index.js';
 
 /**
  * ZoneEditor Component

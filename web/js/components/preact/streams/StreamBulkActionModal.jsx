@@ -3,8 +3,8 @@
  * Confirmation modal for bulk disable / bulk delete of streams.
  */
 
-import { useI18n } from '../../i18n.js';
-import { ConfirmDialog } from '../ui/index.js';
+import { useI18n } from '../../../i18n.js';
+import { ConfirmDialog } from '../../ui/index.js';
 
 /**
  * StreamBulkActionModal component

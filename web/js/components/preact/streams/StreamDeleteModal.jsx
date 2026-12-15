@@ -4,7 +4,7 @@
  */
 
 import { useState } from "preact/hooks";
-import { useI18n } from "../../i18n.js";
+import { useI18n } from "../../../i18n.js";
 import {
   Badge,
   Button,
@@ -14,7 +14,7 @@ import {
   Icon,
   IconButton,
   Spinner,
-} from "../ui/index.js";
+} from "../../ui/index.js";
 
 /**
  * StreamDeleteModal component

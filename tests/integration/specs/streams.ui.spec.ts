@@ -422,4 +422,31 @@ test.describe('Streams Page @ui @streams', () => {
       await page.screenshot({ path: 'test-results/streams-buttons.png' });
     });
   });
+
+  test.describe('Bulk selection', () => {
+    test('bulk selection drops cameras hidden by search', async ({ page }) => {
+      await page.route(/\/api\/streams(?:\?.*)?$/, route => route.fulfill({
+        json: streamSummaryPage([streamSummary('NorthGate'), streamSummary('SouthGate')]),
+      }));
+      await new StreamsPage(page).goto();
+      await page.getByTitle('Table view', { exact: true }).click();
+      await page.getByTitle('Enter selection mode').click();
+      const table = page.locator('#streams-table');
+      await table.locator('thead input[type=checkbox]').check();
+      await expect(table.locator('tbody input:checked')).toHaveCount(2);
+
+      const search = page.getByTestId('streams-search');
+      await search.fill('NorthGate');
+      await expect(table.locator('tbody tr')).toHaveCount(1);
+      await expect(page.getByText('1 selected', { exact: true })).toBeVisible();
+      await search.clear();
+      await expect(table.locator('tbody tr')).toHaveCount(2);
+      await expect(table.locator('tbody input:checked')).toHaveCount(1);
+      await page.getByRole('button', { name: 'Enable selected', exact: true }).click();
+      const dialog = page.getByRole('dialog');
+      await expect(dialog).toContainText('NorthGate');
+      await expect(dialog).not.toContainText('SouthGate');
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+    });
+  });
 });

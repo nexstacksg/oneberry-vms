@@ -3,9 +3,9 @@
  * Shows fleet summary, per-stream health cards with sparklines
  */
 import { useState } from 'preact/hooks';
-import { useQuery } from '../../query-client.js';
-import { useI18n } from '../../i18n.js';
-import { Sparkline } from './health/Sparkline.jsx';
+import { useQuery } from '../../../../query-client.js';
+import { useI18n } from '../../../../i18n.js';
+import { Sparkline } from './Sparkline.jsx';
 
 function StatusBadge({ status }) {
     const colors = {
