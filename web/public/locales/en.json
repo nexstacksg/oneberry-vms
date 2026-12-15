@@ -795,6 +795,7 @@
   "streams.disableSelected": "Disable selected",
   "streams.deleteSelected": "Delete selected",
   "streams.selectAll": "Select all",
+  "streams.selectRangeHint": "Shift+click selects a range",
   "streams.resolution": "Resolution",
   "streams.fps": "FPS",
   "streams.recording": "Recording",

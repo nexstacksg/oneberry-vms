@@ -448,5 +448,31 @@ test.describe('Streams Page @ui @streams', () => {
       await expect(dialog).not.toContainText('SouthGate');
       await dialog.getByRole('button', { name: 'Cancel' }).click();
     });
+
+    for (const view of ['Grid view', 'Table view']) {
+      test(`Shift+click selects a range in ${view.toLowerCase()}`, async ({ page }) => {
+        const names = ['Cam1', 'Cam2', 'Cam3', 'Cam4', 'Cam5'];
+        await page.route(/\/api\/streams(?:\?.*)?$/, route => route.fulfill({
+          json: streamSummaryPage(names.map(name => streamSummary(name))),
+        }));
+        await new StreamsPage(page).goto();
+        await page.getByTitle(view, { exact: true }).click();
+        await page.getByTitle('Enter selection mode').click();
+        const panel = page.locator('#streams-panel');
+        const camera = (name: string) => panel.getByText(name, { exact: true });
+        const picked = panel.getByRole('checkbox', { name: /^Select Cam/, checked: true });
+
+        await camera('Cam2').click();
+        await camera('Cam4').click({ modifiers: ['Shift'] });
+        await expect(picked).toHaveCount(3);
+        // Same start, shorter range
+        await camera('Cam3').click({ modifiers: ['Shift'] });
+        await expect(picked).toHaveCount(2);
+        await panel.getByLabel('Select all', { exact: true }).first().click();
+        await expect(picked).toHaveCount(5);
+        await page.keyboard.press('Escape');
+        await expect(panel.getByRole('checkbox')).toHaveCount(0);
+      });
+    }
   });
 });

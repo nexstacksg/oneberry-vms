@@ -15,7 +15,7 @@ export function StreamsTable({
   sortDirection,
   selectionMode,
   selectedStreams,
-  toggleSelect,
+  selectStream,
   expandedStreams,
   toggleStreamExpand,
   getStreamStatusMeta,
@@ -28,7 +28,7 @@ export function StreamsTable({
       <table id="streams-table" className="min-w-full divide-y divide-border">
         <thead className="bg-muted">
           <tr>
-            {actions.canModifyStreams && selectionMode && (
+            {selectionMode && (
               <th className="w-8 px-3 py-3">
                 <input
                   type="checkbox"
@@ -69,7 +69,7 @@ export function StreamsTable({
         <tbody className="bg-card divide-y divide-border">
           {isSearchingStreams && visibleStreams.length === 0 && (
             <tr>
-              <td colSpan={(actions.canModifyStreams && selectionMode ? 1 : 0) + 8} className="text-sm text-muted-foreground" style={{ padding: '2.5rem 1.5rem', textAlign: 'center' }} data-testid="streams-search-empty">
+              <td colSpan={selectionMode ? 9 : 8} className="text-sm text-muted-foreground" style={{ padding: '2.5rem 1.5rem', textAlign: 'center' }} data-testid="streams-search-empty">
                 No cameras match "{streamSearch.trim()}".{' '}
                 <button type="button" className="font-medium text-primary hover:underline" onClick={() => setStreamSearch('')}>Clear search</button>
               </td>
@@ -81,15 +81,19 @@ export function StreamsTable({
 
             return (
               <Fragment key={stream.name}>
-                <tr className="hover:bg-muted/50 cursor-pointer" onClick={() => toggleStreamExpand(stream.name)}>
-                  {/* Bulk-select checkbox — only in selection mode */}
-                  {actions.canModifyStreams && selectionMode && (
-                    <td className="w-8 px-3 py-4" onClick={e => e.stopPropagation()}>
+                <tr
+                  className={`cursor-pointer ${selectedStreams.has(stream.name) ? 'bg-primary/10' : 'hover:bg-muted/50'} ${selectionMode ? 'select-none' : ''}`}
+                  onClick={(event) => (selectionMode ? selectStream(event, stream.name) : toggleStreamExpand(stream.name))}
+                >
+                  {/* Bulk-select checkbox — only in selection mode. No handler:
+                      its click reaches the row, which selects */}
+                  {selectionMode && (
+                    <td className="w-8 px-3 py-4">
                       <input
                         type="checkbox"
                         className="checkbox checkbox-sm"
                         checked={selectedStreams.has(stream.name)}
-                        onChange={e => toggleSelect(e, stream.name)}
+                        aria-label={`${t('streams.select')} ${stream.name}`}
                       />
                     </td>
                   )}
@@ -121,8 +125,11 @@ export function StreamsTable({
                       {statusLabel}
                     </span>
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                    <StreamUrl stream={stream} {...urlProps} />
+                  {/* While selecting, the URL and actions are inert: a click there selects the row */}
+                  <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
+                    <div inert={selectionMode}>
+                      <StreamUrl stream={stream} {...urlProps} />
+                    </div>
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap">{stream.width}x{stream.height}</td>
                   <td className="px-6 py-4 whitespace-nowrap">{isPlausibleFps(stream.fps) ? stream.fps : '–'}</td>
@@ -135,14 +142,16 @@ export function StreamsTable({
                         : ` (${t('streams.detection')})`)
                       : ''}
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                    <StreamActions stream={stream} {...actions} />
+                  <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
+                    <div inert={selectionMode} className={selectionMode ? 'opacity-40' : ''}>
+                      <StreamActions stream={stream} {...actions} />
+                    </div>
                   </td>
                 </tr>
                 {/* Expandable detail row */}
                 {isExpanded && (
                   <tr className="bg-muted/30">
-                    <td colSpan={actions.canModifyStreams && selectionMode ? 9 : 8} className="px-6 py-3">
+                    <td colSpan={selectionMode ? 9 : 8} className="px-6 py-3">
                       <div className="flex flex-wrap gap-4 text-sm">
                         {/* Enabled */}
                         <div className="flex items-center gap-1.5">

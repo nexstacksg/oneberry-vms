@@ -1,5 +1,5 @@
 import { useI18n } from '../../../../i18n.js';
-import { Button, Icon } from '../../../ui/index.js';
+import { Button, Checkbox, Icon } from '../../../ui/index.js';
 
 export function StreamsToolbar({
   canModifyStreams,
@@ -9,6 +9,7 @@ export function StreamsToolbar({
   handleBulkEnable,
   handleBulkDisable,
   handleBulkDelete,
+  toggleSelectAll,
   enterSelectionMode,
   exitSelectionMode,
   isSearchingStreams,
@@ -117,6 +118,9 @@ export function StreamsToolbar({
       {/* Bulk action toolbar — opens under the Select button, right above the list */}
       {canModifyStreams && selectionMode && (
         <div className="flex flex-wrap items-center gap-3 px-4 py-2 border-b border-border">
+          <Checkbox label={t('streams.selectAll')} checked={visibleCount > 0 && selectedCount === visibleCount}
+            indeterminate={selectedCount > 0 && selectedCount < visibleCount}
+            disabled={isBulkWorking || visibleCount === 0} onChange={toggleSelectAll} />
           <span className="text-sm text-muted-foreground">
             {selectedCount > 0
               ? t('streams.selectedCount', { count: selectedCount })
@@ -149,8 +153,9 @@ export function StreamsToolbar({
           >
             {isBulkWorking ? t('streams.working') : t('streams.deleteSelected')}
           </button>
+          <span className="ml-auto hidden text-xs text-muted-foreground lg:inline">{t('streams.selectRangeHint')}</span>
           <button
-            className="ml-auto text-sm text-muted-foreground hover:text-foreground transition-colors"
+            className="ml-auto lg:ml-0 text-sm text-muted-foreground hover:text-foreground transition-colors"
             onClick={exitSelectionMode}
           >
             {t('common.cancel')}

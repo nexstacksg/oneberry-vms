@@ -7,7 +7,7 @@ export function StreamCard({
   stream,
   selectionMode,
   selectedStreams,
-  toggleSelect,
+  selectStream,
   expandedStreams,
   toggleStreamExpand,
   getStreamStatusMeta,
@@ -73,19 +73,19 @@ export function StreamCard({
     <article
       className={`rounded-lg border bg-card p-4 shadow-sm transition-all hover:border-primary/30 hover:shadow-md ${
         selectedStreams.has(stream.name) ? 'border-primary ring-2 ring-primary/20' : 'border-border'
-      }`}
-      onClick={() => toggleStreamExpand(stream.name)}
+      } ${selectionMode ? 'cursor-pointer select-none' : ''}`}
+      onClick={(event) => (selectionMode ? selectStream(event, stream.name) : toggleStreamExpand(stream.name))}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex min-w-0 items-center gap-2">
-            {actions.canModifyStreams && selectionMode && (
+            {/* No handler: its click reaches the card, which selects */}
+            {selectionMode && (
               <input
                 type="checkbox"
                 className="checkbox checkbox-sm flex-shrink-0"
                 checked={selectedStreams.has(stream.name)}
-                onClick={(event) => event.stopPropagation()}
-                onChange={(event) => toggleSelect(event, stream.name)}
+                aria-label={`${t('streams.select')} ${stream.name}`}
               />
             )}
             <span
@@ -112,6 +112,7 @@ export function StreamCard({
         </div>
         <button
           type="button"
+          inert={selectionMode}
           className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           aria-label={isExpanded ? 'Collapse stream details' : 'Expand stream details'}
           onClick={(event) => {
@@ -131,7 +132,7 @@ export function StreamCard({
       <div className="mt-4 space-y-3">
         <div>
           <div className="mb-1 text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('common.url')}</div>
-          <div onClick={(event) => event.stopPropagation()}>
+          <div inert={selectionMode} onClick={(event) => event.stopPropagation()}>
             <StreamUrl stream={stream} {...urlProps} fullWidth />
           </div>
         </div>
@@ -172,8 +173,10 @@ export function StreamCard({
       )}
 
       <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-3">
-        <span className="text-xs text-muted-foreground">{isExpanded ? 'Details open' : 'Click for details'}</span>
-        <StreamActions stream={stream} {...actions} compact />
+        <span className="text-xs text-muted-foreground">{isExpanded ? 'Details open' : selectionMode ? '' : 'Click for details'}</span>
+        <div inert={selectionMode} className={selectionMode ? 'opacity-40' : ''}>
+          <StreamActions stream={stream} {...actions} compact />
+        </div>
       </div>
     </article>
   );

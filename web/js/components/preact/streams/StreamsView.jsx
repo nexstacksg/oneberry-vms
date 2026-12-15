@@ -206,7 +206,7 @@ export function StreamsView() {
 
   const {
     selectionMode, enterSelectionMode, exitSelectionMode, selectedStreams,
-    toggleSelect, toggleSelectAll, isBulkWorking, bulkActionModal,
+    selectStream, toggleSelectAll, isBulkWorking, bulkActionModal,
     requestAction, confirmAction, cancelAction
   } = useStreamSelection({ visibleStreams, isSearchingStreams });
 
@@ -332,9 +332,9 @@ export function StreamsView() {
   };
 
   const listProps = {
-    selectionMode,
+    selectionMode: canModifyStreams && selectionMode,
     selectedStreams,
-    toggleSelect,
+    selectStream,
     expandedStreams,
     toggleStreamExpand,
     getStreamStatusMeta,
@@ -433,6 +433,7 @@ export function StreamsView() {
                 handleBulkEnable={() => requestAction('enable')}
                 handleBulkDisable={() => requestAction('disable')}
                 handleBulkDelete={() => requestAction('delete')}
+                toggleSelectAll={toggleSelectAll}
                 enterSelectionMode={enterSelectionMode}
                 exitSelectionMode={exitSelectionMode}
                 isSearchingStreams={isSearchingStreams}
