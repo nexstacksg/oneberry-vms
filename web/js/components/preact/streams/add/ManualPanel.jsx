@@ -5,10 +5,12 @@ import {
   Button,
   Checkbox,
   DialogBody,
+  DialogFooter,
   Field,
   Icon,
   Input,
   PasswordInput,
+  SegmentedControl,
   Select,
 } from '../../../ui/index.js';
 import { DEFAULT_RTSP_PORT, makeCameraName } from '../../../../utils/subnet-scan-utils.js';
@@ -54,7 +56,7 @@ export function ManualPanel({ existingNames, folders, initialHost, initialFolder
     });
     await onCamerasAdded?.([payload.name], folderId);
     setAdded(payload.name);
-    setForm((current) => ({ ...EMPTY_MANUAL, username: current.username }));
+    setForm((current) => ({ ...EMPTY_MANUAL, username: current.username, useUrl: current.useUrl }));
     setAllowUntested(false);
     setNotice('');
   };
@@ -169,13 +171,21 @@ export function ManualPanel({ existingNames, folders, initialHost, initialFolder
   };
 
   return (
-    <DialogBody as="form" onSubmit={submit} data-testid="add-camera-manual-form">
-      <Button variant="ghost" size="sm" class="-ml-2 mb-3" icon={<Icon name="back" />} onClick={onBack} disabled={busy}
-        id="add-camera-back-link">
-        Back to network scan
-      </Button>
+    <form className="flex flex-col flex-1 min-h-0" onSubmit={submit} data-testid="add-camera-manual-form">
+      <DialogBody class="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Button variant="ghost" size="sm" icon={<Icon name="back" />} onClick={onBack} disabled={busy}
+            id="add-camera-back-link">
+            Back to network scan
+          </Button>
+          <SegmentedControl label="Add by" value={form.useUrl ? 'url' : 'address'} disabled={busy}
+            onChange={(value) => { set({ useUrl: value === 'url' }); setNotice(''); }}
+            options={[
+              { value: 'address', label: 'Address' },
+              { value: 'url', label: 'RTSP URL' },
+            ]} />
+        </div>
 
-      <div className="max-w-xl space-y-4">
         {added && (
           <Banner tone="success" data-testid="add-camera-manual-added">
             <span className="font-medium">{added}</span> was added.{' '}
@@ -217,9 +227,6 @@ export function ManualPanel({ existingNames, folders, initialHost, initialFolder
           </Field>
         </div>
 
-        <Checkbox label="Use RTSP URL instead" id="add-camera-use-url" checked={form.useUrl} disabled={busy}
-          onChange={(event) => { set({ useUrl: event.currentTarget.checked }); setNotice(''); }} />
-
         {form.useUrl && hasEmbeddedLogin && (
           <Checkbox label="Replace the login in the URLs with the username and password above" checked={!!form.overrideLogin}
             disabled={busy} onChange={(event) => set({ overrideLogin: event.currentTarget.checked })} />
@@ -246,16 +253,16 @@ export function ManualPanel({ existingNames, folders, initialHost, initialFolder
             )}
           </Banner>
         )}
+      </DialogBody>
 
-        <div className="flex items-center gap-3 pt-1">
-          <Button type="submit" variant="primary" id="add-camera-submit" loading={busy} icon={<Icon name="plus" />} disabled={busy}>
-            {busy ? stage || 'Working…' : allowUntested ? 'Add anyway' : 'Add camera'}
-          </Button>
-          <p className="text-xs text-muted-foreground flex items-center gap-1">
-            <Icon name="shield" size={14} /> Records 24/7 by default; change this in Edit.
-          </p>
-        </div>
-      </div>
-    </DialogBody>
+      <DialogFooter align="between">
+        <p className="text-xs text-muted-foreground flex items-center gap-1">
+          <Icon name="shield" size={14} /> Records 24/7 by default; change this in Edit.
+        </p>
+        <Button type="submit" variant="primary" id="add-camera-submit" loading={busy} icon={<Icon name="plus" />} disabled={busy}>
+          {busy ? stage || 'Working…' : allowUntested ? 'Add anyway' : 'Add camera'}
+        </Button>
+      </DialogFooter>
+    </form>
   );
 }

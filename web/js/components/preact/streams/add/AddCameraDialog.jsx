@@ -43,7 +43,8 @@ export function AddCameraDialog({
   if (!isOpen) return null;
 
   return (
-    <Dialog size="full" id="add-camera-dialog" title="Add Camera" onClose={onClose}
+    // Only the scan results table needs the wide window
+    <Dialog size={view === 'discover' ? 'full' : 'lg'} id="add-camera-dialog" title="Add Camera" onClose={onClose}
       description={view === 'discover'
         ? 'Find ONVIF and RTSP cameras on your network, or enter one by address.'
         : 'Add one camera by its address and login.'}>

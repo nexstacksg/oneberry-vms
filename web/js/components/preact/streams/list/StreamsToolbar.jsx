@@ -1,4 +1,5 @@
 import { useI18n } from '../../../../i18n.js';
+import { Button, Icon } from '../../../ui/index.js';
 
 export function StreamsToolbar({
   canModifyStreams,
@@ -8,6 +9,7 @@ export function StreamsToolbar({
   handleBulkEnable,
   handleBulkDisable,
   handleBulkDelete,
+  enterSelectionMode,
   exitSelectionMode,
   isSearchingStreams,
   visibleCount,
@@ -20,49 +22,6 @@ export function StreamsToolbar({
   const { t } = useI18n();
   return (
     <>
-      {/* Bulk action toolbar — visible in selection mode */}
-      {canModifyStreams && selectionMode && (
-        <div className="flex items-center gap-3 px-4 py-2 border-b border-border">
-          <span className="text-sm text-muted-foreground">
-            {selectedCount > 0
-              ? t('streams.selectedCount', { count: selectedCount })
-              : t('streams.selectStreams')}
-          </span>
-          <button
-            className="px-3 py-1 text-sm rounded border transition-colors disabled:opacity-50"
-            style={{borderColor: 'hsl(var(--success))', color: 'hsl(var(--success))', background: 'transparent'}}
-            onMouseOver={e => e.currentTarget.style.backgroundColor = 'hsl(var(--success) / 0.1)'}
-            onMouseOut={e => e.currentTarget.style.backgroundColor = 'transparent'}
-            disabled={isBulkWorking || selectedCount === 0}
-            onClick={handleBulkEnable}
-          >
-            {isBulkWorking ? t('streams.working') : t('streams.enableSelected')}
-          </button>
-          <button
-            className="px-3 py-1 text-sm rounded border border-input bg-background hover:bg-accent transition-colors disabled:opacity-50"
-            disabled={isBulkWorking || selectedCount === 0}
-            onClick={handleBulkDisable}
-          >
-            {isBulkWorking ? t('streams.working') : t('streams.disableSelected')}
-          </button>
-          <button
-            className="px-3 py-1 text-sm rounded border transition-colors disabled:opacity-50"
-            style={{borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))', background: 'transparent'}}
-            onMouseOver={e => e.currentTarget.style.backgroundColor = 'hsl(var(--danger) / 0.1)'}
-            onMouseOut={e => e.currentTarget.style.backgroundColor = 'transparent'}
-            disabled={isBulkWorking || selectedCount === 0}
-            onClick={handleBulkDelete}
-          >
-            {isBulkWorking ? t('streams.working') : t('streams.deleteSelected')}
-          </button>
-          <button
-            className="ml-auto text-sm text-muted-foreground hover:text-foreground transition-colors"
-            onClick={exitSelectionMode}
-          >
-            {t('common.cancel')}
-          </button>
-        </div>
-      )}
       <div className="flex flex-col gap-3 border-b border-border px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div className="text-sm font-semibold text-foreground" data-testid="streams-count">
@@ -111,41 +70,93 @@ export function StreamsToolbar({
             </button>
           )}
         </div>
-        <div className="inline-flex w-fit rounded-md border border-border bg-muted/30 p-1">
-          <button
-            type="button"
-            className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-sm font-medium transition-colors ${
-              streamsViewMode === 'table'
-                ? 'bg-card text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-            aria-pressed={streamsViewMode === 'table'}
-            onClick={() => setStreamsViewMode('table')}
-            title="Table view"
-          >
-            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16" />
-            </svg>
-            Table
-          </button>
-          <button
-            type="button"
-            className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-sm font-medium transition-colors ${
-              streamsViewMode === 'grid'
-                ? 'bg-card text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-            aria-pressed={streamsViewMode === 'grid'}
-            onClick={() => setStreamsViewMode('grid')}
-            title="Grid view"
-          >
-            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4h7v7H4V4Zm9 0h7v7h-7V4ZM4 13h7v7H4v-7Zm9 0h7v7h-7v-7Z" />
-            </svg>
-            Grid
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canModifyStreams && (
+            <Button variant="ghost" size="sm" icon={<Icon name="select" />} pressed={selectionMode}
+              title={t(selectionMode ? 'recordings.exitSelectionMode' : 'streams.enterSelectionMode')}
+              onClick={selectionMode ? exitSelectionMode : enterSelectionMode}>
+              {t('streams.select')}
+            </Button>
+          )}
+          <div className="inline-flex w-fit rounded-md border border-border bg-muted/30 p-1">
+            <button
+              type="button"
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-sm font-medium transition-colors ${
+                streamsViewMode === 'table'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+              aria-pressed={streamsViewMode === 'table'}
+              onClick={() => setStreamsViewMode('table')}
+              title="Table view"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 6h16M4 12h16M4 18h16" />
+              </svg>
+              Table
+            </button>
+            <button
+              type="button"
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-sm font-medium transition-colors ${
+                streamsViewMode === 'grid'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+              aria-pressed={streamsViewMode === 'grid'}
+              onClick={() => setStreamsViewMode('grid')}
+              title="Grid view"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4h7v7H4V4Zm9 0h7v7h-7V4ZM4 13h7v7H4v-7Zm9 0h7v7h-7v-7Z" />
+              </svg>
+              Grid
+            </button>
+          </div>
         </div>
       </div>
+      {/* Bulk action toolbar — opens under the Select button, right above the list */}
+      {canModifyStreams && selectionMode && (
+        <div className="flex flex-wrap items-center gap-3 px-4 py-2 border-b border-border">
+          <span className="text-sm text-muted-foreground">
+            {selectedCount > 0
+              ? t('streams.selectedCount', { count: selectedCount })
+              : t('streams.selectStreams')}
+          </span>
+          <button
+            className="px-3 py-1 text-sm rounded border transition-colors disabled:opacity-50"
+            style={{borderColor: 'hsl(var(--success))', color: 'hsl(var(--success))', background: 'transparent'}}
+            onMouseOver={e => e.currentTarget.style.backgroundColor = 'hsl(var(--success) / 0.1)'}
+            onMouseOut={e => e.currentTarget.style.backgroundColor = 'transparent'}
+            disabled={isBulkWorking || selectedCount === 0}
+            onClick={handleBulkEnable}
+          >
+            {isBulkWorking ? t('streams.working') : t('streams.enableSelected')}
+          </button>
+          <button
+            className="px-3 py-1 text-sm rounded border border-input bg-background hover:bg-accent transition-colors disabled:opacity-50"
+            disabled={isBulkWorking || selectedCount === 0}
+            onClick={handleBulkDisable}
+          >
+            {isBulkWorking ? t('streams.working') : t('streams.disableSelected')}
+          </button>
+          <button
+            className="px-3 py-1 text-sm rounded border transition-colors disabled:opacity-50"
+            style={{borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))', background: 'transparent'}}
+            onMouseOver={e => e.currentTarget.style.backgroundColor = 'hsl(var(--danger) / 0.1)'}
+            onMouseOut={e => e.currentTarget.style.backgroundColor = 'transparent'}
+            disabled={isBulkWorking || selectedCount === 0}
+            onClick={handleBulkDelete}
+          >
+            {isBulkWorking ? t('streams.working') : t('streams.deleteSelected')}
+          </button>
+          <button
+            className="ml-auto text-sm text-muted-foreground hover:text-foreground transition-colors"
+            onClick={exitSelectionMode}
+          >
+            {t('common.cancel')}
+          </button>
+        </div>
+      )}
     </>
   );
 }

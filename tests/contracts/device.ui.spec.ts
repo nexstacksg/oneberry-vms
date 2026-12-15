@@ -76,7 +76,7 @@ test('Add Camera binds logins to the scan, restores safely and preserves typed U
     await page.locator('#add-stream-btn').click();
     await expect(dialog.getByText('Login required', {exact: true})).toBeVisible();
     await dialog.locator('#add-camera-manual-link').click();
-    await dialog.locator('#add-camera-use-url').check();
+    await dialog.getByRole('button', { name: 'RTSP URL', exact: true }).click();
     const url = 'rtsp://viewer:own@192.168.1.22/main';
     await dialog.locator('#add-camera-main-url').fill(url);
     await dialog.locator('#add-camera-submit').click();

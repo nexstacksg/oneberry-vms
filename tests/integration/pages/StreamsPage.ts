@@ -158,7 +158,7 @@ export class StreamsPage extends BasePage {
   async addStream(config: { name: string; url: string }): Promise<void> {
     await this.clickAddStream();
     await this.addCameraDialog.locator('#add-camera-manual-link').click();
-    await this.addCameraDialog.locator('#add-camera-use-url').check();
+    await this.addCameraDialog.getByRole('button', { name: 'RTSP URL', exact: true }).click();
     await this.addCameraDialog.locator('#add-camera-manual-name').fill(config.name);
     await this.addCameraDialog.locator('#add-camera-main-url').fill(config.url);
 

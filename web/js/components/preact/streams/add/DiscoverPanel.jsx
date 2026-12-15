@@ -440,7 +440,7 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
           </Button>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-4">
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_7rem] gap-x-6 gap-y-4">
           {mode === 'auto' ? (
             <Field label="Network" htmlFor="add-camera-network" hint={networksError || autoHint}>
               <Select id="add-camera-network" value={networkCidr} disabled={busy || networks === null || scannableNetworks.length === 0}
@@ -474,18 +474,13 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
                 onInput={(event) => setPassword(event.currentTarget.value)} />
             </div>
           </Field>
-        </div>
 
-        <details className="text-sm">
-          <summary className="cursor-pointer text-muted-foreground hover:text-foreground select-none">More options</summary>
-          <div className="mt-3 max-w-xs">
-            <Field label="RTSP port" htmlFor="add-camera-rtsp-port" error={portCheck.valid ? '' : portCheck.error}
-              hint={`Leave empty for ${DEFAULT_RTSP_PORT}`}>
-              <Input id="add-camera-rtsp-port" class="font-mono" inputMode="numeric" placeholder={String(DEFAULT_RTSP_PORT)}
-                value={customPort} disabled={busy} onInput={(event) => setCustomPort(event.currentTarget.value)} />
-            </Field>
-          </div>
-        </details>
+          <Field label="RTSP port" htmlFor="add-camera-rtsp-port" error={portCheck.valid ? '' : 'Use 1–65535'}
+            hint={`Default ${DEFAULT_RTSP_PORT}`}>
+            <Input id="add-camera-rtsp-port" class="font-mono" inputMode="numeric" placeholder={String(DEFAULT_RTSP_PORT)}
+              value={customPort} disabled={busy} onInput={(event) => setCustomPort(event.currentTarget.value)} />
+          </Field>
+        </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center gap-3">
           {scanning ? (

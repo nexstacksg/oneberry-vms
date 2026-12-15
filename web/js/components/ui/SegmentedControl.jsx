@@ -3,9 +3,10 @@ import { cx } from './cx.js';
 /**
  * SegmentedControl: pick one of a few options (protocol, grid size, date
  * range). Options are { value, label, href?, title? }; an option with href
- * renders as a link (for options that are separate pages).
+ * renders as a link (for options that are separate pages). disabled applies to
+ * every button option.
  */
-export function SegmentedControl({ options, value, onChange, label, className, class: klass }) {
+export function SegmentedControl({ options, value, onChange, label, disabled = false, className, class: klass }) {
   return (
     <div role="group" aria-label={label} class={cx('segmented', klass, className)}>
       {options.map((option) => {
@@ -23,6 +24,7 @@ export function SegmentedControl({ options, value, onChange, label, className, c
             type="button"
             class="segmented-item"
             aria-pressed={selected}
+            disabled={disabled}
             title={option.title}
             onClick={() => !selected && onChange?.(option.value)}
           >

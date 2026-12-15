@@ -390,6 +390,11 @@
   color: hsl(var(--foreground));
 }
 
+.segmented-item:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .segmented-item[aria-pressed="true"],
 .segmented-item[aria-selected="true"],
 .segmented-item[aria-current="page"],
