@@ -1,19 +1,20 @@
 /**
  * Stream Configuration Modal Component
- * Expanded, responsive modal with accordion sections for stream configuration
+ * Camera settings in fixed tabs. The window keeps one height and only the
+ * open tab scrolls. Values live in useStreamForm, so switching tabs keeps them.
  */
 
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { ZoneEditor } from '../ZoneEditor.jsx';
 import { useI18n } from '../../../../i18n.js';
 import { showStatusMessage } from '../../ToastContainer.jsx';
-import { BasicSettings } from './BasicSettings.jsx';
-import { DetectionSettings } from './DetectionSettings.jsx';
-import { RetentionSettings } from './RetentionSettings.jsx';
+import { Button, Dialog, DialogBody, DialogFooter, EmptyState, Tabs } from '../../../ui/index.js';
+import { GeneralSettings } from './GeneralSettings.jsx';
 import { RecordingSettings } from './RecordingSettings.jsx';
+import { DetectionSettings } from './DetectionSettings.jsx';
 import { DetectionZoneSettings } from './DetectionZoneSettings.jsx';
-import { MotionRecordingSettings } from './MotionRecordingSettings.jsx';
-import { PTZSettings } from './PTZSettings.jsx';
+import { OnvifSettings } from './OnvifSettings.jsx';
+import { VideoSettings } from './VideoSettings.jsx';
 import { AdvancedSettings } from './AdvancedSettings.jsx';
 
 /**
@@ -24,8 +25,6 @@ export function StreamConfigModal({
   isCloning = false,
   currentStream,
   detectionModels,
-  expandedSections,
-  onToggleSection,
   onInputChange,
   onThresholdChange,
   onTestUrl,
@@ -44,6 +43,7 @@ export function StreamConfigModal({
   locationCatalog = { buildings: [] }
 }) {
   const { t } = useI18n();
+  const [tab, setTab] = useState('general');
   const [showZoneEditor, setShowZoneEditor] = useState(false);
   const [detectionZones, setDetectionZones] = useState(currentStream.detectionZones || []);
 
@@ -130,8 +130,103 @@ export function StreamConfigModal({
     onInputChange({ target: { name: 'detectionZones', value: zones } });
   };
 
+  const handleSave = (event) => {
+    // Show the required fields when one is missing; saving reports the error
+    if (!String(currentStream.name || '').trim() || !String(currentStream.url || '').trim()) setTab('general');
+    onSave(event);
+  };
+
+  const tabs = [
+    { value: 'general', label: t('settings.tab.general') },
+    { value: 'recording', label: t('streams.recording') },
+    { value: 'detection', label: t('streams.detection') },
+    { value: 'onvif', label: 'ONVIF' },
+    { value: 'advanced', label: t('streamsConfig.tabAdvanced') },
+  ];
+
   return (
     <>
+      {/* Escape must not throw away edits */}
+      <Dialog size="2xl" id="stream-modal" class="h-[min(48rem,94vh)]" onClose={onClose} closeOnEscape={false}
+        title={isEditing ? t('streams.editStream') : isCloning ? t('streams.cloneStream') : t('streams.addStream')}
+        description={t('streamsConfig.subtitle')}>
+        <Tabs class="!flex-nowrap flex-shrink-0 overflow-x-auto px-3 pt-2" label={t('streams.editStream')}
+          items={tabs} value={tab} onChange={setTab} />
+
+        {/* Keyed by tab, so each one opens scrolled to the top */}
+        <DialogBody key={tab} as="form" id="stream-form" class="space-y-5" role="tabpanel"
+          aria-label={tabs.find((item) => item.value === tab).label} onSubmit={(event) => event.preventDefault()}>
+          {tab === 'general' && (
+            <GeneralSettings
+              isEditing={isEditing}
+              currentStream={currentStream}
+              onInputChange={onInputChange}
+              onTestUrl={onTestUrl}
+              urlProbe={urlProbe}
+              cameraFolders={cameraFolders}
+              folderId={folderId}
+              onFolderChange={onFolderChange}
+              hideCredentials={hideCredentials}
+              streams={streams}
+              locationCatalog={locationCatalog}
+            />
+          )}
+
+          {tab === 'recording' && (
+            <RecordingSettings currentStream={currentStream} onInputChange={onInputChange} />
+          )}
+
+          {tab === 'detection' && (currentStream.detectionEnabled ? (
+            <>
+              <DetectionSettings
+                currentStream={currentStream}
+                detectionModels={detectionModels}
+                onInputChange={onInputChange}
+                onThresholdChange={onThresholdChange}
+                onRefreshModels={onRefreshModels}
+              />
+              {/* Not when cloning: the camera doesn't exist yet, so zones can't be saved */}
+              {!isCloning && (
+                <DetectionZoneSettings detectionZones={detectionZones} onOpenZoneEditor={() => setShowZoneEditor(true)} />
+              )}
+            </>
+          ) : (
+            <EmptyState icon="eyeOff" title={t('streamsConfig.detectionOff')}
+              action={(
+                <Button onClick={() => onInputChange({ target: { name: 'detectionEnabled', type: 'checkbox', checked: true } })}>
+                  {t('streamsConfig.turnOnDetection')}
+                </Button>
+              )}>
+              {t('streamsConfig.detectionOffHelp')}
+            </EmptyState>
+          ))}
+
+          {tab === 'onvif' && (
+            <OnvifSettings currentStream={currentStream} onInputChange={onInputChange} onTestMotion={onTestMotion} />
+          )}
+
+          {tab === 'advanced' && (
+            <>
+              <VideoSettings
+                currentStream={currentStream}
+                onInputChange={onInputChange}
+                displayAspectRatio={displayAspectRatio}
+                onDisplayAspectRatioChange={onDisplayAspectRatioChange}
+              />
+              <AdvancedSettings currentStream={currentStream} onInputChange={onInputChange} />
+            </>
+          )}
+        </DialogBody>
+
+        <DialogFooter>
+          <Button id="stream-cancel-btn" onClick={onClose}>{t('common.cancel')}</Button>
+          <Button id="stream-save-btn" variant="primary" onClick={handleSave}>
+            {isEditing ? t('streamsConfig.updateStream') : t('streams.addStream')}
+          </Button>
+        </DialogFooter>
+      </Dialog>
+
+      {/* After the settings window, so it is drawn on top */}
       {showZoneEditor && (
         <ZoneEditor
           streamName={currentStream.name}
@@ -140,130 +235,6 @@ export function StreamConfigModal({
           onClose={() => setShowZoneEditor(false)}
         />
       )}
-      <div id="stream-modal" className="stream-config-modal-backdrop">
-        <div className="stream-config-modal-panel">
-          {/* Header */}
-          <div className="stream-config-modal-header">
-            <div className="min-w-0">
-              <h3 className="text-2xl font-bold">{isEditing ? t('streams.editStream') : isCloning ? t('streams.cloneStream') : t('streams.addStream')}</h3>
-              <p className="text-sm text-muted-foreground mt-1">
-                {t('streamsConfig.subtitle')}
-              </p>
-            </div>
-            <button
-              onClick={onClose}
-              className="text-muted-foreground hover:text-foreground transition-colors p-2 rounded-full hover:bg-muted"
-            >
-              <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-
-          {/* Scrollable Content */}
-          <div className="stream-config-modal-body">
-            <form id="stream-form" className="space-y-3">
-
-              <BasicSettings
-                isEditing={isEditing}
-                currentStream={currentStream}
-                expandedSections={expandedSections}
-                onToggleSection={onToggleSection}
-                onInputChange={onInputChange}
-                onTestUrl={onTestUrl}
-                urlProbe={urlProbe}
-                cameraFolders={cameraFolders}
-                folderId={folderId}
-                onFolderChange={onFolderChange}
-                displayAspectRatio={displayAspectRatio}
-                onDisplayAspectRatioChange={onDisplayAspectRatioChange}
-                hideCredentials={hideCredentials}
-                streams={streams}
-                locationCatalog={locationCatalog}
-              />
-
-              <RecordingSettings
-                currentStream={currentStream}
-                expandedSections={expandedSections}
-                onToggleSection={onToggleSection}
-                onInputChange={onInputChange}
-              >
-                {currentStream.detectionEnabled && (
-                  <DetectionSettings
-                    currentStream={currentStream}
-                    detectionModels={detectionModels}
-                    onInputChange={onInputChange}
-                    onThresholdChange={onThresholdChange}
-                    onRefreshModels={onRefreshModels}
-                  />
-                )}
-                <RetentionSettings
-                  currentStream={currentStream}
-                  onInputChange={onInputChange}
-                />
-              </RecordingSettings>
-
-              {/* Detection Zones Section — hidden when cloning (stream doesn't exist yet, so zones can't be saved) */}
-              {currentStream.detectionEnabled && !isCloning && (
-                <DetectionZoneSettings
-                  expandedSections={expandedSections}
-                  onToggleSection={onToggleSection}
-                  detectionZones={detectionZones}
-                  onOpenZoneEditor={() => setShowZoneEditor(true)}
-                />
-              )}
-
-              {currentStream.isOnvif && (
-                <>
-                  <MotionRecordingSettings
-                    currentStream={currentStream}
-                    expandedSections={expandedSections}
-                    onToggleSection={onToggleSection}
-                    onInputChange={onInputChange}
-                    onTestMotion={onTestMotion}
-                  />
-                  <PTZSettings
-                    currentStream={currentStream}
-                    expandedSections={expandedSections}
-                    onToggleSection={onToggleSection}
-                    onInputChange={onInputChange}
-                  />
-                </>
-              )}
-
-              <AdvancedSettings
-                currentStream={currentStream}
-                expandedSections={expandedSections}
-                onToggleSection={onToggleSection}
-                onInputChange={onInputChange}
-              />
-
-            </form>
-          </div>
-
-          {/* Footer */}
-          <div className="stream-config-modal-footer">
-            <div className="stream-config-modal-actions">
-              <button
-                id="stream-cancel-btn"
-                type="button"
-                onClick={onClose}
-                className="px-6 py-2 border border-input rounded-md shadow-sm text-sm font-medium text-foreground bg-background hover:bg-muted transition-colors"
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                id="stream-save-btn"
-                type="button"
-                onClick={onSave}
-                className="btn btn-primary"
-              >
-                {isEditing ? t('streamsConfig.updateStream') : t('streams.addStream')}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
     </>
   );
 }

@@ -91,23 +91,6 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
   const [modalVisible, setModalVisible] = useState(false);
   const [displayAspectRatio, setDisplayAspectRatio] = useState('auto');
   const [savedDisplayAspectRatio, setSavedDisplayAspectRatio] = useState('auto');
-  // Accordion expanded state for StreamConfigModal sections
-  const [expandedSections, setExpandedSections] = useState({
-    basic: true,
-    recording: false,
-    detection: false,
-    zones: false,
-    motion: false,
-    ptz: false,
-    advanced: false
-  });
-
-  const toggleSection = (section) => {
-    setExpandedSections(prev => ({
-      ...prev,
-      [section]: !prev[section]
-    }));
-  };
 
   // Default stream state
   const [currentStream, setCurrentStream] = useState({
@@ -559,8 +542,6 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       isEditing,
       isCloning,
       currentStream,
-      expandedSections,
-      onToggleSection: toggleSection,
       onInputChange: handleInputChange,
       onThresholdChange: handleThresholdChange,
       onTestUrl: testStreamUrl,

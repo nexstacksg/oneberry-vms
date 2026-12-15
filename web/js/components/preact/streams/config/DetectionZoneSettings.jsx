@@ -1,21 +1,14 @@
 import { useI18n } from '../../../../i18n.js';
-import { AccordionSection } from './AccordionSection.jsx';
+import { SettingsSection } from './SettingsSection.jsx';
 
 export function DetectionZoneSettings({
-  expandedSections,
-  onToggleSection,
   detectionZones,
   onOpenZoneEditor
 }) {
   const { t } = useI18n();
 
   return (
-    <AccordionSection
-      title={t('streamsConfig.detectionZones')}
-      isExpanded={expandedSections.zones}
-      onToggle={() => onToggleSection('zones')}
-      badge={t('streamsConfig.optional')}
-    >
+    <SettingsSection title={t('streamsConfig.detectionZones')} badge={t('streamsConfig.optional')}>
       <div className="space-y-4">
         <p className="text-sm text-muted-foreground">
           {t('streamsConfig.detectionZonesHelp')}
@@ -84,6 +77,6 @@ export function DetectionZoneSettings({
           </div>
         </div>
       </div>
-    </AccordionSection>
+    </SettingsSection>
   );
 }

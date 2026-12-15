@@ -1,11 +1,11 @@
 import { useI18n } from '../../../../i18n.js';
+import { SettingsSection } from './SettingsSection.jsx';
 
 export function RetentionSettings({ currentStream, onInputChange }) {
   const { t } = useI18n();
 
   return (
-    <div className="border-t border-border pt-4">
-      <h5 className="text-sm font-semibold mb-3">{t('streamsConfig.retentionPolicy')}</h5>
+    <SettingsSection title={t('streamsConfig.retentionPolicy')}>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div>
           <label htmlFor="retention-days" className="block text-sm font-medium mb-2">
@@ -56,6 +56,6 @@ export function RetentionSettings({ currentStream, onInputChange }) {
           <p className="mt-1 text-xs text-muted-foreground">{t('streamsConfig.maxStorageMbHelp')}</p>
         </div>
       </div>
-    </div>
+    </SettingsSection>
   );
 }

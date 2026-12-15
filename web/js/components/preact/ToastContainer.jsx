@@ -84,7 +84,7 @@ export function ToastContainer() {
   return createPortal(
     <div
       ref={containerRef}
-      className="fixed top-20 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2.5 w-full max-w-[450px] pointer-events-none"
+      className="fixed top-20 left-1/2 -translate-x-1/2 z-[1400] flex flex-col items-center gap-2.5 w-full max-w-[450px] pointer-events-none"
     >
       {toasts.map(toast => {
         const getToastStyles = (type) => {

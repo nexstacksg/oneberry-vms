@@ -1,16 +1,11 @@
 import { useI18n } from '../../../../i18n.js';
-import { AccordionSection } from './AccordionSection.jsx';
+import { SettingsSection } from './SettingsSection.jsx';
 
-export function PTZSettings({ currentStream, expandedSections, onToggleSection, onInputChange }) {
+export function PTZSettings({ currentStream, onInputChange }) {
   const { t } = useI18n();
 
   return (
-    <AccordionSection
-      title={t('live.ptzControl')}
-      isExpanded={expandedSections.ptz}
-      onToggle={() => onToggleSection('ptz')}
-      badge={t('streamsConfig.onvifOnly')}
-    >
+    <SettingsSection title={t('live.ptzControl')}>
       <div className="space-y-4">
         {/* Enable PTZ */}
         <div className="flex items-center space-x-3">
@@ -100,6 +95,6 @@ export function PTZSettings({ currentStream, expandedSections, onToggleSection, 
           </>
         )}
       </div>
-    </AccordionSection>
+    </SettingsSection>
   );
 }

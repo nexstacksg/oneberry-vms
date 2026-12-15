@@ -475,4 +475,31 @@ test.describe('Streams Page @ui @streams', () => {
       });
     }
   });
+
+  test.describe('Camera settings', () => {
+    test('tabs keep one window size and unsaved edits', async ({ page }) => {
+      const stream = { ...streamSummary('NorthGate'), url: 'rtsp://192.168.1.20/main', streaming_enabled: true, priority: 5 };
+      await page.route(/\/api\/streams(?:\?.*)?$/, route => route.fulfill({
+        json: streamSummaryPage([streamSummary('NorthGate')]),
+      }));
+      await page.route('**/api/streams/NorthGate/full', route => route.fulfill({ json: { stream, motion_config: null } }));
+      await page.route('**/api/streams/NorthGate/zones', route => route.fulfill({ json: { zones: [] } }));
+      await new StreamsPage(page).goto();
+      await page.locator('#streams-panel').getByTitle('Edit', { exact: true }).first().click();
+
+      const dialog = page.locator('#stream-modal');
+      await dialog.locator('#stream-tags').fill('outdoor');
+      const height = (await dialog.boundingBox())?.height;
+      for (const name of ['Recording', 'Detection', 'ONVIF', 'Advanced']) {
+        await dialog.getByRole('tab', { name, exact: true }).click();
+        expect((await dialog.boundingBox())?.height).toBe(height);
+      }
+      await dialog.getByRole('tab', { name: 'General', exact: true }).click();
+      await expect(dialog.locator('#stream-tags')).toHaveValue('outdoor');
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+    });
+  });
 });

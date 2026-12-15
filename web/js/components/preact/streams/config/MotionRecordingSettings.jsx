@@ -1,23 +1,16 @@
 import { useI18n } from '../../../../i18n.js';
-import { AccordionSection } from './AccordionSection.jsx';
+import { SettingsSection } from './SettingsSection.jsx';
 import { primaryAccentStyle } from './styles.js';
 
 export function MotionRecordingSettings({
   currentStream,
-  expandedSections,
-  onToggleSection,
   onInputChange,
   onTestMotion
 }) {
   const { t } = useI18n();
 
   return (
-    <AccordionSection
-      title={t('streamsConfig.motionRecordingOnvif')}
-      isExpanded={expandedSections.motion}
-      onToggle={() => onToggleSection('motion')}
-      badge={t('streamsConfig.onvifOnly')}
-    >
+    <SettingsSection title={t('streamsConfig.motionRecordingOnvif')}>
       <div className="space-y-4">
         <div className="flex items-center">
           <label className="flex items-center space-x-2 cursor-pointer">
@@ -142,7 +135,7 @@ export function MotionRecordingSettings({
                 </select>
               </div>
 
-              <div className="flex justify-end pt-2">
+              <div className="md:col-span-2">
                 <button
                   type="button"
                   onClick={onTestMotion}
@@ -156,6 +149,6 @@ export function MotionRecordingSettings({
           </>
         )}
       </div>
-    </AccordionSection>
+    </SettingsSection>
   );
 }

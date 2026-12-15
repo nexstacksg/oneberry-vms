@@ -111,13 +111,13 @@ class StreamsPage {
     if (streamData.record !== undefined) {
       const recordCheckboxes = await this.driver.findElements(By.css(this.streamRecordCheckbox));
       if (recordCheckboxes.length === 0) {
-        // The recording controls live in a collapsed advanced section. New
+        // The recording controls live on the dialog's Recording tab. New
         // streams default to record=true, so no interaction is needed for the
         // common test case.
         if (streamData.record === true) {
           return;
         }
-        throw new Error('Recording checkbox is not visible; expand Recording Settings before changing it');
+        throw new Error('Recording checkbox is not visible; open the Recording tab before changing it');
       }
 
       const recordCheckbox = recordCheckboxes[0];

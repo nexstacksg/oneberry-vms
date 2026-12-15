@@ -1,15 +1,11 @@
 import { useI18n } from '../../../../i18n.js';
-import { AccordionSection } from './AccordionSection.jsx';
+import { SettingsSection } from './SettingsSection.jsx';
 
-export function AdvancedSettings({ currentStream, expandedSections, onToggleSection, onInputChange }) {
+export function AdvancedSettings({ currentStream, onInputChange }) {
   const { t } = useI18n();
 
   return (
-    <AccordionSection
-      title={t('streamsConfig.advancedSettings')}
-      isExpanded={expandedSections.advanced}
-      onToggle={() => onToggleSection('advanced')}
-    >
+    <SettingsSection title={t('streamsConfig.processingSettings')}>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
           <label htmlFor="stream-priority" className="block text-sm font-medium mb-2">
@@ -62,6 +58,6 @@ export function AdvancedSettings({ currentStream, expandedSections, onToggleSect
           <p className="mt-1 text-xs text-muted-foreground">{t('streamsConfig.motionTriggerSourceHelp')}</p>
         </div>
       </div>
-    </AccordionSection>
+    </SettingsSection>
   );
 }

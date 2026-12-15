@@ -1,5 +1,6 @@
 import { useCallback } from 'preact/hooks';
 import { useI18n } from '../../../../i18n.js';
+import { SettingsSection } from './SettingsSection.jsx';
 
 const isCustomApiUrl = (url) =>
   typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'));
@@ -33,8 +34,7 @@ export function DetectionSettings({
   }, [isMotionModel, onInputChange]);
 
   return (
-    <div className="border-t border-border pt-4">
-      <h5 className="text-sm font-semibold mb-3">{t('streamsConfig.aiDetectionSettings')}</h5>
+    <SettingsSection title={t('streamsConfig.aiDetectionSettings')}>
       <div className="space-y-4">
         <div>
           <label htmlFor="stream-detection-model" className="block text-sm font-medium mb-2">
@@ -304,6 +304,6 @@ export function DetectionSettings({
           </div>
         )}
       </div>
-    </div>
+    </SettingsSection>
   );
 }
