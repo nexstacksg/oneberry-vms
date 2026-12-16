@@ -206,6 +206,47 @@ from 190800 to 229552 KiB and retained 21 descriptors. These short runs
 do not establish long-term backend memory stability. Repeat with a release
 build at fleet scale before rollout.
 
+## Rate validation and abrupt restart
+
+Build the debug backend first. Run this in a disposable Linux dev container.
+It generates its own publishers and uses a fresh database and random ports.
+
+```sh
+docker compose -f docker-compose.dev.yml run --rm --no-deps -T dev python3 tests/performance/ingestion-baseline.py --validate
+```
+
+This variant drops every third frame from a 30 Hz source. The resulting
+H.264 file advertises 30 FPS but decodes to 200 frames in ten seconds.
+The two other files have 150 HEVC and 100 H.264 frames. Publishers limit
+RTP packets to 512 bytes to exercise fragmentation. The test compares
+Health with decoded frame counts and compressed video sizes from ffprobe.
+It discards a transition window and averages two consecutive five-second
+windows. Allow less than one FPS error and up to 10% bitrate variation for
+loop timing, keyframe placement and repackaging.
+
+The test sends SIGKILL to the disposable backend process group. Its managed
+relay runs in a separate group and survives. The restarted backend must
+recover all three profiles on the same nondefault RTSP port. The harness
+retains a Linux pidfd to clean up the surviving relay on exit.
+
+The consumer checks require one upstream session per profile throughout
+each measurement. Each profile has a preload and reader. Extra FFmpeg
+decoders add one local connection per profile and legacy recording adds
+one per main. Update the latter expectation when switching the writer to
+subscriptions. The decoders exercise concurrent RTSP reads. Browser
+playback, inference and fleet capacity require separate tests.
+
+On 16 December 2026 the debug backend produced these two-window averages
+in FPS and video kbit/s. Both main recorders completed segments.
+
+| Consumers | Variable H.264 | HEVC main | H.264 secondary |
+| --- | ---: | ---: | ---: |
+| Idle | 20.0 / 5328 | 14.9 / 2736 | 10.0 / 890 |
+| After SIGKILL and restart | 19.9 / 5302 | 15.0 / 2778 | 10.0 / 890 |
+| Decode | 20.0 / 5328 | 14.9 / 2767 | 10.0 / 890 |
+| Decode and record | 20.0 / 5328 | 15.0 / 2778 | 10.0 / 890 |
+| Record | 19.9 / 5301 | 14.9 / 2766 | 10.0 / 890 |
+
 ## Profile recovery
 
 Build the debug backend in the development container and start the simulator

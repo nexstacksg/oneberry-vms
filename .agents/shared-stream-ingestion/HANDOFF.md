@@ -1,6 +1,6 @@
 # Shared stream ingestion handoff
 
-16 December 2026 · Phase 3 telemetry and maintainability pass implemented.
+16 December 2026 · Phase 3 rate and crash recovery checks passed. Phase 4 recording integration is next.
 Recording, detection and Live View still use their existing media paths.
 See the [plan](PLAN.md) for remaining validation and Phase 4 scope.
 
@@ -49,6 +49,10 @@ The simulator produced the expected 25, 15, 10 and 5 FPS rates across seven
 H.264 and HEVC profiles with recording and detection off. Secondary-only,
 single-camera, fleet and simulator-container outages recovered in manual
 checks. The repeatable test covers secondary removal, re-addition and graceful
-VMS restart. Abrupt process-group termination previously timed out on restart.
-Validate crash recovery separately. Before rollout, compare concurrent consumers
-and measure release-build fleet memory, descriptors and queue pressure.
+VMS restart. The [synthetic comparison](../../tests/performance/ingestion.md#rate-validation-and-abrupt-restart)
+reproduced the abrupt restart timeout. A surviving relay bypasses managed
+startup, so process initialization now seeds the configured RTSP port.
+All three profiles recovered after SIGKILL. Rates matched decoded video
+with concurrent FFmpeg reads and legacy recording. Before rollout, check
+actual Live View and inference together and measure release-build fleet
+memory, descriptors and queue pressure.

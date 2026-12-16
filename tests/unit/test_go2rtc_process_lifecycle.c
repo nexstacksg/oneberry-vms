@@ -61,6 +61,7 @@ static void initialize_manager(void) {
 
     TEST_ASSERT_TRUE(go2rtc_process_init(FAKE_GO2RTC_PATH, config_dir, api_port));
     process_initialized = true;
+    TEST_ASSERT_EQUAL_INT(18554, go2rtc_process_get_rtsp_port());
     TEST_ASSERT_TRUE(go2rtc_api_init("localhost", api_port));
     api_initialized = true;
 }

@@ -17,6 +17,11 @@ make_profile() {
         -of compact "$output/$file.mkv"
 }
 
-make_profile single 1280x720 25 aac -c:v libx264
+if [[ ${2:-} == --variable ]]; then
+    # Keep two of every three frames, alternating 33 and 67 ms intervals.
+    make_profile single 1280x720 30 aac -c:v libx264 -vf "select='mod(n+1,3)'" -fps_mode vfr
+else
+    make_profile single 1280x720 25 aac -c:v libx264
+fi
 make_profile dual 1920x1080 15 aac -c:v libx265 -x265-params pools=none:frame-threads=2:log-level=error
 make_profile dual__low 640x360 10 pcm_mulaw -ar 8000 -c:v libx264

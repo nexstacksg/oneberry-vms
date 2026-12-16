@@ -1070,6 +1070,9 @@ bool go2rtc_process_init(const char *binary_path, const char *config_dir, int ap
 
     // Store the configured API port so all runtime checks use the right port
     g_api_port = api_port > 0 ? api_port : 1984;
+    // A responsive relay can survive a VMS crash. Reusing it skips the
+    // managed start path, so profile readers need the configured port here.
+    g_rtsp_port = g_config.go2rtc_rtsp_port > 0 ? g_config.go2rtc_rtsp_port : 8554;
 
     // Reset diagnostic state for this init pass so go2rtc_process_start can
     // render a structured failure log if discovery fails later.

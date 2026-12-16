@@ -13,7 +13,7 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 
 HOST = "127.0.0.1"
 NAMES = ("single", "dual", "dual__low")
@@ -224,7 +224,93 @@ def check_profile_recovery(camera, restart, url):
     print("Recovered", sum(map(len, expected.values())), "profiles after VMS restart")
 
 
-def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False):
+def track_test_relay(stack, proc, binary):
+    # The managed relay has its own process group. Pin its identity before
+    # crashing the parent so cleanup can stop only this test's orphan.
+    for children in Path(f"/proc/{proc.pid}/task").glob("*/children"):
+        for child in children.read_text().split():
+            with suppress(ProcessLookupError, FileNotFoundError):
+                fd = os.pidfd_open(int(child))
+                stack.callback(os.close, fd)
+                if Path(f"/proc/{child}/exe").samefile(binary):
+                    def cleanup():
+                        with suppress(ProcessLookupError):
+                            signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    stack.callback(cleanup)
+                    return
+    raise RuntimeError("Managed test relay missing")
+
+
+def validate_profiles(cwd, camera, proc, api, upstream, rtsp, restart):
+    # Compare one full loop (two consecutive sampler windows) to decoded video.
+    expected = {}
+    for name, count in zip(NAMES, (200, 150, 100)):
+        path = cwd / "media" / f"{name}.mkv"
+        frames = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
+            "-show_entries", "frame=pkt_size,pts", "-of", "json", path]))["frames"]
+        if len(frames) != count or max(int(f["pkt_size"]) for f in frames) <= 512:
+            raise RuntimeError(f"Invalid fixture for {name}")
+        if name == "single":
+            intervals = [b["pts"] - a["pts"] for a, b in zip(frames, frames[1:])]
+            if max(intervals) < 1.5 * min(intervals):
+                raise RuntimeError("Expected variable frame intervals")
+        expected[name] = (count / 10, sum(int(f["pkt_size"]) for f in frames) * 8 / 10)
+
+    def profiles():
+        rows = camera(endpoint="health?sparklines=true")["streams_detail"]
+        data = {row["name"]: row["profiles"] for row in rows}
+        return [data["single"]["main"], data["dual"]["main"], data["dual"]["secondary"]]
+
+    def check(label, consumers):
+        def connected():
+            state = sample(proc, api, upstream)
+            return state["consumers"] == consumers and state["upstream"] == [1, 1, 1]
+
+        wait_for(connected, label + " sessions", 60)
+        wait_for(lambda: all(p["current_fps"] for p in profiles()), label + " rates", 60)
+        previous = profiles()
+        windows = []
+        # Drop the window straddling the consumer change.
+        for _ in range(3):
+            wait_for(lambda: all(p["uptime_seconds"] > old["uptime_seconds"]
+                                 for p, old in zip(profiles(), previous)), label + " sample")
+            current = profiles()
+            if not connected() or any(
+                    p["generation"] != old["generation"] or
+                    not 4 <= p["uptime_seconds"] - old["uptime_seconds"] <= 6 or
+                    not p["current_fps"] or not p["video_bitrate_bps"]
+                    for p, old in zip(current, previous)):
+                raise RuntimeError(label + " interrupted")
+            windows.append(current)
+            previous = current
+        for name, a, b in zip(NAMES, *windows[-2:]):
+            fps, bps = expected[name]
+            measured = (a["current_fps"] + b["current_fps"]) / 2
+            bitrate = (a["video_bitrate_bps"] + b["video_bitrate_bps"]) / 2
+            print(label, name, round(measured, 2), "fps", round(bitrate / 1000), "kbit/s", flush=True)
+            if abs(measured - fps) >= 1 or abs(bitrate / bps - 1) > .1:
+                raise RuntimeError(f"{name} expected {fps} fps and {bps} bit/s")
+
+    check("idle", [2, 2, 2])
+    print("Killing disposable VMS process group", flush=True)
+    proc = restart()
+    check("restart", [2, 2, 2])
+    with ExitStack() as decoders:
+        for name in NAMES:
+            launch(decoders, cwd, "ffmpeg", "-v", "error", "-rtsp_transport", "tcp",
+                   "-i", f"rtsp://{HOST}:{rtsp}/{name}", "-map", "0:v", "-f", "null", "-")
+        check("decode", [3, 3, 3])
+        for name in NAMES[:2]:
+            camera(name, {"record": True})
+        check("decode + recording", [4, 4, 3])
+    check("recording", [3, 3, 2])
+    rows = camera(endpoint="health?sparklines=true")["streams_detail"]
+    if {row["name"] for row in rows if row["recorder_writing"]} != set(NAMES[:2]):
+        raise RuntimeError("Expected both recorders to complete a segment")
+
+
+def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, validate=False):
     # Use a fresh database and random ports. The managed relay uses /go2rtc.
     cfg = configparser.ConfigParser(inline_comment_prefixes=(";",))
     cfg.read_string(Path("config/lightnvr-test.ini").read_text().replace("/tmp/lightnvr-test", str(cwd)))
@@ -254,16 +340,23 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False):
             return json.load(response)
 
     wait_for(lambda: streams(api) is not None and camera() is not None, "backend startup", 45)
-    if recovery:
-        def restart():
-            nonlocal proc
-            # Wait for the managed relay and database to shut down cleanly.
+
+    def restart():
+        nonlocal proc
+        if validate:
+            track_test_relay(stack, proc, relay_cfg["binary_path"])
+            os.killpg(proc.pid, signal.SIGKILL)
+            if proc.wait(timeout=10) != -signal.SIGKILL:
+                raise RuntimeError("Expected abrupt VMS exit")
+        else:
             proc.terminate()
             if proc.wait(timeout=60) != 0:
                 raise RuntimeError("VMS shutdown failed")
-            proc = launch(stack, Path.cwd(), "./build/Debug/bin/lightnvr", "-c", str(ini))
-            wait_for(lambda: streams(api) is not None and camera() is not None, "VMS restart", 60)
+        proc = launch(stack, Path.cwd(), "./build/Debug/bin/lightnvr", "-c", str(ini))
+        wait_for(lambda: streams(api) is not None and camera() is not None, "VMS restart", 60)
+        return proc
 
+    if recovery:
         check_profile_recovery(camera, restart, url)
         return
 
@@ -272,6 +365,10 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False):
                          enabled=True, streaming_enabled=True, segment_duration=10,
                          codec="h264" if name == "single" else "h265",
                          secondary_url=f"{url}/dual__low" if name == "dual" else ""))
+
+    if validate:
+        validate_profiles(cwd, camera, proc, api, upstream, relay_cfg["rtsp_port"], restart)
+        return
 
     for recording, seconds in ((False, int(os.getenv("INGESTION_IDLE_SECONDS", "10"))), (True, 35)):
         if recording:
@@ -343,22 +440,23 @@ def run_readers(stack, cwd, url):
         raise RuntimeError("Secondary removal failed")
 
 
-def run(backend=False, disable_audio=False, readers=False):
+def run(backend=False, disable_audio=False, readers=False, validate=False):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         cwd = Path(directory)
         subprocess.run(["bash", str(Path(__file__).with_name("ingestion-fixtures.sh")),
-                        str(cwd / "media")], check=True)
+                        str(cwd / "media"), *(["--variable"] if validate else [])], check=True)
         _, upstream, url = relay(stack, cwd, {n: [] for n in NAMES})
         for name in NAMES:
             launch(stack, cwd, "ffmpeg", "-v", "error", "-re", "-stream_loop", "-1",
                    "-i", str(cwd / "media" / f"{name}.mkv"), "-c", "copy",
-                   "-rtsp_transport", "tcp", "-f", "rtsp", f"{url}/{name}")
+                   "-rtsp_transport", "tcp", *(["-pkt_size", "512"] if validate else []),
+                   "-f", "rtsp", f"{url}/{name}")
         if readers:
             wait_for(lambda: all(streams(upstream)[n].get("producers") for n in NAMES), "publishers")
             run_readers(stack, cwd, url)
             return
-        if backend:
-            run_backend(stack, cwd, upstream, url, disable_audio)
+        if backend or validate:
+            run_backend(stack, cwd, upstream, url, disable_audio, validate=validate)
             return
         proc, api, local = relay(stack, cwd, {n: f"{url}/{n}" for n in NAMES})
         for index, name in enumerate(("idle", *NAMES)):
@@ -380,6 +478,7 @@ if __name__ == "__main__":
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--readers", action="store_true", help="measure two isolated profile readers")
     modes.add_argument("--recovery", action="store_true", help="verify simulator profiles in a disposable VMS")
+    modes.add_argument("--validate", action="store_true", help="check rates, crash recovery and concurrent consumers")
     modes.add_argument("--backend", action="store_true", help="run in a disposable Compose container")
     parser.add_argument("--disable-audio", action="store_true", help="check global audio suppression with --backend")
     options = parser.parse_args()
@@ -389,4 +488,4 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             run_backend(stack, Path(directory), None, "rtsp://camera-simulator:8554", False, recovery=True)
     else:
-        run(options.backend, options.disable_audio, options.readers)
+        run(options.backend, options.disable_audio, options.readers, options.validate)

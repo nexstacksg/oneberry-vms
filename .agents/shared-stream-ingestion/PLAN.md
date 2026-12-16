@@ -51,7 +51,7 @@ Use these migration rules when switching recording. They describe the target beh
 
 ## 3. Move metadata and Health to the reader
 
-- [ ] Reuse rate validation in `src/video/stream_frame_rate.c`. Validate observed video counts against known frame rates, including fragmented RTP, variable FPS, startup bursts, stalls and reconnects. Use frame parsing where demuxed packets fail to represent video frames accurately.
+- [x] Reuse rate validation in `src/video/stream_frame_rate.c`. Validate observed video counts against known frame rates, including fragmented RTP, variable FPS, startup bursts, stalls and reconnects. Use frame parsing where demuxed packets fail to represent video frames accurately.
 - [x] Adapt `src/telemetry/stream_metrics.c`, `src/web/fleet_health.c` and `src/web/api_handlers_health.c` to take profile measurements exclusively from ingestion for migrated cameras. Preserve independent recorder and detector status. Keep the five-second sampling cadence and continuous per-profile history.
 - [x] Prevent recording, detection, HLS and form defaults from overwriting authoritative profile measurements or metadata. Retain existing paths only for unmigrated sources. Do this before switching Health, even while recording still opens its own input.
 - [x] Define additive per-profile storage and API fields. Reuse camera identity, retain legacy main fields for existing clients and avoid treating old manual values as verified. Test migration, per-camera authorization, deletion, stale values and cache invalidation. Persist changes without writing every live sample to the configuration database.
@@ -64,7 +64,8 @@ Use these migration rules when switching recording. They describe the target beh
 
 - [x] Share profile history, schedule handling, recorder freshness and UUID-based profile reads. See the [interface map](HANDOFF.md).
 - [x] Add a repeatable [graceful VMS restart check](../../tests/performance/ingestion.md#profile-recovery) and focused API, UI and relay checks.
-- [ ] Verify abrupt restart separately and run the consumer combination comparison before rollout.
+- [x] Verify [abrupt restart and concurrent RTSP consumers](../../tests/performance/ingestion.md#rate-validation-and-abrupt-restart) with recording off and on. The nondefault relay port now survives a VMS restart.
+- [ ] Exercise actual Live View and detection together with recording before rollout. The synthetic comparison uses FFmpeg decoders.
 
 ## 4. Integrate recording
 
