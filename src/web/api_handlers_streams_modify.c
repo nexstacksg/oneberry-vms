@@ -51,8 +51,6 @@
 #include "web/api_handlers_camera_display.h"
 #include "utils/yaml_validate.h"
 
-static pthread_mutex_t g_put_stream_update_mutex = PTHREAD_MUTEX_INITIALIZER;
-
 static bool check_stream_write_access(const http_request_t *req,
                                       http_response_t *res,
                                       stream_config_t *config) {
@@ -645,6 +643,7 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
         }
     }
 
+    stream_profiles_refresh(task->config.name);
     log_info("Successfully completed stream update for: %s", task->stream_id);
 
     // Clean up
@@ -664,9 +663,12 @@ static void *put_stream_worker(void *arg) {
         return NULL;
     }
 
-    pthread_mutex_lock(&g_put_stream_update_mutex);
+    if (!stream_update_begin()) {
+        put_stream_task_free(task);
+        return NULL;
+    }
     put_stream_worker_locked(task);  // frees task on every path
-    pthread_mutex_unlock(&g_put_stream_update_mutex);
+    stream_update_end();
     return NULL;
 }
 
@@ -1733,6 +1735,7 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
 
         cJSON_Delete(stream_json);
 
+        stream_profiles_refresh(stream_id);
         if (enable_privacy && !go2rtc_applied) {
             // The saved flag is on (and keeps go2rtc from re-adding the stream),
             // but the camera is still viewable right now. Do not report success;

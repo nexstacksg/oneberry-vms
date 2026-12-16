@@ -84,7 +84,15 @@ def sample(proc, api, upstream):
 def measure(proc, api, upstream, seconds):
     start = time.monotonic()
     first = sample(proc, api, upstream)
-    time.sleep(seconds)
+    remaining = seconds
+    while remaining > 30:
+        time.sleep(30)
+        remaining -= 30
+        current = sample(proc, api, upstream)
+        print("sample", seconds - remaining, current, flush=True)
+        if current["consumers"] != first["consumers"] or current["upstream"] != first["upstream"]:
+            raise RuntimeError("Session count changed during sampling")
+    time.sleep(remaining)
     last = sample(proc, api, upstream)
     elapsed = time.monotonic() - start
     last["cpu_pct"] = round(100 * (last.pop("cpu") - first["cpu"]) / elapsed, 2)
@@ -207,13 +215,15 @@ def run_backend(stack, cwd, upstream, url, disable_audio):
                          codec="h264" if name == "single" else "h265",
                          secondary_url=f"{url}/dual__low" if name == "dual" else ""))
 
-    for recording, seconds in ((False, 10), (True, 35)):
+    for recording, seconds in ((False, int(os.getenv("INGESTION_IDLE_SECONDS", "10"))), (True, 35)):
         if recording:
             for name in NAMES[:2]:
                 camera(name, {"record": True})
-        expected = [1 + int(recording), 1 + int(recording), 1]
+        # Each profile has one relay preload and one ingestion reader.
+        expected = [2 + int(recording), 2 + int(recording), 2]
         wait_for(lambda: sample(proc, api, upstream)["consumers"] == expected, "relay consumers")
         time.sleep(5)
+        print("before", sample(proc, api, upstream), flush=True)
         last = measure(proc, api, upstream, seconds)
         print("record", recording, last, flush=True)
         if last["consumers"] != expected or last["upstream"] != [1, 1, 1]:
@@ -236,7 +246,8 @@ def run_backend(stack, cwd, upstream, url, disable_audio):
             low = state.get("dual__low")
             if not target:
                 return low is None
-            return low and low["producers"][0].get("url") == target
+            return (low and low["producers"][0].get("url") == target
+                    and len(low.get("consumers") or []) == 2)
 
         wait_for(applied, "secondary relay update")
         current = streams(api)["dual"]["producers"][0]
@@ -245,7 +256,36 @@ def run_backend(stack, cwd, upstream, url, disable_audio):
     print("Secondary updates preserved the main producer")
 
 
-def run(backend=False, disable_audio=False):
+def run_readers(stack, cwd, url):
+    # Keep sanitizer quarantine and unrelated backend services out of RSS.
+    binary = cwd / "readers"
+    subprocess.run(["cc", "-O2", "-Iinclude", "-ffunction-sections", "-Wl,--gc-sections",
+                    "tests/performance/ingestion-readers.c", "src/core/url_utils.c",
+                    "src/video/stream_profile.c", "src/video/profile_reader.c",
+                    "src/video/profile_input.c", "src/video/profile_subscription.c",
+                    "-lavformat", "-lavcodec", "-lavutil", "-lpthread", "-o", binary], check=True)
+    proc = subprocess.Popen([binary, str(urllib.parse.urlparse(url).port)],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    stack.callback(stop, proc)
+    if proc.stdout.readline().strip() != "ready":
+        raise RuntimeError("Reader startup failed")
+    root = Path(f"/proc/{proc.pid}")
+    for i in range(1, 7):
+        time.sleep(20)
+        proc.stdin.write("s")
+        proc.stdin.flush()
+        if proc.stdout.readline().strip() != "advancing":
+            raise RuntimeError("Reader stopped advancing or reconnected")
+        rss = int((root / "statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") // 1024
+        print(i * 20, "seconds, RSS KiB", rss, "fds", len(list((root / "fd").iterdir())), flush=True)
+    proc.stdin.write("q")
+    proc.stdin.flush()
+    if proc.wait(timeout=5):
+        raise RuntimeError("Secondary removal failed")
+
+
+def run(backend=False, disable_audio=False, readers=False):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         cwd = Path(directory)
         subprocess.run(["bash", str(Path(__file__).with_name("ingestion-fixtures.sh")),
@@ -255,6 +295,10 @@ def run(backend=False, disable_audio=False):
             launch(stack, cwd, "ffmpeg", "-v", "error", "-re", "-stream_loop", "-1",
                    "-i", str(cwd / "media" / f"{name}.mkv"), "-c", "copy",
                    "-rtsp_transport", "tcp", "-f", "rtsp", f"{url}/{name}")
+        if readers:
+            wait_for(lambda: all(streams(upstream)[n].get("producers") for n in NAMES), "publishers")
+            run_readers(stack, cwd, url)
+            return
         if backend:
             run_backend(stack, cwd, upstream, url, disable_audio)
             return
@@ -275,9 +319,11 @@ def run(backend=False, disable_audio=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", action="store_true", help="run in a disposable Compose container")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--readers", action="store_true", help="measure two isolated profile readers")
+    modes.add_argument("--backend", action="store_true", help="run in a disposable Compose container")
     parser.add_argument("--disable-audio", action="store_true", help="check global audio suppression with --backend")
     options = parser.parse_args()
     if options.disable_audio and not options.backend:
         parser.error("--disable-audio requires --backend")
-    run(options.backend, options.disable_audio)
+    run(options.backend, options.disable_audio, options.readers)

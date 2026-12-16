@@ -26,11 +26,11 @@ Use these migration rules when switching recording. They describe the target beh
 
 ## 2. Implement the profile reader and subscriptions
 
-- [x] Centralize main and secondary alias construction and test desired lifecycle changes in `test_stream_profile`. Runtime reconciliation is pending.
-- [ ] Add small C modules in `src/video/` with matching `include/video/` headers. Key readers by camera identity and role. Separate profile lookup, lifecycle, stats snapshots and subscriptions. Keep credentials out of snapshots, logs and tests.
-- [ ] Open registered local RTSP inputs with interruptible FFmpeg I/O. Discover tracks and publish copied descriptors. Implement independent retries, startup staggering, shutdown and generation changes. Do not create a reader per viewer.
-- [ ] Implement video and optional audio subscriptions, bounded by bytes and duration, with packet references, cancellation, discontinuity and overflow signalling. Keep subscriber work off the reader thread.
-- [ ] Test add, replace, clear and re-add of a secondary while main video continues. Cover repeated reconciliation, blocked reads, failed starts, camera removal during backoff, simultaneous unsubscribe and shutdown.
+- [x] Centralize main and secondary alias construction and test desired lifecycle changes in `test_stream_profile`.
+- [x] Add small C modules in `src/video/` with matching `include/video/` headers. Key readers by camera identity and role. Separate profile lookup, lifecycle, stats snapshots and subscriptions. Keep credentials out of snapshots, logs and tests.
+- [x] Open registered local RTSP inputs with interruptible FFmpeg I/O. Discover tracks and publish copied descriptors. Implement independent retries, startup staggering, shutdown and generation changes. Do not create a reader per viewer.
+- [x] Implement video and optional audio subscriptions, bounded by bytes and duration, with packet references, cancellation, discontinuity and overflow signalling. Keep subscriber work off the reader thread.
+- [x] Test add, replace, clear and re-add of a secondary while main video continues. Cover repeated reconciliation, blocked reads, failed starts, camera removal during backoff, simultaneous unsubscribe and shutdown.
 
 **Exit check** — A dual-profile camera has exactly two ingestion readers with zero subscribers. Removing the secondary leaves one. Secondary faults do not reset main uptime. Long runs without subscribers show bounded memory and descriptor counts.
 

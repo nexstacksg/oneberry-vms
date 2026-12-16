@@ -171,3 +171,37 @@ continuity remains unverified.
   use a configured URL directly when relay recording is disabled or after
   five unsuccessful relay URL lookups with two-second sleeps. This code
   path does not guarantee fallback on a later RTSP read failure.
+
+## Phase 2 reader checks on 16 December 2026
+
+The standalone probe compiles the reader modules with optimization and
+samples two real RTSP inputs with zero subscribers. Run it inside the dev
+container. Use a disposable backend for the second command.
+
+```bash
+docker compose -f docker-compose.dev.yml exec -T dev python3 tests/performance/ingestion-baseline.py --readers
+docker compose -f docker-compose.dev.yml run --rm -T -e INGESTION_IDLE_SECONDS=180 dev python3 tests/performance/ingestion-baseline.py --backend
+```
+
+All six 20-second samples of the standalone process showed 37,620 KiB RSS
+and five descriptors. Both packet counters advanced with unchanged session
+start times. Clearing the secondary removed its snapshot and kept the main
+start time. The unit tests inject secondary open failures, blocked reads,
+format changes and concurrent shutdown.
+
+| Debug backend | Window | CPU | RSS KiB at end | FDs | Relay consumers | Origin sessions |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Recording off | 180 s | 5.11% | 567964 | 21 | 2/2/2 | 1/1/1 |
+| Recording on | 35 s | 9.24% | 636924 | 27 | 3/3/2 | 1/1/1 |
+
+Each profile had one preload and one reader. Legacy recording added one
+local connection to each main. Both sampled recordings had zero video
+sequence breaks. Secondary replacement, removal and restoration preserved
+the main producer ID. The restored secondary had two local consumers.
+
+The full debug process includes ASan, UBSan and other services. During the
+180-second idle window RSS grew from 485508 to 567964 KiB. With
+`ASAN_OPTIONS=quarantine_size_mb=16`, a separate 210-second idle run grew
+from 190800 to 229552 KiB and retained 21 descriptors. These short runs
+do not establish long-term backend memory stability. Repeat with a release
+build at fleet scale before rollout.

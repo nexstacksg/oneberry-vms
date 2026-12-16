@@ -1255,6 +1255,11 @@ int main(int argc, char *argv[]) {
 
     // Initialize FFmpeg streaming backend
     init_transcoding_backend();
+    #ifdef USE_GO2RTC
+    if (config.go2rtc_enabled) {
+        stream_profiles_start(go2rtc_process_get_rtsp_port());
+    }
+    #endif
 
     // Initialize timestamp trackers
     init_timestamp_trackers();
@@ -1862,6 +1867,7 @@ cleanup:
         // This includes stopping the health monitor thread which can block
         #ifdef USE_GO2RTC
         log_info("Cleaning up go2rtc integration...");
+        stream_profiles_stop();
         go2rtc_integration_cleanup();
         #endif
 

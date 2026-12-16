@@ -14,6 +14,7 @@
 #include <limits.h>
 
 #include "video/stream_manager.h"
+#include "video/profile_reader.h"
 #include "core/logger.h"
 #include "core/config.h"
 #include "utils/strings.h"
@@ -88,6 +89,59 @@ static const char* recording_mode_to_string(recording_mode_t mode) {
 static stream_t *streams = NULL;
 static int streams_capacity = 0;  // actual allocated slot count
 static bool initialized = false;
+
+static pthread_mutex_t update_mutex = PTHREAD_MUTEX_INITIALIZER;
+static bool accepting_updates;
+
+bool stream_update_begin(void) {
+    pthread_mutex_lock(&update_mutex);
+    if (accepting_updates) return true;
+    pthread_mutex_unlock(&update_mutex);
+    return false;
+}
+
+void stream_update_end(void) {
+    pthread_mutex_unlock(&update_mutex);
+}
+
+static pthread_mutex_t profiles_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int profiles_port;
+
+void stream_profiles_start(int relay_port) {
+    pthread_mutex_lock(&profiles_mutex);
+    profiles_port = relay_port;
+    for (int i = 0; i < streams_capacity; i++) {
+        const stream_config_t *config = &streams[i].config;
+        if (config->name[0] && !profile_reconcile(config, profiles_port)) {
+            log_warn("Could not start all profile readers for slot %d", i);
+        }
+    }
+    pthread_mutex_unlock(&profiles_mutex);
+}
+
+void stream_profiles_refresh(const char *name) {
+    // Re-read the committed row so a queued PUT cannot undo a privacy toggle.
+    pthread_mutex_lock(&profiles_mutex);
+    stream_config_t config;
+    if (profiles_port && get_stream_config_by_name(name, &config) == 0 &&
+        !profile_reconcile(&config, profiles_port)) {
+        log_warn("Could not reconcile all profile readers");
+    }
+    pthread_mutex_unlock(&profiles_mutex);
+}
+
+void stream_profiles_stop(void) {
+    // Drain an in-flight PUT before tearing down relay and stream handles.
+    // Queued workers must not acquire a handle after this point.
+    pthread_mutex_lock(&update_mutex);
+    accepting_updates = false;
+    pthread_mutex_unlock(&update_mutex);
+
+    pthread_mutex_lock(&profiles_mutex);
+    profiles_port = 0;
+    profile_shutdown();
+    pthread_mutex_unlock(&profiles_mutex);
+}
 
 // The stream array is allocated once for MAX_STREAMS cameras and never moved:
 // stream handles are pointers into it and each slot holds a mutex that other
@@ -330,6 +384,9 @@ int init_stream_manager(int max_streams) {
         schedule_monitor_running = false;
     }
 
+    pthread_mutex_lock(&update_mutex);
+    accepting_updates = true;
+    pthread_mutex_unlock(&update_mutex);
     log_info("Stream manager initialized");
     return 0;
 }
@@ -338,6 +395,7 @@ int init_stream_manager(int max_streams) {
  * Shutdown stream manager
  */
 void shutdown_stream_manager(void) {
+    stream_profiles_stop();
     if (!initialized) {
         return;
     }
@@ -702,6 +760,7 @@ stream_handle_t add_stream(const stream_config_t *config) {
     // Register stream with go2rtc using the centralized function
     #ifdef USE_GO2RTC
     go2rtc_integration_register_stream(config->name);
+    stream_profiles_refresh(config->name);
     #endif
 
     log_info("Added stream '%s' in slot %d", config->name, slot);
@@ -745,6 +804,10 @@ int remove_stream(stream_handle_t handle) {
     // Note: Database deletion and go2rtc unregistration are handled by the caller
     // (handle_delete_stream), which persists deletion before clearing this slot
     // and calls go2rtc_integration_unregister_stream() afterwards.
+
+    pthread_mutex_lock(&profiles_mutex);
+    profile_remove(s->config.camera_uuid);
+    pthread_mutex_unlock(&profiles_mutex);
 
     // Clear the stream slot
     pthread_mutex_lock(&s->mutex);

@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "profile_internal.h"
+#include "core/url_utils.h"
+#include <libavutil/time.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VIDEO_TIMEOUT_US 10000000
+static atomic_uint_fast64_t generations;
+
+static int interrupted(void *opaque) {
+    profile_reader_t *reader = opaque;
+    return atomic_load(&reader->stop) || av_gettime_relative() >= reader->deadline_us;
+}
+
+static bool wait_until(profile_reader_t *reader, int64_t until) {
+    struct timespec ts = {.tv_sec = until / 1000000, .tv_nsec = (until % 1000000) * 1000};
+    pthread_mutex_lock(&reader->mutex);
+    while (!atomic_load(&reader->stop)) {
+        if (pthread_cond_timedwait(&reader->wake, &reader->mutex, &ts) != 0) break;
+    }
+    pthread_mutex_unlock(&reader->mutex);
+    return !atomic_load(&reader->stop);
+}
+
+// Force fresh negotiation before dispatching incompatible media.
+static bool compatible(const profile_description_t *desc, const AVStream *s, const AVPacket *pkt) {
+    const AVCodecParameters *p = s->codecpar;
+    for (unsigned i = 0; i < desc->count; i++) {
+        const profile_track_t *track = &desc->tracks[i];
+        if (track->index != s->index) continue;
+        const AVCodecParameters *old = track->codec;
+        size_t size = 0;
+        const uint8_t *extra = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &size);
+        return old->codec_id == p->codec_id && old->width == p->width && old->height == p->height &&
+               old->sample_rate == p->sample_rate && !av_cmp_q(track->time_base, s->time_base) &&
+               old->extradata_size == p->extradata_size &&
+               (!p->extradata_size || !memcmp(old->extradata, p->extradata, p->extradata_size)) &&
+               (!extra || (size == (size_t)old->extradata_size && !memcmp(extra, old->extradata, size)));
+    }
+    return false;
+}
+
+static bool read_session(profile_reader_t *reader, const char *url) {
+    bool advancing = false;
+    AVPacket *packet = av_packet_alloc();
+    AVFormatContext *input = avformat_alloc_context();
+    AVDictionary *options = NULL;
+    if (!input || !packet) goto done;
+    reader->deadline_us = av_gettime_relative() + VIDEO_TIMEOUT_US;
+    input->interrupt_callback = (AVIOInterruptCB){interrupted, reader};
+    av_dict_set(&options, "rtsp_transport", "tcp", 0);
+    av_dict_set(&options, "timeout", "10000000", 0);
+    av_dict_set(&options, "analyzeduration", "2000000", 0);
+    if (avformat_open_input(&input, url, NULL, &options) < 0 ||
+        avformat_find_stream_info(input, NULL) < 0 || interrupted(reader)) goto done;
+
+    profile_description_t *desc = profile_describe(input, atomic_fetch_add(&generations, 1) + 1);
+    if (!desc) goto done;
+    pthread_mutex_lock(&reader->mutex);
+    profile_session(reader, desc);
+    reader->stats.generation = desc->generation;
+    pthread_mutex_unlock(&reader->mutex);
+    reader->deadline_us = av_gettime_relative() + VIDEO_TIMEOUT_US;
+    while (!interrupted(reader) && av_read_frame(input, packet) >= 0) {
+        AVStream *s = input->streams[packet->stream_index];
+        bool audio = s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        if (packet->size > 0 && (audio || s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)) {
+            if (!compatible(desc, s, packet)) break;
+            pthread_mutex_lock(&reader->mutex);
+            if (!audio) {
+                int64_t now = av_gettime_relative();
+                if (!advancing) {
+                    if (reader->stats.video_packets) reader->stats.reconnects++;
+                    reader->stats.first_video_us = now;
+                    advancing = true;
+                }
+                reader->deadline_us = now + VIDEO_TIMEOUT_US;
+                reader->stats.last_video_us = now;
+                reader->stats.video_packets++;
+                reader->stats.video_bytes += packet->size;
+            }
+            profile_publish(reader, packet, audio);
+            pthread_mutex_unlock(&reader->mutex);
+        }
+        av_packet_unref(packet);
+    }
+    pthread_mutex_lock(&reader->mutex);
+    profile_session(reader, NULL);
+    reader->stats.first_video_us = reader->stats.last_video_us = 0;
+    pthread_mutex_unlock(&reader->mutex);
+done:
+    av_dict_free(&options);
+    av_packet_free(&packet);
+    avformat_close_input(&input);
+    return advancing;
+}
+
+void *profile_worker(void *arg) {
+    profile_reader_t *reader = arg;
+    char alias[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
+    char encoded[sizeof(alias) * 3], url[sizeof(encoded) + 32];
+    if (!stream_profile_alias(reader->config.name, reader->role, alias, sizeof(alias))) return NULL;
+    simple_url_escape(alias, encoded, sizeof(encoded));
+    snprintf(url, sizeof(url), "rtsp://127.0.0.1:%d/%s", reader->port, encoded);
+    unsigned seed = (unsigned)reader->start_us;
+    int64_t retry_us = 500000, next = reader->start_us;
+    while (wait_until(reader, next)) {
+        pthread_mutex_lock(&reader->mutex);
+        reader->stats.attempts++;
+        pthread_mutex_unlock(&reader->mutex);
+        if (read_session(reader, url)) retry_us = 500000;
+        next = av_gettime_relative() + retry_us + rand_r(&seed) % 250000;
+        retry_us = FFMIN(retry_us * 2, 15000000);
+    }
+    return NULL;
+}

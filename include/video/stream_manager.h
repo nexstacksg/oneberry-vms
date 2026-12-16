@@ -13,6 +13,16 @@
 #include <time.h>
 #include "core/config.h"
 
+// Serialize detached camera updates against each other and manager teardown.
+// Call stream_update_end only after a successful stream_update_begin.
+bool stream_update_begin(void);
+void stream_update_end(void);
+
+// Start after relay registration and FFmpeg initialization.
+void stream_profiles_start(int relay_port);
+void stream_profiles_refresh(const char *name);
+void stream_profiles_stop(void);
+
 // Stream status enum
 typedef enum {
     STREAM_STATUS_UNKNOWN = 0,

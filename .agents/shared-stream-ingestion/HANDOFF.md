@@ -1,30 +1,45 @@
 # Shared stream ingestion handoff
 
-15 December 2026 · **Phase 1 complete. Start Phase 2.**
+16 December 2026 · **Phase 2 implemented. Phase 3 is next.**
 
-Read the [implementation plan](PLAN.md) for the checklist and migration rules,
-the [design notes](README.md) for architecture, and the
-[backend baseline](../../tests/performance/ingestion.md) for measurements and test commands.
+See the [plan](PLAN.md), [design](README.md) and [performance checks](../../tests/performance/ingestion.md).
+Keep recording and Live View on their existing paths during Phase 3.
 
-## Where to pick up
+## Runtime
 
-[stream_profile.c](../../src/video/stream_profile.c) already builds relay aliases
-and decides which profiles should start, stop or restart. Runtime reconciliation
-is pending. The API and Chromium form checks confirmed that secondary-only edits
-preserve the main producer when recording uses main. Phase 1 also covered
-schedules, audio policy and packet continuity in sampled recordings.
+The [stream manager](../../src/video/stream_manager.c) starts readers after
+go2rtc startup and FFmpeg initialization. It refreshes committed camera rows
+after registration, PUT and privacy changes, removes by UUID and stops all
+workers before relay cleanup. Disabled, private and non-streaming cameras
+have no continuous readers. Direct fallback remains with legacy consumers.
 
-1. Add one interruptible FFmpeg reader per camera UUID and profile role. Read from registered local go2rtc RTSP inputs and retry each profile independently.
-2. Have the [stream manager](../../src/video/stream_manager.c) reconcile readers at startup and after committed camera changes.
-3. Add bounded video and optional audio subscriptions with cancellation, overflow and discontinuity signals.
-4. Verify that a dual-profile camera has two readers with zero subscribers. Clearing the secondary should leave one. Secondary faults must preserve main uptime. Check memory and descriptor counts over a long run.
+Use [profile_snapshot](../../include/video/profile_reader.h) with the camera
+UUID and role. A missing reader returns false. Packet and byte totals span
+reconnects within one reader. First and last video use monotonic microseconds
+and clear on interruption. Check generation and video availability before
+calculating deltas. A replacement reader starts fresh. No API or Health
+handler consumes these counters yet. Phase 3 needs last-known metadata,
+rate validation, history and aggregation.
 
-Keep Live View and recording on their existing paths. Telemetry moves in Phase 3 and recording in Phase 4.
+[Subscriptions](../../include/video/profile_subscription.h) deliver copied
+descriptions and referenced packets. Release every event. Consumers must
+handle gaps and overflow, wait for a usable keyframe and resubscribe after
+replacement closes the old handle. Cancel before joining a blocked consumer,
+then unsubscribe. Only the reader touches its input context.
 
-## Workspace
+## Verification
 
-Phase 1 changes are uncommitted. Preserve the working tree. At handoff, the
-[quickstart](../../quickstart.md) dev services were running. The debug binary
-was rebuilt and tested in isolated containers. The existing backend process
-was left running its previous build. Use disposable containers for tests that
-modify cameras or recordings.
+Build and run CTest as in [quickstart](../../quickstart.md). The focused
+targets are test_stream_profile and test_profile_reader. The performance
+harness has --readers for a standalone dual-profile run and --backend for
+temporary cameras in a disposable Compose container. Separate relay preload
+from ingestion and legacy recording when counting consumers. The shared
+debug binary has been rebuilt. The standalone dual-profile probe held
+37,620 KiB RSS and five descriptors for six samples. Full backend RSS rose
+during both sanitizer runs. Verify release-build memory at fleet scale.
+
+The full suite exposed a race between detached PUT and manager shutdown.
+The manager now waits for an active update and rejects queued workers during
+teardown. The revised API regression passed on rerun. Two SOD executables
+require arguments missing from CTest. The storage target watermark test
+also failed independently on rerun.

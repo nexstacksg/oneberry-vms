@@ -973,16 +973,15 @@ void test_handle_put_stream_normalizes_blank_go2rtc_override(void) {
     req.body_len = sizeof(json_body) - 1;
 
     handle_put_stream(&req, &res);
-    /* Clearing an override restarts go2rtc and includes a 500 ms settling
-     * delay in the detached worker. Keep the stream manager alive until that
-     * worker has completed its restart/start path. */
-    usleep(1200000);
-
+    // Wait only for the commit, then exercise shutdown during the worker's
+    // relay restart. Teardown must wait until it releases the stream handle.
     stream_config_t got;
-    TEST_ASSERT_EQUAL_INT(
-        0, get_stream_config_by_name("cam_g2r_blank_put", &got));
+    for (int attempt = 0; attempt < 200; attempt++) {
+        TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("cam_g2r_blank_put", &got));
+        if (!got.go2rtc_source_override[0]) break;
+        usleep(10000);
+    }
     TEST_ASSERT_EQUAL_STRING("", got.go2rtc_source_override);
-
     http_response_free(&res);
     shutdown_stream_manager();
     shutdown_stream_state_manager();

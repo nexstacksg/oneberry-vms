@@ -146,6 +146,12 @@ add_layer1_test(test_stream_profile CI_UNIT CI_SANITIZER)
 target_sources(test_stream_profile PRIVATE
     ${CMAKE_SOURCE_DIR}/src/video/stream_profile.c)
 
+add_layer3_test(test_profile_reader CI_UNIT CI_SANITIZER)
+target_link_options(test_profile_reader PRIVATE
+    "-Wl,--wrap=avformat_open_input" "-Wl,--wrap=avformat_find_stream_info"
+    "-Wl,--wrap=av_read_frame" "-Wl,--wrap=avformat_close_input")
+set_tests_properties(test_profile_reader PROPERTIES TIMEOUT 15)
+
 add_layer1_test(test_stream_frame_rate CI_UNIT CI_SANITIZER)
 target_sources(test_stream_frame_rate PRIVATE
     ${CMAKE_SOURCE_DIR}/src/video/stream_frame_rate.c)

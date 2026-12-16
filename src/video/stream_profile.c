@@ -22,7 +22,7 @@ bool stream_profile_alias(const char *name, stream_profile_role_t role,
 }
 
 static bool desired(const stream_config_t *config, stream_profile_role_t role) {
-    if (!config || !config->enabled || !config->streaming_enabled) {
+    if (!config || !config->enabled || config->privacy_mode || !config->streaming_enabled) {
         return false;
     }
     if (role == PROFILE_MAIN) {
