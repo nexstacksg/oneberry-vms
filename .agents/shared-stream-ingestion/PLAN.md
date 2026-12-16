@@ -34,6 +34,21 @@ Use these migration rules when switching recording. They describe the target beh
 
 **Exit check** — A dual-profile camera has exactly two ingestion readers with zero subscribers. Removing the secondary leaves one. Secondary faults do not reset main uptime. Long runs without subscribers show bounded memory and descriptor counts.
 
+## 2.5. Build the virtual camera simulator
+
+[Design, proposed fleet and acceptance checks](SIMULATOR.md) · Planned before Phase 3
+
+- [ ] **2.5.1** Add an optional development Compose service with its own go2rtc instance and independent lifecycle.
+- [ ] **2.5.2** Prepare and cache video files once. Loop each profile in real time through FFmpeg without continuous transcoding.
+- [ ] **2.5.3** Define four cameras in YAML with stable RTSP paths, main-only and dual profiles, H.264, H.265, audio and video-only coverage.
+- [ ] **2.5.4** Generate labelled test patterns with frame numbers and media time. Document source attribution and provide offline fallbacks.
+- [ ] **2.5.5** Build a local control panel with publisher state, expected settings, copyable URLs and start, stop and restart controls.
+- [ ] **2.5.6** Exercise individual profile loss, camera reboot, whole-origin outage and recovery independently of the VMS.
+- [ ] **2.5.7** Support manual setup and optional repeatable registration through the existing Streams API. Default recording to off.
+- [ ] **2.5.8** Automate smoke and recovery checks, document verified commands in quickstart.md and capture the baseline for Phase 3.
+
+**Exit check** — From a fresh setup, verify all configured RTSP profiles across loop boundaries. Stop and restore a secondary while main video advances without a session reset. Restart the VMS and simulator separately, verify recovery and confirm the default dev workflow still works with the simulator disabled.
+
 ## 3. Move metadata and Health to the reader
 
 - [ ] Reuse rate validation in `src/video/stream_frame_rate.c`. Validate observed video counts against known frame rates, including fragmented RTP, variable FPS, startup bursts, stalls and reconnects. Use frame parsing where demuxed packets fail to represent video frames accurately.

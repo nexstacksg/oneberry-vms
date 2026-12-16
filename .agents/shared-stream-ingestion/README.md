@@ -2,6 +2,8 @@
 
 Design agreed on 15 December 2026 · [Implementation plan](PLAN.md)
 
+**Next step** · [Phase 2.5 — Virtual camera simulator](SIMULATOR.md). Phase 2 readers are implemented. Before moving Health to those readers, build a repeatable local source of RTSP video with known frame rates and independently controllable failures.
+
 ## Decision
 
 Run one continuous FFmpeg reader per configured source profile of each enabled, streaming camera. The main profile follows the primary URL. **Adding a secondary URL starts a second reader. Clearing that URL stops it.** An unreachable secondary stays configured and retries independently. Viewer count, recording schedules, detection and an open Health tab have no bearing on reader lifetime.
