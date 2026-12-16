@@ -2523,6 +2523,32 @@ static const char migration_9007_up[] =
 static const char migration_9007_down[] =
     "SELECT 1;";
 
+static const char migration_9008_up[] =
+    "-- No backfill from manually entered stream hints. The token fences delayed\n"
+    "-- writes from a previous reader after a source change.\n"
+    "CREATE TABLE camera_profile_metadata (\n"
+    "    camera_uuid TEXT NOT NULL REFERENCES streams(camera_uuid) ON DELETE CASCADE,\n"
+    "    role INTEGER NOT NULL CHECK(role IN (0,1)),\n"
+    "    token INTEGER NOT NULL DEFAULT (random()),\n"
+    "    width INTEGER, height INTEGER, codec TEXT, fps REAL,\n"
+    "    observed_at INTEGER, fps_source TEXT,\n"
+    "    PRIMARY KEY(camera_uuid, role)\n"
+    ");\n"
+    "\n"
+    "CREATE TRIGGER invalidate_profile_metadata AFTER UPDATE ON streams\n"
+    "BEGIN\n"
+    "    DELETE FROM camera_profile_metadata WHERE camera_uuid = OLD.camera_uuid AND (\n"
+    "        NEW.protocol IS NOT OLD.protocol OR\n"
+    "        NEW.go2rtc_source_override IS NOT OLD.go2rtc_source_override OR\n"
+    "        (role = 0 AND NEW.url IS NOT OLD.url) OR\n"
+    "        (role = 1 AND NEW.secondary_url IS NOT OLD.secondary_url)\n"
+    "    );\n"
+    "END;";
+
+static const char migration_9008_down[] =
+    "DROP TRIGGER IF EXISTS invalidate_profile_metadata;\n"
+    "DROP TABLE IF EXISTS camera_profile_metadata;";
+
 static const migration_t embedded_migrations_data[] = {
     {
         .version = "0001",
@@ -3287,8 +3313,15 @@ static const migration_t embedded_migrations_data[] = {
         .sql_down = migration_9007_down,
         .is_embedded = true
     },
+    {
+        .version = "9008",
+        .description = "profile_metadata",
+        .sql_up = migration_9008_up,
+        .sql_down = migration_9008_down,
+        .is_embedded = true
+    },
 };
 
-#define EMBEDDED_MIGRATIONS_COUNT 109
+#define EMBEDDED_MIGRATIONS_COUNT 110
 
 #endif /* DB_EMBEDDED_MIGRATIONS_H */

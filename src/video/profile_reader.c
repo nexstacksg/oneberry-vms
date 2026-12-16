@@ -24,6 +24,7 @@ bool profile_snapshot(const char *uuid, stream_profile_role_t role, profile_stat
     if (reader) {
         pthread_mutex_lock(&reader->mutex);
         *out = reader->stats;
+        out->start_us = reader->start_us;
         pthread_mutex_unlock(&reader->mutex);
     }
     pthread_mutex_unlock(&registry);

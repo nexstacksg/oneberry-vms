@@ -1,5 +1,5 @@
 import { Fragment } from 'preact';
-import { isPlausibleFps } from '../videoOptions.js';
+import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
 import { useI18n } from '../../../../i18n.js';
@@ -131,8 +131,8 @@ export function StreamsTable({
                       <StreamUrl stream={stream} {...urlProps} />
                     </div>
                   </td>
-                  <td className="px-6 py-4 whitespace-nowrap">{stream.width}x{stream.height}</td>
-                  <td className="px-6 py-4 whitespace-nowrap">{isPlausibleFps(stream.fps) ? stream.fps : '–'}</td>
+                  <td className="px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="resolution" /></td>
+                  <td className="px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="fps" /></td>
                   <td className="px-6 py-4 whitespace-nowrap">
                     {stream.record ? t('common.enabled') : t('common.disabled')}
                     {stream.record && stream.record_on_schedule ? ` (${t('streams.schedule')})` : ''}

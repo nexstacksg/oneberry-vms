@@ -137,7 +137,7 @@ export function GeneralSettings({
               onClick={onTestUrl}
               disabled={!String(currentStream.url || '').trim() || urlProbe.status === 'detecting'}
               className="btn btn-secondary shrink-0"
-              title="Test the stream and fill in resolution, FPS and codec"
+              title="Preview the source video format"
             >
               {urlProbe.status === 'detecting' ? 'Testing…' : 'Test'}
             </button>
@@ -153,7 +153,7 @@ export function GeneralSettings({
         )}
         {urlProbe.status === 'detected' && (
           <p className="mt-1 text-xs text-success" data-testid="stream-url-probe">
-            Stream OK: {urlProbe.summary || 'connected'}. Resolution, FPS and codec have been set.
+            Stream OK: {urlProbe.summary || 'connected'}.
           </p>
         )}
         {urlProbe.status === 'failed' && (

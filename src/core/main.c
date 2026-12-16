@@ -1860,6 +1860,9 @@ cleanup:
         log_info("Shutting down host health and telemetry...");
         system_health_shutdown();
         system_health_evaluator_service_shutdown(true);
+        #ifdef USE_GO2RTC
+        stream_profiles_stop();
+        #endif
         metrics_shutdown();
         player_telemetry_shutdown();
 
@@ -1867,7 +1870,6 @@ cleanup:
         // This includes stopping the health monitor thread which can block
         #ifdef USE_GO2RTC
         log_info("Cleaning up go2rtc integration...");
-        stream_profiles_stop();
         go2rtc_integration_cleanup();
         #endif
 

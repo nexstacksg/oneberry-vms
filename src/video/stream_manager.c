@@ -15,6 +15,8 @@
 
 #include "video/stream_manager.h"
 #include "video/profile_reader.h"
+#include "core/recording_schedule.h"
+#include "telemetry/stream_metrics.h"
 #include "core/logger.h"
 #include "core/config.h"
 #include "utils/strings.h"
@@ -112,9 +114,11 @@ void stream_profiles_start(int relay_port) {
     profiles_port = relay_port;
     for (int i = 0; i < streams_capacity; i++) {
         const stream_config_t *config = &streams[i].config;
-        if (config->name[0] && !profile_reconcile(config, profiles_port)) {
+        if (!config->name[0]) continue;
+        if (!profile_reconcile(config, profiles_port)) {
             log_warn("Could not start all profile readers for slot %d", i);
         }
+        metrics_bind_profiles(config);
     }
     pthread_mutex_unlock(&profiles_mutex);
 }
@@ -123,9 +127,9 @@ void stream_profiles_refresh(const char *name) {
     // Re-read the committed row so a queued PUT cannot undo a privacy toggle.
     pthread_mutex_lock(&profiles_mutex);
     stream_config_t config;
-    if (profiles_port && get_stream_config_by_name(name, &config) == 0 &&
-        !profile_reconcile(&config, profiles_port)) {
-        log_warn("Could not reconcile all profile readers");
+    if (profiles_port && get_stream_config_by_name(name, &config) == 0) {
+        if (!profile_reconcile(&config, profiles_port)) log_warn("Could not reconcile all profile readers");
+        metrics_bind_profiles(&config);
     }
     pthread_mutex_unlock(&profiles_mutex);
 }
@@ -167,35 +171,12 @@ static pthread_cond_t  schedule_monitor_cond  = PTHREAD_COND_INITIALIZER;
  *   - the current local day-of-week / hour is enabled in the 168-slot schedule.
  */
 bool is_recording_scheduled(const stream_config_t *config) {
-    if (!config->record_on_schedule) {
-        return true;  // No schedule restriction — always record when record=true
-    }
-
-    time_t now = time(NULL);
-    struct tm tm_info;
-    localtime_r(&now, &tm_info);
-
-    /* tm_wday: 0=Sunday … 6=Saturday  (matches frontend DAYS array order) */
-    int index = tm_info.tm_wday * 24 + tm_info.tm_hour;
-    if (index < 0 || index >= 168) {
-        return true;  // Safety fallback
-    }
-    return config->recording_schedule[index] != 0;
+    return recording_schedule_allows(config->record_on_schedule, config->recording_schedule, time(NULL));
 }
 
 bool is_detection_recording_scheduled(const stream_config_t *config) {
-    if (!config || !config->detection_record_on_schedule) {
-        return true;
-    }
-
-    time_t now = time(NULL);
-    struct tm tm_info;
-    localtime_r(&now, &tm_info);
-    int index = tm_info.tm_wday * 24 + tm_info.tm_hour;
-    if (index < 0 || index >= 168) {
-        return true;
-    }
-    return config->detection_recording_schedule[index] != 0;
+    return !config || recording_schedule_allows(config->detection_record_on_schedule,
+                                                config->detection_recording_schedule, time(NULL));
 }
 
 /**
@@ -807,6 +788,7 @@ int remove_stream(stream_handle_t handle) {
 
     pthread_mutex_lock(&profiles_mutex);
     profile_remove(s->config.camera_uuid);
+    metrics_release_slot(stream_name);
     pthread_mutex_unlock(&profiles_mutex);
 
     // Clear the stream slot

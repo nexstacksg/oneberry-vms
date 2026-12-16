@@ -8,7 +8,7 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
 import { Tabs } from '../ui/index.js';
 import { useQuery, useMutation, fetchJSON } from '../../query-client.js';
-import { validateSession } from '../../utils/auth-utils.js';
+import { useSessionRole } from '../../hooks/use-session-role.js';
 import { useI18n } from '../../i18n.js';
 
 // Import system components
@@ -102,29 +102,7 @@ export function SystemView() {
   const [hasData, setHasData] = useState(false);
   const [activeTab, setActiveTab] = useState('system');
 
-  // User role state for permission-based UI
-  const [userRole, setUserRole] = useState(null);
-
-  // Fetch user role on mount
-  useEffect(() => {
-    const fetchUserRole = async () => {
-      try {
-        const result = await validateSession();
-        if (result.valid && result.role) {
-          setUserRole(result.role);
-        } else {
-          setUserRole('');
-        }
-      } catch (error) {
-        console.error('Error fetching user role:', error);
-        setUserRole('');
-      }
-    };
-    fetchUserRole();
-  }, []);
-
-  // Role is still loading if null
-  const roleLoading = userRole === null;
+  const { userRole, roleLoading } = useSessionRole();
   // Only admin can restart/shutdown system; default to false while loading
   const canControlSystem = !roleLoading && userRole === 'admin';
 

@@ -1,4 +1,4 @@
-import { isPlausibleFps } from '../videoOptions.js';
+import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
 import { useI18n } from '../../../../i18n.js';
@@ -102,12 +102,7 @@ export function StreamCard({
             >
               {statusLabel}
             </span>
-            <span className="inline-flex items-center rounded-full border border-border bg-muted/35 px-2 py-0.5 text-xs text-muted-foreground">
-              {stream.width || 0}x{stream.height || 0}
-            </span>
-            <span className="inline-flex items-center rounded-full border border-border bg-muted/35 px-2 py-0.5 text-xs text-muted-foreground">
-              {isPlausibleFps(stream.fps) ? stream.fps : '–'} {t('streams.fps')}
-            </span>
+            <ProfileMetadata profiles={stream.profiles} />
           </div>
         </div>
         <button

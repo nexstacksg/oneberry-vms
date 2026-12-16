@@ -9,6 +9,7 @@
 #define LIGHTNVR_DB_FLEET_QUERY_H
 
 #include "core/camera_selector.h"
+#include "telemetry/stream_metrics.h"
 #include <sqlite3.h>
 
 /* Load a slim, credential-free fleet inventory snapshot. The caller owns the
@@ -31,6 +32,8 @@ int db_fleet_camera_find_by_name_readonly(const char *stream_name,
 /* Resolve immutable identity in one read snapshot, without a name roundtrip. */
 int db_fleet_camera_find_by_uuid_readonly(const char *camera_uuid,
                                          fleet_camera_t *camera);
+
+fleet_health_state_t fleet_health_from_metrics(stream_health_status_t status);
 
 /* Add the current in-process health snapshot to a loaded inventory. Cameras
  * without an active metrics slot remain unknown; disabled cameras stay disabled. */

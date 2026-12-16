@@ -2234,6 +2234,9 @@ void test_stream_health_filters_camera_metrics_by_live_view_scope(void) {
         0, db_auth_generate_api_key(user_id, api_key, sizeof(api_key)));
 
     TEST_ASSERT_EQUAL_INT(0, metrics_init(4));
+    strcpy(visible.secondary_url, "secondary");
+    metrics_bind_profiles(&visible);
+    metrics_bind_profiles(&hidden);
     metrics_record_frame(visible.name, 1024, true);
     metrics_record_frame(hidden.name, 2048, true);
     g_config.web_auth_enabled = true;
@@ -2249,6 +2252,8 @@ void test_stream_health_filters_camera_metrics_by_live_view_scope(void) {
         visible.name,
         cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(details, 0),
                                          "name")->valuestring);
+    TEST_ASSERT_NOT_NULL(cJSON_GetObjectItem(
+        cJSON_GetObjectItem(cJSON_GetArrayItem(details, 0), "profiles"), "secondary"));
     cJSON_Delete(json);
 
     json = call_handler_path(
@@ -2260,6 +2265,18 @@ void test_stream_health_filters_camera_metrics_by_live_view_scope(void) {
         visible.name,
         cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(details, 0),
                                          "name")->valuestring);
+    TEST_ASSERT_NOT_NULL(cJSON_GetObjectItem(
+        cJSON_GetObjectItem(cJSON_GetArrayItem(details, 0), "profiles"), "secondary"));
+    cJSON_Delete(json);
+
+    json = call_handler_path(handle_get_streams, HTTP_METHOD_GET,
+        "/api/streams?status_only=true", NULL, api_key, 200);
+    TEST_ASSERT_EQUAL_INT(1, cJSON_GetArraySize(json));
+    cJSON *row = cJSON_GetArrayItem(json, 0);
+    TEST_ASSERT_EQUAL_STRING(visible.camera_uuid, cJSON_GetObjectItem(row, "camera_uuid")->valuestring);
+    TEST_ASSERT_NOT_NULL(cJSON_GetObjectItem(cJSON_GetObjectItem(row, "profiles"), "secondary"));
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(row, "url"));
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(row, "name"));
     cJSON_Delete(json);
 
     /* Keep unauthenticated process probes healthy without disclosing cameras. */

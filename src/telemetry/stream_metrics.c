@@ -26,6 +26,8 @@
 #include "core/event_producers.h"
 #include "core/shutdown_coordinator.h"
 #include "database/db_camera_observations.h"
+#include <libavutil/time.h>
+#include "core/recording_schedule.h"
 #define LOG_COMPONENT "Metrics"
 #include "core/logger.h"
 #include "utils/strings.h"
@@ -41,10 +43,11 @@ static bool              g_initialized = false;
 
 /* Sampler thread */
 static pthread_t         g_sampler_thread;
-static volatile bool     g_sampler_running = false;
+static bool              g_sampler_created;
+static atomic_bool       g_sampler_running = false;
 static interruptible_sleep_t g_sampler_wake;   /* woken by metrics_shutdown() */
 #define SAMPLER_INTERVAL_SEC 5
-#define OBSERVATION_PERSIST_INTERVAL_SEC 60
+#define OBSERVATION_PERSIST_INTERVAL_SEC (5 * 60)
 
 /* ------------------------------------------------------------------ */
 /*  Internal helpers                                                   */
@@ -169,6 +172,93 @@ static void publish_health_transition(
 /*  Sampler thread                                                     */
 /* ------------------------------------------------------------------ */
 
+static stream_health_status_t sample_legacy(stream_metrics_t *m, time_t now) {
+    /* --- Compute FPS and bitrate from counter deltas --- */
+    uint64_t cur_source_frames[METRICS_SOURCE_COUNT];
+    uint64_t cur_source_bytes[METRICS_SOURCE_COUNT];
+    for (int source = 0; source < METRICS_SOURCE_COUNT; source++) {
+        cur_source_frames[source] = atomic_load(&m->source_frames_total[source]);
+        cur_source_bytes[source] = atomic_load(&m->source_bytes_received[source]);
+    }
+    if (m->prev_sample_time > 0) {
+        double dt = difftime(now, m->prev_sample_time);
+        if (dt > 0.0) {
+            metrics_counter_delta_t observed = metrics_merge_source_deltas(
+                cur_source_frames, cur_source_bytes,
+                m->prev_source_frames, m->prev_source_bytes);
+            double observed_fps = (double)observed.frames / dt;
+            double observed_bitrate = ((double)observed.bytes * 8.0) / dt;
+            /* Publish logical stream totals, not totals across consumers. */
+            atomic_fetch_add(&m->frames_total, observed.frames);
+            atomic_fetch_add(&m->bytes_received, observed.bytes);
+            /* Avoid a long half-rate ramp when the first sample arrives. */
+            m->current_fps = m->current_fps > 0.0
+                ? 0.5 * m->current_fps + 0.5 * observed_fps
+                : observed_fps;
+            m->current_bitrate_bps = m->current_bitrate_bps > 0.0
+                ? 0.5 * m->current_bitrate_bps + 0.5 * observed_bitrate
+                : observed_bitrate;
+        }
+    }
+    m->prev_sample_time   = now;
+    /* --- Update uptime --- */
+    if (m->stream_start_time > 0) {
+        atomic_store(&m->uptime_seconds, (uint64_t)difftime(now, m->stream_start_time));
+    }
+    /* --- Health status --- */
+    time_t last_frame = (time_t)atomic_load(&m->last_frame_ts);
+    double frame_age  = (last_frame > 0) ? difftime(now, last_frame) : 999.0;
+    double cfg_fps    = m->configured_fps;
+    stream_health_status_t status;
+    if (frame_age > STREAM_HEALTH_FRAME_TIMEOUT_DOWN) {
+        status = STREAM_HEALTH_DOWN;
+    } else if (frame_age > STREAM_HEALTH_FRAME_TIMEOUT_UP ||
+               m->current_fps < cfg_fps * STREAM_HEALTH_FPS_RATIO) {
+        status = STREAM_HEALTH_DEGRADED;
+    } else {
+        status = STREAM_HEALTH_UP;
+    }
+    return status;
+}
+
+static void project_main(stream_metrics_t *m) {
+    const profile_metrics_t *p = &m->profiles[0];
+    m->current_fps = p->fps;
+    m->current_bitrate_bps = p->bitrate_bps;
+    m->configured_fps = p->stats.metadata.fps;
+    m->frames_total = p->stats.video_packets;
+    m->bytes_received = p->stats.video_bytes;
+    m->last_packet_ts = m->last_frame_ts = p->stats.last_video_at;
+    m->reconnects_total = p->stats.reconnects;
+    m->uptime_seconds = p->uptime;
+}
+
+static stream_health_status_t sample_readers(stream_metrics_t *m, time_t now) {
+    for (int role = PROFILE_MAIN; role <= PROFILE_SECONDARY && role < m->profile_count; role++) {
+        profile_metrics_t *p = &m->profiles[role];
+        profile_stats_t stats = {0};
+        profile_snapshot(m->camera_uuid, role, &stats);
+        metrics_sample_profile(p, &stats, av_gettime_relative());
+        if (m->disabled) p->status = STREAM_HEALTH_DISABLED;
+        metrics_history_append(&m->history[role], now, p->available, p->fps, p->bitrate_bps);
+    }
+    bool expected = m->record && recording_schedule_allows(m->scheduled, m->schedule, now);
+    if (expected != m->recording_expected) {
+        m->recording_expected = expected;
+        m->recording_expected_since = expected ? now : 0;
+    }
+    project_main(m);
+    return metrics_aggregate_profiles(m->profiles, m->profile_count);
+}
+
+bool metrics_observation_due(const stream_metrics_t *m, time_t now) {
+    if (m->observation_persisted_at &&
+        difftime(now, m->observation_persisted_at) < OBSERVATION_PERSIST_INTERVAL_SEC)
+        return false;
+    return m->last_frame_ts > m->persisted_video_at ||
+           m->last_completed_segment_ts > m->persisted_recording_at;
+}
+
 static void *sampler_thread_func(void *arg) {
     (void)arg;
     log_set_thread_context("MetricsSampler", NULL);
@@ -190,57 +280,15 @@ static void *sampler_thread_func(void *arg) {
 
             pthread_rwlock_wrlock(&m->lock);
 
-            /* --- Compute FPS and bitrate from counter deltas --- */
-            uint64_t cur_source_frames[METRICS_SOURCE_COUNT];
-            uint64_t cur_source_bytes[METRICS_SOURCE_COUNT];
-            for (int source = 0; source < METRICS_SOURCE_COUNT; source++) {
-                cur_source_frames[source] = atomic_load(&m->source_frames_total[source]);
-                cur_source_bytes[source] = atomic_load(&m->source_bytes_received[source]);
+            if (!m->active) {
+                pthread_rwlock_unlock(&m->lock);
+                continue;
             }
-
-            if (m->prev_sample_time > 0) {
-                double dt = difftime(now, m->prev_sample_time);
-                if (dt > 0.0) {
-                    metrics_counter_delta_t observed = metrics_merge_source_deltas(
-                        cur_source_frames, cur_source_bytes,
-                        m->prev_source_frames, m->prev_source_bytes);
-                    double observed_fps = (double)observed.frames / dt;
-                    double observed_bitrate = ((double)observed.bytes * 8.0) / dt;
-
-                    /* Publish logical stream totals, not totals across consumers. */
-                    atomic_fetch_add(&m->frames_total, observed.frames);
-                    atomic_fetch_add(&m->bytes_received, observed.bytes);
-
-                    /* Avoid a long half-rate ramp when the first sample arrives. */
-                    m->current_fps = m->current_fps > 0.0
-                        ? 0.5 * m->current_fps + 0.5 * observed_fps
-                        : observed_fps;
-                    m->current_bitrate_bps = m->current_bitrate_bps > 0.0
-                        ? 0.5 * m->current_bitrate_bps + 0.5 * observed_bitrate
-                        : observed_bitrate;
-                }
-            }
-            m->prev_sample_time   = now;
-
-            /* --- Update uptime --- */
-            if (m->stream_start_time > 0) {
-                atomic_store(&m->uptime_seconds, (uint64_t)difftime(now, m->stream_start_time));
-            }
-
-            /* --- Health status --- */
-            time_t last_frame = (time_t)atomic_load(&m->last_frame_ts);
-            double frame_age  = (last_frame > 0) ? difftime(now, last_frame) : 999.0;
-            double cfg_fps    = m->configured_fps;
-
-            stream_health_status_t status;
-            if (frame_age > STREAM_HEALTH_FRAME_TIMEOUT_DOWN) {
-                status = STREAM_HEALTH_DOWN;
-            } else if (frame_age > STREAM_HEALTH_FRAME_TIMEOUT_UP ||
-                       m->current_fps < cfg_fps * STREAM_HEALTH_FPS_RATIO) {
-                status = STREAM_HEALTH_DEGRADED;
-            } else {
-                status = STREAM_HEALTH_UP;
-            }
+            stream_health_status_t status = m->profile_count
+                ? sample_readers(m, now) : sample_legacy(m, now);
+            time_t last_frame = atomic_load(&m->last_frame_ts);
+            double frame_age = last_frame ? difftime(now, last_frame) : 999.0;
+            double cfg_fps = m->configured_fps;
             stream_health_status_t previous_status =
                 (stream_health_status_t)atomic_load(&m->health_status);
             bool initial_observation = !m->health_observed;
@@ -260,35 +308,43 @@ static void *sampler_thread_func(void *arg) {
             double expected_fps = cfg_fps;
             int64_t last_recording =
                 atomic_load(&m->last_completed_segment_ts);
-            bool persist_observation =
-                (last_frame > 0 || last_recording > 0) &&
-                (m->observation_persisted_at == 0 ||
-                 difftime(now, m->observation_persisted_at) >=
-                     OBSERVATION_PERSIST_INTERVAL_SEC);
-            if (persist_observation) {
-                m->observation_persisted_at = now;
-            }
+            bool persist_observation = metrics_observation_due(m, now);
 
-            /* --- Append ring buffer sample --- */
-            int idx = m->ring_head;
-            m->ring[idx].fps          = (float)m->current_fps;
-            m->ring[idx].bitrate_kbps = (float)(m->current_bitrate_bps / 1000.0);
-            m->ring[idx].timestamp    = now;
-            m->ring_head = (idx + 1) % METRICS_RING_SIZE;
-            if (m->ring_count < METRICS_RING_SIZE) {
-                m->ring_count++;
-            }
+            if (!m->profile_count)
+                metrics_history_append(&m->history[PROFILE_MAIN], now, true,
+                                       m->current_fps, m->current_bitrate_bps);
 
+            profile_metrics_t pending[2];
+            char uuid[CAMERA_UUID_STRING_SIZE];
+            memcpy(uuid, m->camera_uuid, sizeof(uuid));
+            memcpy(pending, m->profiles, sizeof(pending));
+            int roles = m->profile_count;
             pthread_rwlock_unlock(&m->lock);
 
-            if (persist_observation && db_camera_observation_record(
-                    stream_name, (int64_t)last_frame,
-                    last_recording) != 0) {
-                log_debug("Could not persist observation for stream '%s'",
-                          stream_name);
+            for (int role = 0; role < roles; role++) {
+                profile_metrics_t *p = &pending[role];
+                if (!p->dirty || db_profile_save(uuid, role, &p->stats.metadata, p->token)) continue;
+                pthread_rwlock_wrlock(&m->lock);
+                if (m->profiles[role].token == p->token) m->profiles[role].dirty = false;
+                pthread_rwlock_unlock(&m->lock);
             }
 
-            if (health_changed) {
+            if (persist_observation) {
+                if (db_camera_observation_record(stream_name, last_frame, last_recording) == 0) {
+                    // Commit only after successful I/O, and only for the original camera.
+                    pthread_rwlock_wrlock(&m->lock);
+                    if (m->active && !strcmp(m->camera_uuid, uuid) && !strcmp(m->stream_name, stream_name)) {
+                        m->observation_persisted_at = now;
+                        if (last_frame > m->persisted_video_at) m->persisted_video_at = last_frame;
+                        if (last_recording > m->persisted_recording_at) m->persisted_recording_at = last_recording;
+                    }
+                    pthread_rwlock_unlock(&m->lock);
+                } else {
+                    log_debug("Could not persist observation for stream '%s'", stream_name);
+                }
+            }
+
+            if (health_changed && status != STREAM_HEALTH_STARTING && status != STREAM_HEALTH_DISABLED) {
                 publish_health_transition(
                     stream_name, previous_status, status, initial_observation,
                     previous_changed_at, now, frame_age, observed_fps,
@@ -334,7 +390,8 @@ int metrics_init(int max_streams) {
             log_error("Failed to create metrics sampler thread: %s", strerror(errno));
             g_sampler_running = false;
             interruptible_sleep_destroy(&g_sampler_wake);
-            /* Non-fatal: metrics still work, just no sparkline/health updates */
+        } else {
+            g_sampler_created = true;
         }
     } else {
         log_error("Failed to initialize metrics sampler wake handle");
@@ -349,7 +406,8 @@ void metrics_shutdown(void) {
     if (!g_initialized) return;
 
     /* Stop sampler thread */
-    if (g_sampler_running) {
+    if (g_sampler_created) {
+        g_sampler_created = false;
         g_sampler_running = false;
         interruptible_sleep_wake(&g_sampler_wake);   /* leave its sleep now */
         pthread_join(g_sampler_thread, NULL);
@@ -384,16 +442,24 @@ static int metrics_get_slot(const char *stream_name) {
             if (!m->active) {
                 memset(m->stream_name, 0, sizeof(m->stream_name));
                 safe_strcpy(m->stream_name, stream_name, MAX_STREAM_NAME, 0);
+                m->profile_count = 0;
+                m->camera_uuid[0] = 0;
+                m->disabled = false;
+                m->recording_expected = false;
+                m->recording_expected_since = 0;
+                m->expected_segment_duration = 0;
+                memset(m->profiles, 0, sizeof(m->profiles));
+                memset(m->history, 0, sizeof(m->history));
                 m->active = true;
                 m->stream_start_time = time(NULL);
                 m->prev_sample_time = m->stream_start_time;
                 m->current_fps = 0.0;
                 m->current_bitrate_bps = 0.0;
                 m->connection_latency_ms = 0.0;
-                m->ring_head = 0;
-                m->ring_count = 0;
+
                 m->last_segment_end_time = 0;
                 m->observation_persisted_at = 0;
+                m->persisted_video_at = m->persisted_recording_at = 0;
                 m->configured_fps = 30.0; /* default, overridden by set_configured_fps */
                 atomic_store(&m->health_status, (int)STREAM_HEALTH_DOWN);
                 atomic_store(&m->stream_up, 0);
@@ -437,6 +503,61 @@ static int metrics_get_slot(const char *stream_name) {
     }
 }
 
+bool metrics_reader_owned(const char *name) {
+    int idx = g_initialized && name ? find_active_slot(name) : -1;
+    return idx >= 0 && g_metrics[idx].profile_count > 0;
+}
+
+bool metrics_profiles(const char *uuid, profile_metrics_t out[2]) {
+    if (!g_initialized || !uuid || !*uuid || !out) return false;
+    for (int i = 0; i < g_max_streams; i++) {
+        stream_metrics_t *m = &g_metrics[i];
+        if (!m->active || !m->profile_count) continue;
+        pthread_rwlock_rdlock(&m->lock);
+        bool found = m->active && m->profile_count && !strcmp(uuid, m->camera_uuid);
+        if (found) memcpy(out, m->profiles, sizeof(m->profiles));
+        pthread_rwlock_unlock(&m->lock);
+        if (found) return true;
+    }
+    return false;
+}
+
+void metrics_bind_profiles(const stream_config_t *cfg) {
+    if (!cfg->camera_uuid[0]) return;
+    int idx = metrics_get_slot(cfg->name);
+    if (idx < 0) return;
+    stream_metrics_t *m = &g_metrics[idx];
+    int count = cfg->secondary_url[0] ? 2 : 1;
+    bool disabled = !cfg->enabled || !cfg->streaming_enabled || cfg->privacy_mode;
+    profile_metrics_t fresh[2] = {0};
+    for (int role = 0; role < count; role++) {
+        profile_metrics_t *p = &fresh[role];
+        profile_snapshot(cfg->camera_uuid, role, &p->stats);
+        db_profile_load(cfg->camera_uuid, role, &p->stats.metadata, &p->token);
+        p->status = disabled ? STREAM_HEALTH_DISABLED : STREAM_HEALTH_STARTING;
+    }
+    pthread_rwlock_wrlock(&m->lock);
+    for (int role = 0; role < 2; role++) {
+        profile_metrics_t *p = &m->profiles[role];
+        if (role < count && role < m->profile_count && !strcmp(m->camera_uuid, cfg->camera_uuid) &&
+            m->disabled == disabled &&
+            p->token == fresh[role].token && p->stats.start_us == fresh[role].stats.start_us) continue;
+        *p = fresh[role];
+        m->history[role] = (metrics_history_t){0};
+    }
+    m->disabled = disabled;
+    m->record = cfg->enabled && cfg->record && !cfg->privacy_mode;
+    m->scheduled = cfg->record_on_schedule;
+    memcpy(m->schedule, cfg->recording_schedule, sizeof(m->schedule));
+    m->expected_segment_duration = cfg->segment_duration;
+    safe_strcpy(m->camera_uuid, cfg->camera_uuid, sizeof(m->camera_uuid), 0);
+    m->profile_count = count;
+    project_main(m);
+    m->health_status = metrics_aggregate_profiles(m->profiles, count);
+    m->stream_up = m->health_status == STREAM_HEALTH_UP;
+    pthread_rwlock_unlock(&m->lock);
+}
+
 void metrics_release_slot(const char *stream_name) {
     if (!g_initialized || !stream_name) return;
 
@@ -465,6 +586,11 @@ void metrics_record_frame_from_source(const char *stream_name, int bytes,
     if (idx < 0) return;
 
     stream_metrics_t *m = &g_metrics[idx];
+    pthread_rwlock_rdlock(&m->lock);
+    if (m->profile_count || !m->active || strcmp(m->stream_name, stream_name) != 0) {
+        pthread_rwlock_unlock(&m->lock);
+        return;
+    }
     if (is_video) {
         atomic_fetch_add(&m->source_frames_total[source], 1);
     }
@@ -478,6 +604,7 @@ void metrics_record_frame_from_source(const char *stream_name, int bytes,
     if (is_video) {
         atomic_store(&m->last_frame_ts, (int_fast64_t)now);
     }
+    pthread_rwlock_unlock(&m->lock);
 }
 
 void metrics_record_drop(const char *stream_name) {
@@ -508,7 +635,9 @@ void metrics_record_reconnect(const char *stream_name) {
     if (!g_initialized || !stream_name) return;
     int idx = metrics_get_slot(stream_name);
     if (idx < 0) return;
-    atomic_fetch_add(&g_metrics[idx].reconnects_total, 1);
+    pthread_rwlock_rdlock(&g_metrics[idx].lock);
+    if (!g_metrics[idx].profile_count) atomic_fetch_add(&g_metrics[idx].reconnects_total, 1);
+    pthread_rwlock_unlock(&g_metrics[idx].lock);
 }
 
 void metrics_record_segment_complete(const char *stream_name, time_t start_time,
@@ -584,7 +713,7 @@ void metrics_set_connection_latency(const char *stream_name, double latency_ms) 
     int idx = metrics_get_slot(stream_name);
     if (idx < 0) return;
     pthread_rwlock_wrlock(&g_metrics[idx].lock);
-    g_metrics[idx].connection_latency_ms = latency_ms;
+    if (!g_metrics[idx].profile_count) g_metrics[idx].connection_latency_ms = latency_ms;
     pthread_rwlock_unlock(&g_metrics[idx].lock);
 }
 
@@ -593,8 +722,27 @@ void metrics_set_configured_fps(const char *stream_name, double fps) {
     int idx = metrics_get_slot(stream_name);
     if (idx < 0) return;
     pthread_rwlock_wrlock(&g_metrics[idx].lock);
-    g_metrics[idx].configured_fps = fps;
+    if (!g_metrics[idx].profile_count) g_metrics[idx].configured_fps = fps;
     pthread_rwlock_unlock(&g_metrics[idx].lock);
+}
+
+int metrics_snapshot_statuses(metrics_status_t *out, int capacity) {
+    if (!g_initialized || !out || capacity <= 0) return 0;
+    int count = 0;
+    for (int i = 0; i < g_max_streams && count < capacity; i++) {
+        stream_metrics_t *m = &g_metrics[i];
+        if (!m->active || !m->profile_count) continue;
+        pthread_rwlock_rdlock(&m->lock);
+        if (m->active && m->profile_count) {
+            metrics_status_t *row = &out[count++];
+            memcpy(row->camera_uuid, m->camera_uuid, sizeof(row->camera_uuid));
+            row->status = m->health_status;
+            row->profile_count = m->profile_count;
+            memcpy(row->profiles, m->profiles, sizeof(row->profiles));
+        }
+        pthread_rwlock_unlock(&m->lock);
+    }
+    return count;
 }
 
 int metrics_snapshot_all(stream_metrics_t *out_array, int max_count) {
@@ -606,8 +754,12 @@ int metrics_snapshot_all(stream_metrics_t *out_array, int max_count) {
         if (!m->active) continue;
 
         pthread_rwlock_rdlock(&m->lock);
+        if (!m->active) {
+            pthread_rwlock_unlock(&m->lock);
+            continue;
+        }
         memcpy(&out_array[count], m, sizeof(stream_metrics_t));
-        pthread_rwlock_unlock(&m->lock);
+
 
         /* Re-read atomics into the snapshot for consistency */
         out_array[count].health_status    = atomic_load(&m->health_status);
@@ -630,6 +782,7 @@ int metrics_snapshot_all(stream_metrics_t *out_array, int max_count) {
         out_array[count].last_completed_segment_ts =
             atomic_load(&m->last_completed_segment_ts);
 
+        pthread_rwlock_unlock(&m->lock);
         count++;
     }
     return count;
@@ -644,28 +797,7 @@ int metrics_get_ring_data(const char *stream_name, metrics_ring_sample_t *out, i
     stream_metrics_t *m = &g_metrics[idx];
     pthread_rwlock_rdlock(&m->lock);
 
-    int avail = m->ring_count;
-    int to_copy = avail < max_count ? avail : max_count;
-
-    /* Copy oldest-first from the ring buffer */
-    int start;
-    if (avail < METRICS_RING_SIZE) {
-        /* Buffer not yet full: data starts at index 0 */
-        start = 0;
-    } else {
-        /* Buffer full: oldest sample is at ring_head */
-        start = m->ring_head;
-    }
-
-    /* Only copy the most recent `to_copy` samples */
-    int skip = avail - to_copy;
-    int read_pos = (start + skip) % METRICS_RING_SIZE;
-
-    for (int i = 0; i < to_copy; i++) {
-        out[i] = m->ring[read_pos];
-        read_pos = (read_pos + 1) % METRICS_RING_SIZE;
-    }
-
+    int to_copy = metrics_history_read(&m->history[PROFILE_MAIN], out, max_count);
     pthread_rwlock_unlock(&m->lock);
     return to_copy;
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "profile_internal.h"
+#include "video/stream_frame_rate.h"
 #include "core/url_utils.h"
 #include <libavutil/time.h>
 #include <errno.h>
@@ -44,6 +45,7 @@ static bool compatible(const profile_description_t *desc, const AVStream *s, con
 
 static bool read_session(profile_reader_t *reader, const char *url) {
     bool advancing = false;
+    stream_frame_rate_measurement_t measurement = {0};
     AVPacket *packet = av_packet_alloc();
     AVFormatContext *input = avformat_alloc_context();
     AVDictionary *options = NULL;
@@ -74,10 +76,28 @@ static bool read_session(profile_reader_t *reader, const char *url) {
                 if (!advancing) {
                     if (reader->stats.video_packets) reader->stats.reconnects++;
                     reader->stats.first_video_us = now;
+                    bool provisional;
+                    double fps = stream_frame_rate_select(s->avg_frame_rate, s->r_frame_rate, &provisional);
+                    profile_metadata_t *meta = &reader->stats.metadata;
+                    *meta = (profile_metadata_t){
+                        .width = s->codecpar->width, .height = s->codecpar->height,
+                        .fps = provisional ? 0 : fps, .observed_at = time(NULL)
+                    };
+                    if (s->codecpar->codec_id != AV_CODEC_ID_NONE) {
+                        snprintf(meta->codec, sizeof(meta->codec), "%s",
+                                 avcodec_get_name(s->codecpar->codec_id));
+                    }
                     advancing = true;
                 }
                 reader->deadline_us = now + VIDEO_TIMEOUT_US;
                 reader->stats.last_video_us = now;
+                reader->stats.last_video_at = time(NULL);
+                profile_metadata_t *meta = &reader->stats.metadata;
+                if (!meta->fps && stream_frame_rate_observe(&measurement, now)) {
+                    meta->fps = measurement.fps;
+                    meta->measured = true;
+                    meta->observed_at = reader->stats.last_video_at;
+                }
                 reader->stats.video_packets++;
                 reader->stats.video_bytes += packet->size;
             }

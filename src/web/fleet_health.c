@@ -14,6 +14,7 @@
 #include "video/go2rtc/go2rtc_api.h"
 #include "video/go2rtc/go2rtc_integration.h"
 #include "web/fleet_health.h"
+#include "telemetry/stream_metrics.h"
 
 static bool activity_matches_camera(
     const go2rtc_stream_activity_t *entry, const fleet_camera_t *camera) {
@@ -30,7 +31,7 @@ void fleet_health_apply_go2rtc_activity(
     for (int i = 0; i < camera_count; i++) {
         fleet_camera_t *camera = &cameras[i];
         if (!camera->enabled || !camera->streaming_enabled ||
-            camera->health != FLEET_HEALTH_UNKNOWN) {
+            camera->health != FLEET_HEALTH_UNKNOWN || metrics_reader_owned(camera->name)) {
             continue;
         }
         bool active = false;
@@ -73,7 +74,7 @@ int fleet_health_capture_go2rtc_activity(fleet_camera_t *cameras,
     size_t activity_count = 0;
     for (int i = 0; i < camera_count; i++) {
         if (!cameras[i].enabled || !cameras[i].streaming_enabled ||
-            cameras[i].health != FLEET_HEALTH_UNKNOWN) {
+            cameras[i].health != FLEET_HEALTH_UNKNOWN || metrics_reader_owned(cameras[i].name)) {
             continue;
         }
         int written = snprintf(substream_names[activity_count],

@@ -84,3 +84,71 @@ int db_camera_observation_get(const char *camera_uuid,
     pthread_mutex_unlock(mutex);
     return result == SQLITE_ROW ? 0 : result == SQLITE_DONE ? 1 : -1;
 }
+
+int db_profile_load(const char *uuid, int role, profile_metadata_t *meta, int64_t *token) {
+    sqlite3 *db = get_db_handle();
+    pthread_mutex_t *mutex = get_db_mutex();
+    if (!db || !mutex || !uuid || !meta || !token) return -1;
+    pthread_mutex_lock(mutex);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "INSERT OR IGNORE INTO camera_profile_metadata(camera_uuid,role) VALUES(?,?)",
+        -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, uuid, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 2, role);
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_DONE) {
+        rc = sqlite3_prepare_v2(db,
+            "SELECT token,width,height,codec,fps,observed_at,fps_source FROM camera_profile_metadata "
+            "WHERE camera_uuid=? AND role=?", -1, &stmt, NULL);
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, uuid, -1, SQLITE_STATIC);
+            sqlite3_bind_int(stmt, 2, role);
+            rc = sqlite3_step(stmt);
+            if (rc == SQLITE_ROW) {
+                *token = sqlite3_column_int64(stmt, 0);
+                *meta = (profile_metadata_t){
+                    .width = sqlite3_column_int(stmt, 1), .height = sqlite3_column_int(stmt, 2),
+                    .fps = sqlite3_column_double(stmt, 4), .observed_at = sqlite3_column_int64(stmt, 5)
+                };
+                const char *codec = (const char *)sqlite3_column_text(stmt, 3);
+                const char *source = (const char *)sqlite3_column_text(stmt, 6);
+                if (codec) safe_strcpy(meta->codec, codec, sizeof(meta->codec), 0);
+                meta->measured = source && !strcmp(source, "measured");
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(mutex);
+    return rc == SQLITE_ROW ? 0 : -1;
+}
+
+int db_profile_save(const char *uuid, int role, const profile_metadata_t *meta, int64_t token) {
+    sqlite3 *db = get_db_handle();
+    pthread_mutex_t *mutex = get_db_mutex();
+    if (!db || !mutex || !uuid || !meta || !meta->observed_at) return -1;
+    pthread_mutex_lock(mutex);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "UPDATE camera_profile_metadata SET width=?,height=?,codec=?,fps=?,observed_at=?,fps_source=? "
+        "WHERE camera_uuid=? AND role=? AND token=?", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int(stmt, 1, meta->width);
+        sqlite3_bind_int(stmt, 2, meta->height);
+        sqlite3_bind_text(stmt, 3, meta->codec, -1, SQLITE_STATIC);
+        sqlite3_bind_double(stmt, 4, meta->fps);
+        sqlite3_bind_int64(stmt, 5, meta->observed_at);
+        sqlite3_bind_text(stmt, 6, meta->measured ? "measured" : "demuxer", -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 7, uuid, -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 8, role);
+        sqlite3_bind_int64(stmt, 9, token);
+        rc = sqlite3_step(stmt);
+    }
+    int changed = rc == SQLITE_DONE ? sqlite3_changes(db) : 0;
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(mutex);
+    return changed == 1 ? 0 : -1;
+}

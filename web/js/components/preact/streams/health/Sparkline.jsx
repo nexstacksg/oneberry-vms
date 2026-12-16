@@ -7,8 +7,10 @@ import { useMemo } from 'preact/hooks';
 export function Sparkline({ data = [], width = 120, height = 30, color = 'hsl(var(--primary))' }) {
     const points = useMemo(() => {
         if (!data || data.length < 2) return '';
-        const max = Math.max(...data, 0.001); // avoid division by zero
-        const min = Math.min(...data);
+        const valid = data.filter(Number.isFinite);
+        if (!valid.length) return '';
+        const max = Math.max(...valid, 0.001); // avoid division by zero
+        const min = Math.min(...valid);
         const range = max - min || 1;
         const padding = 1;
         const w = width - padding * 2;
@@ -16,14 +18,16 @@ export function Sparkline({ data = [], width = 120, height = 30, color = 'hsl(va
 
         return data
             .map((val, i) => {
+                if (!Number.isFinite(val)) return '';
+                const command = Number.isFinite(data[i - 1]) ? 'L' : 'M';
                 const x = padding + (i / (data.length - 1)) * w;
                 const y = padding + h - ((val - min) / range) * h;
-                return `${x.toFixed(1)},${y.toFixed(1)}`;
+                return `${command}${x.toFixed(1)},${y.toFixed(1)}`;
             })
             .join(' ');
     }, [data, width, height]);
 
-    if (!data || data.length < 2) {
+    if (!points) {
         return (
             <svg width={width} height={height} class="inline-block opacity-30">
                 <line x1="0" y1={height / 2} x2={width} y2={height / 2}
@@ -34,8 +38,8 @@ export function Sparkline({ data = [], width = 120, height = 30, color = 'hsl(va
 
     return (
         <svg width={width} height={height} class="inline-block">
-            <polyline
-                points={points}
+            <path
+                d={points}
                 fill="none"
                 stroke={color}
                 stroke-width="1.5"

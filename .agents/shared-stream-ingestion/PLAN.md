@@ -52,13 +52,19 @@ Use these migration rules when switching recording. They describe the target beh
 ## 3. Move metadata and Health to the reader
 
 - [ ] Reuse rate validation in `src/video/stream_frame_rate.c`. Validate observed video counts against known frame rates, including fragmented RTP, variable FPS, startup bursts, stalls and reconnects. Use frame parsing where demuxed packets fail to represent video frames accurately.
-- [ ] Adapt `src/telemetry/stream_metrics.c`, `src/web/fleet_health.c` and `src/web/api_handlers_health.c` to take profile measurements exclusively from ingestion for migrated cameras. Preserve independent recorder and detector status. Keep the five-second sampling cadence and continuous per-profile history.
-- [ ] Prevent recording, detection, HLS and form defaults from overwriting authoritative profile measurements or metadata. Retain existing paths only for unmigrated sources. Do this before switching Health, even while recording still opens its own input.
-- [ ] Define additive per-profile storage and API fields. Reuse camera identity, retain legacy main fields for existing clients and avoid treating old manual values as verified. Test migration, per-camera authorization, deletion, stale values and cache invalidation. Persist changes without writing every live sample to the configuration database.
-- [ ] Update Streams table, cards, edit form and Health under `web/js/components/preact/streams/`. Preserve transport and display controls. Show partial failures, unavailable samples, separate profile histories and independent recording failures. Remove stale payload defaults and update translations.
-- [ ] **Manual recovery validation (formerly 2.5.6)** Follow the [simulator checks](SIMULATOR.md#manual-phase-3-checks). Verify profile isolation and recovery after camera, fleet, simulator and VMS interruptions.
+- [x] Adapt `src/telemetry/stream_metrics.c`, `src/web/fleet_health.c` and `src/web/api_handlers_health.c` to take profile measurements exclusively from ingestion for migrated cameras. Preserve independent recorder and detector status. Keep the five-second sampling cadence and continuous per-profile history.
+- [x] Prevent recording, detection, HLS and form defaults from overwriting authoritative profile measurements or metadata. Retain existing paths only for unmigrated sources. Do this before switching Health, even while recording still opens its own input.
+- [x] Define additive per-profile storage and API fields. Reuse camera identity, retain legacy main fields for existing clients and avoid treating old manual values as verified. Test migration, per-camera authorization, deletion, stale values and cache invalidation. Persist changes without writing every live sample to the configuration database.
+- [x] Update Streams table, cards, edit form and Health under `web/js/components/preact/streams/`. Preserve transport and display controls. Show partial failures, unavailable samples, separate profile histories and independent recording failures. Remove stale payload defaults and update translations.
+- [x] **Manual recovery validation (formerly 2.5.6)** Follow the [simulator checks](SIMULATOR.md#manual-phase-3-checks). Verify profile isolation and recovery after camera, fleet, simulator and VMS interruptions.
 
 **Exit check** — A camera with no viewers, recording or detection still reports both active profiles. Enabling any combination of consumers leaves FPS and bitrate unchanged for the same input. An offline secondary never replaces main metadata. Closing Health does not interrupt history.
+
+### Maintainability pass
+
+- [x] Share profile history, schedule handling, recorder freshness and UUID-based profile reads. See the [interface map](HANDOFF.md).
+- [x] Add a repeatable [graceful VMS restart check](../../tests/performance/ingestion.md#profile-recovery) and focused API, UI and relay checks.
+- [ ] Verify abrupt restart separately and run the consumer combination comparison before rollout.
 
 ## 4. Integrate recording
 

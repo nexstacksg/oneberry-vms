@@ -17,6 +17,7 @@
 #include <stdbool.h>
 
 #include "database/db_streams.h"
+#include "telemetry/stream_metrics.h"
 #include "storage/nas_storage.h"
 #include "database/db_core.h"
 #include "database/db_schema.h"
@@ -835,6 +836,7 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
  * A resolution change is logged at INFO level so operators can spot it.
  */
 int update_stream_video_params(const char *stream_name, int width, int height, int fps, const char *codec) {
+    if (metrics_reader_owned(stream_name)) return 0;
     int rc;
     sqlite3_stmt *stmt;
 

@@ -14,10 +14,7 @@ function buildStreamFormState(stream, motion, {
     name,
     // The saved name, so an edit can tell whether the camera is being renamed
     originalName: stream.name || '',
-    width: resetVideo ? 0 : (stream.width || 0),
-    height: resetVideo ? 0 : (stream.height || 0),
-    fps: resetVideo ? 0 : (stream.fps || 0),
-    codec: stream.codec || 'h264',
+    profiles: resetVideo ? undefined : stream.profiles,
     protocol: (stream.protocol != null ? stream.protocol : 0).toString(),
     priority: (stream.priority != null ? stream.priority : 5).toString(),
     segment: stream.segment_duration || 60,
@@ -100,10 +97,6 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     adminUrl: '',
     enabled: true,
     streamingEnabled: true,
-    width: 1280,
-    height: 720,
-    fps: 15,
-    codec: 'h264',
     protocol: '0',
     priority: '5',
     segment: 60,
@@ -165,6 +158,24 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
   const [isCloning, setIsCloning] = useState(false);
 
   // Handle form submission
+  const saveMotion = (motionUrl, timeout) => {
+    const body = {
+      enabled: true,
+      pre_buffer_seconds: parseInt(currentStream.motionPreBuffer, 10),
+      post_buffer_seconds: parseInt(currentStream.motionPostBuffer, 10),
+      max_file_duration: parseInt(currentStream.motionMaxDuration, 10),
+      codec: currentStream.motionCodec,
+      quality: currentStream.motionQuality,
+      retention_days: parseInt(currentStream.motionRetentionDays, 10)
+    };
+    return fetchJSON(motionUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      timeout
+    });
+  };
+
   const handleSubmit = (e) => {
     e.preventDefault();
 
@@ -177,10 +188,6 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       admin_url: currentStream.adminUrl || '',
       enabled: currentStream.enabled,
       streaming_enabled: currentStream.streamingEnabled,
-      width: parseInt(currentStream.width, 10) || 0,
-      height: parseInt(currentStream.height, 10) || 0,
-      fps: parseInt(currentStream.fps, 10) || 0,
-      codec: currentStream.codec || 'h264',
       protocol: parseInt(currentStream.protocol, 10),
       priority: parseInt(currentStream.priority, 10),
       segment_duration: parseInt(currentStream.segment, 10),
@@ -245,21 +252,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
           if (currentStream.isOnvif) {
             const motionUrl = `/api/motion/config/${encodeURIComponent(currentStream.name)}`;
             if (currentStream.motionRecordingEnabled) {
-              const body = {
-                enabled: true,
-                pre_buffer_seconds: parseInt(currentStream.motionPreBuffer, 10),
-                post_buffer_seconds: parseInt(currentStream.motionPostBuffer, 10),
-                max_file_duration: parseInt(currentStream.motionMaxDuration, 10),
-                codec: currentStream.motionCodec,
-                quality: currentStream.motionQuality,
-                retention_days: parseInt(currentStream.motionRetentionDays, 10)
-              };
-              await fetchJSON(motionUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-                timeout: 15000
-              });
+              await saveMotion(motionUrl, 15000);
             } else {
               // Delete motion config if disabling
               await fetchJSON(motionUrl, {
@@ -284,8 +277,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     setUrlProbe({ status: 'idle' });
   };
 
-  // Test button next to the stream URL: probe the stream and, if it can be
-  // read, fill in resolution, fps and codec from what the camera sends.
+  // A connection test is a preview only. Readers own the saved metadata.
   const testStreamUrl = async () => {
     const url = (currentStream.url || '').trim();
     const key = getStreamProbeKey(currentStream);
@@ -323,9 +315,6 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       }
       if (data?.success && data.info) {
         const fields = detectedInfoToFormFields(data.info);
-        if (Object.keys(fields).length > 0) {
-          setCurrentStream(prev => ({ ...prev, ...fields }));
-        }
         setUrlProbe({ status: 'detected', key, summary: formatDetectedSummary(fields) });
       } else {
         setUrlProbe({
@@ -364,21 +353,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       // Ensure the server has motion recording enabled with current UI settings
       if (currentStream.motionRecordingEnabled) {
         const motionUrl = `/api/motion/config/${encodeURIComponent(currentStream.name)}`;
-        const body = {
-          enabled: true,
-          pre_buffer_seconds: parseInt(currentStream.motionPreBuffer, 10),
-          post_buffer_seconds: parseInt(currentStream.motionPostBuffer, 10),
-          max_file_duration: parseInt(currentStream.motionMaxDuration, 10),
-          codec: currentStream.motionCodec,
-          quality: currentStream.motionQuality,
-          retention_days: parseInt(currentStream.motionRetentionDays, 10)
-        };
-        await fetchJSON(motionUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-          timeout: 10000
-        });
+        await saveMotion(motionUrl, 10000);
       }
 
       // Now fire the test motion event
@@ -397,24 +372,27 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
   };
 
 
+  const loadStream = async (streamId) => {
+    const data = await queryClient.fetchQuery({
+      queryKey: ['stream-full', streamId],
+      queryFn: async () => {
+        const response = await fetch(`/api/streams/${encodeURIComponent(streamId)}/full`);
+        if (!response.ok) {
+          throw new Error(`HTTP error ${response.status}`);
+        }
+        return response.json();
+      },
+      staleTime: 0 // Always fetch fresh when opening modal
+    });
+    const stream = data.stream || {};
+    const motion = data.motion_config || null;
+    return { stream, motion };
+  };
+
   // Open edit stream modal
   const openEditStreamModal = async (streamId) => {
     try {
-      // Use queryClient to fetch stream details (force fresh)
-      const data = await queryClient.fetchQuery({
-        queryKey: ['stream-full', streamId],
-        queryFn: async () => {
-          const response = await fetch(`/api/streams/${encodeURIComponent(streamId)}/full`);
-          if (!response.ok) {
-            throw new Error(`HTTP error ${response.status}`);
-          }
-          return response.json();
-        },
-        staleTime: 0 // Always fetch fresh when opening modal
-      });
-      const stream = data.stream || {};
-      const motion = data.motion_config || null;
-
+      const { stream, motion } = await loadStream(streamId);
       setCurrentStream(buildStreamFormState(stream, motion));
       const currentAspect = cameraDisplayData?.cameras?.[stream.name || streamId]?.aspectRatio || 'auto';
       setDisplayAspectRatio(currentAspect);
@@ -436,20 +414,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     }
     try {
       await queryClient.invalidateQueries({ queryKey: ['stream-full', streamId] });
-      const data = await queryClient.fetchQuery({
-        queryKey: ['stream-full', streamId],
-        queryFn: async () => {
-          const response = await fetch(`/api/streams/${encodeURIComponent(streamId)}/full`);
-          if (!response.ok) {
-            throw new Error(`HTTP error ${response.status}`);
-          }
-          return response.json();
-        },
-        staleTime: 0
-      });
-      const stream = data.stream || {};
-      const motion = data.motion_config || null;
-
+      const { stream, motion } = await loadStream(streamId);
       setCurrentStream(buildStreamFormState(stream, motion, {
         name: `${t('streams.copyOf')} ${stream.name || streamId}`,
         resetVideo: true,

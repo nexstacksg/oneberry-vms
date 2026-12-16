@@ -15,8 +15,9 @@ import { StreamBulkActionModal } from './StreamBulkActionModal.jsx';
 import { StreamConfigModal } from './config/StreamConfigModal.jsx';
 import { AddCameraDialog } from './add/AddCameraDialog.jsx';
 import { HealthView } from './health/HealthView.jsx';
-import { validateSession } from '../../../utils/auth-utils.js';
+import { useSessionRole } from '../../../hooks/use-session-role.js';
 import { useQuery } from '../../../query-client.js';
+import { useStreamStatuses } from './hooks/useStreamStatuses.js';
 import { useStreamForm } from './config/useStreamForm.js';
 import { useStreamMutations } from './hooks/useStreamMutations.js';
 import { useStreamSelection } from './hooks/useStreamSelection.js';
@@ -42,33 +43,7 @@ const DISCOVERY_CAMERA_HANDOFF_KEY = 'oneberry.discoveryCameraHandoff';
 export function StreamsView() {
   const { t } = useI18n();
 
-  // User role state for permission-based UI
-  const [userRole, setUserRole] = useState(null);
-  // Demo mode state - credentials should be hidden in demo mode
-  const [isDemoMode, setIsDemoMode] = useState(false);
-
-  // Fetch user role on mount
-  useEffect(() => {
-    const fetchUserRole = async () => {
-      try {
-        const result = await validateSession();
-        if (result.valid && result.role) {
-          setUserRole(result.role);
-          setIsDemoMode(result.demo_mode === true);
-        } else {
-          // Session invalid - set to empty string to indicate fetch completed
-          setUserRole('');
-        }
-      } catch (error) {
-        console.error('Error fetching user role:', error);
-        setUserRole('');
-      }
-    };
-    fetchUserRole();
-  }, []);
-
-  // Role is still loading if null
-  const roleLoading = userRole === null;
+  const { userRole, roleLoading, isDemoMode } = useSessionRole();
   // Check if user can modify streams (admin or user role, not viewer)
   // While loading, default to enabled so admin/user doesn't see hidden buttons
   const canModifyStreams = roleLoading || userRole === 'admin' || userRole === 'user';
@@ -123,12 +98,13 @@ export function StreamsView() {
   // Fetch streams data
   const {
     data: streamsResponse = [],
+    dataUpdatedAt,
     isLoading
   } = useQuery(['streams'], '/api/streams', {
     timeout: 10000,
     retries: 2,
     retryDelay: 1000
-  });
+  }, { refetchOnMount: 'always' });
 
   const {
     data: locationCatalog = { buildings: [] }
@@ -163,7 +139,8 @@ export function StreamsView() {
   });
 
   // Process the response to handle both array and object formats
-  const streams = Array.isArray(streamsResponse) ? streamsResponse : (streamsResponse.streams || []);
+  const inventory = Array.isArray(streamsResponse) ? streamsResponse : (streamsResponse.streams || []);
+  const streams = useStreamStatuses(inventory, dataUpdatedAt, activeTab === 'streams');
 
   const { sortedItems: sortedStreams, sortColumn, sortDirection, handleSort } =
     useSortableData(streams, null, streamSortValues);
@@ -313,6 +290,7 @@ export function StreamsView() {
 
   const getStreamStatusMeta = (stream) => {
     const statusColor =
+      stream.status === 'Degraded'     ? 'hsl(var(--warning, 45 93% 47%))' :
       stream.status === 'Running'      ? 'hsl(var(--success))' :
       stream.status === 'Starting'     ? 'hsl(var(--warning, 45 93% 47%))' :
       stream.status === 'Reconnecting' ? 'hsl(var(--warning, 45 93% 47%))' :
@@ -321,6 +299,7 @@ export function StreamsView() {
       stream.status === 'Stopped'      ? 'hsl(var(--danger))' :
       'hsl(var(--muted-foreground))';
     const statusLabel =
+      stream.status === 'Degraded'     ? t('streamHealth.degraded') :
       stream.status === 'Running'      ? t('streams.running')      :
       stream.status === 'Starting'     ? t('streams.starting')     :
       stream.status === 'Reconnecting' ? t('streams.reconnecting') :

@@ -179,7 +179,52 @@ def inspect_segments(directory, media, audio):
         print(name, "video sequence breaks including segment boundaries", breaks)
 
 
-def run_backend(stack, cwd, upstream, url, disable_audio):
+def check_profile_recovery(camera, restart, url):
+    import yaml
+    inventory = yaml.safe_load(Path("tools/camera-simulator/cameras.yaml").read_text())
+    expected = {}
+    for name, config in inventory.items():
+        if not config["enabled"]:
+            continue
+        profiles = config["profiles"]
+        expected[name] = {"secondary" if k == "low" else k: v for k, v in profiles.items()}
+        camera(data=dict(name=name, url=f"{url}/{name}_main", record=False,
+                         detection_based_recording=False, enabled=True, streaming_enabled=True,
+                         secondary_url=f"{url}/{name}_low" if "low" in profiles else ""))
+
+    def health():
+        rows = camera(endpoint="health?sparklines=true")["streams_detail"]
+        return {row["name"]: row["profiles"] for row in rows}
+
+    def ready():
+        data = health()
+        return data.keys() == expected.keys() and all(
+            data[name].keys() == roles.keys() and all(
+                p["status"] == "up" and p["subscribers"] == 0 and
+                p["video_bitrate_bps"] and p["current_fps"] and
+                abs(p["current_fps"] - roles[role]["fps"]) < 1 and
+                p.get("codec") == roles[role]["codec"] and
+                f"{p.get('width')}x{p.get('height')}" == roles[role]["size"]
+                for role, p in data[name].items())
+            for name, roles in expected.items())
+
+    wait_for(ready, "initial profile rates", 75)
+    name = next(n for n, roles in expected.items() if "secondary" in roles)
+    initial = health()[name]["main"]
+    camera(name, {"secondary_url": ""})
+    wait_for(lambda: "secondary" not in health()[name], "secondary removal")
+    camera(name, {"secondary_url": f"{url}/{name}_low"})
+    wait_for(ready, "secondary recovery", 75)
+    current = health()[name]["main"]
+    if current["generation"] != initial["generation"] or current["uptime_seconds"] <= initial["uptime_seconds"]:
+        raise RuntimeError("Main reader interrupted by secondary edit")
+    print("Secondary replacement preserved main uptime", flush=True)
+    restart()
+    wait_for(ready, "profile rates after VMS restart", 90)
+    print("Recovered", sum(map(len, expected.values())), "profiles after VMS restart")
+
+
+def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False):
     # Use a fresh database and random ports. The managed relay uses /go2rtc.
     cfg = configparser.ConfigParser(inline_comment_prefixes=(";",))
     cfg.read_string(Path("config/lightnvr-test.ini").read_text().replace("/tmp/lightnvr-test", str(cwd)))
@@ -196,10 +241,10 @@ def run_backend(stack, cwd, upstream, url, disable_audio):
     auth = base64.b64encode(f'{web["username"]}:{web["password"]}'.encode()).decode()
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def camera(name="", data=None):
+    def camera(name="", data=None, *, endpoint="streams"):
         if proc.poll() is not None:
             raise RuntimeError("Test backend exited")
-        endpoint = f'http://{HOST}:{web["port"]}/api/streams'
+        endpoint = f'http://{HOST}:{web["port"]}/api/{endpoint}'
         req = urllib.request.Request(endpoint + ("/" + name if name else ""),
                                      data=json.dumps(data).encode() if data else None,
                                      method=("PUT" if name else "POST") if data else "GET",
@@ -209,6 +254,19 @@ def run_backend(stack, cwd, upstream, url, disable_audio):
             return json.load(response)
 
     wait_for(lambda: streams(api) is not None and camera() is not None, "backend startup", 45)
+    if recovery:
+        def restart():
+            nonlocal proc
+            # Wait for the managed relay and database to shut down cleanly.
+            proc.terminate()
+            if proc.wait(timeout=60) != 0:
+                raise RuntimeError("VMS shutdown failed")
+            proc = launch(stack, Path.cwd(), "./build/Debug/bin/lightnvr", "-c", str(ini))
+            wait_for(lambda: streams(api) is not None and camera() is not None, "VMS restart", 60)
+
+        check_profile_recovery(camera, restart, url)
+        return
+
     for name in NAMES[:2]:
         camera(data=dict(name=name, url=f"{url}/{name}", record=False, record_audio=True,
                          enabled=True, streaming_enabled=True, segment_duration=10,
@@ -262,7 +320,7 @@ def run_readers(stack, cwd, url):
     subprocess.run(["cc", "-O2", "-Iinclude", "-ffunction-sections", "-Wl,--gc-sections",
                     "tests/performance/ingestion-readers.c", "src/core/url_utils.c",
                     "src/video/stream_profile.c", "src/video/profile_reader.c",
-                    "src/video/profile_input.c", "src/video/profile_subscription.c",
+                    "src/video/stream_frame_rate.c", "src/video/profile_input.c", "src/video/profile_subscription.c",
                     "-lavformat", "-lavcodec", "-lavutil", "-lpthread", "-o", binary], check=True)
     proc = subprocess.Popen([binary, str(urllib.parse.urlparse(url).port)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -321,9 +379,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--readers", action="store_true", help="measure two isolated profile readers")
+    modes.add_argument("--recovery", action="store_true", help="verify simulator profiles in a disposable VMS")
     modes.add_argument("--backend", action="store_true", help="run in a disposable Compose container")
     parser.add_argument("--disable-audio", action="store_true", help="check global audio suppression with --backend")
     options = parser.parse_args()
     if options.disable_audio and not options.backend:
         parser.error("--disable-audio requires --backend")
-    run(options.backend, options.disable_audio, options.readers)
+    if options.recovery:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            run_backend(stack, Path(directory), None, "rtsp://camera-simulator:8554", False, recovery=True)
+    else:
+        run(options.backend, options.disable_audio, options.readers)

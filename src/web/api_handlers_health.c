@@ -35,7 +35,7 @@
 #include "web/request_response.h"
 #include "core/authorization.h"
 #include "database/db_fleet_query.h"
-#include "telemetry/stream_metrics.h"
+#include "profile_json.h"
 #include "storage/storage_manager.h"
 #define LOG_COMPONENT "HealthCheck"
 #include "core/logger.h"
@@ -236,7 +236,9 @@ static int filter_authorized_stream_metrics(const http_request_t *req,
         for (int camera_index = 0; camera_index < camera_count;
              camera_index++) {
             if (strcmp(snapshots[snapshot_index].stream_name,
-                       cameras[camera_index].name) == 0) {
+                       cameras[camera_index].name) == 0 &&
+                (!snapshots[snapshot_index].profile_count ||
+                 !strcmp(snapshots[snapshot_index].camera_uuid, cameras[camera_index].camera_uuid))) {
                 visible = true;
                 break;
             }
@@ -253,6 +255,45 @@ static int filter_authorized_stream_metrics(const http_request_t *req,
     return 0;
 }
 
+
+static void add_history(cJSON *item, const stream_metrics_t *m, int role) {
+    metrics_ring_sample_t ring[60];
+    int count = metrics_history_read(&m->history[role], ring, 60);
+    cJSON *fps = cJSON_AddArrayToObject(item, "sparkline_fps");
+    cJSON *kbps = cJSON_AddArrayToObject(item, "sparkline_bitrate");
+    for (int i = 0; i < count; i++) {
+        const metrics_ring_sample_t *sample = &ring[i];
+        // cJSON serializes unavailable (NaN) samples as JSON null.
+        cJSON_AddItemToArray(fps, cJSON_CreateNumber(sample->fps));
+        cJSON_AddItemToArray(kbps, cJSON_CreateNumber(sample->bitrate_kbps));
+    }
+}
+
+static void add_profiles(cJSON *detail, const stream_metrics_t *m, bool history) {
+    if (history) add_history(detail, m, PROFILE_MAIN);
+    if (!m->profile_count) return;
+    cJSON_AddStringToObject(detail, "camera_uuid", m->camera_uuid);
+    cJSON *profiles = cJSON_AddObjectToObject(detail, "profiles");
+    for (int role = 0; role < m->profile_count; role++) {
+        const profile_metrics_t *p = &m->profiles[role];
+        cJSON *item = profile_json(profiles, role, p);
+        if (p->available) {
+            cJSON_AddNumberToObject(item, "current_fps", p->fps);
+            cJSON_AddNumberToObject(item, "video_bitrate_bps", p->bitrate_bps);
+        } else {
+            cJSON_AddNullToObject(item, "current_fps");
+            cJSON_AddNullToObject(item, "video_bitrate_bps");
+        }
+        cJSON_AddNumberToObject(item, "last_frame_ts", p->stats.last_video_at);
+        cJSON_AddNumberToObject(item, "uptime_seconds", p->uptime);
+        cJSON_AddNumberToObject(item, "reconnects", p->stats.reconnects);
+        cJSON_AddNumberToObject(item, "generation", p->stats.generation);
+        cJSON_AddNumberToObject(item, "video_packets", p->stats.video_packets);
+        cJSON_AddNumberToObject(item, "subscribers", p->stats.subscribers);
+        cJSON_AddBoolToObject(item, "video_advancing", p->advancing);
+        if (history) add_history(item, m, role);
+    }
+}
 
 /**
  * @brief Backend-agnostic handler for GET /api/health
@@ -354,27 +395,9 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
         }
         for (int i = 0; i < count; i++) {
             cJSON *sd = cJSON_CreateObject();
-            cJSON *fps_arr = cJSON_CreateArray();
-            cJSON *bitrate_arr = cJSON_CreateArray();
-            if (!sd || !fps_arr || !bitrate_arr) {
-                cJSON_Delete(sd);
-                cJSON_Delete(fps_arr);
-                cJSON_Delete(bitrate_arr);
-                continue;
-            }
+            if (!sd) continue;
             cJSON_AddStringToObject(sd, "name", snaps[i].stream_name);
-            metrics_ring_sample_t ring_data[60];
-            int ring_count = metrics_get_ring_data(
-                snaps[i].stream_name, ring_data, 60);
-            for (int j = 0; j < ring_count; j++) {
-                cJSON_AddItemToArray(
-                    fps_arr, cJSON_CreateNumber(ring_data[j].fps));
-                cJSON_AddItemToArray(
-                    bitrate_arr,
-                    cJSON_CreateNumber(ring_data[j].bitrate_kbps));
-            }
-            cJSON_AddItemToObject(sd, "sparkline_fps", fps_arr);
-            cJSON_AddItemToObject(sd, "sparkline_bitrate", bitrate_arr);
+            add_profiles(sd, &snaps[i], true);
             cJSON_AddItemToArray(detail_arr, sd);
         }
         cJSON_AddItemToObject(health, "streams_detail", detail_arr);
@@ -392,9 +415,12 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
         return;
     }
 
+    int starting = 0, disabled = 0;
     int streams_up = 0, streams_degraded = 0, streams_down = 0;
     for (int i = 0; i < count; i++) {
         switch ((stream_health_status_t)snaps[i].health_status) {
+            case STREAM_HEALTH_STARTING: starting++; break;
+            case STREAM_HEALTH_DISABLED: disabled++; break;
             case STREAM_HEALTH_UP:       streams_up++;       break;
             case STREAM_HEALTH_DEGRADED: streams_degraded++; break;
             case STREAM_HEALTH_DOWN:     streams_down++;     break;
@@ -417,6 +443,9 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
     cJSON_AddNumberToObject(streams_obj, "down", streams_down);
     cJSON_AddItemToObject(health, "streams", streams_obj);
 
+    cJSON_AddNumberToObject(streams_obj, "starting", starting);
+    cJSON_AddNumberToObject(streams_obj, "disabled", disabled);
+
     // Storage summary
     storage_health_t storage_health;
     phase = api_phase_begin(req, "storage health snapshot");
@@ -434,13 +463,7 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
         cJSON *sd = cJSON_CreateObject();
         cJSON_AddStringToObject(sd, "name", snaps[i].stream_name);
 
-        const char *status_str = "down";
-        switch ((stream_health_status_t)snaps[i].health_status) {
-            case STREAM_HEALTH_UP:       status_str = "up";       break;
-            case STREAM_HEALTH_DEGRADED: status_str = "degraded"; break;
-            case STREAM_HEALTH_DOWN:     status_str = "down";     break;
-        }
-        cJSON_AddStringToObject(sd, "status", status_str);
+        cJSON_AddStringToObject(sd, "status", profile_status_name(snaps[i].health_status));
         cJSON_AddNumberToObject(sd, "observed_fps", snaps[i].current_fps);
         cJSON_AddNumberToObject(sd, "current_fps", snaps[i].current_fps);
         cJSON_AddNumberToObject(sd, "expected_fps", snaps[i].configured_fps);
@@ -462,45 +485,32 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
             ? difftime(now, (time_t)snaps[i].last_packet_ts) : 1e9;
         double frame_age = snaps[i].last_frame_ts > 0
             ? difftime(now, (time_t)snaps[i].last_frame_ts) : 1e9;
-        int expected_segment = snaps[i].expected_segment_duration > 0
-            ? snaps[i].expected_segment_duration : 30;
-        int recorder_window = expected_segment * 2 + 30;
-        if (recorder_window < 90) recorder_window = 90;
-        double segment_age = snaps[i].last_completed_segment_ts > 0
-            ? difftime(now, (time_t)snaps[i].last_completed_segment_ts) : 1e9;
+        recorder_health_t recorder = metrics_recorder_health(&snaps[i], now);
         bool source_connected = packet_age <= STREAM_HEALTH_FRAME_TIMEOUT_DOWN;
         bool video_advancing = frame_age <= STREAM_HEALTH_FRAME_TIMEOUT_UP;
-        bool recorder_writing = segment_age <= recorder_window;
+        if (snaps[i].profile_count) {
+            video_advancing = snaps[i].profiles[0].advancing;
+            source_connected = snaps[i].profiles[0].stats.first_video_us != 0;
+        }
+
         unified_detection_state_t detector_state =
             get_unified_detection_state(snaps[i].stream_name);
-        bool detector_operating = video_advancing &&
+        bool detector_operating =
             (detector_state == UDT_STATE_BUFFERING ||
              detector_state == UDT_STATE_RECORDING ||
              detector_state == UDT_STATE_POST_BUFFER);
         cJSON_AddBoolToObject(sd, "source_connected", source_connected);
         cJSON_AddBoolToObject(sd, "video_advancing", video_advancing);
-        cJSON_AddBoolToObject(sd, "recorder_writing", recorder_writing);
+        cJSON_AddBoolToObject(sd, "recorder_writing", recorder.writing);
+        cJSON_AddBoolToObject(sd, "recording_expected", snaps[i].recording_expected);
+        cJSON_AddBoolToObject(sd, "recording_stalled", recorder.stalled);
         cJSON_AddBoolToObject(sd, "detector_operating", detector_operating);
         cJSON_AddBoolToObject(sd, "recorder_session_active",
                               snaps[i].recording_active != 0);
-        cJSON_AddBoolToObject(sd, "recording_active", recorder_writing);
+        cJSON_AddBoolToObject(sd, "recording_active", recorder.writing);
         cJSON_AddNumberToObject(sd, "recording_gaps", (double)snaps[i].recording_gaps_total);
 
-        // Sparkline data (last 60 samples = 5 minutes at 5s intervals)
-        if (include_sparklines) {
-            metrics_ring_sample_t ring_data[60];
-            int ring_count = metrics_get_ring_data(snaps[i].stream_name, ring_data, 60);
-
-            cJSON *fps_arr = cJSON_CreateArray();
-            cJSON *bitrate_arr = cJSON_CreateArray();
-            for (int j = 0; j < ring_count; j++) {
-                cJSON_AddItemToArray(fps_arr, cJSON_CreateNumber(ring_data[j].fps));
-                cJSON_AddItemToArray(bitrate_arr, cJSON_CreateNumber(ring_data[j].bitrate_kbps));
-            }
-            cJSON_AddItemToObject(sd, "sparkline_fps", fps_arr);
-            cJSON_AddItemToObject(sd, "sparkline_bitrate", bitrate_arr);
-        }
-
+        add_profiles(sd, &snaps[i], include_sparklines);
         cJSON_AddItemToArray(detail_arr, sd);
     }
     cJSON_AddItemToObject(health, "streams_detail", detail_arr);

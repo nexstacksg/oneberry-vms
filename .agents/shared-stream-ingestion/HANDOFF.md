@@ -1,20 +1,30 @@
 # Shared stream ingestion handoff
 
-16 December 2026 · **Phase 2 implemented. Phase 2.5 is functionally complete. Phase 3 is next.**
+16 December 2026 · Phase 3 telemetry and maintainability pass implemented.
+Recording, detection and Live View still use their existing media paths.
+See the [plan](PLAN.md) for remaining validation and Phase 4 scope.
 
-See the [plan](PLAN.md), [design](README.md) and [performance checks](../../tests/performance/ingestion.md).
-Keep recording and Live View on their existing paths through Phase 3.
+## Interfaces for recording and detection
 
-## Next task — Phase 3 metadata and Health
+| Need | Interface | Ownership |
+| --- | --- | --- |
+| Reconcile settings | [stream_profiles_refresh](../../src/video/stream_manager.c) | Manager reads committed rows, reconciles readers and binds telemetry. Only the manager starts and stops readers. |
+| Select input | [stream_profile_role_t](../../include/video/stream_profile.h) | Pass camera UUID and PROFILE_MAIN or PROFILE_SECONDARY. Relay names stay internal. Keep selected secondary on that role during outages. |
+| Consume media | [profile_subscription.h](../../include/video/profile_subscription.h) | Each writer or detector owns a bounded subscription. Only the reader accesses its input context. |
+| Read sampled health | [metrics_profiles](../../include/telemetry/stream_metrics.h) | Pass UUID and two-element output array. Use configured roles only. Name-based slots support legacy callers. |
+| Evaluate rates, history and recorder freshness | [profile_metrics.c](../../src/telemetry/profile_metrics.c) | Pure functions with caller-supplied time. Sampler owns baselines and history, HTTP reads snapshots. |
+| Check weekly schedules | [recording_schedule_allows](../../include/core/recording_schedule.h) | Shared Sunday-first local-time rule. |
+| Report writer progress | [metrics_set_recording_active and metrics_record_segment_complete](../../include/telemetry/stream_metrics.h) | Report session changes and completed segments separately from source counters. |
+| Persist observed format | [db_camera_observations.c](../../src/database/db_camera_observations.c) | Sampler saves changed observations. Migration 9008 invalidates changed source rows and fences delayed writes with a token. |
+| Present observations | [profile_json.h](../../src/web/profile_json.h) and [ProfileMetadata.jsx](../../web/js/components/preact/streams/ProfileMetadata.jsx) | Share metadata fields across authorized responses and views. Null rates indicate missing windows. Zero is measured. |
 
-Start by validating reader frame rates against the seven verified profiles from
-four simulated cameras. Then move per-profile telemetry and Health to the readers.
-The simulator controls passed check-controls.py in full mode. VMS recovery
-remains to be verified during [manual Phase 3 checks](SIMULATOR.md#manual-phase-3-checks).
+## Consumer lifecycle
 
-Use the Streams form to add test cameras with recording and detection off.
-Leave existing cameras alone. Automated registration and regression testing
-are deferred and do not block Phase 3.
+1. Subscribe with explicit audio, byte and queue age limits. A missing handle means the reader is unavailable.
+2. Call profile_next on the consumer worker. On PROFILE_DESCRIPTION copy parameters needed beyond the event. Accept only matching-generation packets and wait for a usable video keyframe.
+3. On PROFILE_DISCONTINUITY or PROFILE_OVERFLOW discard incompatible state. Surface recording gaps and finalize safely. Detection must resynchronize its decoder. Release every event with profile_event_clear.
+4. PROFILE_CLOSED ends a subscription. Re-evaluate committed intent before subscribing to a replacement. For shutdown call profile_cancel, join the worker and call profile_unsubscribe.
+5. Recording owns schedules, profile switching at segment boundaries, muxing, audio policy and storage. Detection owns decoding, cadence and pre-event buffering. A distinct detection URL may need a separate input.
 
 ## Runtime
 
@@ -28,29 +38,17 @@ Use [profile_snapshot](../../include/video/profile_reader.h) with the camera
 UUID and role. A missing reader returns false. Packet and byte totals span
 reconnects within one reader. First and last video use monotonic microseconds
 and clear on interruption. Check generation and video availability before
-calculating deltas. A replacement reader starts fresh. No API or Health
-handler consumes these counters yet. Phase 3 needs last-known metadata,
-rate validation, history and aggregation.
-
-[Subscriptions](../../include/video/profile_subscription.h) deliver copied
-descriptions and referenced packets. Release every event. Consumers must
-handle gaps and overflow, wait for a usable keyframe and resubscribe after
-replacement closes the old handle. Cancel before joining a blocked consumer,
-then unsubscribe. Only the reader touches its input context.
+calculating deltas. A replacement reader starts fresh.
 
 ## Verification
 
-Build and run CTest as in [quickstart](../../quickstart.md). The focused
-targets are test_stream_profile and test_profile_reader. The performance
-harness has --readers for a standalone dual-profile run and --backend for
-temporary cameras in a disposable Compose container. Separate relay preload
-from ingestion and legacy recording when counting consumers. The shared
-debug binary has been rebuilt. The standalone dual-profile probe held
-37,620 KiB RSS and five descriptors for six samples. Full backend RSS rose
-during both sanitizer runs. Verify release-build memory at fleet scale.
+Run the [repeatable simulator test](../../tests/performance/ingestion.md#profile-recovery)
+against a disposable VMS. Leave existing cameras untouched.
 
-The full suite exposed a race between detached PUT and manager shutdown.
-The manager now waits for an active update and rejects queued workers during
-teardown. The revised API regression passed on rerun. Two SOD executables
-require arguments missing from CTest. The storage target watermark test
-also failed independently on rerun.
+The simulator produced the expected 25, 15, 10 and 5 FPS rates across seven
+H.264 and HEVC profiles with recording and detection off. Secondary-only,
+single-camera, fleet and simulator-container outages recovered in manual
+checks. The repeatable test covers secondary removal, re-addition and graceful
+VMS restart. Abrupt process-group termination previously timed out on restart.
+Validate crash recovery separately. Before rollout, compare concurrent consumers
+and measure release-build fleet memory, descriptors and queue pressure.

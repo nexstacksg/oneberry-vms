@@ -26,6 +26,7 @@
 #include <time.h>
 #include <pthread.h>
 #include "core/config.h"
+#include "video/profile_reader.h"
 
 /* Ring buffer: 5-second sample interval, 720 samples = 1 hour of sparkline data */
 #define METRICS_RING_SIZE 720
@@ -44,7 +45,9 @@
 typedef enum {
     STREAM_HEALTH_UP = 0,       /* Receiving frames within thresholds */
     STREAM_HEALTH_DEGRADED,     /* Receiving frames but below FPS threshold */
-    STREAM_HEALTH_DOWN          /* No frames received recently */
+    STREAM_HEALTH_DOWN,
+    STREAM_HEALTH_STARTING,
+    STREAM_HEALTH_DISABLED
 } stream_health_status_t;
 
 /**
@@ -76,6 +79,40 @@ typedef struct {
     time_t timestamp;
 } metrics_ring_sample_t;
 
+typedef struct {
+    metrics_ring_sample_t samples[METRICS_RING_SIZE];
+    int head, count;
+} metrics_history_t;
+
+// Caller owns the snapshot or holds the slot lock. Reads return oldest first.
+void metrics_history_append(metrics_history_t *history, time_t now, bool available,
+                            double fps, double bitrate_bps);
+int metrics_history_read(const metrics_history_t *history, metrics_ring_sample_t *out, int limit);
+
+typedef struct {
+    profile_stats_t stats;
+    int64_t sampled_us, token;
+    double fps, bitrate_bps;
+    uint64_t uptime;
+    stream_health_status_t status;
+    bool available, advancing, dirty;
+} profile_metrics_t;
+
+// Compact, UUID-keyed table refresh. Excludes history and configuration.
+typedef struct {
+    char camera_uuid[CAMERA_UUID_STRING_SIZE];
+    stream_health_status_t status;
+    int profile_count;
+    profile_metrics_t profiles[2];
+} metrics_status_t;
+
+int metrics_snapshot_statuses(metrics_status_t *out, int capacity);
+void metrics_bind_profiles(const stream_config_t *config);
+bool metrics_profiles(const char *uuid, profile_metrics_t out[2]);
+bool metrics_reader_owned(const char *name);
+void metrics_sample_profile(profile_metrics_t *profile, const profile_stats_t *stats, int64_t now_us);
+stream_health_status_t metrics_aggregate_profiles(const profile_metrics_t profiles[2], int count);
+
 /**
  * Per-stream metric slot
  *
@@ -85,7 +122,13 @@ typedef struct {
 typedef struct {
     /* Identity */
     char stream_name[MAX_STREAM_NAME];
-    bool active;                          /* slot in use */
+    atomic_bool active;                   /* slot in use */
+
+    char camera_uuid[CAMERA_UUID_STRING_SIZE];
+    atomic_int profile_count;
+    bool disabled;
+    profile_metrics_t profiles[2];
+    metrics_history_t history[2];
 
     /* Health status (recomputed by sampler thread) */
     atomic_int health_status;             /* stream_health_status_t */
@@ -115,21 +158,20 @@ typedef struct {
     atomic_uint_fast64_t error_io;
 
     /* Recording metrics */
+    bool record, scheduled, recording_expected;
+    uint8_t schedule[168];
+    time_t recording_expected_since;
     atomic_int recording_active;          /* 1 if recording, 0 otherwise */
     atomic_uint_fast64_t recording_bytes_written;
     atomic_uint_fast64_t recording_segments_total;
     atomic_uint_fast64_t recording_gaps_total;
     atomic_int_fast64_t last_completed_segment_ts;
 
-    /* Ring buffer for sparkline data (protected by rwlock) */
-    metrics_ring_sample_t ring[METRICS_RING_SIZE];
-    int ring_head;                        /* next write position */
-    int ring_count;                       /* number of valid samples */
-
     /* Gap detection state */
     time_t last_segment_end_time;
     int expected_segment_duration;
     time_t observation_persisted_at;
+    int64_t persisted_video_at, persisted_recording_at;
 
     /* Stream start time for uptime calculation */
     time_t stream_start_time;
@@ -144,6 +186,15 @@ typedef struct {
     /* Read-write lock for this slot */
     pthread_rwlock_t lock;
 } stream_metrics_t;
+
+/* The first advancing observation is due immediately. Caller holds the slot lock. */
+bool metrics_observation_due(const stream_metrics_t *m, time_t now);
+
+typedef struct {
+    bool writing, stalled;
+} recorder_health_t;
+
+recorder_health_t metrics_recorder_health(const stream_metrics_t *snapshot, time_t now);
 
 /**
  * Initialize the metrics subsystem

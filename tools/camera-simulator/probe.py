@@ -12,11 +12,12 @@ def probe(item, seconds):
     name, expected = item
     result = subprocess.check_output([
         'ffprobe', '-v', 'error', '-rtsp_transport', 'tcp', '-read_intervals', f'%+{seconds}',
-        '-show_entries', 'stream=index,codec_name,width,height:packet=stream_index,pts_time',
+        '-show_entries', 'stream=index,codec_type,codec_name,width,height:packet=stream_index,pts_time',
         '-of', 'json', f'rtsp://camera-simulator:8554/{name}'
     ], timeout=seconds + 17)
     data = json.loads(result)
-    video, *audio = data['streams']
+    video, = [s for s in data['streams'] if s['codec_type'] == 'video']
+    audio = [s for s in data['streams'] if s['codec_type'] == 'audio']
     times = [float(p['pts_time']) for p in data['packets']
              if p['stream_index'] == video['index'] and 'pts_time' in p]
     size = f"{video['width']}x{video['height']}"

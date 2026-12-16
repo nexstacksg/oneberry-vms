@@ -11,6 +11,10 @@
 #include <stdint.h>
 
 #include "core/config.h"
+#include "video/profile_reader.h"
+
+int db_profile_load(const char *uuid, int role, profile_metadata_t *meta, int64_t *token);
+int db_profile_save(const char *uuid, int role, const profile_metadata_t *meta, int64_t token);
 
 typedef struct {
     char camera_uuid[CAMERA_UUID_STRING_SIZE];

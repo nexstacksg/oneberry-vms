@@ -205,3 +205,31 @@ The full debug process includes ASan, UBSan and other services. During the
 from 190800 to 229552 KiB and retained 21 descriptors. These short runs
 do not establish long-term backend memory stability. Repeat with a release
 build at fleet scale before rollout.
+
+## Profile recovery
+
+Build the debug backend in the development container and start the simulator
+publishers as in [quickstart](../../quickstart.md). From the repository root run
+
+```sh
+docker compose -f docker-compose.dev.yml run --rm --no-deps -T dev python3 tests/performance/ingestion-baseline.py --recovery
+```
+
+This mode creates a private temporary database, configuration and relay on
+random ports. It reads enabled profiles from the simulator manifest and checks
+codec, size, FPS within one frame per second, positive video bitrate and zero
+subscribers. It removes and restores a secondary, checks main generation and
+uptime, then sends SIGTERM to the VMS, waits for a clean exit and starts it
+again with the same database. All profiles must recover. The simulator remains
+running. This test assumes at least one dual-profile fixture.
+
+For deterministic coverage inside the build container run
+
+```sh
+cmake --build build/Debug --parallel 4 --target lightnvr test_profile_metadata test_stream_metrics test_authorization test_api_handlers_fleet test_profile_reader test_stream_profile
+ctest --test-dir build/Debug -R 'test_(profile_metadata|stream_metrics|authorization|api_handlers_fleet|profile_reader|stream_profile)$' --output-on-failure
+```
+
+Run `npx playwright test profile-health --reporter=list` in an isolated integration
+environment with the test binary, go2rtc and built web assets available. The
+global setup provisions cameras on the configured test server.

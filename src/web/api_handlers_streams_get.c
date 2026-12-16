@@ -15,6 +15,7 @@
 #include <ctype.h>
 
 #include "web/api_handlers.h"
+#include "profile_json.h"
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
 #include "web/stream_observation_settings.h"
@@ -151,25 +152,30 @@ static bool stream_user_can_modify(const user_t *user,
            evaluation.decision == AUTHZ_DECISION_ALLOW;
 }
 
+// Fleet inventory is ordered by UUID by db_fleet_camera_load_readonly.
+static int camera_uuid_index(const fleet_camera_t *cameras, int camera_count, const char *uuid) {
+    int low = 0, high = camera_count - 1;
+    while (low <= high) {
+        int middle = low + (high - low) / 2;
+        int comparison = strcmp(cameras[middle].camera_uuid, uuid);
+        if (comparison == 0) return middle;
+        if (comparison < 0) low = middle + 1;
+        else high = middle - 1;
+    }
+    return -1;
+}
+
 static const fleet_camera_t *find_loaded_camera(
     const fleet_camera_t *cameras, int camera_count,
     const stream_config_t *config) {
     if (!cameras || !config) return NULL;
-    if (config->camera_uuid[0] != '\0') {
-        int low = 0;
-        int high = camera_count - 1;
-        while (low <= high) {
-            int middle = low + (high - low) / 2;
-            int comparison = strcmp(cameras[middle].camera_uuid,
-                                    config->camera_uuid);
-            if (comparison == 0) return &cameras[middle];
-            if (comparison < 0) low = middle + 1;
-            else high = middle - 1;
-        }
+    if (config->camera_uuid[0]) {
+        int index = camera_uuid_index(cameras, camera_count, config->camera_uuid);
+        return index >= 0 ? &cameras[index] : NULL;
     }
     /* Legacy rows may predate camera UUIDs. Keep the name fallback isolated
      * to those exceptional records instead of scanning for every camera. */
-    for (int i = 0; config->camera_uuid[0] == '\0' && i < camera_count; i++) {
+    for (int i = 0; i < camera_count; i++) {
         if (strcmp(cameras[i].name, config->name) == 0) {
             return &cameras[i];
         }
@@ -177,24 +183,47 @@ static const fleet_camera_t *find_loaded_camera(
     return NULL;
 }
 
+static void add_profile_metadata(cJSON *item, const profile_metrics_t data[2], int count) {
+    cJSON *profiles = cJSON_AddObjectToObject(item, "profiles");
+    for (int role = 0; role < count; role++) profile_json(profiles, role, &data[role]);
+}
+
+static void add_video_metadata(cJSON *item, const stream_config_t *cfg) {
+    profile_metrics_t data[2];
+    bool managed = metrics_profiles(cfg->camera_uuid, data);
+    if (managed) add_profile_metadata(item, data, cfg->secondary_url[0] ? 2 : 1);
+    const profile_metadata_t *meta = &data[0].stats.metadata;
+    cJSON_AddNumberToObject(item, "width", managed ? meta->width : cfg->width);
+    cJSON_AddNumberToObject(item, "height", managed ? meta->height : cfg->height);
+    cJSON_AddNumberToObject(item, "fps", managed ? meta->fps : cfg->fps);
+    cJSON_AddStringToObject(item, "codec", managed ? meta->codec : cfg->codec);
+}
+
 typedef struct {
     const stream_config_t *config;
     const fleet_camera_t *camera;
     bool can_configure;
+    double fps;
+    int64_t pixels;
 } stream_summary_row_t;
 
 static _Thread_local char stream_summary_sort[24];
 static _Thread_local bool stream_summary_descending;
 
-static const char *summary_status(const fleet_camera_t *camera) {
-    if (!camera || !camera->enabled) return "Stopped";
-    switch (camera->health) {
+static const char *table_status(fleet_health_state_t health) {
+    switch (health) {
         case FLEET_HEALTH_UP: return "Running";
         case FLEET_HEALTH_DEGRADED: return "Degraded";
         case FLEET_HEALTH_DOWN: return "Error";
         case FLEET_HEALTH_DISABLED: return "Stopped";
-        case FLEET_HEALTH_UNKNOWN: default: return "Unknown";
+        default: return "Starting";
     }
+}
+
+static const char *summary_status(const fleet_camera_t *camera) {
+    if (!camera || !camera->enabled) return "Stopped";
+    if (camera->health == FLEET_HEALTH_UNKNOWN && !metrics_reader_owned(camera->name)) return "Unknown";
+    return table_status(camera->health);
 }
 
 static int compare_stream_summaries(const void *left_ptr,
@@ -206,13 +235,9 @@ static int compare_stream_summaries(const void *left_ptr,
         result = strcasecmp(summary_status(left->camera),
                             summary_status(right->camera));
     } else if (strcmp(stream_summary_sort, "resolution") == 0) {
-        int64_t left_pixels =
-            (int64_t)left->config->width * left->config->height;
-        int64_t right_pixels =
-            (int64_t)right->config->width * right->config->height;
-        result = left_pixels < right_pixels ? -1 : left_pixels > right_pixels;
+        result = left->pixels < right->pixels ? -1 : left->pixels > right->pixels;
     } else if (strcmp(stream_summary_sort, "fps") == 0) {
-        result = left->config->fps - right->config->fps;
+        result = left->fps < right->fps ? -1 : left->fps > right->fps;
     } else if (strcmp(stream_summary_sort, "recording") == 0) {
         result = (int)left->config->record - (int)right->config->record;
     } else {
@@ -355,8 +380,14 @@ static int handle_get_stream_summaries(
                         camera->availability)) != 0)) {
             continue;
         }
+        profile_metrics_t data[2];
+        bool managed = !lpr_surface && metrics_profiles(db_streams[i].camera_uuid, data);
+        const profile_metadata_t *meta = &data[0].stats.metadata;
         rows[row_count++] = (stream_summary_row_t){
             .config = &db_streams[i],
+            .fps = managed ? meta->fps : db_streams[i].fps,
+            .pixels = managed ? (int64_t)meta->width * meta->height :
+                                (int64_t)db_streams[i].width * db_streams[i].height,
             .camera = camera,
             .can_configure = configure.decision == AUTHZ_DECISION_ALLOW,
         };
@@ -396,10 +427,7 @@ static int handle_get_stream_summaries(
         cJSON_AddStringToObject(item, "location_name", camera->location_name);
         cJSON_AddStringToObject(item, "location_path", camera->location_path);
         cJSON_AddBoolToObject(item, "enabled", config->enabled);
-        cJSON_AddNumberToObject(item, "width", config->width);
-        cJSON_AddNumberToObject(item, "height", config->height);
-        cJSON_AddNumberToObject(item, "fps", config->fps);
-        cJSON_AddStringToObject(item, "codec", config->codec);
+        add_video_metadata(item, config);
         cJSON_AddNumberToObject(item, "protocol", (int)config->protocol);
         cJSON_AddBoolToObject(item, "record", config->record);
         cJSON_AddBoolToObject(item, "record_on_schedule",
@@ -471,6 +499,65 @@ static int handle_get_stream_summaries(
     return 0;
 }
 
+// A NULL camera can only match an unrestricted live-view grant and token.
+// Scoped callers still need current tags, collections and location membership.
+static void send_stream_statuses(http_response_t *res, const user_t *user,
+                                 authorization_context_t *context) {
+    fleet_camera_t *inventory = NULL;
+    int inventory_count = 0;
+    authorization_evaluation_t access = {0};
+    metrics_status_t *rows = NULL;
+    cJSON *result = NULL;
+    char *encoded = NULL;
+    if (g_config.web_auth_enabled &&
+        authorization_evaluate_in_context(context, user, AUTHZ_LIVE_VIEW, NULL, &access) != 0)
+        goto done;
+    bool scoped = g_config.web_auth_enabled && access.decision != AUTHZ_DECISION_ALLOW;
+    if (scoped && db_fleet_camera_load_readonly(&inventory, &inventory_count) != 0) goto done;
+
+    int capacity = metrics_get_max_streams();
+    int count = 0;
+    if (capacity > 0) {
+        rows = calloc((size_t)capacity, sizeof(*rows));
+        if (!rows) goto done;
+        count = metrics_snapshot_statuses(rows, capacity);
+    }
+    result = cJSON_CreateArray();
+    if (!result) goto done;
+    for (int i = 0; i < count; i++) {
+        const metrics_status_t *row = &rows[i];
+        fleet_health_state_t health = fleet_health_from_metrics(row->status);
+        if (scoped) {
+            int index = camera_uuid_index(inventory, inventory_count, row->camera_uuid);
+            if (index < 0) continue;
+            // Health selectors must evaluate the same state as the full list.
+            fleet_camera_t *current = &inventory[index];
+            if (current->enabled && current->streaming_enabled) current->health = health;
+            if (authorization_evaluate_in_context(context, user, AUTHZ_LIVE_VIEW, current, &access) != 0)
+                goto done;
+            if (access.decision != AUTHZ_DECISION_ALLOW) continue;
+        }
+        cJSON *item = cJSON_CreateObject();
+        if (!item) goto done;
+        cJSON_AddItemToArray(result, item);
+        cJSON_AddStringToObject(item, "camera_uuid", row->camera_uuid);
+        cJSON_AddStringToObject(item, "status", table_status(health));
+        add_profile_metadata(item, row->profiles, row->profile_count);
+    }
+    encoded = cJSON_PrintUnformatted(result);
+done:
+    if (encoded) {
+        http_response_add_header(res, "Cache-Control", "private, no-store");
+        http_response_set_json(res, 200, encoded);
+    } else {
+        http_response_set_json_error(res, 500, "Unable to load authorized stream status");
+    }
+    free(encoded);
+    cJSON_Delete(result);
+    free(rows);
+    free(inventory);
+}
+
 /**
  * @brief Backend-agnostic handler for GET /api/streams
  */
@@ -500,6 +587,14 @@ void handle_get_streams(const http_request_t *req, http_response_t *res) {
     authorization_context_t *authz_context = authorization_context_create();
     if (!authz_context) {
         http_response_set_json_error(res, 500, "Out of memory");
+        return;
+    }
+
+    char status_only[8] = {0};
+    if (http_request_get_query_param(req, "status_only", status_only, sizeof(status_only)) > 0 &&
+        strcmp(status_only, "true") == 0) {
+        send_stream_statuses(res, &auth_user, authz_context);
+        authorization_context_free(authz_context);
         return;
     }
 
@@ -637,10 +732,7 @@ void handle_get_streams(const http_request_t *req, http_response_t *res) {
                                 playback_transport_is_valid(db_streams[i].playback_transport)
                                     ? db_streams[i].playback_transport : "auto");
         cJSON_AddStringToObject(stream_obj, "eptz_config", db_streams[i].eptz_config);
-        cJSON_AddNumberToObject(stream_obj, "width", db_streams[i].width);
-        cJSON_AddNumberToObject(stream_obj, "height", db_streams[i].height);
-        cJSON_AddNumberToObject(stream_obj, "fps", db_streams[i].fps);
-        cJSON_AddStringToObject(stream_obj, "codec", db_streams[i].codec);
+        add_video_metadata(stream_obj, &db_streams[i]);
         cJSON_AddNumberToObject(stream_obj, "priority", db_streams[i].priority);
         cJSON_AddBoolToObject(stream_obj, "record", db_streams[i].record);
         cJSON_AddNumberToObject(stream_obj, "segment_duration", db_streams[i].segment_duration);
@@ -720,7 +812,7 @@ void handle_get_streams(const http_request_t *req, http_response_t *res) {
         /* Prefer frame-derived fleet health. An open session (or advancing
          * audio alone) is not sufficient evidence that video is usable. */
         const char *status = summary_status(camera);
-        if (camera->health == FLEET_HEALTH_UNKNOWN && db_streams[i].enabled) {
+        if (camera->health == FLEET_HEALTH_UNKNOWN && db_streams[i].enabled && !metrics_reader_owned(camera->name)) {
             stream_handle_t stream = get_stream_by_name(db_streams[i].name);
             status = "Unknown";
             if (stream) {
@@ -863,10 +955,7 @@ void handle_get_stream(const http_request_t *req, http_response_t *res) {
                             playback_transport_is_valid(config.playback_transport)
                                 ? config.playback_transport : "auto");
     cJSON_AddStringToObject(stream_obj, "eptz_config", config.eptz_config);
-    cJSON_AddNumberToObject(stream_obj, "width", config.width);
-    cJSON_AddNumberToObject(stream_obj, "height", config.height);
-    cJSON_AddNumberToObject(stream_obj, "fps", config.fps);
-    cJSON_AddStringToObject(stream_obj, "codec", config.codec);
+    add_video_metadata(stream_obj, &config);
     cJSON_AddNumberToObject(stream_obj, "priority", config.priority);
     cJSON_AddBoolToObject(stream_obj, "record", config.record);
     cJSON_AddNumberToObject(stream_obj, "segment_duration", config.segment_duration);
@@ -946,7 +1035,7 @@ void handle_get_stream(const http_request_t *req, http_response_t *res) {
     // Get stream status — resolve using UDT state so that go2rtc-managed
     // streams (which stay INACTIVE in the state manager) report accurately.
     const char *status = summary_status(&camera);
-    if (camera.health == FLEET_HEALTH_UNKNOWN && config.enabled) {
+    if (camera.health == FLEET_HEALTH_UNKNOWN && config.enabled && !metrics_reader_owned(config.name)) {
         stream_status_t stream_status = get_stream_status(stream);
         stream_status = resolve_effective_stream_status(
             stream_status, config.name, config.enabled);
@@ -1078,10 +1167,7 @@ void handle_get_stream_full(const http_request_t *req, http_response_t *res) {
                             playback_transport_is_valid(config.playback_transport)
                                 ? config.playback_transport : "auto");
     cJSON_AddStringToObject(stream_obj, "eptz_config", config.eptz_config);
-    cJSON_AddNumberToObject(stream_obj, "width", config.width);
-    cJSON_AddNumberToObject(stream_obj, "height", config.height);
-    cJSON_AddNumberToObject(stream_obj, "fps", config.fps);
-    cJSON_AddStringToObject(stream_obj, "codec", config.codec);
+    add_video_metadata(stream_obj, &config);
     cJSON_AddNumberToObject(stream_obj, "priority", config.priority);
     cJSON_AddBoolToObject(stream_obj, "record", config.record);
     cJSON_AddNumberToObject(stream_obj, "segment_duration", config.segment_duration);
@@ -1158,7 +1244,7 @@ void handle_get_stream_full(const http_request_t *req, http_response_t *res) {
     // Status — resolve using UDT state for accurate reporting when go2rtc
     // manages the stream (state manager stays INACTIVE/STOPPED at startup).
     const char *status = summary_status(&camera);
-    if (camera.health == FLEET_HEALTH_UNKNOWN && config.enabled) {
+    if (camera.health == FLEET_HEALTH_UNKNOWN && config.enabled && !metrics_reader_owned(config.name)) {
         stream_status_t stream_status = get_stream_status(stream);
         stream_status = resolve_effective_stream_status(
             stream_status, config.name, config.enabled);
