@@ -3,7 +3,7 @@ FROM node:26.13.0-bookworm-slim AS node
 FROM debian:trixie-slim AS toolchain
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config git openssh-client ca-certificates curl wget file \
-    gdb clang-tidy python3 golang-go sqlite3 ffmpeg tzdata procps \
+    gdb clang-tidy python3 python3-yaml fonts-dejavu-core golang-go sqlite3 ffmpeg tzdata procps \
     libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
     libavfilter-dev libsqlite3-dev libcurl4-openssl-dev libmbedtls-dev libuv1-dev \
     libllhttp-dev libcjson-dev libmosquitto-dev libyaml-dev zlib1g-dev \

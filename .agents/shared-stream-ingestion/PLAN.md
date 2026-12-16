@@ -36,18 +36,18 @@ Use these migration rules when switching recording. They describe the target beh
 
 ## 2.5. Build the virtual camera simulator
 
-[Design, proposed fleet and acceptance checks](SIMULATOR.md) · Planned before Phase 3
+**Functionally complete.** See the [simulator setup and controls](SIMULATOR.md).
 
-- [ ] **2.5.1** Add an optional development Compose service with its own go2rtc instance and independent lifecycle.
-- [ ] **2.5.2** Prepare and cache video files once. Loop each profile in real time through FFmpeg without continuous transcoding.
-- [ ] **2.5.3** Define four cameras in YAML with stable RTSP paths, main-only and dual profiles, H.264, H.265, audio and video-only coverage.
-- [ ] **2.5.4** Generate labelled test patterns with frame numbers and media time. Document source attribution and provide offline fallbacks.
-- [ ] **2.5.5** Build a local control panel with publisher state, expected settings, copyable URLs and start, stop and restart controls.
-- [ ] **2.5.6** Exercise individual profile loss, camera reboot, whole-origin outage and recovery independently of the VMS.
-- [ ] **2.5.7** Support manual setup and optional repeatable registration through the existing Streams API. Default recording to off.
-- [ ] **2.5.8** Automate smoke and recovery checks, document verified commands in quickstart.md and capture the baseline for Phase 3.
+- [x] **2.5.1** Add an optional development Compose service with its own go2rtc instance and independent lifecycle.
+- [x] **2.5.2** Prepare and cache video files once. Loop each profile in real time through FFmpeg without continuous transcoding.
+- [x] **2.5.3** Define four cameras in YAML with stable RTSP paths, main-only and dual profiles, H.264, H.265, audio and video-only coverage.
+- [x] **2.5.4** Generate labelled test patterns with frame numbers and media time. Document source attribution and provide offline fallbacks.
+- [x] **2.5.5** Build a local control panel with publisher state, expected settings, copyable URLs and start, stop and restart controls.
 
-**Exit check** — From a fresh setup, verify all configured RTSP profiles across loop boundaries. Stop and restore a secondary while main video advances without a session reset. Restart the VMS and simulator separately, verify recovery and confirm the default dev workflow still works with the simulator disabled.
+### Deferred simulator automation
+
+- [ ] **2.5.7** Add optional, repeatable registration through the Streams API with recording off by default. Manual setup is available through Streams.
+- [ ] **2.5.8** Automate end-to-end smoke and recovery checks, capture a reproducible performance baseline and publish verified commands in quickstart.md.
 
 ## 3. Move metadata and Health to the reader
 
@@ -56,6 +56,7 @@ Use these migration rules when switching recording. They describe the target beh
 - [ ] Prevent recording, detection, HLS and form defaults from overwriting authoritative profile measurements or metadata. Retain existing paths only for unmigrated sources. Do this before switching Health, even while recording still opens its own input.
 - [ ] Define additive per-profile storage and API fields. Reuse camera identity, retain legacy main fields for existing clients and avoid treating old manual values as verified. Test migration, per-camera authorization, deletion, stale values and cache invalidation. Persist changes without writing every live sample to the configuration database.
 - [ ] Update Streams table, cards, edit form and Health under `web/js/components/preact/streams/`. Preserve transport and display controls. Show partial failures, unavailable samples, separate profile histories and independent recording failures. Remove stale payload defaults and update translations.
+- [ ] **Manual recovery validation (formerly 2.5.6)** Follow the [simulator checks](SIMULATOR.md#manual-phase-3-checks). Verify profile isolation and recovery after camera, fleet, simulator and VMS interruptions.
 
 **Exit check** — A camera with no viewers, recording or detection still reports both active profiles. Enabling any combination of consumers leaves FPS and bitrate unchanged for the same input. An offline secondary never replaces main metadata. Closing Health does not interrupt history.
 

@@ -18,3 +18,5 @@ test-results
 *.deb
 *.docx
 homeassistant
+
+tools/camera-simulator/media/

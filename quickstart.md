@@ -67,6 +67,89 @@ Named volumes keep the build, dependencies, configuration, SQLite database
 and recordings. Setup seeds the INI from `config/lightnvr-test.ini` once.
 The development defaults include one-day retention.
 
+## Optional camera simulator
+
+The `camera-simulator` service provides four cameras with seven RTSP profiles.
+Run these commands **on the host from the repository root** after building the
+development image above. The normal development startup leaves the simulator off.
+
+### Download the sample footage
+
+Skip this step if the clips are already in `tools/camera-simulator/media/` or
+you want offline test patterns. Each missing clip gets an eight-second pattern.
+The four original WebM files total about 139 MiB. See the [media manifest](tools/camera-simulator/MEDIA.md)
+for source pages, credits, licences and SHA-256 checksums.
+
+```bash
+(
+  set -e
+  cd tools/camera-simulator/media
+  for clip in \
+    '5/53/Shibuya_Crossing,_Tokyo,_Japan_(video).webm' \
+    '4/4d/Traffic_on_bridge_at_night.webm' \
+    '1/16/Escalator_video.webm' \
+    '6/6d/Inbound_train_arriving_at_Orient_Heights_station.webm'
+  do
+    file=${clip##*/}
+    if [ ! -f "$file" ]; then
+      curl -fL --retry 3 -o "$file.part" "https://upload.wikimedia.org/wikipedia/commons/$clip"
+      mv "$file.part" "$file"
+    fi
+    sha256sum "$file"
+  done
+)
+```
+
+Compare the printed hashes with the manifest. If a download fails, open its
+source page and save **Original file** under the exact filename above.
+The media directory is ignored by Git.
+
+### Start and verify the cameras
+
+```bash
+docker compose -f docker-compose.dev.yml --profile simulator up -d --no-build camera-simulator
+docker compose -f docker-compose.dev.yml logs -f --tail 20 camera-simulator
+```
+
+The first run encodes the profiles before opening the panel. Later starts
+reuse validated files in the `simulator_cache` volume. Press Ctrl+C to leave
+the log view. Open [Camera simulator](http://127.0.0.1:5174) and look for
+**7 of 7 profiles flowing**. Use **Start all** to resume previously stopped profiles.
+
+With the dev container running, verify all seven RTSP feeds from inside the
+Compose network. The probe takes about a minute.
+
+```bash
+docker compose -f docker-compose.dev.yml exec -T dev python3 tools/camera-simulator/probe.py --seconds 62
+```
+
+In [Oneberry VMS](http://127.0.0.1:5173), open **Streams** and add each
+camera manually. Copy the main and secondary URLs from the simulator panel,
+for example `rtsp://camera-simulator:8554/cam01_main` and
+`rtsp://camera-simulator:8554/cam01_low`. Leave the secondary blank for
+`cam03`. Keep recording and detection off for ingestion tests.
+
+### Stop or restart the simulator
+
+Stop just the simulator and keep its cache and the VMS running.
+
+```bash
+docker compose -f docker-compose.dev.yml --profile simulator stop camera-simulator
+```
+
+Repeat the startup command to bring it back. If you added or replaced clips
+while the simulator was running, restart it to check the files and rebuild
+affected profiles.
+
+```bash
+docker compose -f docker-compose.dev.yml --profile simulator restart camera-simulator
+```
+
+For short loops, prefix the startup command with `SIMULATOR_MODE=test`.
+This uses a separate cache with up to eight seconds per clip. Omit
+`--seconds 62` for the shorter probe. Repeat the original startup command
+to return to full clips.
+
 ## Native server installation
 
 This guide gets the project running from source on a server and makes it accessible from another device. It also enables built-in motion detection recording.

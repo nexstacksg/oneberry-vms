@@ -2,7 +2,7 @@
 
 Design agreed on 15 December 2026 · [Implementation plan](PLAN.md)
 
-**Next step** · [Phase 2.5 — Virtual camera simulator](SIMULATOR.md). Phase 2 readers are implemented. Before moving Health to those readers, build a repeatable local source of RTSP video with known frame rates and independently controllable failures.
+**Next step** · [Phase 3 — Move metadata and Health to the reader](PLAN.md#3-move-metadata-and-health-to-the-reader). Phase 2 readers are implemented and Phase 2.5 is functionally complete. Use the [simulator](SIMULATOR.md) for manual recovery checks during Phase 3.
 
 ## Decision
 

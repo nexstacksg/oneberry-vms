@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera simulator · Oneberry</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0 auto; padding:36px 18px; max-width:1120px; color:#192e3b; background:#f1f5f7; font:14px/1.5 system-ui,sans-serif }
+header,section,.actions,.url { display:flex; align-items:center; gap:8px }
+header,section { justify-content:space-between; flex-wrap:wrap }
+h1,h2,p { margin:0 }
+h1 { font-size:28px; letter-spacing:-1px }
+h2 { font-size:17px }
+small { color:#526979; font-weight:600; letter-spacing:1px; text-transform:uppercase }
+article { background:white; margin:18px 0; border:1px solid #d7e1e6; border-radius:12px; overflow:hidden }
+section { padding:12px 18px; background:#f9fbfc }
+.rows>div { padding:14px 18px; border-top:1px solid #e3eaee; display:grid; grid-template-columns: minmax(345px,1fr) 120px 135px auto; align-items:center; gap:12px }
+button { border:1px solid #c7d5de; border-radius:7px; background:white; padding:7px 11px; color:#264455; font:600 13px system-ui; cursor:pointer }
+button:hover { background:#e6f2f5 }
+button:disabled { opacity:.45; cursor:default }
+.start { color:#007361 }
+.stop,#error { color:#ab3434 }
+#summary,p { color:#526979 }
+#summary { margin-top:6px }
+input { font:13px monospace; color:#31586c; border:0; width:36ch; min-width:0 }
+.url button { font-size:12px; padding:3px 7px }
+.url { margin-top:4px }
+[data-video=Flowing] { color:#007361 }
+[data-video=Stalled],[data-video=Waiting] { color:#a05c00 }
+#fleet { border:0; margin:0; padding:0; min-width:0 }
+#fleet:disabled article { opacity:.6 }
+@media(max-width:950px) {
+.rows>div { grid-template-columns:1fr 1fr }
+.details,.actions { grid-column:1/-1; min-width:0 }
+}
+</style>
+<fieldset id="fleet" disabled>
+<header>
+  <div><small>Oneberry / Development</small><h1>Camera simulator</h1>
+  <p id="summary" role="status">Connecting…</p></div>
+  <div class="actions" data-target="all"></div>
+</header>
+<p id="error" role="alert"></p>
+<main></main>
+</fieldset>
+<p>Flowing means the simulator relay is receiving video packets. Stops persist in the current mode until you start or restart the profile.</p>
+<template id="camera">
+  <article>
+    <section><div><small></small><h2></h2></div><div class="actions"></div></section>
+    <div class="rows"></div>
+  </article>
+</template>
+<template id="profile">
+  <div>
+    <div class="details"><strong></strong> · <span></span>
+      <div class="url"><input readonly><button type="button">Copy</button></div>
+    </div>
+    <div><small>Publisher</small><br><b></b></div>
+    <div><b data-video></b><p></p></div>
+    <div class="actions"></div>
+  </div>
+</template>
+<script type="module">
+const fleet = document.querySelector('#fleet')
+const summary = document.querySelector('#summary')
+const error = document.querySelector('#error')
+const main = document.querySelector('main')
+const rows = new Map()
+let layout
+let pending = Promise.resolve()
+
+function actions(group, target, label) {
+  for (const action of ['start', 'stop', 'restart']) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = action
+    button.textContent = action[0].toUpperCase() + action.slice(1) + (target === 'all' ? ' all' : '')
+    button.setAttribute('aria-label', button.textContent + ' ' + label)
+    button.onclick = () => refresh(target, action)
+    group.append(button)
+  }
+}
+
+function build(profiles) {
+  main.replaceChildren()
+  rows.clear()
+  const cameras = new Map()
+  for (const p of profiles) {
+    if (!cameras.has(p.camera)) {
+      const card = document.querySelector('#camera').content.firstElementChild.cloneNode(true)
+      card.querySelector('small').textContent = p.camera
+      card.querySelector('h2').textContent = p.scene
+      actions(card.querySelector('.actions'), p.camera, p.scene)
+      cameras.set(p.camera, card)
+      main.append(card)
+    }
+    const row = document.querySelector('#profile').content.firstElementChild.cloneNode(true)
+    const t = p.target
+    row.querySelector('strong').textContent = p.role === 'low' ? 'Secondary' : 'Main'
+    const names = {h264:'H.264', hevc:'H.265', aac:'AAC', pcm_mulaw:'G.711 μ-law'}
+    row.querySelector('span').textContent = [names[t.codec] || t.codec, t.size, t.fps + ' fps', names[t.audio] || t.audio || 'No audio'].join(' · ')
+    const input = row.querySelector('input')
+    input.value = p.url
+    input.setAttribute('aria-label', p.id + ' RTSP URL')
+    input.onclick = () => input.select()
+    const copy = row.querySelector('button')
+    copy.setAttribute('aria-label', 'Copy ' + p.id)
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(p.url)
+        copy.textContent = 'Copied'
+      } catch {
+        input.select()
+        copy.textContent = 'Ctrl+C'
+      }
+      setTimeout(() => copy.textContent = 'Copy', 1600)
+    }
+    actions(row.querySelector('.actions'), p.id, p.id)
+    cameras.get(p.camera).querySelector('.rows').append(row)
+    rows.set(p.id, row)
+  }
+}
+
+function refresh(target, action) {
+  pending = pending.then(() => request(target, action))
+}
+
+async function request(target, action) {
+  if (action) {
+    fleet.disabled = true
+    error.textContent = ''
+  }
+  try {
+    const path = action ? '/api/' + encodeURIComponent(target) + '/' + action : '/api/status'
+    const response = await fetch(path, {
+      method: action ? 'POST' : 'GET', headers: {'X-Simulator':'1'}, signal:AbortSignal.timeout(20000)
+    })
+    if (!response.ok) throw Error()
+    const {profiles, mode} = await response.json()
+    const key = JSON.stringify(profiles.map(p => [p.id,p.scene,p.target,p.url]))
+    if (layout !== key) build(profiles)
+    layout = key
+    const active = profiles.filter(p => p.video === 'Flowing').length
+    summary.textContent = mode.toUpperCase() + ' mode · ' + active + ' of ' + profiles.length + ' profiles flowing'
+    for (const p of profiles) {
+      const row = rows.get(p.id)
+      row.querySelector('b').textContent = p.publisher
+      const video = row.querySelector('[data-video]')
+      video.textContent = video.dataset.video = p.video
+      row.querySelector('p').textContent = p.packets == null ? 'No packet data' : p.packets.toLocaleString() + ' video packets'
+      row.querySelector('.start').disabled = p.publisher === 'Running'
+      row.querySelector('.stop').disabled = p.publisher === 'Stopped'
+    }
+    fleet.disabled = false
+  } catch {
+    if (action) error.textContent = 'Could not confirm ' + action + ' for ' + target
+    summary.textContent = 'Disconnected · Showing last known state'
+    fleet.disabled = true
+  }
+}
+
+actions(document.querySelector('header .actions'), 'all', 'profiles')
+refresh()
+async function poll() {
+  await pending
+  refresh()
+  setTimeout(poll, 1500)
+}
+setTimeout(poll, 1500)
+</script>
+</html>

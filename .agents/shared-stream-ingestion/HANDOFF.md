@@ -1,23 +1,20 @@
 # Shared stream ingestion handoff
 
-16 December 2026 · **Phase 2 implemented. Phase 2.5 is next.**
+16 December 2026 · **Phase 2 implemented. Phase 2.5 is functionally complete. Phase 3 is next.**
 
 See the [plan](PLAN.md), [design](README.md) and [performance checks](../../tests/performance/ingestion.md).
 Keep recording and Live View on their existing paths through Phase 3.
 
-## Next task — Virtual camera simulator
+## Next task — Phase 3 metadata and Health
 
-Start with the [simulator design and acceptance checks](SIMULATOR.md).
-The simulator is planned. Only the temporary [fixture generator](../../tests/performance/ingestion-fixtures.sh)
-and [benchmark harness](../../tests/performance/ingestion-baseline.py) exist today.
+Start by validating reader frame rates against the seven verified profiles from
+four simulated cameras. Then move per-profile telemetry and Health to the readers.
+The simulator controls passed check-controls.py in full mode. VMS recovery
+remains to be verified during [manual Phase 3 checks](SIMULATOR.md#manual-phase-3-checks).
 
-First bring up a separate, opt-in go2rtc origin on the dev Compose network.
-Publish a generated main/secondary pair and verify both from the dev container
-before adding the other cameras and controls. Use a disposable VMS database
-for automated registration and fault tests. Leave the user's cameras alone.
-
-Complete the Phase 2.5 checklist before moving telemetry to the readers.
-Record the expected inputs and observed results so Phase 3 can replay them.
+Use the Streams form to add test cameras with recording and detection off.
+Leave existing cameras alone. Automated registration and regression testing
+are deferred and do not block Phase 3.
 
 ## Runtime
 

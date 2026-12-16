@@ -1,7 +1,7 @@
 name: oneberry-dev
 services:
   dev:
-    build:
+    build: &dev-build
       context: .
       dockerfile: .devcontainer/Dockerfile
       args:
@@ -30,9 +30,26 @@ services:
       - config:/etc/lightnvr
       - data:/var/lib/lightnvr/data
 
+  camera-simulator:
+    ports:
+      - "127.0.0.1:5174:5174"
+    profiles: [simulator]
+    image: "${COMPOSE_PROJECT_NAME:-oneberry-dev}-dev"
+    build: *dev-build
+    pull_policy: never
+    init: true
+    working_dir: /simulator
+    command: ["bash", "run.sh"]
+    environment:
+      SIMULATOR_MODE: ${SIMULATOR_MODE:-full}
+    volumes:
+      - ./tools/camera-simulator:/simulator:ro
+      - simulator_cache:/workspace/build
+
 volumes:
   build:
   root_modules:
   web_modules:
   config:
   data:
+  simulator_cache:

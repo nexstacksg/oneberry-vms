@@ -1,0 +1,27 @@
+cam01:
+  name: Daytime pedestrians
+  enabled: true
+  source: Shibuya_Crossing,_Tokyo,_Japan_(video).webm
+  profiles:
+    main: {codec: h264, size: 1920x1080, fps: 25, audio: aac}
+    low: {codec: h264, size: 640x360, fps: 10}
+cam02:
+  name: Night traffic
+  enabled: true
+  source: Traffic_on_bridge_at_night.webm
+  profiles:
+    main: {codec: hevc, size: 1920x1080, fps: 15}
+    low: {codec: h264, size: 640x360, fps: 5}
+cam03:
+  name: Escalator
+  enabled: true
+  source: Escalator_video.webm
+  profiles:
+    main: {codec: h264, size: 1280x720, fps: 5}
+cam04:
+  name: Orient Heights train
+  enabled: true
+  source: Inbound_train_arriving_at_Orient_Heights_station.webm
+  profiles:
+    main: {codec: hevc, size: 1920x1080, fps: 15, audio: aac}
+    low: {codec: h264, size: 640x360, fps: 10, audio: pcm_mulaw}

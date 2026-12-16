@@ -1,8 +1,9 @@
 # Phase 2.5 — Virtual camera simulator
 
-[Implementation plan](PLAN.md) · [Handoff](HANDOFF.md) · Proposed design, 16 December 2026
+[Implementation plan](PLAN.md) · [Handoff](HANDOFF.md) · Functionally complete, 16 December 2026
 
-Give developers a repeatable way to test Oneberry VMS without physical IP cameras. The simulator supplies known video and audio inputs. Phase 3 will compare those inputs against the measurements shown in Health. The commands, files and endpoints below describe the proposed implementation.
+The simulator supplies known video and audio inputs for Phase 3. Publisher
+controls have been verified. VMS recovery checks remain part of Phase 3.
 
 ## How the pieces fit together
 
@@ -31,7 +32,53 @@ FFmpeg, Python and patched go2rtc. Give the simulator its own relay configuratio
 processes and media cache. Starting or stopping it must leave the VMS relay,
 database and recording volumes intact. The production backend needs no simulator code.
 
-## Proposed development workflow
+## Verified four-camera setup
+
+See the [media manifest](../../tools/camera-simulator/MEDIA.md) for attribution
+and [camera configuration](../../tools/camera-simulator/cameras.yaml) for filenames.
+With dev running, start the simulator and wait for go2rtc to start after encoding.
+
+```bash
+docker compose -f docker-compose.dev.yml --profile simulator up -d --no-build camera-simulator
+docker compose -f docker-compose.dev.yml logs --tail 12 camera-simulator
+docker compose -f docker-compose.dev.yml exec -T dev python3 tools/camera-simulator/probe.py --seconds 62
+docker compose -f docker-compose.dev.yml --profile simulator stop camera-simulator
+```
+
+Full mode loops the complete local clips. For short tests prefix the up command
+with `SIMULATOR_MODE=test` and omit `--seconds 62` from the probe. This uses
+eight-second clips and an 18-second probe. Run the original up command to switch back.
+The named `simulator_cache` volume holds separate full and test directories.
+Startup verifies each cached profile before FFmpeg publishes it with stream copy.
+
+On 16 December 2026 all seven profiles passed the 62-second full probe and the
+18-second test probe with increasing video timestamps. Switching back to full
+started seven publishers without encoding again. No VMS streams were registered.
+
+## Local control panel
+
+Open [Camera simulator](http://127.0.0.1:5174) after cache validation.
+Every tab controls the same publishers. Use the header for the fleet,
+the scene heading for a camera, or the individual main and secondary rows.
+Start leaves running publishers alone. Restart replaces every selected publisher
+and leaves the relay running. Stop persists across container restarts in the
+current mode’s cache until Start or Restart includes that profile.
+
+The settings are configured targets. Flowing means the simulator go2rtc video
+packet counter advanced within three seconds on the same receiver. Waiting means
+progress has yet to be observed. Stalled means progress ceased on a connected
+receiver. Unknown means the relay query failed. Check downstream playback separately.
+
+Read JSON with `GET /api/status`. Use `POST /api/{target}/{action}` with header
+`X-Simulator: 1` from localhost. Targets include `cam01_low`, `cam01` and `all`.
+Actions are `start`, `stop` and `restart`.
+
+With all seven profiles flowing, run `python3 tools/camera-simulator/check-controls.py`
+on the host. This interrupts all simulated feeds. The full-mode check passed for
+cam01_low, cam02 and all publishers. Unaffected processes kept their PIDs and
+video packet counts advanced. Chromium also confirmed secondary stop and recovery.
+
+## Development workflow
 
 Use an opt-in `simulator` profile in [docker-compose.dev.yml](../../docker-compose.dev.yml).
 With the existing dev container running, the intended commands are
@@ -41,7 +88,7 @@ docker compose -f docker-compose.dev.yml --profile simulator up -d camera-simula
 docker compose -f docker-compose.dev.yml --profile simulator stop camera-simulator
 ```
 
-| Consumer | Proposed address |
+| Consumer | Address |
 | --- | --- |
 | Developer opening the simulator panel | `http://127.0.0.1:5174` |
 | Developer opening the existing VMS | `http://127.0.0.1:5173` |
@@ -77,8 +124,8 @@ Rates below are targets. Measure the actual encoded streams before evaluating VM
 | --- | --- | --- | --- | --- |
 | cam01 | Daytime pedestrians | H.264 1080p 25 FPS | H.264 360p 10 FPS | AAC on main |
 | cam02 | Night traffic | H.265 1080p 15 FPS | H.264 360p 5 FPS | None |
-| cam03 | Low-rate test pattern | H.264 720p 5 FPS | None | None |
-| cam04 | Moving test pattern | H.265 1080p 15 FPS | H.264 360p 10 FPS | AAC on main, G.711 μ-law on secondary |
+| cam03 | Escalator | H.264 720p 5 FPS | None | None |
+| cam04 | Orient Heights train | H.265 1080p 15 FPS | H.264 360p 10 FPS | AAC on main, G.711 μ-law on secondary |
 
 This gives seven profiles. Add a corridor, warehouse, busy road and optional 4K
 profile later for capacity testing.
@@ -90,39 +137,30 @@ profile later for capacity testing.
 - Extend the [fixture approach](../../tests/performance/ingestion-fixtures.sh) with camera ID, role, expected format, frame number and playback time overlays. Frame numbers and media time wrap with the clip.
 - Prepare profiles once and validate them with ffprobe. Regenerate when source content or settings change. Use independent FFmpeg publishers with `-re -stream_loop -1 -c copy` and RTSP over TCP. Stop and reap child processes on shutdown.
 
-## Controls and registration
+## Manual Phase 3 checks
 
-Show configured targets, publisher state and verified media progress separately.
-A running process alone cannot confirm that video is arriving. Provide copyable RTSP URLs
-and start, stop and restart actions for a profile, a camera or the entire fleet.
-Keep intentionally stopped profiles offline until explicitly resumed.
-
-Manual setup uses the existing Streams form. Make API registration an explicit
-optional action. Preview proposed additions, skip matching entries and report
-conflicts without overwriting existing cameras. Keep credentials out of source
-control and logs. Disable recording by default to avoid filling storage.
-
-## Acceptance checks before Phase 3
-
-Use an isolated test backend for automated changes. Start with the existing
-[Phase 2 measurements](../../tests/performance/ingestion.md) for comparison.
+Copy the profile URLs from the [panel](http://127.0.0.1:5174) into the
+[Oneberry VMS](http://127.0.0.1:5173) Streams form. Use test cameras only.
+Leave recording and detection off. Compare the panel with reader snapshots
+and, once migrated, Health. The following are expected outcomes to verify.
 
 | Action | Evidence to capture |
 | --- | --- |
-| Start the simulator without downloaded media | Four cameras expose seven profiles using generated fallbacks. Ordinary Compose startup still omits the simulator. |
-| Probe each URL from the dev container | Verify dimensions, codec, audio tracks and frame counts over elapsed time. Check advancing timestamps through at least two loop boundaries. |
-| Register cameras twice | The second run creates no duplicates. Existing user cameras and recording settings remain unchanged. |
 | Close Live View with recording and detection off | Reader snapshots show advancing video with zero subscribers. Distinguish relay preloads from ingestion readers. |
 | Stop only cam01_low, then restore it | Main packet counts advance with unchanged generation and start time. Secondary retries and resumes in a new generation. |
 | Remove the secondary URL in Streams | The secondary reader disappears. Re-adding the URL restores it without resetting main uptime. |
-| Restart one camera, then the entire simulator | Only affected profiles lose video. Readers recover automatically when publishers return. |
+| Restart one camera | Only its profiles lose video and reconnect. |
+| Stop all, then Start all | All profiles lose video and recover while the simulator relay stays up. |
+| Stop and start the simulator container using Compose | The RTSP server itself disappears. Readers reconnect when the server and publishers return. |
 | Restart the VMS | Simulator publishers stay up. The VMS reconnects to all configured profiles. |
 
 Use the internal [snapshot interface](../../include/video/profile_reader.h) in a test
 probe for generation and uptime checks. The current Health UI cannot verify these.
-Record CPU, memory, descriptors, session counts and recovery times alongside the
-fixture settings. Publish verified startup and cleanup instructions in
-[quickstart.md](../../quickstart.md) once the service exists.
+
+## Deferred automation
+
+- **2.5.7** Use a disposable VMS database. Preview additions, skip matches, report conflicts and keep recording off by default. Register twice and verify no duplicates or changes to existing cameras. Keep credentials out of logs.
+- **2.5.8** Cover offline fallbacks, default Compose startup without the simulator, RTSP probes across loop boundaries and the recovery scenarios above. Record CPU, memory, descriptors, session counts and recovery times alongside the [Phase 2 measurements](../../tests/performance/ingestion.md). Publish verified startup and cleanup commands in [quickstart.md](../../quickstart.md).
 
 ## Follow-up scenarios
 
