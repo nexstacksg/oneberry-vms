@@ -180,7 +180,9 @@ export function HealthView() {
         ['streamHealth'],
         '/api/health?sparklines=true',
         { timeout: 10000, retries: 1 },
-        { refetchInterval: 5000 }
+        // Live data: refetch every time the tab opens instead of showing the cached
+        // result (fresh for 5 minutes by default) until the first interval tick
+        { refetchInterval: 5000, staleTime: 0 }
     );
 
     if (isLoading && !health) {

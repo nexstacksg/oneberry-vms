@@ -244,7 +244,7 @@ export function showLoading(element) {
   if (!loadingOverlay) {
     loadingOverlay = createElement('div', {
       className: 'loading-overlay',
-      innerHTML: '<div class="loading-spinner"></div>'
+      innerHTML: '<div class="loading loading-spinner loading-lg"></div>'
     });
     appendChild(element, loadingOverlay);
   }
