@@ -20,7 +20,7 @@ typedef struct {
 
 typedef enum {
     PROFILE_CLOSED, PROFILE_DISCONTINUITY, PROFILE_OVERFLOW,
-    PROFILE_DESCRIPTION, PROFILE_PACKET
+    PROFILE_DESCRIPTION, PROFILE_PACKET, PROFILE_TIMEOUT
 } profile_event_type_t;
 
 typedef struct {
@@ -36,6 +36,7 @@ typedef struct {
 profile_subscription_t *profile_subscribe(const char *uuid, stream_profile_role_t role,
                                           bool audio, size_t max_bytes, unsigned max_ms);
 profile_event_t profile_next(profile_subscription_t *sub);
+profile_event_t profile_next_timeout(profile_subscription_t *sub, unsigned timeout_ms);
 void profile_event_clear(profile_event_t *event);
 // Cancel wakes a blocked consumer. Join it before freeing the handle.
 void profile_cancel(profile_subscription_t *sub);

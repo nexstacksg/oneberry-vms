@@ -24,6 +24,7 @@
 #include <stdatomic.h>
 #include "core/config.h"
 #include "video/stream_frame_rate.h"
+#include "video/recording_input.h"
 
 // Forward declaration
 typedef struct mp4_writer mp4_writer_t;
@@ -39,6 +40,7 @@ typedef struct AVPacket AVPacket;
  * Structure to track segment information per stream
  */
 typedef struct {
+    recording_input_t source;
     int segment_index;
     bool has_audio;
     bool last_frame_was_key;  // Flag to indicate if the last frame of previous segment was a key frame

@@ -86,6 +86,7 @@ static bool start_reader(const stream_config_t *config, stream_profile_role_t ro
     reader->role = role;
     reader->port = port;
     atomic_init(&reader->stop, false);
+    atomic_init(&reader->recording, false);
     pthread_mutex_init(&reader->mutex, NULL);
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
@@ -104,7 +105,8 @@ static bool start_reader(const stream_config_t *config, stream_profile_role_t ro
     return true;
 }
 
-bool profile_reconcile(const stream_config_t *config, int relay_port) {
+static bool reconcile(const stream_config_t *config, int relay_port, bool update_recording,
+                      const stream_profile_role_t *selection) {
     if (!config || !config->camera_uuid[0] || !config->name[0] ||
         relay_port <= 0 || relay_port > 65535) return false;
     bool ok = true;
@@ -112,18 +114,37 @@ bool profile_reconcile(const stream_config_t *config, int relay_port) {
     for (int role = PROFILE_MAIN; role <= PROFILE_SECONDARY; role++) {
         profile_reader_t **link = lookup(config->camera_uuid, role);
         profile_reader_t *r = *link;
-        stream_profile_action_t action = stream_profile_change(r ? &r->config : NULL, config, role);
+        bool recording = update_recording ? (selection && (int)*selection == role)
+                                          : (r && atomic_load(&r->recording));
+        stream_config_t desired = *config;
+        desired.streaming_enabled = config->streaming_enabled || recording;
+        stream_profile_action_t action = stream_profile_change(r ? &r->config : NULL, &desired, role);
         if (r && action == PROFILE_KEEP && r->port != relay_port) action = PROFILE_REPLACE;
         if (r && (action == PROFILE_STOP || action == PROFILE_REPLACE)) {
             request_stop(r);
             retire(link);
         }
         if (action == PROFILE_START || action == PROFILE_REPLACE) {
-            if (!start_reader(config, role, relay_port)) ok = false;
+            if (!start_reader(&desired, role, relay_port)) ok = false;
+            r = *lookup(config->camera_uuid, role);
+        } else if (action == PROFILE_STOP) {
+            r = NULL;
+        }
+        if (r) {
+            atomic_store(&r->recording, recording);
         }
     }
     pthread_mutex_unlock(&registry);
     return ok;
+}
+
+bool profile_reconcile(const stream_config_t *config, int relay_port) {
+    return reconcile(config, relay_port, false, NULL);
+}
+
+bool profile_set_recording(const stream_config_t *config, int port,
+                           const stream_profile_role_t *selection) {
+    return reconcile(config, port, true, selection);
 }
 
 void profile_remove(const char *uuid) {

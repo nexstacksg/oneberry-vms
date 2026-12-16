@@ -115,7 +115,11 @@ profile_subscription_t *profile_attach(profile_reader_t *reader, bool audio,
     profile_subscription_t *sub = calloc(1, sizeof(*sub));
     if (!sub) return NULL;
     pthread_mutex_init(&sub->mutex, NULL);
-    pthread_cond_init(&sub->ready, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&sub->ready, &attr);
+    pthread_condattr_destroy(&attr);
     sub->audio = audio;
     sub->max_bytes = max_bytes;
     sub->max_age_us = (int64_t)max_ms * 1000;
@@ -199,10 +203,15 @@ void profile_publish(profile_reader_t *reader, const AVPacket *packet, bool audi
     }
 }
 
-profile_event_t profile_next(profile_subscription_t *sub) {
+static profile_event_t next_event(profile_subscription_t *sub, const struct timespec *deadline) {
     pthread_mutex_lock(&sub->mutex);
     while (!sub->closed && !sub->gap && !sub->overflow && !sub->pending && !sub->head) {
-        pthread_cond_wait(&sub->ready, &sub->mutex);
+        if (!deadline) {
+            pthread_cond_wait(&sub->ready, &sub->mutex);
+        } else if (pthread_cond_timedwait(&sub->ready, &sub->mutex, deadline)) {
+            pthread_mutex_unlock(&sub->mutex);
+            return (profile_event_t){.type = PROFILE_TIMEOUT};
+        }
     }
     expire(sub, av_gettime_relative());
     profile_event_t event = {.generation = sub->generation};
@@ -230,4 +239,17 @@ profile_event_t profile_next(profile_subscription_t *sub) {
     }
     pthread_mutex_unlock(&sub->mutex);
     return event;
+}
+
+profile_event_t profile_next(profile_subscription_t *sub) {
+    return next_event(sub, NULL);
+}
+
+profile_event_t profile_next_timeout(profile_subscription_t *sub, unsigned timeout_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    ts.tv_sec += timeout_ms / 1000 + ts.tv_nsec / 1000000000L;
+    ts.tv_nsec %= 1000000000L;
+    return next_event(sub, &ts);
 }

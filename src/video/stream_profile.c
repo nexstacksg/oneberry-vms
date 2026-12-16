@@ -43,6 +43,7 @@ stream_profile_action_t stream_profile_change(const stream_config_t *before,
     }
     if (strcmp(before->camera_uuid, after->camera_uuid) != 0 ||
         strcmp(before->name, after->name) != 0 || before->protocol != after->protocol ||
+        before->record_audio != after->record_audio ||
         strcmp(before->onvif_username, after->onvif_username) != 0 ||
         strcmp(before->onvif_password, after->onvif_password) != 0 ||
         strcmp(before->go2rtc_source_override, after->go2rtc_source_override) != 0) {

@@ -134,6 +134,17 @@ void stream_profiles_refresh(const char *name) {
     pthread_mutex_unlock(&profiles_mutex);
 }
 
+bool stream_profiles_recording(const char *name, const char *uuid,
+                               const stream_profile_role_t *selection) {
+    pthread_mutex_lock(&profiles_mutex);
+    stream_config_t config;
+    bool ok = profiles_port && get_stream_config_by_name(name, &config) == 0 &&
+              !strcmp(uuid, config.camera_uuid) &&
+              profile_set_recording(&config, profiles_port, selection);
+    pthread_mutex_unlock(&profiles_mutex);
+    return ok;
+}
+
 void stream_profiles_stop(void) {
     // Drain an in-flight PUT before tearing down relay and stream handles.
     // Queued workers must not acquire a handle after this point.
@@ -243,7 +254,8 @@ static void *schedule_monitor_func(void *arg) {
                     start_mp4_recording_with_trigger(db_streams[i].name, "scheduled");
                     #endif
                 } else if (!should_record && is_recording &&
-                           strcmp(runtime_info.trigger_type, "scheduled") == 0) {
+                           (!strcmp(runtime_info.trigger_type, "scheduled") ||
+                            !strcmp(runtime_info.trigger_type, "continuous"))) {
                     log_info("Schedule: stopping recording for stream '%s'", db_streams[i].name);
                     #ifdef USE_GO2RTC
                     go2rtc_integration_stop_recording(db_streams[i].name);

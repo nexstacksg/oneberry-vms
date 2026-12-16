@@ -15,7 +15,7 @@ Deliver the source profiles first, then move recording onto subscriptions. Keep 
 
 The [backend measurements and client checks](../../tests/performance/ingestion.md#backend-baseline-and-compatibility-checks) cover PUT, the full browser form, snapshots, schedule transitions, low recording and global audio disable. Unchanged segment and detection settings in the full form no longer trigger a restart. The legacy continuous-to-scheduled transition, one startup retry and HEVC timing variation are recorded for Phase 4.
 
-Use these migration rules when switching recording. They describe the target behaviour. The legacy recorder remains in place through Phase 3.
+Use these migration rules when switching recording. They describe the target behaviour. Phase 4 applies them to managed cameras.
 
 | Case | Migration rule |
 | --- | --- |
@@ -69,13 +69,15 @@ Use these migration rules when switching recording. They describe the target beh
 
 ## 4. Integrate recording
 
-- [ ] Adapt profile selection in `src/video/mp4_recording_core.c`. Resolve main or secondary when the recorder starts. Switch at a clean segment boundary on configuration changes and wait for a valid keyframe of the selected profile.
-- [ ] Split input ownership from the output work in `src/video/mp4_segment_recorder.c` and `src/video/mp4_writer_thread.c`. Replace direct reads with queued packets and copied descriptors. Preserve timestamps, carried keyframes, codec extradata, segment boundaries, indexing, retention, manual and scheduled recording.
-- [ ] Exercise audio off, globally disabled, missing, compatible passthrough and supported PCM-to-AAC conversion. Check relay registration and renegotiation when toggling audio. Validate A/V sync and segment playability.
-- [ ] Handle disk stalls, queue overflow, disconnects and codec changes. Finalize or mark incomplete segments, report gaps, discard old-generation packets and restart at a valid keyframe. Recorder retries must not close the shared input.
-- [ ] Verify that stopping recording releases the subscription and leaves both readers running. Retire the redundant input and measurement paths after parity tests.
+- [x] Adapt profile selection in `src/video/mp4_recording_core.c`. Resolve main or secondary when the recorder starts. Switch at a clean segment boundary on configuration changes and wait for a valid keyframe of the selected profile.
+- [x] Split input ownership from the output work in `src/video/mp4_segment_recorder.c` and `src/video/mp4_writer_thread.c`. Replace direct reads with queued packets and copied descriptors. Preserve timestamps, carried keyframes, codec extradata, segment boundaries, indexing, retention, manual and scheduled recording.
+- [x] Exercise audio off, globally disabled, missing, compatible passthrough and supported PCM-to-AAC conversion. Check relay registration and renegotiation when toggling audio. Validate A/V sync and segment playability.
+- [x] Handle queue overflow, disconnects and codec changes. Finalize or mark incomplete segments, report gaps, discard old-generation packets and restart at a valid keyframe. Recorder retries must not close the shared input.
+- [ ] Stall a real recording volume under load. Unit tests cover a slow consumer overflowing its own queue, with no effect on the reader.
+- [x] Verify that stopping recording releases the subscription and leaves both readers running.
+- [ ] Retire the legacy recording input after rollout. Until then `LIGHTNVR_LEGACY_RECORDING=1` selects it at VMS startup.
 
-**Exit check** — Starting or switching recording adds no extra FFmpeg input for an active profile. Inspect recorded files with ffprobe and playback. Confirm selected resolution, audio tracks, monotonic timestamps, usable segment starts, correct timeline entries and reported gaps under injected faults.
+**Exit check** — Starting or switching recording adds no extra FFmpeg input for an active profile. Inspect recorded files with ffprobe and playback. Confirm selected resolution, audio tracks, monotonic timestamps, usable segment starts, correct timeline entries and reported gaps under injected faults. Met on the debug build on 16 December 2026. See the [recording checks](../../tests/performance/ingestion.md#shared-recording-checks).
 
 ## 5. Follow up with detection
 

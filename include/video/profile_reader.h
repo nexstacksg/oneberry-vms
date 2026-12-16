@@ -24,6 +24,9 @@ typedef struct {
 
 bool profile_snapshot(const char *uuid, stream_profile_role_t role, profile_stats_t *out);
 bool profile_reconcile(const stream_config_t *config, int relay_port);
+// NULL selection releases the recording demand. Ordinary refreshes preserve it.
+bool profile_set_recording(const stream_config_t *config, int port,
+                           const stream_profile_role_t *selection);
 void profile_remove(const char *uuid);
 void profile_shutdown(void);
 #endif

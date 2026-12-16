@@ -438,7 +438,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     log_info("Starting new segment with index %d", segment_index);
 
     char safe_rtsp_url[MAX_URL_LENGTH];
-    if (url_redact_for_logging(rtsp_url, safe_rtsp_url,
+    if (segment_info_ptr->source.subscription) {
+        safe_strcpy(safe_rtsp_url, "shared profile", sizeof(safe_rtsp_url), 0);
+    } else if (url_redact_for_logging(rtsp_url, safe_rtsp_url,
                                sizeof(safe_rtsp_url)) != 0) {
         safe_strcpy(safe_rtsp_url, "[invalid-url]", sizeof(safe_rtsp_url), 0);
     }
@@ -447,7 +449,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     log_info("Output file: %s", output_file);
     log_info("Duration: %d seconds", duration);
 
-    // BUGFIX: Use per-stream input context instead of global static variable
+    recording_input_t *source = &segment_info_ptr->source;
     if (*input_ctx_ptr) {
         input_ctx = *input_ctx_ptr;
         // Clear the pointer to prevent double free
@@ -458,6 +460,17 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         // Pass the per-thread shutdown flag so individual threads can be interrupted
         input_ctx->interrupt_callback.callback = interrupt_callback;
         input_ctx->interrupt_callback.opaque = shutdown_flag;
+    } else if (source->subscription) {
+        // Periodically return to the writer to recheck committed selection when offline.
+        int64_t deadline = av_gettime_relative() + 5000000;
+        do {
+            if (interrupt_callback(shutdown_flag)) {
+                ret = AVERROR_EXIT;
+                goto cleanup;
+            }
+            ret = recording_input_open(source, &input_ctx);
+        } while (ret == AVERROR(EAGAIN) && av_gettime_relative() < deadline);
+        if (ret < 0) goto cleanup;
     } else {
         // BUGFIX: Allocate input context first so we can set the interrupt callback
         // This allows us to interrupt blocking operations like av_read_frame during shutdown
@@ -540,7 +553,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         goto cleanup;
     }
 
-    log_debug("Input format: %s", input_ctx->iformat->name);
+    log_debug("Input format: %s", input_ctx->iformat ? input_ctx->iformat->name : "profile");
     log_debug("Number of streams: %d", input_ctx->nb_streams);
 
     // Find video and audio streams
@@ -573,6 +586,11 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             log_debug("  Sample rate: %d Hz", stream->codecpar->sample_rate);
             // Handle channel count for different FFmpeg versions
         }
+    }
+
+    if (source->subscription && has_audio && audio_stream_idx < 0) {
+        log_warn("Recording %s video only: selected profile has no audio track",
+                 segment_info_ptr->stream_name);
     }
 
     if (video_stream_idx < 0) {
@@ -659,7 +677,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                                     last_progress_log = now;
                                 }
 
-                                int probe_ret = av_read_frame(input_ctx, probe_pkt);
+                                int probe_ret = recording_input_read(source, input_ctx, probe_pkt);
                                 if (probe_ret < 0) {
                                     if (probe_ret == AVERROR(EAGAIN)) {
                                         notify_recording_activity(activity_cb, cb_ctx);
@@ -811,7 +829,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                 AVRational audio_tb = input_ctx->streams[audio_stream_idx]->time_base;
                 int transcode_ret = transcode_pcm_to_aac(
                     input_ctx->streams[audio_stream_idx]->codecpar,
-                    &audio_tb, rtsp_url, &transcoded_params);
+                    &audio_tb, segment_info_ptr->stream_name, &transcoded_params);
 
                 if (transcode_ret >= 0 && transcoded_params) {
                     log_info("Successfully set up PCM-to-AAC transcoding for MP4 recording");
@@ -1051,6 +1069,11 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
     // Main recording loop
     while (1) {
+        if (source->subscription && interrupt_callback(shutdown_flag)) {
+            shutdown_detected = true;
+            reuse_input_context = false;
+            break;
+        }
         // Check if shutdown has been initiated
         if (!shutdown_detected && !waiting_for_final_keyframe && is_shutdown_initiated()) {
             log_info("Shutdown initiated, waiting for next key frame to end recording");
@@ -1087,10 +1110,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 				// Defensive: don't get stuck if we somehow stored an empty packet
 				av_packet_free(&segment_info_ptr->pending_video_keyframe);
 				segment_info_ptr->pending_video_keyframe = NULL;
-				ret = av_read_frame(input_ctx, pkt);
+				ret = recording_input_read(source, input_ctx, pkt);
 			}
 		} else {
-			ret = av_read_frame(input_ctx, pkt);
+			ret = recording_input_read(source, input_ctx, pkt);
 		}
 
 		if (ret < 0) {
@@ -1134,22 +1157,32 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
         // Process video packets
         if (pkt->stream_index == video_stream_idx) {
-            if (!carried_keyframe && pkt->size > 0) {
+            if (!source->subscription && !carried_keyframe && pkt->size > 0) {
                 stream_frame_rate_observe(&segment_info_ptr->fps_measurement,
                                           av_gettime_relative());
             }
             // Record frame for telemetry metrics
-            if (segment_info_ptr->stream_name[0] != '\0') {
+            if (!source->subscription && segment_info_ptr->stream_name[0] != '\0') {
                 metrics_record_frame_from_source(segment_info_ptr->stream_name, pkt->size, true,
                                                  METRICS_SOURCE_RECORDING);
             }
 
+            if (source->subscription) {
+                if (pkt->flags & AV_PKT_FLAG_CORRUPT) {
+                    reuse_input_context = false;
+                    break;
+                }
+                if (!recording_input_fix_dts(pkt, input_ctx->streams[video_stream_idx])) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
+            }
             // Check if this is a key frame
             bool is_keyframe = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
 
             // If we're waiting for the first key frame
             if (!found_first_keyframe) {
-                bool allow_non_keyframe_continuation = segment_index > 1;
+                bool allow_non_keyframe_continuation = !source->subscription && segment_index > 1;
 
                 // Fresh MP4 files prefer a keyframe start. Once the recorder is
                 // already in a continuous stream, keep writing immediately so
@@ -1238,7 +1271,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             }
 
 			// If we're waiting for the final key frame to end recording
-            if (waiting_for_final_keyframe) {
+            if (waiting_for_final_keyframe && video_packet_count > 0) {
                 // Check if this is a key frame or if we've been waiting too long
 
                 // Initialize waiting start time if not set
@@ -1334,7 +1367,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                         // This prevents the timestamp inflation issue while still maintaining continuity
                         if (pkt->dts != AV_NOPTS_VALUE && first_video_dts != AV_NOPTS_VALUE) {
                             // Calculate relative timestamp within this segment
-                            int64_t relative_dts = pkt->dts - first_video_dts;
+                            int64_t relative_dts = pkt->dts - (source->subscription ? first_video_pts : first_video_dts);
                             // Add a small fixed offset in timebase units.
                             // This ensures continuity without timestamp inflation
                             pkt->dts = relative_dts + TIMESTAMP_CONTINUITY_OFFSET;
@@ -1439,7 +1472,8 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     : (pkt->dts != AV_NOPTS_VALUE ? pkt->dts : INT64_MIN);
             }
 
-            // Handle timestamps based on segment index
+            // Shared profiles retain B-frame composition offsets. Subtract the
+            // same origin from both clocks, allowing initial negative DTS.
             if (segment_index == 0) {
                 // First segment - adjust timestamps relative to first_dts
                 if (pkt->dts != AV_NOPTS_VALUE && first_video_dts != AV_NOPTS_VALUE) {
@@ -1457,7 +1491,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                 // This prevents the timestamp inflation issue while still maintaining continuity
                 if (pkt->dts != AV_NOPTS_VALUE && first_video_dts != AV_NOPTS_VALUE) {
                     // Calculate relative timestamp within this segment
-                    int64_t relative_dts = pkt->dts - first_video_dts;
+                    int64_t relative_dts = pkt->dts - (source->subscription ? first_video_pts : first_video_dts);
                     // Add a small fixed offset in timebase units.
                     // This ensures continuity without timestamp inflation
                     pkt->dts = relative_dts + TIMESTAMP_CONTINUITY_OFFSET;
@@ -1768,7 +1802,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                 while (transcoded_pkt->size > 0) {
                     transcoded_pkt->stream_index = out_audio_stream->index;
                     if (next_transcoded_audio_pts == AV_NOPTS_VALUE) {
-                        next_transcoded_audio_pts = segment_index <= 1
+                        next_transcoded_audio_pts = (source->subscription || segment_index <= 1)
                             ? -(int64_t)out_audio_stream->codecpar->initial_padding : 0;
                     }
                     transcoded_pkt->pts = next_transcoded_audio_pts;
@@ -1864,11 +1898,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         goto cleanup;
     }
 
-    /* Preserve the transcoder across ordinary rotations. Drain it at the end
-     * of an input session (shutdown, EOF or input failure), while this
-     * segment's audio stream and MP4 muxer are still open. */
+    // A shared writer can change roles on the next boundary. Drain delayed
+    // samples into their own segment before it becomes impossible to flush.
     int final_audio_error = 0;
-    if ((shutdown_detected || !reuse_input_context) && needs_audio_transcoding &&
+    if ((source->subscription || shutdown_detected || !reuse_input_context) && needs_audio_transcoding &&
         out_audio_stream && output_ctx) {
         const char *transcoder_key = segment_info_ptr->stream_name[0] != '\0'
             ? segment_info_ptr->stream_name : rtsp_url;
@@ -1881,7 +1914,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             final_audio_error = flush_ret;
         } else {
             if (next_transcoded_audio_pts == AV_NOPTS_VALUE) {
-                next_transcoded_audio_pts = segment_index <= 1
+                next_transcoded_audio_pts = (source->subscription || segment_index <= 1)
                     ? -(int64_t)out_audio_stream->codecpar->initial_padding : 0;
             }
             for (int i = 0; i < flush_count; i++) {
@@ -1930,8 +1963,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             segment_index, has_audio && audio_stream_idx >= 0, segment_info_ptr->last_frame_was_key);
 
 cleanup:
-    // Keep audio state across ordinary rotations, but release it below when
-    // this input session ends. A drained FAAC encoder cannot accept more PCM.
+    if (source->subscription && needs_audio_transcoding && ret >= 0 &&
+        reuse_input_context && !shutdown_detected) {
+        cleanup_audio_transcoder(segment_info_ptr->stream_name);
+    }
 
     // CRITICAL FIX: Aggressive cleanup to prevent memory growth over time
     log_debug("Starting aggressive cleanup of FFmpeg resources");

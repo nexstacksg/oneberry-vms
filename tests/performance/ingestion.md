@@ -231,9 +231,7 @@ retains a Linux pidfd to clean up the surviving relay on exit.
 
 The consumer checks require one upstream session per profile throughout
 each measurement. Each profile has a preload and reader. Extra FFmpeg
-decoders add one local connection per profile and legacy recording adds
-one per main. Update the latter expectation when switching the writer to
-subscriptions. The decoders exercise concurrent RTSP reads. Browser
+decoders add one local connection per profile. Recording adds none. The decoders exercise concurrent RTSP reads. Browser
 playback, inference and fleet capacity require separate tests.
 
 On 16 December 2026 the debug backend produced these two-window averages
@@ -246,6 +244,39 @@ in FPS and video kbit/s. Both main recorders completed segments.
 | Decode | 20.0 / 5328 | 14.9 / 2767 | 10.0 / 890 |
 | Decode and record | 20.0 / 5328 | 15.0 / 2778 | 10.0 / 890 |
 | Record | 19.9 / 5301 | 14.9 / 2766 | 10.0 / 890 |
+
+## Shared recording checks
+
+Build the debug backend and run each mode in the dev container. All use
+disposable cameras, databases and ports.
+
+```sh
+docker compose -f docker-compose.dev.yml run --rm --no-deps -T dev python3 tests/performance/ingestion-baseline.py --backend
+docker compose -f docker-compose.dev.yml run --rm --no-deps -T dev python3 tests/performance/ingestion-baseline.py --backend --disable-audio
+docker compose -f docker-compose.dev.yml run --rm --no-deps -T dev python3 tests/performance/ingestion-baseline.py --faults
+```
+
+`--backend` compares recorded packets with the source, switches quality both
+ways, rejects clearing the selected secondary and closes a schedule.
+`--faults` toggles audio, removes the audio track, changes codec across an
+outage, stops a selected secondary, records with streaming off, kills the
+relay and disables a recording camera. It fails if a segment starts without
+a keyframe, has non-monotonic DTS, fails to decode or lost rejected frames.
+
+Results on 16 December 2026 with the debug build. Earlier legacy runs opened
+one more relay connection per recorded camera.
+
+| Global audio | Recording | CPU | RSS KiB | FDs | Relay consumers | Origin sessions |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Allowed | Off | 4.38% | 510196 | 21 | 2/2/2 | 1/1/1 |
+| Allowed | On | 5.81% | 565156 | 25 | 2/2/2 | 1/1/1 |
+| Disabled | Off | 3.98% | 504268 | 21 | 2/2/2 | 1/1/1 |
+| Disabled | On | 4.79% | 557808 | 25 | 2/2/2 | 1/1/1 |
+
+Sampled files had zero video sequence breaks. The largest HEVC PTS step was
+93 ms, previously 159 ms. Audio and video ended within 128 ms. Killing the
+relay left a three second gap and never opened a second camera session. All
+39 segments from the fault run decoded.
 
 ## Profile recovery
 

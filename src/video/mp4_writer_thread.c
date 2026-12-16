@@ -47,6 +47,7 @@
 #include "video/mp4_segment_recorder.h"
 #include "video/recording_path.h"
 #include "video/streams.h"
+#include "video/stream_manager.h"
 #include "database/database_manager.h"
 #include "database/db_recordings.h"
 #include "database/db_streams.h"
@@ -363,11 +364,36 @@ static void update_recording_video_params(mp4_writer_thread_t *thread_ctx,
     }
 }
 
-/**
- * RTSP stream reading thread function
- * This function maintains a single RTSP connection across multiple segments
- * and handles self-management including retries and shutdown
- */
+// Called only on the writer thread, between segment attempts.
+static void release_profile(mp4_writer_thread_t *ctx) {
+    recording_input_close(&ctx->segment_info.source);
+    avformat_free_context(ctx->input_ctx);
+    ctx->input_ctx = NULL;
+    av_packet_free(&ctx->segment_info.pending_video_keyframe);
+    cleanup_audio_transcoder(ctx->writer->stream_name);
+}
+
+static bool select_profile(mp4_writer_thread_t *ctx, const stream_config_t *config) {
+    recording_input_t *source = &ctx->segment_info.source;
+    const char *uuid = ctx->writer->camera_uuid;
+    if (!config || !config->enabled || config->privacy_mode || strcmp(uuid, config->camera_uuid)) {
+        release_profile(ctx);
+        return false;
+    }
+    stream_profile_role_t role = !strcmp(config->recording_quality, "low")
+        ? PROFILE_SECONDARY : PROFILE_MAIN;
+    bool audio = config->record_audio && !g_config.audio_disabled;
+    if (source->subscription && ctx->input_ctx && source->role == role && source->audio == audio)
+        return true;
+
+    release_profile(ctx);
+    if (!stream_profiles_recording(config->name, uuid, &role)) return false;
+    source->role = role;
+    source->audio = audio;
+    source->subscription = profile_subscribe(uuid, role, audio, 16 * 1024 * 1024, 5000);
+    return source->subscription != NULL;
+}
+
 static void *mp4_writer_rtsp_thread(void *arg) {
     mp4_writer_thread_t *thread_ctx = (mp4_writer_thread_t *)arg;
     if (!thread_ctx || !thread_ctx->writer) {
@@ -451,7 +477,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         }
 
         // Check if force reconnect was signaled (e.g., after go2rtc restart)
-        if (atomic_exchange(&thread_ctx->force_reconnect, 0)) {
+        if (atomic_exchange(&thread_ctx->force_reconnect, 0) && !thread_ctx->writer->shared_input) {
             log_info("Force reconnect signaled for stream %s, closing current connection", stream_name);
 
             // Close the current input context to force a fresh connection
@@ -510,8 +536,19 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         // Define segment_duration variable outside the if block
         segment_duration = atomic_load(&thread_ctx->writer->segment_duration);
 
+        bool ready = !thread_ctx->writer->shared_input ||
+            select_profile(thread_ctx, db_config_result == 0 ? &db_stream_config : NULL);
         // Update configuration from database if available
         if (db_config_result == 0) {
+            // Classify automatic segments using the current schedule, including
+            // transitions that do not stop an already active writer.
+            if (!strcmp(thread_ctx->writer->trigger_type, "continuous") ||
+                !strcmp(thread_ctx->writer->trigger_type, "scheduled")) {
+                thread_ctx->writer->schedule_restricted = db_stream_config.record_on_schedule;
+                safe_strcpy(thread_ctx->writer->trigger_type,
+                            db_stream_config.record_on_schedule ? "scheduled" : "continuous",
+                            sizeof(thread_ctx->writer->trigger_type), 0);
+            }
             // Update segment duration if available
             if (db_stream_config.segment_duration > 0) {
                 segment_duration = db_stream_config.segment_duration;
@@ -535,7 +572,9 @@ static void *mp4_writer_rtsp_thread(void *arg) {
 
             // Update audio recording setting if it has changed
             int has_audio = (db_stream_config.record_audio && !g_config.audio_disabled) ? 1 : 0;
-            if (thread_ctx->writer->has_audio != has_audio) {
+            if (thread_ctx->writer->shared_input) {
+                thread_ctx->writer->has_audio = has_audio;
+            } else if (thread_ctx->writer->has_audio != has_audio) {
                 log_info("Updating audio recording setting for stream %s from %s to %s (from database)",
                         stream_name,
                         thread_ctx->writer->has_audio ? "enabled" : "disabled",
@@ -602,6 +641,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 // time, so the timeline shows no artificial gap. After a
                 // failure, a pause or a segment cut short, real times are used.
                 bool continuous = last_segment_ok &&
+                    (!thread_ctx->writer->shared_input || thread_ctx->segment_info.pending_video_keyframe) &&
                     current_time >= scheduled_boundary - ROTATION_EARLY_TOLERANCE_S &&
                     current_time < scheduled_boundary + slot_duration;
                 time_t next_slot_start = continuous ? scheduled_boundary : current_time;
@@ -765,6 +805,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         if (storage_should_pause_recording()) {
             log_warn("Stream %s: disk at EMERGENCY pressure, pausing recording and requesting cleanup",
                      stream_name);
+            if (thread_ctx->writer->shared_input) release_profile(thread_ctx);
             trigger_storage_cleanup(true);
             for (int w = 0; w < 30 && thread_ctx->running && !thread_ctx->shutdown_requested; w++) {
                 if (!storage_should_pause_recording()) break;
@@ -825,7 +866,9 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         }
 
         on_segment_activity_cb(thread_ctx);
-        ret = record_segment(thread_ctx->rtsp_url, thread_ctx->writer->output_path,
+        if (thread_ctx->writer->shared_input && !thread_ctx->segment_info.pending_video_keyframe)
+            thread_ctx->pending_segment_start_time = 0;
+        ret = !ready ? AVERROR(EAGAIN) : record_segment(thread_ctx->rtsp_url, thread_ctx->writer->output_path,
                            seconds_until_boundary, thread_ctx->writer->has_audio,
                            &thread_ctx->input_ctx, &thread_ctx->segment_info,
                            on_segment_started_cb, on_segment_activity_cb, thread_ctx,
@@ -836,6 +879,13 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         // iteration, including same-second retries and wall-clock rollback.
         segment_attempted = true;
         last_segment_ok = (ret >= 0);
+        if (thread_ctx->writer->shared_input) {
+            if (!thread_ctx->input_ctx) {
+                recording_input_close(&thread_ctx->segment_info.source);
+                last_segment_ok = false;
+            }
+            if (ret >= 0) segment_start = thread_ctx->segment_info.first_keyframe_wall_time;
+        }
 
         log_info("Finished segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d",
                 thread_ctx->segment_info.segment_index, thread_ctx->segment_info.has_audio,
@@ -890,6 +940,9 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 backoff_seconds = 1 << thread_ctx->retry_count; // 1, 2, 4, 8, 16
             }
 
+            // The reader already owns network backoff. Recheck selection soon
+            // even if the operator switches away from an offline profile.
+            if (thread_ctx->writer->shared_input && ret == AVERROR(EAGAIN)) backoff_seconds = 1;
             // Record the retry attempt
             thread_ctx->retry_count++;
             thread_ctx->last_retry_time = time(NULL);
@@ -963,7 +1016,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 thread_ctx->retry_count = 0;
             }
 
-            update_recording_video_params(thread_ctx, stream_name);
+            if (!thread_ctx->writer->shared_input) update_recording_video_params(thread_ctx, stream_name);
         }
 
         // Update the last packet time for activity tracking
@@ -987,6 +1040,10 @@ thread_cleanup:
     // MEMORY LEAK FIX: Aggressive cleanup of all FFmpeg resources
     log_info("Performing aggressive cleanup of all FFmpeg resources for stream %s", stream_name);
 
+    if (thread_ctx->writer->shared_input) {
+        release_profile(thread_ctx);
+        stream_profiles_recording(stream_name, thread_ctx->writer->camera_uuid, NULL);
+    }
     // Always ensure per-stream input_ctx is properly closed to prevent memory leaks
     if (thread_ctx->input_ctx) {
         // Make a local copy of the context pointer and NULL out the original

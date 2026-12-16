@@ -102,6 +102,16 @@ volatile sig_atomic_t shutdown_in_progress = 0;
 // Forward declarations
 static void *mp4_recording_thread(void *arg);
 
+bool mp4_uses_shared_input(const stream_config_t *config) {
+#ifdef USE_GO2RTC
+    const char *legacy = getenv("LIGHTNVR_LEGACY_RECORDING");
+    return g_config.go2rtc_enabled && config->camera_uuid[0] && !(legacy && !strcmp(legacy, "1"));
+#else
+    (void)config;
+    return false;
+#endif
+}
+
 #define RECORDING_QUALITY_LOW  "low"
 
 static bool stream_uses_low_quality_recording(const stream_config_t *config) {
@@ -418,7 +428,12 @@ static void *mp4_recording_thread(void *arg) {
     stream_profile_alias(ctx->config.name, role, recording_source_name, sizeof(recording_source_name));
 
     // Try to get the go2rtc RTSP URL for this stream
-    if (go2rtc_integration_is_using_go2rtc_for_recording(stream_name)) {
+    ctx->mp4_writer->shared_input = !ctx->explicit_url && mp4_uses_shared_input(&ctx->config);
+    if (ctx->mp4_writer->shared_input) {
+        // No URL lookup or direct open for a managed camera, even during outages.
+        actual_url[0] = 0;
+        log_info("Recording %s via shared profile %d", stream_name, role);
+    } else if (go2rtc_integration_is_using_go2rtc_for_recording(stream_name)) {
         // Retry a few times to get the go2rtc RTSP URL
         int retries = 5;
         bool success = false;
@@ -904,7 +919,8 @@ int start_mp4_recording_with_url(const char *stream_name, const char *url) {
     memcpy(&ctx->config, &config, sizeof(stream_config_t));
 
     // Override the URL in the config with the provided URL
-    safe_strcpy(ctx->config.url, url, MAX_PATH_LENGTH, 0);
+    ctx->explicit_url = true;
+    safe_strcpy(ctx->config.url, url, sizeof(ctx->config.url), 0);
 
     ctx->running = 1;
     safe_strcpy(ctx->trigger_type,
@@ -1178,6 +1194,7 @@ int start_mp4_recording_with_url_and_trigger(const char *stream_name, const char
 
     memset(ctx, 0, sizeof(mp4_recording_ctx_t));
     memcpy(&ctx->config, &config, sizeof(stream_config_t));
+    ctx->explicit_url = true;
     ctx->running = 1;
 
     // Set trigger type

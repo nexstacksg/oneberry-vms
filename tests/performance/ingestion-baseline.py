@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -137,8 +138,19 @@ def wait_for(check, label, timeout=20):
 def probe(path):
     return json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-show_packets", "-show_data_hash", "sha256",
-        "-show_entries", "stream=codec_type,codec_name,start_time,duration:"
-        "packet=stream_index,pts_time,data_hash", "-of", "json", path]))
+        "-show_entries", "stream=codec_type,codec_name,start_time,duration,width,height:"
+        "packet=stream_index,pts_time,dts,flags,data_hash", "-of", "json", path]))
+
+
+def check_playback(path, result):
+    for i, track in enumerate(result["streams"]):
+        packets = [p for p in result["packets"] if p["stream_index"] == i]
+        if track["codec_type"] == "video" and "K" not in packets[0]["flags"]:
+            raise RuntimeError("Segment did not start at a keyframe")
+        if any(a["dts"] >= b["dts"] for a, b in zip(packets, packets[1:])):
+            raise RuntimeError("Non-monotonic DTS")
+    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", path, "-f", "null", "-"],
+                   check=True, timeout=20)
 
 
 def inspect_segments(directory, media, audio):
@@ -157,6 +169,7 @@ def inspect_segments(directory, media, audio):
         breaks = 0
         for path in files:
             result = probe(path)
+            check_playback(path, result)
             tracks = result["streams"]
             if [t["codec_type"] for t in tracks] != (["video", "audio"] if audio else ["video"]):
                 raise RuntimeError(f"Unexpected tracks for {name}")
@@ -303,14 +316,160 @@ def validate_profiles(cwd, camera, proc, api, upstream, rtsp, restart):
         check("decode", [3, 3, 3])
         for name in NAMES[:2]:
             camera(name, {"record": True})
-        check("decode + recording", [4, 4, 3])
-    check("recording", [3, 3, 2])
-    rows = camera(endpoint="health?sparklines=true")["streams_detail"]
-    if {row["name"] for row in rows if row["recorder_writing"]} != set(NAMES[:2]):
-        raise RuntimeError("Expected both recorders to complete a segment")
+
+        # Relay consumer counts cannot show a shared recorder starting.
+        def recorders(field):
+            rows = camera(endpoint="health?sparklines=true")["streams_detail"]
+            return {row["name"] for row in rows if row[field]} == set(NAMES[:2])
+
+        wait_for(lambda: recorders("recorder_session_active"), "recording start after restart", 10)
+        check("decode + recording", [3, 3, 3])
+    check("recording", [2, 2, 2])
+    wait_for(lambda: recorders("recorder_writing"), "completed segments", 25)
 
 
-def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, validate=False):
+def validate_faults(cwd, camera, proc, api, upstream, url, db_path, relay_binary, publishers, publish):
+    """Interrupt inputs under a recorder. Check gaps, isolation and release."""
+    def row(name):
+        rows = camera(endpoint="health?sparklines=true")["streams_detail"]
+        return next(r for r in rows if r["name"] == name)
+
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+
+    def recordings(name):
+        return db.execute("SELECT id, file_path, start_time, end_time, is_complete FROM recordings "
+                          "WHERE stream_name=? ORDER BY id", (name,)).fetchall()
+
+    def completed(name, after=0, count=1):
+        return len([r for r in recordings(name) if r[0] > after and r[4]]) >= count
+
+    def newest(name):
+        return recordings(name)[-1][0]
+
+    def video(path):
+        result = probe(path)
+        check_playback(path, result)
+        return next(t for t in result["streams"] if t["codec_type"] == "video")
+
+    def sessions(consumers, label, timeout=60):
+        wait_for(lambda: (s := sample(proc, api, upstream))["consumers"] == consumers
+                 and s["upstream"] == [1, 1, 1], label, timeout)
+
+    try:
+        camera("dual", {"record": True, "recording_quality": "low"})
+        camera("single", {"record": True})
+        wait_for(lambda: completed("single") and completed("dual"), "first segments", 45)
+
+        # Audio edits renegotiate tracks. A silent source records video only.
+        def audio_tracks(expected, label):
+            def settled():
+                done = [r for r in recordings("single") if r[4]]
+                kinds = [t["codec_type"] for t in probe(done[-1][1])["streams"]]
+                return kinds == ["video"] + ["audio"] * expected
+            wait_for(settled, label, 60)
+
+        audio_tracks(1, "audio on")
+        camera("single", {"record_audio": False})
+        audio_tracks(0, "audio off")
+        camera("single", {"record_audio": True})
+        audio_tracks(1, "audio restored")
+        stop(publishers["single"])
+        publish("single", "single", "-an")
+        audio_tracks(0, "video-only source")
+        sessions([2, 2, 2], "audio changes left extra inputs")
+        print("Audio off, on and missing recorded the expected tracks", flush=True)
+
+        # The source disappears, then returns with a different codec and size.
+        low = row("dual")["profiles"]["secondary"]["generation"]
+        gaps = row("single")["recording_gaps"]
+        stop(publishers["single"])
+        wait_for(lambda: recordings("single")[-1][4], "segment finalized on disconnect", 30)
+        last = newest("single")
+        time.sleep(8)
+        if newest("single") != last:
+            raise RuntimeError("Recorded a segment without video")
+        publish("single", "dual")
+        wait_for(lambda: completed("single", last, 2), "recording after format change", 90)
+        track = video(next(r[1] for r in recordings("single") if r[0] > last and r[4]))
+        if (track["codec_name"], track["width"]) != ("hevc", 1920):
+            raise RuntimeError(f"Stale codec after reconnect: {track}")
+        before = next(r for r in recordings("single") if r[0] == last)
+        after = next(r for r in recordings("single") if r[0] > last)
+        if video(before[1])["codec_name"] != "h264" or after[2] - before[3] < 8:
+            raise RuntimeError("Timeline hides the outage")
+        if row("single")["recording_gaps"] <= gaps:
+            raise RuntimeError("Recording gap was not reported")
+        if row("dual")["profiles"]["secondary"]["generation"] != low:
+            raise RuntimeError("One camera's outage interrupted another")
+        print("Disconnect and codec change: finalized, gap", after[2] - before[3], "s, resumed as hevc", flush=True)
+
+        # An unreachable secondary must not turn into a main recording.
+        stop(publishers["dual__low"])
+        wait_for(lambda: recordings("dual")[-1][4], "secondary segment finalized", 30)
+        last, main = newest("dual"), row("dual")["profiles"]["main"]["generation"]
+        time.sleep(12)
+        if newest("dual") != last or camera("dual")["recording_quality"] != "low":
+            raise RuntimeError("Offline secondary changed the selected profile")
+        publish("dual__low", "dual__low")
+        wait_for(lambda: completed("dual", last), "secondary recovery", 60)
+        if video(next(r[1] for r in recordings("dual") if r[0] > last))["width"] != 640:
+            raise RuntimeError("Recovered with the wrong profile")
+        if row("dual")["profiles"]["main"]["generation"] != main:
+            raise RuntimeError("Secondary outage interrupted main")
+        print("Secondary outage kept its selection and the main reader", flush=True)
+
+        # Without streaming only the recorded profile stays open.
+        camera("dual", {"streaming_enabled": False})
+        wait_for(lambda: (p := row("dual")["profiles"]).get("secondary", {}).get("subscribers") == 1,
+                 "recording with streaming off", 30)
+        last = newest("dual")
+        wait_for(lambda: completed("dual", last), "segment with streaming off", 45)
+        open_profiles = len(streams(api)["dual__low"].get("consumers") or [])
+        camera("dual", {"record": False})
+        wait_for(lambda: len(streams(api)["dual__low"].get("consumers") or []) == open_profiles - 1,
+                 "reader released after recording", 30)
+        camera("dual", {"streaming_enabled": True, "record": True})
+        sessions([2, 2, 2], "streaming restored")
+        print("Streaming off kept only the recorded profile until recording stopped", flush=True)
+
+        # Relay loss: one direct read at most, handed back when the relay returns.
+        last = newest("single")
+        children = [c for f in Path(f"/proc/{proc.pid}/task").glob("*/children") for c in f.read_text().split()]
+        relays = [int(c) for c in children if Path(f"/proc/{c}/exe").samefile(relay_binary)]
+        os.kill(relays[0], signal.SIGKILL)
+        peak, state, deadline = 0, None, time.monotonic() + 120
+        while time.monotonic() < deadline:
+            with suppress(OSError, KeyError):
+                peak = max(peak, len(streams(upstream)["single"].get("consumers") or []))
+                state = sample(proc, api, upstream)
+                # A revived relay may omit a Live View preload. Require readers only.
+                if min(state["consumers"]) and state["upstream"] == [1, 1, 1]:
+                    break
+            time.sleep(.5)
+        else:
+            raise TimeoutError(f"relay recovery {state}")
+        wait_for(lambda: completed("single", last, 2), "recording after relay loss", 60)
+        ranges = [r for r in recordings("single") if r[0] >= last]
+        print("Relay loss: gaps", [b[2] - a[3] for a, b in zip(ranges, ranges[1:]) if a[3]],
+              "s, peak camera sessions", peak, flush=True)
+
+        camera("dual", {"enabled": False})
+        wait_for(lambda: not row("dual")["recorder_session_active"], "recorder stop on disable", 30)
+        camera("single", {"record": False})
+        wait_for(lambda: not db.execute("SELECT 1 FROM recordings WHERE is_complete=0").fetchone(),
+                 "no unfinished recordings", 20)
+        files = {r[1] for r in recordings("single") + recordings("dual")}
+        for path in files:
+            video(path)
+        if "Error writing" in (cwd / "lightnvr.log").read_text(errors="replace"):
+            raise RuntimeError("The muxer rejected frames")
+        print("All", len(files), "segments decode cleanly with keyframe starts")
+    finally:
+        db.close()
+
+
+def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, validate=False,
+                faults=None):
     # Use a fresh database and random ports. The managed relay uses /go2rtc.
     cfg = configparser.ConfigParser(inline_comment_prefixes=(";",))
     cfg.read_string(Path("config/lightnvr-test.ini").read_text().replace("/tmp/lightnvr-test", str(cwd)))
@@ -370,12 +529,17 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, valida
         validate_profiles(cwd, camera, proc, api, upstream, relay_cfg["rtsp_port"], restart)
         return
 
+    if faults:
+        validate_faults(cwd, camera, proc, api, upstream, url, cfg["database"]["path"],
+                        relay_cfg["binary_path"], *faults)
+        return
+
     for recording, seconds in ((False, int(os.getenv("INGESTION_IDLE_SECONDS", "10"))), (True, 35)):
         if recording:
             for name in NAMES[:2]:
                 camera(name, {"record": True})
         # Each profile has one relay preload and one ingestion reader.
-        expected = [2 + int(recording), 2 + int(recording), 2]
+        expected = [2, 2, 2]
         wait_for(lambda: sample(proc, api, upstream)["consumers"] == expected, "relay consumers")
         time.sleep(5)
         print("before", sample(proc, api, upstream), flush=True)
@@ -408,7 +572,49 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, valida
         current = streams(api)["dual"]["producers"][0]
         if current.get("id") != main["id"] or (camera("dual").get("secondary_url") or "") != target:
             raise RuntimeError("Secondary edit interrupted main or failed to persist")
-    print("Secondary updates preserved the main producer")
+    print("Secondary updates preserved the main producer", flush=True)
+
+    with sqlite3.connect(f"file:{cfg['database']['path']}?mode=ro", uri=True) as db:
+        def rows():
+            return db.execute("SELECT id, file_path, start_time, end_time, is_complete "
+                              "FROM recordings WHERE stream_name='dual' ORDER BY id DESC").fetchall()
+
+        def switch(quality, width):
+            previous_id = rows()[0][0]
+            camera("dual", {"recording_quality": quality})
+            wait_for(lambda: camera("dual")["recording_quality"] == quality, "quality PUT")
+            if quality == "low":
+                try:
+                    camera("dual", {"secondary_url": ""})
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 400:
+                        raise
+                else:
+                    raise RuntimeError("Removed the active recording profile")
+            wait_for(lambda: any(r[0] > previous_id and r[4] for r in rows()), "new segment", 35)
+            _, path, start, end, _ = next(r for r in rows() if r[0] > previous_id and r[4])
+            result = probe(path)
+            check_playback(path, result)
+            tracks = result["streams"]
+            if tracks[0]["width"] != width or end <= start:
+                raise RuntimeError("Unexpected profile or timeline range")
+            if [t["codec_name"] for t in tracks[1:]] != ([] if disable_audio else ["aac"]):
+                raise RuntimeError("Unexpected recording audio")
+            if sample(proc, api, upstream)["consumers"] != [2, 2, 2]:
+                raise RuntimeError("Quality switch opened another input")
+            print("Recorded", quality, width, "tracks", [t["codec_name"] for t in tracks],
+                  "duration", [t["duration"] for t in tracks], flush=True)
+
+        switch("low", 640)
+        switch("high", 1920)
+        camera("dual", {"record_on_schedule": True, "recording_schedule": [False] * 168})
+        wait_for(lambda: all(r[4] for r in rows()), "scheduled stop", 20)
+        camera("single", {"record": False})
+        wait_for(lambda: not db.execute("SELECT 1 FROM recordings WHERE is_complete=0").fetchone(),
+                 "recording stop", 20)
+        if sample(proc, api, upstream)["consumers"] != [2, 2, 2]:
+            raise RuntimeError("Stopping recording interrupted ingestion")
+        print("Schedule and explicit stop preserved readers")
 
 
 def run_readers(stack, cwd, url):
@@ -418,7 +624,7 @@ def run_readers(stack, cwd, url):
                     "tests/performance/ingestion-readers.c", "src/core/url_utils.c",
                     "src/video/stream_profile.c", "src/video/profile_reader.c",
                     "src/video/stream_frame_rate.c", "src/video/profile_input.c", "src/video/profile_subscription.c",
-                    "-lavformat", "-lavcodec", "-lavutil", "-lpthread", "-o", binary], check=True)
+                    "-lavformat", "-lavcodec", "-lavutil", "-lcurl", "-lpthread", "-o", binary], check=True)
     proc = subprocess.Popen([binary, str(urllib.parse.urlparse(url).port)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, start_new_session=True)
@@ -440,23 +646,30 @@ def run_readers(stack, cwd, url):
         raise RuntimeError("Secondary removal failed")
 
 
-def run(backend=False, disable_audio=False, readers=False, validate=False):
+def run(backend=False, disable_audio=False, readers=False, validate=False, faults=False):
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         cwd = Path(directory)
         subprocess.run(["bash", str(Path(__file__).with_name("ingestion-fixtures.sh")),
                         str(cwd / "media"), *(["--variable"] if validate else [])], check=True)
         _, upstream, url = relay(stack, cwd, {n: [] for n in NAMES})
+        publishers = {}
+
+        def publish(name, media, *options):
+            publishers[name] = launch(
+                stack, cwd, "ffmpeg", "-v", "error", "-re", "-stream_loop", "-1",
+                "-i", str(cwd / "media" / f"{media}.mkv"), "-c", "copy", *options,
+                "-rtsp_transport", "tcp", *(["-pkt_size", "512"] if validate else []),
+                "-f", "rtsp", f"{url}/{name}")
+
         for name in NAMES:
-            launch(stack, cwd, "ffmpeg", "-v", "error", "-re", "-stream_loop", "-1",
-                   "-i", str(cwd / "media" / f"{name}.mkv"), "-c", "copy",
-                   "-rtsp_transport", "tcp", *(["-pkt_size", "512"] if validate else []),
-                   "-f", "rtsp", f"{url}/{name}")
+            publish(name, name)
         if readers:
             wait_for(lambda: all(streams(upstream)[n].get("producers") for n in NAMES), "publishers")
             run_readers(stack, cwd, url)
             return
-        if backend or validate:
-            run_backend(stack, cwd, upstream, url, disable_audio, validate=validate)
+        if backend or validate or faults:
+            run_backend(stack, cwd, upstream, url, disable_audio, validate=validate,
+                        faults=(publishers, publish) if faults else None)
             return
         proc, api, local = relay(stack, cwd, {n: f"{url}/{n}" for n in NAMES})
         for index, name in enumerate(("idle", *NAMES)):
@@ -479,6 +692,7 @@ if __name__ == "__main__":
     modes.add_argument("--readers", action="store_true", help="measure two isolated profile readers")
     modes.add_argument("--recovery", action="store_true", help="verify simulator profiles in a disposable VMS")
     modes.add_argument("--validate", action="store_true", help="check rates, crash recovery and concurrent consumers")
+    modes.add_argument("--faults", action="store_true", help="interrupt inputs, streaming and the relay while recording")
     modes.add_argument("--backend", action="store_true", help="run in a disposable Compose container")
     parser.add_argument("--disable-audio", action="store_true", help="check global audio suppression with --backend")
     options = parser.parse_args()
@@ -488,4 +702,4 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             run_backend(stack, Path(directory), None, "rtsp://camera-simulator:8554", False, recovery=True)
     else:
-        run(options.backend, options.disable_audio, options.readers, options.validate)
+        run(options.backend, options.disable_audio, options.readers, options.validate, options.faults)

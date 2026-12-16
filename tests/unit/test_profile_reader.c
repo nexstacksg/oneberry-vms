@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "unity.h"
 #include "video/profile_reader.h"
+#include "video/recording_input.h"
 #include "video/profile_subscription.h"
 #include <libavformat/avformat.h>
 #include <libavutil/time.h>
@@ -233,8 +234,94 @@ static void test_shutdown(void) {
     TEST_ASSERT_TRUE(av_gettime_relative() - start < 1000000);
 }
 
+static void test_recording_demand(void) {
+    strcpy(camera.secondary_url, "low");
+    camera.streaming_enabled = false;
+    stream_profile_role_t role = PROFILE_SECONDARY;
+    profile_stats_t stats;
+    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, &role));
+    apply();
+    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
+    TEST_ASSERT_TRUE(profile_snapshot(camera.camera_uuid, PROFILE_SECONDARY, &stats));
+    role = PROFILE_MAIN;
+    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, &role));
+    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_SECONDARY, &stats));
+    TEST_ASSERT_TRUE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
+    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, NULL));
+    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
+    camera.privacy_mode = true;
+    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, &role));
+    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
+}
+
+static void test_recording_input(void) {
+    strcpy(camera.secondary_url, "low");
+    apply();
+    recording_input_t source = {0};
+    AVFormatContext *tracks = NULL;
+    AVPacket *packet = av_packet_alloc();
+    source.subscription = profile_subscribe(camera.camera_uuid, PROFILE_MAIN, false, 4096, 1000);
+    TEST_ASSERT_EQUAL(0, recording_input_open(&source, &tracks));
+    TEST_ASSERT_EQUAL(1, tracks->nb_streams);
+    TEST_ASSERT_EQUAL(42, tracks->streams[0]->codecpar->extradata[0]);
+    TEST_ASSERT_EQUAL(0, recording_input_read(&source, tracks, packet));
+    TEST_ASSERT_EQUAL(0, packet->stream_index);
+    av_packet_unref(packet);
+    source.generation++;
+    TEST_ASSERT_EQUAL(AVERROR_EOF, recording_input_read(&source, tracks, packet));
+    avformat_free_context(tracks);
+    recording_input_close(&source);
+
+    // A slow writer loses its own queue, never the profile or the other role.
+    source.subscription = profile_subscribe(camera.camera_uuid, PROFILE_MAIN, true, 64, 50);
+    TEST_ASSERT_EQUAL(0, recording_input_open(&source, &tracks));
+    TEST_ASSERT_EQUAL(2, tracks->nb_streams);
+    av_usleep(120000);
+    TEST_ASSERT_EQUAL(AVERROR_EOF, recording_input_read(&source, tracks, packet));
+    avformat_free_context(tracks);
+    recording_input_close(&source);
+    TEST_ASSERT_EQUAL(0, snapshot(PROFILE_MAIN).subscribers);
+    TEST_ASSERT_EQUAL(1, opens[0]);
+    TEST_ASSERT_EQUAL(1, opens[1]);
+    source.subscription = profile_subscribe(camera.camera_uuid, PROFILE_MAIN, true, 4096, 1000);
+    TEST_ASSERT_EQUAL(0, recording_input_open(&source, &tracks));
+    TEST_ASSERT_EQUAL(0, recording_input_read(&source, tracks, packet));
+    profile_shutdown();
+    TEST_ASSERT_EQUAL(42, tracks->streams[0]->codecpar->extradata[0]);
+    av_packet_unref(packet);
+    TEST_ASSERT_EQUAL(AVERROR_EOF, recording_input_read(&source, tracks, packet));
+    avformat_free_context(tracks);
+    recording_input_close(&source);
+    av_packet_free(&packet);
+}
+
+static void test_missing_dts(void) {
+    AVFormatContext *tracks = avformat_alloc_context();
+    AVStream *stream = avformat_new_stream(tracks, NULL);
+    AVPacket *packet = av_packet_alloc();
+    stream->time_base = (AVRational){1, 90000};
+    stream->avg_frame_rate = (AVRational){15, 1};
+    TEST_ASSERT_FALSE(recording_input_fix_dts(packet, stream));
+    packet->pts = 163701;
+    TEST_ASSERT_TRUE(recording_input_fix_dts(packet, stream));
+    TEST_ASSERT_EQUAL_INT64(163701, packet->dts);
+    // Two reordered frames at 15 FPS.
+    stream->codecpar->video_delay = 2;
+    packet->dts = AV_NOPTS_VALUE;
+    TEST_ASSERT_TRUE(recording_input_fix_dts(packet, stream));
+    TEST_ASSERT_EQUAL_INT64(163701 - 12000, packet->dts);
+    packet->dts = 5;
+    TEST_ASSERT_TRUE(recording_input_fix_dts(packet, stream));
+    TEST_ASSERT_EQUAL_INT64(5, packet->dts);
+    av_packet_free(&packet);
+    avformat_free_context(tracks);
+}
+
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_missing_dts);
+    RUN_TEST(test_recording_demand);
+    RUN_TEST(test_recording_input);
     RUN_TEST(test_profiles);
     RUN_TEST(test_subscriptions);
     RUN_TEST(test_format_change);

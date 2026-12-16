@@ -1,8 +1,8 @@
 # Shared stream ingestion handoff
 
-16 December 2026 · Phase 3 rate and crash recovery checks passed. Phase 4 recording integration is next.
-Recording, detection and Live View still use their existing media paths.
-See the [plan](PLAN.md) for remaining validation and Phase 4 scope.
+16 December 2026 · Phase 4 recording uses the shared readers. Phase 5 detection is next.
+Detection, pre-event recording and Live View still use their existing media paths.
+See the [plan](PLAN.md) for remaining validation and rollout.
 
 ## Interfaces for recording and detection
 
@@ -14,6 +14,8 @@ See the [plan](PLAN.md) for remaining validation and Phase 4 scope.
 | Read sampled health | [metrics_profiles](../../include/telemetry/stream_metrics.h) | Pass UUID and two-element output array. Use configured roles only. Name-based slots support legacy callers. |
 | Evaluate rates, history and recorder freshness | [profile_metrics.c](../../src/telemetry/profile_metrics.c) | Pure functions with caller-supplied time. Sampler owns baselines and history, HTTP reads snapshots. |
 | Check weekly schedules | [recording_schedule_allows](../../include/core/recording_schedule.h) | Shared Sunday-first local-time rule. |
+| Read packets as an FFmpeg input | [recording_input.h](../../include/video/recording_input.h) | Copies the description into a track-only context and reads with a timeout. EOF means gap, overflow or format change. Derives missing DTS after a connect. |
+| Keep an input open for recording | [stream_profiles_recording](../../include/video/stream_manager.h) | Holds the selected role open while streaming is off. Pass NULL to release. Also permits direct fallback. |
 | Report writer progress | [metrics_set_recording_active and metrics_record_segment_complete](../../include/telemetry/stream_metrics.h) | Report session changes and completed segments separately from source counters. |
 | Persist observed format | [db_camera_observations.c](../../src/database/db_camera_observations.c) | Sampler saves changed observations. Migration 9008 invalidates changed source rows and fences delayed writes with a token. |
 | Present observations | [profile_json.h](../../src/web/profile_json.h) and [ProfileMetadata.jsx](../../web/js/components/preact/streams/ProfileMetadata.jsx) | Share metadata fields across authorized responses and views. Null rates indicate missing windows. Zero is measured. |
@@ -26,13 +28,34 @@ See the [plan](PLAN.md) for remaining validation and Phase 4 scope.
 4. PROFILE_CLOSED ends a subscription. Re-evaluate committed intent before subscribing to a replacement. For shutdown call profile_cancel, join the worker and call profile_unsubscribe.
 5. Recording owns schedules, profile switching at segment boundaries, muxing, audio policy and storage. Detection owns decoding, cadence and pre-event buffering. A distinct detection URL may need a separate input.
 
+## Recording
+
+[select_profile](../../src/video/mp4_writer_thread.c) runs on the writer
+thread between segments. It rereads the committed row, so quality and audio
+edits apply at the next segment. An offline secondary stays selected and
+leaves a gap. The API rejects clearing a secondary selected for recording
+unless the same edit switches to main or stops recording.
+
+Starting and stopping a shared recorder follows the saved settings. The
+stream state machine can stay inactive after a VMS boot, so it must not gate
+recording.
+
+If the local relay refuses connections, a reader with recording demand opens
+the RTSP camera URL directly. It checks the relay every five seconds and
+hands the camera back once it listens. A missing alias, a source override or
+a non-RTSP source never falls back.
+
+`LIGHTNVR_LEGACY_RECORDING=1` restores the old input for all cameras. It is
+read when a recorder starts, so restart the VMS after changing it. Triggered
+recordings with an explicit URL always open their own input.
+
 ## Runtime
 
 The [stream manager](../../src/video/stream_manager.c) starts readers after
 go2rtc startup and FFmpeg initialization. It refreshes committed camera rows
 after registration, PUT and privacy changes, removes by UUID and stops all
 workers before relay cleanup. Disabled, private and non-streaming cameras
-have no continuous readers. Direct fallback remains with legacy consumers.
+have no continuous readers, except a profile held open by recording.
 
 Use [profile_snapshot](../../include/video/profile_reader.h) with the camera
 UUID and role. A missing reader returns false. Packet and byte totals span
@@ -41,6 +64,13 @@ and clear on interruption. Check generation and video availability before
 calculating deltas. A replacement reader starts fresh.
 
 ## Verification
+
+Run the [recording checks](../../tests/performance/ingestion.md#shared-recording-checks)
+after changing the reader, subscriptions or writer. Open items are a stalled
+recording volume, release-build fleet measurements and playback in the UI.
+When the periodic service check revives a crashed relay, some cameras keep a
+stale preload flag and lose Live View warmup until the next relay restart.
+Readers and recording are unaffected.
 
 Run the [repeatable simulator test](../../tests/performance/ingestion.md#profile-recovery)
 against a disposable VMS. Leave existing cameras untouched.

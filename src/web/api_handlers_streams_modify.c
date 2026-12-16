@@ -299,6 +299,9 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
         pthread_mutex_lock(&state->mutex);
         safe_strcpy(state->config.secondary_url, task->config.secondary_url,
                     sizeof(state->config.secondary_url), 0);
+        state->config.record_on_schedule = task->config.record_on_schedule;
+        memcpy(state->config.recording_schedule, task->config.recording_schedule,
+               sizeof(state->config.recording_schedule));
         state->config.width = task->config.width;
         state->config.height = task->config.height;
         state->config.fps = task->config.fps;
@@ -605,7 +608,7 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
         log_info("Configuration changed for stream %s but restart not required", task->config.name);
     }
 
-    if (task->recording_quality_changed &&
+    if (task->recording_quality_changed && !mp4_uses_shared_input(&task->config) &&
         !stream_restart_requested &&
         task->is_running &&
         task->config.enabled &&
@@ -640,6 +643,15 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
             log_info("Successfully restarted go2rtc after publish URL change for stream %s", task->config.name);
         } else {
             log_error("Failed to restart go2rtc after publish URL change for stream %s", task->config.name);
+        }
+    }
+
+    // A recorder can run while the stream state is inactive, so the restart
+    // path above does not always stop it.
+    if (!task->config.enabled && get_recording_state(task->config.name) == 1) {
+        log_info("Stopping recorder for disabled stream %s", task->config.name);
+        if (go2rtc_integration_stop_recording(task->config.name) != 0) {
+            log_warn("Failed to stop recorder for disabled stream %s", task->config.name);
         }
     }
 
@@ -1832,6 +1844,14 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         strncpy(config.recording_quality, recording_quality_json->valuestring, sizeof(config.recording_quality) - 1);
         config.recording_quality[sizeof(config.recording_quality) - 1] = '\0';
     }
+    if (original_secondary_url[0] && !config.secondary_url[0] &&
+        !strcmp(original_recording_quality, "low") &&
+        !(cJSON_IsString(recording_quality_json) && !strcmp(recording_quality_json->valuestring, "high")) &&
+        !cJSON_IsFalse(cJSON_GetObjectItem(stream_json, "record"))) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, "Switch recording to high or stop recording before removing the selected secondary");
+        return;
+    }
     normalize_stream_recording_quality(&config);
     if (strcmp(original_recording_quality, config.recording_quality) != 0) {
         config_changed = true;
@@ -2233,6 +2253,7 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         bool new_ros = cJSON_IsTrue(record_on_schedule);
         if (config.record_on_schedule != new_ros) {
             config.record_on_schedule = new_ros;
+            has_record = true;
             config_changed = true;
             log_info("Recording schedule mode changed to %s for stream %s",
                     new_ros ? "enabled" : "disabled", config.name);
@@ -2253,6 +2274,7 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
                 }
             }
             if (schedule_changed) {
+                has_record = true;
                 config_changed = true;
                 log_info("Recording schedule updated for stream %s", config.name);
             }
@@ -2645,13 +2667,14 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     task->original_backchannel_enabled = original_backchannel_enabled;
     task->original_enabled = original_enabled;
     task->config_changed = config_changed;
-    // Keep the legacy restart for low recording and YAML-managed sources.
+    // Keep full restarts for YAML-managed sources and combined critical edits.
     // A dynamic secondary edit alone must not interrupt main viewing or recording.
     bool secondary_changed = strcmp(original_secondary_url, config.secondary_url) != 0;
     task->requires_restart = requires_restart || (secondary_changed &&
         (!g_config.go2rtc_enabled || !original_enabled || !config.enabled ||
-         config.go2rtc_source_override[0] || recording_quality_changed ||
-         strcmp(config.recording_quality, "low") == 0 || non_dynamic_config_changed));
+         config.go2rtc_source_override[0] || non_dynamic_config_changed ||
+         (!mp4_uses_shared_input(&config) &&
+          (recording_quality_changed || !strcmp(config.recording_quality, "low")))));
     task->is_running = is_running;
     task->onvif_test_performed = onvif_test_performed;
     task->onvif_test_success = onvif_test_success;

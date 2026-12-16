@@ -31,6 +31,7 @@
  */
 typedef struct {
     stream_config_t config;    // Stream configuration
+    bool explicit_url;
     int running;               // Flag indicating if the thread is running
     int reaping;               // A starter is joining this stopped thread
     pthread_t thread;          // Recording thread
@@ -53,6 +54,7 @@ typedef struct {
  * This function initializes the recording contexts array and resets the shutdown flag.
  */
 void init_mp4_recording_backend(void);
+bool mp4_uses_shared_input(const stream_config_t *config);
 
 /**
  * Cleanup MP4 recording backend

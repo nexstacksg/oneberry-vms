@@ -468,6 +468,12 @@ int set_stream_feature(stream_state_manager_t *state, const char *feature, bool 
 
     // Save current state
     stream_state_t current_state = state->state;
+    bool in_schedule = is_recording_scheduled(&state->config);
+    // Boot starts services without start_stream(), so a healthy camera can stay
+    // INACTIVE. A shared reader needs no stream transition to feed a recorder.
+    bool can_record = current_state == STREAM_STATE_ACTIVE ||
+        (current_state != STREAM_STATE_STOPPING && state->config.enabled &&
+         !state->config.privacy_mode && mp4_uses_shared_input(&state->config));
 
     pthread_mutex_unlock(&state->mutex);
 
@@ -484,18 +490,23 @@ int set_stream_feature(stream_state_manager_t *state, const char *feature, bool 
     // machine, so the stop must happen even when the stream is not ACTIVE.
     if (strcmp(feature, "recording") == 0) {
         int actively_recording = get_recording_state(state->name);
-        if (enabled) {
-            // Only start a new recording thread when the stream is ACTIVE and not
-            // already recording; otherwise start_stream_with_state() will begin
-            // recording on the next successful connection.
-            if (current_state == STREAM_STATE_ACTIVE && actively_recording != 1) {
+        if (enabled && !in_schedule) {
+            recording_runtime_info_t info = {0};
+            if (get_mp4_recording_runtime_info(state->name, &info) == 0 &&
+                (!strcmp(info.trigger_type, "scheduled") || !strcmp(info.trigger_type, "continuous"))) {
+                stop_mp4_recording(state->name);
+            }
+        } else if (enabled) {
+            // Otherwise start_stream_with_state() will begin recording on the
+            // next successful connection.
+            if (can_record && actively_recording != 1) {
                 log_info("Starting recording for stream '%s'", state->name);
                 #ifdef USE_GO2RTC
                 go2rtc_integration_start_recording(state->name);
                 #else
                 start_mp4_recording(state->name);
                 #endif
-            } else if (current_state != STREAM_STATE_ACTIVE) {
+            } else if (!can_record) {
                 log_info("Stream '%s' is not ACTIVE (state=%d), recording will start when stream becomes active",
                         state->name, current_state);
             }

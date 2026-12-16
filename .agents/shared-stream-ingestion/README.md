@@ -2,7 +2,7 @@
 
 Design agreed on 15 December 2026 · [Implementation plan](PLAN.md)
 
-**Current state** · Phase 3 telemetry is implemented. See the [consumer interfaces and verification notes](HANDOFF.md) before starting Phase 4.
+**Current state** · Phase 3 telemetry and Phase 4 recording are implemented. See the [consumer interfaces and verification notes](HANDOFF.md) before starting detection.
 
 ## Decision
 
