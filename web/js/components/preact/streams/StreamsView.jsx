@@ -9,7 +9,7 @@ import { StreamCard } from './list/StreamCard.jsx';
 import { useState, useEffect, useMemo } from 'preact/hooks';
 import { showStatusMessage } from '../ToastContainer.jsx';
 import { ContentLoader } from '../LoadingIndicator.jsx';
-import { Tabs } from '../../ui/index.js';
+import { ConfirmDialog, Tabs } from '../../ui/index.js';
 import { StreamDeleteModal } from './StreamDeleteModal.jsx';
 import { StreamBulkActionModal } from './StreamBulkActionModal.jsx';
 import { StreamConfigModal } from './config/StreamConfigModal.jsx';
@@ -176,7 +176,9 @@ export function StreamsView() {
 
   const {
     saveStream, handleCamerasAdded, handleToggleStreamEnabled,
-    disableStream, deleteStream, isDeleting, isDisabling
+    disableStream, deleteStream, isDeleting, isDisabling,
+    streamToDisable, confirmDisableStream, cancelDisableStream,
+    isSaving, enablingStream
   } = useStreamMutations({ canCreateStreams, cameraFolders, closeDeleteModal });
 
   const { modalVisible, modalProps, openEditStreamModal, openCloneStreamModal } =
@@ -325,6 +327,7 @@ export function StreamsView() {
       openEditStreamModal,
       openCloneStreamModal,
       handleToggleStreamEnabled,
+      enablingStream,
       openDeleteModal
     },
     urlProps: { revealedUrls, shouldHideCredentials, toggleUrlReveal }
@@ -443,6 +446,21 @@ export function StreamsView() {
         />
       )}
 
+      {streamToDisable && (
+        <ConfirmDialog
+          title={t('streams.confirmDisable')}
+          tone="warning"
+          busy={isDisabling}
+          confirmLabel={t('streams.toggleDisable')}
+          cancelLabel={t('common.cancel')}
+          onConfirm={confirmDisableStream}
+          onClose={cancelDisableStream}
+        >
+          <p class="font-medium text-foreground">{streamToDisable}</p>
+          <p>{t('live.disableStreamConfirm')}</p>
+        </ConfirmDialog>
+      )}
+
       {bulkActionModal && (
         <StreamBulkActionModal
             action={bulkActionModal}
@@ -456,6 +474,7 @@ export function StreamsView() {
       {modalVisible && (
         <StreamConfigModal
           {...modalProps}
+          isSaving={isSaving}
           detectionModels={detectionModels}
           cameraFolders={cameraFolders}
           hideCredentials={shouldHideCredentials}

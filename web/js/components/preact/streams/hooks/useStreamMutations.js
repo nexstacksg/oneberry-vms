@@ -1,3 +1,4 @@
+import { useState } from 'preact/hooks';
 import { fetchJSON, useMutation, useQueryClient } from '../../../../query-client.js';
 import { useI18n } from '../../../../i18n.js';
 import { showStatusMessage } from '../../ToastContainer.jsx';
@@ -5,6 +6,8 @@ import { showStatusMessage } from '../../ToastContainer.jsx';
 export function useStreamMutations({ canCreateStreams, cameraFolders, closeDeleteModal }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
+  // Camera waiting on the user's answer in the disable confirmation dialog
+  const [streamToDisable, setStreamToDisable] = useState(null);
 
   const saveCameraDisplayAspect = async (cameraName, aspectRatio) => {
     try {
@@ -189,6 +192,7 @@ export function useStreamMutations({ canCreateStreams, cameraFolders, closeDelet
       });
     },
     onSuccess: () => {
+      setStreamToDisable(null);
       showStatusMessage(t('streams.streamSuccessfullyDisabled'));
       // Invalidate and refetch streams data
       queryClient.invalidateQueries({ queryKey: ['streams'] })
@@ -198,6 +202,7 @@ export function useStreamMutations({ canCreateStreams, cameraFolders, closeDelet
         });
     },
     onError: (error) => {
+      setStreamToDisable(null);
       showStatusMessage(t('streams.errorDisablingStream', { message: error.message }), 'error', 5000);
       closeDeleteModal();
     }
@@ -215,21 +220,31 @@ export function useStreamMutations({ canCreateStreams, cameraFolders, closeDelet
       });
     },
     onSuccess: () => {
-      showStatusMessage(t('streams.streamSuccessfullyEnabled') || 'Stream enabled.');
+      showStatusMessage(t('streams.streamSuccessfullyEnabled'));
       queryClient.invalidateQueries({ queryKey: ['streams'] });
     },
     onError: (error) => {
-      showStatusMessage(t('streams.errorEnablingStream', { message: error.message }) || `Error enabling stream: ${error.message}`, 'error', 5000);
+      showStatusMessage(t('streams.errorEnablingStream', { message: error.message }), 'error', 5000);
     }
   });
 
   const handleToggleStreamEnabled = (stream) => {
     if (stream.enabled) {
-      if (window.confirm(t('live.disableStreamConfirm'))) {
-        disableStreamMutation.mutate({ streamId: stream.name });
-      }
-    } else {
+      setStreamToDisable(stream.name);
+    } else if (!enableStreamMutation.isLoading) {
       enableStreamMutation.mutate(stream.name);
+    }
+  };
+
+  const confirmDisableStream = () => {
+    if (streamToDisable) {
+      disableStreamMutation.mutate({ streamId: streamToDisable });
+    }
+  };
+
+  const cancelDisableStream = () => {
+    if (!disableStreamMutation.isLoading) {
+      setStreamToDisable(null);
     }
   };
 
@@ -253,7 +268,12 @@ export function useStreamMutations({ canCreateStreams, cameraFolders, closeDelet
     handleToggleStreamEnabled,
     disableStream,
     deleteStream,
-    isDeleting: deleteStreamMutation.isPending,
-    isDisabling: disableStreamMutation.isPending
+    streamToDisable,
+    confirmDisableStream,
+    cancelDisableStream,
+    isSaving: saveStreamMutation.isLoading,
+    enablingStream: enableStreamMutation.isLoading ? enableStreamMutation.variables : null,
+    isDeleting: deleteStreamMutation.isLoading,
+    isDisabling: disableStreamMutation.isLoading
   };
 }

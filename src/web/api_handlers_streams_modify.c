@@ -2440,10 +2440,12 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     }
 
     // Parse ONVIF port if provided
+    bool onvif_port_changed = false;
     cJSON *onvif_port_json = cJSON_GetObjectItem(stream_json, "onvif_port");
     if (onvif_port_json && cJSON_IsNumber(onvif_port_json)) {
         int new_port = onvif_port_json->valueint;
         if (new_port != config.onvif_port) {
+            onvif_port_changed = true;
             config.onvif_port = new_port;
             config_changed = true;
             non_dynamic_config_changed = true;
@@ -2463,9 +2465,6 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     safe_strcpy(original_onvif_profile, config.onvif_profile, sizeof(original_onvif_profile), 0);
 
     if (config.is_onvif) {
-        log_info("Testing ONVIF capabilities for stream %s", config.name);
-        onvif_test_performed = true;
-
         // Extract username and password if provided
         cJSON *onvif_username = cJSON_GetObjectItem(stream_json, "onvif_username");
         cJSON *onvif_password = cJSON_GetObjectItem(stream_json, "onvif_password");
@@ -2496,22 +2495,35 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
             log_info("ONVIF credentials/profile changed for stream %s - restart and go2rtc reload required", config.name);
         }
 
-        // Build ONVIF device URL, using onvif_port if specified
-        char onvif_device_url[MAX_URL_LENGTH];
-        if (build_onvif_test_url(&config, onvif_device_url, sizeof(onvif_device_url)) != 0) {
-            safe_strcpy(onvif_device_url, config.url, sizeof(onvif_device_url), 0);
-        }
+        // The test is a round trip to the camera (a GetProfiles call) and blocks
+        // this response, so only run it when something it depends on changed.
+        // Its result is informational: nothing below acts on it.
+        bool onvif_inputs_changed = !original_is_onvif || credentials_changed ||
+                                    onvif_port_changed ||
+                                    strcmp(original_url, config.url) != 0;
+        if (onvif_inputs_changed) {
+            log_info("Testing ONVIF capabilities for stream %s", config.name);
+            onvif_test_performed = true;
 
-        // Test ONVIF connection
-        int result = test_onvif_connection(onvif_device_url,
-                                          config.onvif_username[0] ? config.onvif_username : NULL,
-                                          config.onvif_password[0] ? config.onvif_password : NULL);
+            // Build ONVIF device URL, using onvif_port if specified
+            char onvif_device_url[MAX_URL_LENGTH];
+            if (build_onvif_test_url(&config, onvif_device_url, sizeof(onvif_device_url)) != 0) {
+                safe_strcpy(onvif_device_url, config.url, sizeof(onvif_device_url), 0);
+            }
 
-        onvif_test_success = (result == 0);
-        // If ONVIF test fails, keep user selection but report status
-        if (!onvif_test_success) {
-            log_warn("ONVIF test failed for stream %s; keeping user-selected ONVIF flag", config.name);
-            // Do not override config.is_onvif here; persist as provided by user
+            // Test ONVIF connection
+            int result = test_onvif_connection(onvif_device_url,
+                                              config.onvif_username[0] ? config.onvif_username : NULL,
+                                              config.onvif_password[0] ? config.onvif_password : NULL);
+
+            onvif_test_success = (result == 0);
+            // If ONVIF test fails, keep user selection but report status
+            if (!onvif_test_success) {
+                log_warn("ONVIF test failed for stream %s; keeping user-selected ONVIF flag", config.name);
+                // Do not override config.is_onvif here; persist as provided by user
+            }
+        } else {
+            log_debug("ONVIF settings unchanged for stream %s, skipping ONVIF test", config.name);
         }
     }
 

@@ -565,7 +565,7 @@ export function UsersView() {
           handleInputChange={handleInputChange}
           handleEditUser={handleEditUser}
           handleClearLoginLockout={handleClearLoginLockout}
-          isClearingLoginLockout={clearLoginLockoutMutation.isPending}
+          isClearingLoginLockout={clearLoginLockoutMutation.isLoading}
           onClose={closeModal}
         />
       )}

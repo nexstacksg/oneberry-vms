@@ -37,6 +37,7 @@ export function StreamConfigModal({
   onTestMotion,
   onSave,
   onClose,
+  isSaving = false,
   onRefreshModels,
   hideCredentials = false,
   streams = [],
@@ -61,10 +62,15 @@ export function StreamConfigModal({
     onInputChangeRef.current = onInputChange;
   }, [onInputChange]);
 
+  // Zones are stored under the camera's saved name. Use that, not the Name
+  // field, so typing a new name does not refetch on every keystroke (for
+  // names that do not exist yet).
+  const zonesStreamName = currentStream.originalName || currentStream.name;
+
   // Load zones from API when the modal opens for an existing stream.
   //
   // IMPORTANT: This effect intentionally only depends on isEditing and
-  // currentStream.name. It does NOT depend on onInputChange by design:
+  // zonesStreamName. It does NOT depend on onInputChange by design:
   // - We only want to fetch zones when the target stream changes or when we
   //   switch into/out of editing mode, not whenever the parent re-renders.
   // - onInputChange is typically recreated on each parent render; including it
@@ -77,12 +83,12 @@ export function StreamConfigModal({
   // array, which is why the ref pattern is used here.
   useEffect(() => {
     const loadZones = async () => {
-      if (!isEditing || !currentStream.name) {
+      if (!isEditing || !zonesStreamName) {
         return;
       }
 
       try {
-        const response = await fetch(`/api/streams/${encodeURIComponent(currentStream.name)}/zones`);
+        const response = await fetch(`/api/streams/${encodeURIComponent(zonesStreamName)}/zones`);
         if (response.ok) {
           const data = await response.json();
           if (data.zones && Array.isArray(data.zones)) {
@@ -122,7 +128,7 @@ export function StreamConfigModal({
     };
 
     loadZones();
-  }, [isEditing, currentStream.name]);
+  }, [isEditing, zonesStreamName]);
 
   const handleZonesChange = (zones) => {
     setDetectionZones(zones);
@@ -131,6 +137,7 @@ export function StreamConfigModal({
   };
 
   const handleSave = (event) => {
+    if (isSaving) return;
     // Show the required fields when one is missing; saving reports the error
     if (!String(currentStream.name || '').trim() || !String(currentStream.url || '').trim()) setTab('general');
     onSave(event);
@@ -148,7 +155,7 @@ export function StreamConfigModal({
   return (
     <>
       {/* Escape must not throw away edits */}
-      <Dialog size="2xl" id="stream-modal" class="h-[min(48rem,94vh)]" onClose={onClose} closeOnEscape={false}
+      <Dialog size="2xl" id="stream-modal" class="h-[min(48rem,94vh)]" onClose={isSaving ? undefined : onClose} closeOnEscape={false}
         title={isEditing ? t('streams.editStream') : isCloning ? t('streams.cloneStream') : t('streams.addStream')}
         description={t('streamsConfig.subtitle')}>
         <Tabs class="!flex-nowrap flex-shrink-0 overflow-x-auto px-3 pt-2" label={t('streams.editStream')}
@@ -223,8 +230,8 @@ export function StreamConfigModal({
         </DialogBody>
 
         <DialogFooter>
-          <Button id="stream-cancel-btn" onClick={onClose}>{t('common.cancel')}</Button>
-          <Button id="stream-save-btn" variant="primary" onClick={handleSave}>
+          <Button id="stream-cancel-btn" onClick={onClose} disabled={isSaving}>{t('common.cancel')}</Button>
+          <Button id="stream-save-btn" variant="primary" onClick={handleSave} loading={isSaving} disabled={isSaving}>
             {isEditing ? t('streamsConfig.updateStream') : t('streams.addStream')}
           </Button>
         </DialogFooter>

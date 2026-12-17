@@ -1,4 +1,5 @@
 import { useI18n } from '../../../../i18n.js';
+import { Spinner } from '../../../ui/index.js';
 
 export function StreamActions({
   stream,
@@ -8,10 +9,12 @@ export function StreamActions({
   openEditStreamModal,
   openCloneStreamModal,
   handleToggleStreamEnabled,
+  enablingStream,
   openDeleteModal,
   compact
 }) {
   const { t } = useI18n();
+  const isEnabling = enablingStream === stream.name;
   const hasAdminLauncher = !shouldHideCredentials && /^https?:\/\//i.test(stream.admin_url || '');
 
   return (
@@ -70,11 +73,17 @@ export function StreamActions({
           onMouseOver={(e) => e.currentTarget.style.backgroundColor = stream.enabled ? 'hsl(var(--success) / 0.1)' : 'hsl(var(--muted-foreground) / 0.1)'}
           onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           onClick={(e) => { e.stopPropagation(); handleToggleStreamEnabled(stream); }}
+          disabled={isEnabling}
+          aria-busy={isEnabling || undefined}
           title={stream.enabled ? t('streams.toggleDisable') : t('streams.toggleEnable')}
         >
-          <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-          </svg>
+          {isEnabling ? (
+            <span className="flex h-5 w-5 items-center justify-center"><Spinner size="xs" /></span>
+          ) : (
+            <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
+            </svg>
+          )}
         </button>
       )}
       {canModifyStreams && (

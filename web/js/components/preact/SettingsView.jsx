@@ -1086,7 +1086,7 @@ export function SettingsView() {
                     <button
                       type="button"
                       class="px-3 py-2 rounded border border-input text-foreground hover:bg-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-sm self-start"
-                      disabled={revokeSessionMutation.isPending}
+                      disabled={revokeSessionMutation.isLoading}
                       onClick={() => revokeSessionMutation.mutate(session.id)}
                     >
                       {t('settings.revoke')}
@@ -1117,7 +1117,7 @@ export function SettingsView() {
                     <button
                       type="button"
                       class="px-3 py-2 rounded border border-input text-foreground hover:bg-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed text-sm self-start"
-                      disabled={revokeTrustedDeviceMutation.isPending}
+                      disabled={revokeTrustedDeviceMutation.isLoading}
                       onClick={() => revokeTrustedDeviceMutation.mutate(device.id)}
                     >
                       {t('settings.revoke')}
