@@ -573,6 +573,13 @@ target_link_options(test_mp4_audio_recovery PRIVATE
     "-Wl,--wrap=av_read_frame" "-Wl,--wrap=cleanup_audio_transcoder")
 add_layer3_test(test_stream_manager CI_UNIT CI_SANITIZER)
 add_layer3_test(test_stream_state CI_UNIT CI_SANITIZER)
+add_layer3_test(test_recording_transitions CI_UNIT CI_SANITIZER)
+target_link_options(test_recording_transitions PRIVATE
+    "-Wl,--wrap=is_unified_detection_running" "-Wl,--wrap=start_unified_detection_thread"
+    "-Wl,--wrap=stop_unified_detection_thread"
+    "-Wl,--wrap=get_mp4_recording_runtime_info" "-Wl,--wrap=get_recording_state"
+    "-Wl,--wrap=stop_mp4_recording" "-Wl,--wrap=go2rtc_integration_start_recording"
+    "-Wl,--wrap=stream_start_hls" "-Wl,--wrap=stream_stop_hls")
 add_layer3_test(test_stream_state_disposal CI_UNIT CI_SANITIZER)
 target_link_options(test_stream_state_disposal PRIVATE
     "-Wl,--wrap=pthread_mutex_destroy"

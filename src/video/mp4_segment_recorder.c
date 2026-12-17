@@ -320,6 +320,25 @@ void mp4_segment_recorder_init(void) {
     log_info("MP4 segment recorder initialized");
 }
 
+// The muxer consumes the packet, so save its presentation end before writing.
+// Use the maximum across B-frames and exclude time blocked on storage.
+static int write_segment_video(AVFormatContext *output, AVPacket *packet,
+                               AVStream *input_stream, AVStream *output_stream,
+                               segment_info_t *segment) {
+    int64_t pts = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+    int64_t end_us = 0;
+    if (pts >= TIMESTAMP_CONTINUITY_OFFSET) {
+        int64_t end = av_sat_add64(pts - TIMESTAMP_CONTINUITY_OFFSET, packet->duration);
+        end_us = av_rescale_q(end, input_stream->time_base, AV_TIME_BASE_Q);
+    }
+    mp4_segment_rescale_packet_ts(packet, input_stream, output_stream);
+    int result = av_interleaved_write_frame(output, packet);
+    if (result >= 0 && end_us > segment->video_duration_us) {
+        segment->video_duration_us = end_us;
+    }
+    return result;
+}
+
 /**
  * Record an RTSP stream to an MP4 file for a specified duration
  *
@@ -449,6 +468,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     log_info("Output file: %s", output_file);
     log_info("Duration: %d seconds", duration);
 
+    segment_info_ptr->video_duration_us = 0;
     recording_input_t *source = &segment_info_ptr->source;
     if (*input_ctx_ptr) {
         input_ctx = *input_ctx_ptr;
@@ -1097,24 +1117,19 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
         bool carried_keyframe = segment_info_ptr->pending_video_keyframe &&
                                 segment_info_ptr->pending_video_keyframe->size > 0;
-		// Read packet (or, if available, consume a carried-over boundary keyframe).
-		// This biases toward overlap vs gaps when segments are aligned on keyframes.
-							if (segment_info_ptr->pending_video_keyframe) {
-			if (segment_info_ptr->pending_video_keyframe->size > 0) {
-				log_debug("Using carried-over keyframe packet to start segment immediately (overlap mode)");
-				av_packet_unref(pkt);
-				av_packet_move_ref(pkt, segment_info_ptr->pending_video_keyframe);
-				av_packet_free(&segment_info_ptr->pending_video_keyframe);
-				ret = 0;
-			} else {
-				// Defensive: don't get stuck if we somehow stored an empty packet
-				av_packet_free(&segment_info_ptr->pending_video_keyframe);
-				segment_info_ptr->pending_video_keyframe = NULL;
-				ret = recording_input_read(source, input_ctx, pkt);
-			}
-		} else {
-			ret = recording_input_read(source, input_ctx, pkt);
-		}
+        if (carried_keyframe && source->subscription &&
+            !profile_continuous(source->subscription, source->generation)) {
+            // Consume the queued loss event below before starting another file.
+            av_packet_free(&segment_info_ptr->pending_video_keyframe);
+            carried_keyframe = false;
+        }
+        if (carried_keyframe) {
+            av_packet_move_ref(pkt, segment_info_ptr->pending_video_keyframe);
+            av_packet_free(&segment_info_ptr->pending_video_keyframe);
+            ret = 0;
+        } else {
+            ret = recording_input_read(source, input_ctx, pkt);
+        }
 
 		if (ret < 0) {
 			if (ret == AVERROR_EOF) {
@@ -1172,9 +1187,17 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     reuse_input_context = false;
                     break;
                 }
-                if (!recording_input_fix_dts(pkt, input_ctx->streams[video_stream_idx])) {
+                // Boundary packets already advanced the decode clock on first read.
+                if (!carried_keyframe &&
+                    !recording_input_fix_dts(&source->timing, pkt, input_ctx->streams[video_stream_idx])) {
                     av_packet_unref(pkt);
-                    continue;
+                    if (!found_first_keyframe) continue;
+                    // Later frames may reference this one, so dropping it alone
+                    // would corrupt them. Resume on a fresh keyframe instead.
+                    log_warn("Recording gap for %s: video frame has no usable timestamp",
+                             segment_info_ptr->stream_name);
+                    reuse_input_context = false;
+                    break;
                 }
             }
             // Check if this is a key frame
@@ -1443,11 +1466,8 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     // time base (MP4 commonly selects 1/90000). All timestamp
                     // normalization above is in the input stream time base, so
                     // convert immediately before handing the packet to the muxer.
-                    mp4_segment_rescale_packet_ts(
-                        pkt, input_ctx->streams[video_stream_idx], out_video_stream);
-
-                    // Write packet
-                    ret = av_interleaved_write_frame(output_ctx, pkt);
+                    ret = write_segment_video(output_ctx, pkt, input_ctx->streams[video_stream_idx],
+                                              out_video_stream, segment_info_ptr);
                     if (ret < 0) {
                         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                                     RECORDING_IO_OPERATION_PACKET, ret);
@@ -1555,11 +1575,8 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             // The muxer is free to change out_video_stream->time_base in
             // avformat_write_header(). Preserve the media duration by converting
             // the normalized input timestamps to that final output time base.
-            mp4_segment_rescale_packet_ts(
-                pkt, input_ctx->streams[video_stream_idx], out_video_stream);
-
-            // Write packet
-            ret = av_interleaved_write_frame(output_ctx, pkt);
+            ret = write_segment_video(output_ctx, pkt, input_ctx->streams[video_stream_idx],
+                                              out_video_stream, segment_info_ptr);
             if (ret < 0) {
                 recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                             RECORDING_IO_OPERATION_PACKET, ret);
@@ -2161,14 +2178,11 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
                     writer->stream_name, (long long)writer->first_dts, (long long)writer->first_pts);
         }
 
-        // Remap timestamps relative to first packet so recording starts at 0
-        if (writer->first_dts != AV_NOPTS_VALUE && out_pkt->dts != AV_NOPTS_VALUE) {
-            out_pkt->dts -= writer->first_dts;
-            if (out_pkt->dts < 0) out_pkt->dts = 0;
-        }
-        if (writer->first_pts != AV_NOPTS_VALUE && out_pkt->pts != AV_NOPTS_VALUE) {
-            out_pkt->pts -= writer->first_pts;
-            if (out_pkt->pts < 0) out_pkt->pts = 0;
+        // Presentation starts at 0. Both clocks share that origin, so reordered
+        // frames keep their composition offsets and the first DTS may be negative.
+        if (writer->first_pts != AV_NOPTS_VALUE) {
+            if (out_pkt->dts != AV_NOPTS_VALUE) out_pkt->dts -= writer->first_pts;
+            if (out_pkt->pts != AV_NOPTS_VALUE) out_pkt->pts -= writer->first_pts;
         }
 
         // Ensure PTS >= DTS for video packets

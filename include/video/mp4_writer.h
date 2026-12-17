@@ -43,6 +43,7 @@ struct mp4_writer {
     char output_path[MAX_PATH_LENGTH];
     char stream_name[MAX_STREAM_NAME];
     char camera_uuid[CAMERA_UUID_STRING_SIZE];
+    time_t recorded_end_time;  // Media end for the current shared segment
     bool shared_input;
     AVFormatContext *output_ctx;
     // Detection clips reserve their file before publishing a catalog row.

@@ -156,17 +156,27 @@ uint64_t get_current_recording_id_for_stream(const char *stream_name);
 bool stream_has_continuous_writer(const char *stream_name);
 
 /**
- * Copy the current recording state without exposing a mutable writer pointer.
- *
- * @return 0 when a recording context exists, 1 when idle, -1 on bad input
- */
-/**
  * True while a recording thread for the stream is alive: healthy, still
  * connecting, or restarting its RTSP reader. Such a thread owns its writer
  * and heals itself; callers must not start a second one.
  */
 bool mp4_recording_thread_alive(const char *stream_name);
 
+/** Continuous and scheduled recorders follow settings; other sessions do not. */
+bool recording_trigger_is_automatic(const char *trigger_type);
+
+/**
+ * Reclassify an automatic recorder for its next segment. Its writer thread calls
+ * this at a segment boundary so the runtime API and the recording rows agree.
+ * Manual and event sessions keep their trigger.
+ */
+void mp4_recording_update_schedule(mp4_writer_t *writer, bool scheduled);
+
+/**
+ * Copy the current recording state without exposing a mutable writer pointer.
+ *
+ * @return 0 when a recording context exists, 1 when idle, -1 on bad input
+ */
 int get_mp4_recording_runtime_info(const char *stream_name,
                                    recording_runtime_info_t *info);
 

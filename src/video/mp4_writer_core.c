@@ -287,26 +287,10 @@ void mp4_writer_close(mp4_writer_t *writer) {
                      writer->output_path, strerror(stat_error));
         }
 
-        /* Use st.st_mtime as end_time baseline: after recording_file_close() this is the
-         * actual wall-clock moment the last byte was written to disk, and it does
-         * not depend on writer->creation_time matching the DB start_time.
-         *
-         * creation_time is set at rotation time while the DB start_time is
-         * recorded at the first keyframe, which can introduce a mismatch of up
-         * to one GOP interval. st.st_mtime avoids this drift entirely.
-         *
-         * get_mp4_file_duration_seconds() is still called for log diagnostics. */
-        time_t end_time = stat_ok ? st.st_mtime : time(NULL);
+        // A blocked write can move mtime well past the last recorded frame.
+        time_t end_time = writer->recorded_end_time > 0
+            ? writer->recorded_end_time : (stat_ok ? st.st_mtime : time(NULL));
         double dur = get_mp4_file_duration_seconds(writer->output_path);
-        if (dur >= 0.0) {
-            log_info("Actual MP4 duration for %s: %.1f s; end_time=%ld (from st.st_mtime)",
-                     writer->output_path, dur, (long)end_time);
-        } else {
-            log_warn("Could not read duration from '%s'; using %s end_time=%ld",
-                     writer->output_path, stat_ok ? "st.st_mtime" : "wall-clock",
-                     (long)end_time);
-        }
-
         update_recording_metadata(writer->current_recording_id, end_time, size_bytes, true);
         log_info("Marked recording (ID: %llu) as complete (dur=%.1fs, size=%llu bytes)",
                  (unsigned long long)writer->current_recording_id, dur >= 0 ? dur : 0.0,

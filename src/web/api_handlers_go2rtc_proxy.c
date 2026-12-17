@@ -470,6 +470,19 @@ static int lease_camera(const char *source, fleet_camera_t *camera) {
     return result;
 }
 
+bool go2rtc_proxy_require_live_view(const char *source, http_response_t *res) {
+    fleet_camera_t camera;
+    int result = lease_camera(source, &camera);
+    if (result != 0) {
+        if (result == 1) http_response_set_json_error(res, 404, "Camera not found");
+        else http_response_set_json_error(res, 503, "Camera settings unavailable");
+        return false;
+    }
+    if (camera.streaming_enabled) return true;
+    http_response_set_json_error(res, 403, "Live View is disabled for this camera");
+    return false;
+}
+
 static void go2rtc_proxy_cleanup_expired_media_leases_locked(time_t now) {
     for (int i = 0; i < MEDIA_LEASE_CAPACITY; ++i) {
         if (media_leases[i].request &&
@@ -592,7 +605,8 @@ void handle_internal_media_lease(const http_request_t *req, http_response_t *res
         authorization_evaluation_t evaluation = {0};
         if (httpd_check_action_access(saved, &principal) && principal.id == principal_id &&
             strcmp(principal.authentication_method, authentication_method) == 0) {
-            view = authorization_evaluate(&principal, AUTHZ_LIVE_VIEW, &camera, &evaluation) == 0 &&
+            view = camera.streaming_enabled &&
+                   authorization_evaluate(&principal, AUTHZ_LIVE_VIEW, &camera, &evaluation) == 0 &&
                    evaluation.decision == AUTHZ_DECISION_ALLOW;
             listen = view && !g_config.audio_disabled && authorization_evaluate(&principal, AUTHZ_AUDIO_LISTEN, &camera, &evaluation) == 0 &&
                      evaluation.decision == AUTHZ_DECISION_ALLOW;
@@ -652,7 +666,8 @@ static bool authorize_hls_session_request(const http_request_t *req,
     // Re-check policy at a bounded interval. This retains long-running HLS
     // sessions while limiting role, selector, token, and session revocation
     // staleness to the media authorization window.
-    if (!authorize_source(req, res, AUTHZ_LIVE_VIEW, stream_name)) return false;
+    if (!authorize_source(req, res, AUTHZ_LIVE_VIEW, stream_name) ||
+        !go2rtc_proxy_require_live_view(stream_name, res)) return false;
     pthread_mutex_lock(&g_hls_sessions_mutex);
     for (int i = 0; i < HLS_SESSION_CACHE_CAPACITY; i++) {
         hls_session_auth_t *entry = &g_hls_sessions[i];
@@ -704,7 +719,9 @@ bool go2rtc_proxy_authorize_request(const http_request_t *req,
     }
     authorization_action_t action = endpoint == GO2RTC_PROXY_SNAPSHOT
         ? AUTHZ_SNAPSHOT_CREATE : AUTHZ_LIVE_VIEW;
-    return authorize_source(req, res, action, stream_name);
+    // Snapshots also serve camera setup, so only playback follows Live View.
+    return authorize_source(req, res, action, stream_name) &&
+           (action == AUTHZ_SNAPSHOT_CREATE || go2rtc_proxy_require_live_view(stream_name, res));
 }
 
 static void cache_hls_session(const char *session_id,

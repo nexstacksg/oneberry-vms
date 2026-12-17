@@ -506,6 +506,7 @@ static void check_both_webrtc_proxies(bool acknowledged, bool fail_issuance) {
     strcpy(stream.name, "Front Gate");
     strcpy(stream.url, "rtsp://camera/live");
     stream.enabled = true;
+    stream.streaming_enabled = true;
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&stream));
     g_config.web_auth_enabled = false;
     real_authorization = true;

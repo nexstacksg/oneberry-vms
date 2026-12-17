@@ -515,19 +515,7 @@ int set_stream_detection_params_adapter(stream_handle_t handle, int interval, fl
     
     log_info("Set detection parameters for stream '%s' through adapter", state->name);
     
-    // If detection is enabled and stream is active, restart it to apply changes
-    pthread_mutex_lock(&state->mutex);
-    bool detection_enabled = state->features.detection_enabled;
-    stream_state_t current_state = state->state;
-    pthread_mutex_unlock(&state->mutex);
-    
-    if (detection_enabled && current_state == STREAM_STATE_ACTIVE) {
-        log_info("Restarting stream '%s' to apply detection parameter changes", state->name);
-        stop_stream_with_state(state, true); // Wait for completion
-        start_stream_with_state(state);
-    }
-    
-    return 0;
+    return reconcile_stream_detection(&updated_config, true);
 }
 
 /**

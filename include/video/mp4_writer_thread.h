@@ -48,6 +48,7 @@ typedef struct {
     // If set, the next segment should start by writing this packet first.
     // The boundary keyframe is carried forward instead of being duplicated.
     AVPacket *pending_video_keyframe;
+    int64_t video_duration_us;  // Furthest successfully muxed presentation end
     time_t first_keyframe_wall_time;
     time_t last_keyframe_wall_time;
     int64_t first_keyframe_pts;

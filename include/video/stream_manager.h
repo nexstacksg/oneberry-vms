@@ -22,8 +22,6 @@ void stream_update_end(void);
 // Start after relay registration and FFmpeg initialization.
 void stream_profiles_start(int relay_port);
 void stream_profiles_refresh(const char *name);
-bool stream_profiles_recording(const char *name, const char *uuid,
-                               const stream_profile_role_t *selection);
 void stream_profiles_stop(void);
 
 // Stream status enum

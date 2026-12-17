@@ -16,6 +16,32 @@ static profile_reader_t **lookup(const char *uuid, stream_profile_role_t role) {
     return link;
 }
 
+const char *profile_failure_name(profile_failure_t failure) {
+    switch (failure) {
+        case PROFILE_FAILURE_RELAY_UNAVAILABLE: return "relay_unavailable";
+        case PROFILE_FAILURE_SOURCE_UNAVAILABLE: return "source_unavailable";
+        case PROFILE_FAILURE_ALIAS_MISSING: return "alias_missing";
+        case PROFILE_FAILURE_INTERRUPTED: return "interrupted";
+        default: return "none";
+    }
+}
+
+void profile_set_alias_missing(const char *uuid, stream_profile_role_t role, bool missing) {
+    pthread_mutex_lock(&registry);
+    profile_reader_t *reader = *lookup(uuid, role);
+    if (reader) {
+        pthread_mutex_lock(&reader->mutex);
+        // Media or a newer failure may have arrived since relay management looked.
+        profile_failure_t *failure = &reader->stats.failure;
+        if (missing && *failure == PROFILE_FAILURE_SOURCE_UNAVAILABLE)
+            *failure = PROFILE_FAILURE_ALIAS_MISSING;
+        else if (!missing && *failure == PROFILE_FAILURE_ALIAS_MISSING)
+            *failure = PROFILE_FAILURE_SOURCE_UNAVAILABLE;
+        pthread_mutex_unlock(&reader->mutex);
+    }
+    pthread_mutex_unlock(&registry);
+}
+
 bool profile_snapshot(const char *uuid, stream_profile_role_t role, profile_stats_t *out) {
     if (!uuid || !out) return false;
     pthread_mutex_lock(&registry);
@@ -86,7 +112,6 @@ static bool start_reader(const stream_config_t *config, stream_profile_role_t ro
     reader->role = role;
     reader->port = port;
     atomic_init(&reader->stop, false);
-    atomic_init(&reader->recording, false);
     pthread_mutex_init(&reader->mutex, NULL);
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
@@ -105,8 +130,7 @@ static bool start_reader(const stream_config_t *config, stream_profile_role_t ro
     return true;
 }
 
-static bool reconcile(const stream_config_t *config, int relay_port, bool update_recording,
-                      const stream_profile_role_t *selection) {
+bool profile_reconcile(const stream_config_t *config, int relay_port) {
     if (!config || !config->camera_uuid[0] || !config->name[0] ||
         relay_port <= 0 || relay_port > 65535) return false;
     bool ok = true;
@@ -114,37 +138,17 @@ static bool reconcile(const stream_config_t *config, int relay_port, bool update
     for (int role = PROFILE_MAIN; role <= PROFILE_SECONDARY; role++) {
         profile_reader_t **link = lookup(config->camera_uuid, role);
         profile_reader_t *r = *link;
-        bool recording = update_recording ? (selection && (int)*selection == role)
-                                          : (r && atomic_load(&r->recording));
-        stream_config_t desired = *config;
-        desired.streaming_enabled = config->streaming_enabled || recording;
-        stream_profile_action_t action = stream_profile_change(r ? &r->config : NULL, &desired, role);
+        stream_profile_action_t action = stream_profile_change(r ? &r->config : NULL, config, role);
         if (r && action == PROFILE_KEEP && r->port != relay_port) action = PROFILE_REPLACE;
         if (r && (action == PROFILE_STOP || action == PROFILE_REPLACE)) {
             request_stop(r);
             retire(link);
         }
-        if (action == PROFILE_START || action == PROFILE_REPLACE) {
-            if (!start_reader(&desired, role, relay_port)) ok = false;
-            r = *lookup(config->camera_uuid, role);
-        } else if (action == PROFILE_STOP) {
-            r = NULL;
-        }
-        if (r) {
-            atomic_store(&r->recording, recording);
-        }
+        if ((action == PROFILE_START || action == PROFILE_REPLACE) &&
+            !start_reader(config, role, relay_port)) ok = false;
     }
     pthread_mutex_unlock(&registry);
     return ok;
-}
-
-bool profile_reconcile(const stream_config_t *config, int relay_port) {
-    return reconcile(config, relay_port, false, NULL);
-}
-
-bool profile_set_recording(const stream_config_t *config, int port,
-                           const stream_profile_role_t *selection) {
-    return reconcile(config, port, true, selection);
 }
 
 void profile_remove(const char *uuid) {

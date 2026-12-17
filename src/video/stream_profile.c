@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <string.h>
 
+const char *stream_profile_role_name(stream_profile_role_t role) {
+    return role == PROFILE_SECONDARY ? "secondary" : "main";
+}
+
 bool stream_profile_alias(const char *name, stream_profile_role_t role,
                           char *out, size_t size) {
     if (!out || !size) {
@@ -22,7 +26,7 @@ bool stream_profile_alias(const char *name, stream_profile_role_t role,
 }
 
 static bool desired(const stream_config_t *config, stream_profile_role_t role) {
-    if (!config || !config->enabled || config->privacy_mode || !config->streaming_enabled) {
+    if (!config || !config->enabled || config->privacy_mode) {
         return false;
     }
     if (role == PROFILE_MAIN) {
@@ -43,7 +47,6 @@ stream_profile_action_t stream_profile_change(const stream_config_t *before,
     }
     if (strcmp(before->camera_uuid, after->camera_uuid) != 0 ||
         strcmp(before->name, after->name) != 0 || before->protocol != after->protocol ||
-        before->record_audio != after->record_audio ||
         strcmp(before->onvif_username, after->onvif_username) != 0 ||
         strcmp(before->onvif_password, after->onvif_password) != 0 ||
         strcmp(before->go2rtc_source_override, after->go2rtc_source_override) != 0) {

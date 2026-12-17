@@ -103,6 +103,8 @@ bool go2rtc_api_delete_preload(const char *stream_id);
  * @return true if stream exists, false otherwise
  */
 bool go2rtc_api_stream_exists(const char *stream_id);
+// True only when go2rtc answered and does not list the stream. A failed query is false.
+bool go2rtc_api_stream_missing(const char *stream_id);
 
 /**
  * Parse a go2rtc /api/streams response and mark entries whose producers have

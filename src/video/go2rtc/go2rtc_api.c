@@ -725,6 +725,10 @@ bool go2rtc_api_stream_exists(const char *stream_id) {
     return stream_listed_in_go2rtc(stream_id) == 1;
 }
 
+bool go2rtc_api_stream_missing(const char *stream_id) {
+    return stream_listed_in_go2rtc(stream_id) == 0;
+}
+
 bool go2rtc_api_delete_preload(const char *stream_id) {
     if (!g_initialized) {
         log_error("go2rtc API client not initialized");

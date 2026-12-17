@@ -1,9 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone loopback probe for ingestion-baseline.py --readers.
+#include "core/logger.h"
 #include "video/profile_reader.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+
+// The profile modules log failures. Keep the rest of the logger out.
+void _log_message_ctx(log_level_t level, const char *component,
+                      const char *stream, const char *format, ...) {
+    (void)level;
+    (void)component;
+    (void)stream;
+    (void)format;
+}
 
 int main(int argc, char **argv) {
     if (argc != 2) return 1;

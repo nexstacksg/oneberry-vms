@@ -259,6 +259,27 @@ bool mp4_recording_thread_alive(const char *stream_name) {
     return alive;
 }
 
+bool recording_trigger_is_automatic(const char *trigger_type) {
+    return trigger_type && (!strcmp(trigger_type, "scheduled") ||
+                            !strcmp(trigger_type, "continuous"));
+}
+
+void mp4_recording_update_schedule(mp4_writer_t *writer, bool scheduled) {
+    if (!writer || !recording_trigger_is_automatic(writer->trigger_type)) return;
+    const char *trigger = scheduled ? "scheduled" : "continuous";
+    pthread_mutex_lock(&recording_contexts_mutex);
+    writer->schedule_restricted = scheduled;
+    safe_strcpy(writer->trigger_type, trigger, sizeof(writer->trigger_type), 0);
+    for (int i = 0; i < g_config.max_streams; i++) {
+        mp4_recording_ctx_t *ctx = recording_contexts[i];
+        if (ctx && ctx->mp4_writer == writer) {
+            safe_strcpy(ctx->trigger_type, trigger, sizeof(ctx->trigger_type), 0);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&recording_contexts_mutex);
+}
+
 int get_mp4_recording_runtime_info(const char *stream_name,
                                    recording_runtime_info_t *info) {
     if (!stream_name || !info) {

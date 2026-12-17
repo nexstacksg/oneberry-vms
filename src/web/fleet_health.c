@@ -30,8 +30,7 @@ void fleet_health_apply_go2rtc_activity(
 
     for (int i = 0; i < camera_count; i++) {
         fleet_camera_t *camera = &cameras[i];
-        if (!camera->enabled || !camera->streaming_enabled ||
-            camera->health != FLEET_HEALTH_UNKNOWN || metrics_reader_owned(camera->name)) {
+        if (!camera->enabled || camera->health != FLEET_HEALTH_UNKNOWN || metrics_reader_owned(camera->name)) {
             continue;
         }
         bool active = false;
@@ -73,8 +72,7 @@ int fleet_health_capture_go2rtc_activity(fleet_camera_t *cameras,
 
     size_t activity_count = 0;
     for (int i = 0; i < camera_count; i++) {
-        if (!cameras[i].enabled || !cameras[i].streaming_enabled ||
-            cameras[i].health != FLEET_HEALTH_UNKNOWN || metrics_reader_owned(cameras[i].name)) {
+        if (!cameras[i].enabled || cameras[i].health != FLEET_HEALTH_UNKNOWN || metrics_reader_owned(cameras[i].name)) {
             continue;
         }
         int written = snprintf(substream_names[activity_count],

@@ -186,6 +186,9 @@ int update_stream_protocol(stream_state_manager_t *state, stream_protocol_t prot
  */
 int set_stream_feature(stream_state_manager_t *state, const char *feature, bool enabled);
 
+// Apply detector settings without restarting the camera or its recorder.
+int reconcile_stream_detection(const stream_config_t *config, bool settings_changed);
+
 /**
  * Start stream
  * This function starts the stream with all enabled features

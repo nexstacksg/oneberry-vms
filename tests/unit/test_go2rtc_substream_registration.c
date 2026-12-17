@@ -18,6 +18,7 @@ static char registered_name[MAX_STREAM_NAME + 8];
 static char registered_sources[4][2048];
 static int source_count;
 static int writes, removals, detaches;
+static const char *detach_name = "gate__low";
 
 bool __wrap_go2rtc_api_stream_exists(const char *name) {
     return strcmp(name, "gate__low__h264") == 0;
@@ -30,7 +31,7 @@ bool __wrap_go2rtc_api_remove_stream(const char *name) {
 }
 
 bool __wrap_go2rtc_api_delete_preload(const char *name) {
-    TEST_ASSERT_EQUAL_STRING("gate__low", name);
+    TEST_ASSERT_EQUAL_STRING(detach_name, name);
     detaches++;
     return true;
 }
@@ -247,9 +248,28 @@ static void test_secondary_change_never_writes_main(void) {
     TEST_ASSERT_EQUAL_INT(3, detaches);
 }
 
+static void test_main_repair_never_writes_secondary(void) {
+    stream_config_t config = {.name = "gate", .url = "rtsp://camera/main",
+        .secondary_url = "rtsp://camera/low", .protocol = STREAM_PROTOCOL_TCP};
+    writes = detaches = 0;
+    detach_name = "gate";
+    TEST_ASSERT_TRUE(go2rtc_stream_update_main(&config));
+    TEST_ASSERT_EQUAL_STRING("gate", registered_name);
+    TEST_ASSERT_EQUAL_INT(1, writes);
+    TEST_ASSERT_EQUAL_INT(1, detaches);
+    // YAML defines this main. Only its secondary can be registered by itself.
+    strcpy(config.go2rtc_source_override, "rtsp://camera/override");
+    TEST_ASSERT_FALSE(go2rtc_stream_update_main(&config));
+    TEST_ASSERT_EQUAL_INT(1, writes);
+    detach_name = "gate__low";
+    TEST_ASSERT_TRUE(go2rtc_stream_update_secondary(&config));
+    TEST_ASSERT_EQUAL_STRING("gate__low", registered_name);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_secondary_change_never_writes_main);
+    RUN_TEST(test_main_repair_never_writes_secondary);
     RUN_TEST(test_substream_keeps_video_fallback_after_h264_main_registration);
     RUN_TEST(test_substream_fallback_respects_hardware_opt_in_and_udp);
     RUN_TEST(test_hardware_preview_keeps_original_and_software_fallback);

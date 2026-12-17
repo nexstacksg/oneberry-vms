@@ -203,6 +203,15 @@ void profile_publish(profile_reader_t *reader, const AVPacket *packet, bool audi
     }
 }
 
+bool profile_continuous(profile_subscription_t *sub, uint64_t generation) {
+    pthread_mutex_lock(&sub->mutex);
+    expire(sub, av_gettime_relative());
+    bool valid = !sub->closed && !sub->gap && !sub->overflow &&
+                 !sub->pending && sub->generation == generation;
+    pthread_mutex_unlock(&sub->mutex);
+    return valid;
+}
+
 static profile_event_t next_event(profile_subscription_t *sub, const struct timespec *deadline) {
     pthread_mutex_lock(&sub->mutex);
     while (!sub->closed && !sub->gap && !sub->overflow && !sub->pending && !sub->head) {

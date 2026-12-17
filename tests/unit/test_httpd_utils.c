@@ -1125,6 +1125,7 @@ void test_go2rtc_hls_session_is_ip_bound_when_auth_is_disabled_and_followups_do_
     safe_strcpy(stream.name, "media-cache-camera", sizeof(stream.name), 0);
     safe_strcpy(stream.url, "rtsp://camera/live", sizeof(stream.url), 0);
     stream.enabled = true;
+    stream.streaming_enabled = true;
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&stream));
 
     http_request_t manifest_req;
@@ -1198,6 +1199,7 @@ void test_go2rtc_proxy_rejects_traversal_with_a_valid_viewer_hls_session(void) {
     safe_strcpy(stream.name, "proxy-security-camera", sizeof(stream.name), 0);
     safe_strcpy(stream.url, "rtsp://camera/live", sizeof(stream.url), 0);
     stream.enabled = true;
+    stream.streaming_enabled = true;
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&stream));
     TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name(stream.name, &stream));
 
@@ -1414,6 +1416,7 @@ void test_percent_encoded_source_cannot_authorize_a_shorter_camera(void) {
     memset(camera.name, 'a', 85);
     strcpy(camera.url, "rtsp://test/live");
     camera.enabled = true;
+    camera.streaming_enabled = true;
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&camera));
     TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name(camera.name, &camera));
     stream_config_t restricted = camera;

@@ -165,6 +165,7 @@ void test_expired_hls_substream_session_rechecks_the_parent_camera(void) {
     strcpy(camera.name, "renew-camera");
     strcpy(camera.url, "rtsp://test/live");
     camera.enabled = true;
+    camera.streaming_enabled = true;
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&camera));
     http_request_t req;
     request_for(&req, "/go2rtc/api/hls/segment.m4s", "id=renew-session&n=1");

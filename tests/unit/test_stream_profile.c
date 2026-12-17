@@ -59,12 +59,29 @@ static void test_shared_changes(void) {
     check(&next, PROFILE_REPLACE, PROFILE_REPLACE);
     next.protocol++;
     check(&next, PROFILE_REPLACE, PROFILE_REPLACE);
-    next.streaming_enabled = false;
-    check(&next, PROFILE_STOP, PROFILE_STOP);
-    next.streaming_enabled = true;
-    check(&next, PROFILE_START, PROFILE_START);
     next.enabled = false;
     check(&next, PROFILE_STOP, PROFILE_STOP);
+    next.enabled = true;
+    check(&next, PROFILE_START, PROFILE_START);
+    next.privacy_mode = true;
+    check(&next, PROFILE_STOP, PROFILE_STOP);
+}
+
+// Output settings belong to consumers and must leave both readers alone.
+static void test_output_settings_keep_readers(void) {
+    strcpy(camera.secondary_url, "low");
+    stream_config_t next = camera;
+    next.streaming_enabled = false;
+    check(&next, PROFILE_KEEP, PROFILE_KEEP);
+    TEST_ASSERT_EQUAL_INT(PROFILE_START, stream_profile_change(NULL, &camera, PROFILE_MAIN));
+    TEST_ASSERT_EQUAL_INT(PROFILE_START, stream_profile_change(NULL, &camera, PROFILE_SECONDARY));
+    next.streaming_enabled = true;
+    check(&next, PROFILE_KEEP, PROFILE_KEEP);
+    next.record_audio = !next.record_audio;
+    check(&next, PROFILE_KEEP, PROFILE_KEEP);
+    next.record_on_schedule = true;
+    next.detection_based_recording = true;
+    check(&next, PROFILE_KEEP, PROFILE_KEEP);
 }
 
 int main(void) {
@@ -72,5 +89,6 @@ int main(void) {
     RUN_TEST(test_alias);
     RUN_TEST(test_secondary_lifecycle);
     RUN_TEST(test_shared_changes);
+    RUN_TEST(test_output_settings_keep_readers);
     return UNITY_END();
 }

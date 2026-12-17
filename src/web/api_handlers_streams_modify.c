@@ -90,11 +90,9 @@ typedef struct {
     bool is_running;                           // Whether stream was running
     bool onvif_test_performed;                 // Whether ONVIF test was performed
     bool onvif_test_success;                   // Whether ONVIF test succeeded
-    bool original_detection_based_recording;   // Original detection state
-    bool has_detection_based_recording;        // Whether detection_based_recording changed
-    bool detection_based_recording_value;      // Value of detection_based_recording
     bool has_detection_model;                  // Whether detection_model changed
     bool has_detection_threshold;              // Whether detection_threshold changed
+    bool detection_buffers_changed;
     bool has_detection_interval;               // Whether detection_interval changed
     bool has_detection_url;                    // Whether detection_url was provided
     bool has_record;                           // Whether record flag was provided
@@ -328,28 +326,10 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
                                                      updated_config.observation_evidence_enabled,
                                                      updated_config.observation_labels);
 
-    if (set_stream_detection_params(stream,
-                                   task->config.detection_interval,
-                                   task->config.detection_threshold,
-                                   task->config.pre_detection_buffer,
-                                   task->config.post_detection_buffer) != 0) {
-        log_warn("Failed to update detection parameters for stream %s", task->config.name);
-    }
-
-    if (set_stream_detection_recording(stream,
-                                      task->config.detection_based_recording,
-                                      task->config.detection_model) != 0) {
-        log_warn("Failed to update detection recording for stream %s", task->config.name);
-    }
-
-    // If detection settings were changed and the stream is running,
-    // we need to restart the stream to apply the new detection settings
-    if (task->config_changed &&
-        (task->has_detection_based_recording || task->has_detection_model ||
-         task->has_detection_threshold || task->has_detection_interval || task->has_detection_url) &&
-        task->is_running && !task->requires_restart) {
-        log_info("Detection settings changed for stream %s, marking for restart to apply changes", task->config.name);
-        task->requires_restart = true;
+    // get_stream_config already refreshed the handle from the committed row.
+    // Avoid writing it again or launching a second detector via the setters.
+    if (state && update_stream_state_config(state, &updated_config) != 0) {
+        log_warn("Failed to refresh stream state for %s", task->config.name);
     }
 
     // Update other stream properties in memory (only if they were provided in the JSON)
@@ -369,85 +349,12 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
         }
     }
 
-    // Handle detection thread management based on detection_based_recording setting
-    bool detection_was_enabled = false;
-    bool detection_now_enabled = false;
-
-    // Check if detection_based_recording was changed in this request
-    if (task->has_detection_based_recording) {
-        detection_was_enabled = task->original_detection_based_recording;
-        detection_now_enabled = task->detection_based_recording_value;
-    } else {
-        detection_now_enabled = task->config.detection_based_recording;
-        detection_was_enabled = is_unified_detection_running(task->config.name);
-        if (detection_now_enabled && !detection_was_enabled) {
-            log_info("Detection is enabled in config for stream %s but no thread is running", task->config.name);
-            detection_was_enabled = false;
-        }
-    }
-
-    // If detection was enabled and now disabled, stop the detection thread
-    if (detection_was_enabled && !detection_now_enabled) {
-        log_info("Detection disabled for stream %s, stopping unified detection thread", task->config.name);
-        if (stop_unified_detection_thread(task->config.name) != 0) {
-            log_warn("Failed to stop unified detection thread for stream %s", task->config.name);
-        } else {
-            log_info("Successfully stopped unified detection thread for stream %s", task->config.name);
-        }
-    }
-    // If detection was disabled and now enabled, start the detection thread
-    else if (!detection_was_enabled && detection_now_enabled) {
-        if (task->config.enabled &&
-            is_detection_recording_scheduled(&task->config)) {
-            // If continuous recording is also enabled, run detection in annotation-only mode
-            bool annotation_only = task->config.record;
-            log_info("Detection enabled for stream %s, starting unified detection thread with model %s (annotation_only=%s)",
-                    task->config.name, task->config.detection_model, annotation_only ? "true" : "false");
-
-            if (go2rtc_integration_reload_stream(task->config.name)) {
-                log_info("Successfully ensured stream %s is registered with go2rtc", task->config.name);
-            } else {
-                log_warn("Failed to ensure stream %s is registered with go2rtc", task->config.name);
-            }
-
-            if (start_unified_detection_thread(task->config.name,
-                                              task->config.detection_model,
-                                              task->config.detection_threshold,
-                                              task->config.pre_detection_buffer,
-                                              task->config.post_detection_buffer,
-                                              annotation_only) != 0) {
-                log_warn("Failed to start unified detection thread for stream %s", task->config.name);
-            } else {
-                log_info("Successfully started unified detection thread for stream %s", task->config.name);
-            }
-        } else {
-            log_info("Detection enabled for stream %s but inactive due to stream state or schedule",
-                     task->config.name);
-        }
-    }
-    // If detection settings changed but detection was already enabled, restart the thread
-    else if (detection_now_enabled && (task->has_detection_model || task->has_detection_threshold || task->has_detection_interval || task->has_detection_url)) {
-        log_info("Detection settings changed for stream %s, restarting unified detection thread", task->config.name);
-
-        if (stop_unified_detection_thread(task->config.name) != 0) {
-            log_warn("Failed to stop existing unified detection thread for stream %s", task->config.name);
-        }
-
-        if (task->config.enabled &&
-            is_detection_recording_scheduled(&task->config)) {
-            // If continuous recording is also enabled, run detection in annotation-only mode
-            bool annotation_only = task->config.record;
-            if (start_unified_detection_thread(task->config.name,
-                                              task->config.detection_model,
-                                              task->config.detection_threshold,
-                                              task->config.pre_detection_buffer,
-                                              task->config.post_detection_buffer,
-                                              annotation_only) != 0) {
-                log_warn("Failed to restart unified detection thread for stream %s", task->config.name);
-            } else {
-                log_info("Successfully restarted unified detection thread for stream %s", task->config.name);
-            }
-        }
+    // Use the committed privacy flag even if it changed while the PUT was queued.
+    bool detector_changed = task->has_detection_model || task->has_detection_threshold ||
+                            task->has_detection_interval || task->has_detection_url ||
+                            task->detection_buffers_changed;
+    if (reconcile_stream_detection(&updated_config, detector_changed) != 0) {
+        log_warn("Failed to apply detection settings for stream %s", task->config.name);
     }
 
     log_info("Updated stream configuration in memory for stream %s", task->config.name);
@@ -518,7 +425,9 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
         bool go2rtc_reloaded = false;
         if (!task->go2rtc_override_changed &&
             task->config.go2rtc_source_override[0] == '\0' &&
-            (url_changed || secondary_url_changed || protocol_changed || record_audio_changed || backchannel_changed || task->credentials_changed)) {
+            (url_changed || secondary_url_changed || protocol_changed ||
+             (record_audio_changed && !mp4_uses_shared_input(&task->config)) ||
+             backchannel_changed || task->credentials_changed)) {
             go2rtc_reloaded = true;
             log_info("URL, secondary URL, protocol, record_audio, backchannel, or credentials changed for stream %s, updating go2rtc registration", task->config.name);
 
@@ -1988,17 +1897,10 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     }
 
     cJSON *detection_based_recording_json = cJSON_GetObjectItem(stream_json, "detection_based_recording");
-    bool detection_based_recording_value = false;
-    bool has_detection_based_recording = false;
-    // Save the previous detection state BEFORE we overwrite it
-    bool original_detection_based_recording = config.detection_based_recording;
     if (detection_based_recording_json && cJSON_IsBool(detection_based_recording_json) &&
         config.detection_based_recording != cJSON_IsTrue(detection_based_recording_json)) {
-        detection_based_recording_value = cJSON_IsTrue(detection_based_recording_json);
-        has_detection_based_recording = true;
-        config.detection_based_recording = detection_based_recording_value;
+        config.detection_based_recording = cJSON_IsTrue(detection_based_recording_json);
         config_changed = true;
-        non_dynamic_config_changed = true;
     }
 
     cJSON *detection_model_json = cJSON_GetObjectItem(stream_json, "detection_model");
@@ -2010,7 +1912,6 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         has_detection_model = true;
         safe_strcpy(config.detection_model, detection_model_value, sizeof(config.detection_model), 0);
         config_changed = true;
-        non_dynamic_config_changed = true;
     }
 
     cJSON *detection_threshold_json = cJSON_GetObjectItem(stream_json, "detection_threshold");
@@ -2021,7 +1922,6 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         has_detection_threshold = true;
         config.detection_threshold = (float)(detection_threshold_json->valuedouble / 100.0);
         config_changed = true;
-        non_dynamic_config_changed = true;
     }
 
     cJSON *detection_interval_json = cJSON_GetObjectItem(stream_json, "detection_interval");
@@ -2031,23 +1931,23 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         has_detection_interval = true;
         config.detection_interval = detection_interval_json->valueint;
         config_changed = true;
-        non_dynamic_config_changed = true;
     }
 
+    bool detection_buffers_changed = false;
     cJSON *pre_detection_buffer = cJSON_GetObjectItem(stream_json, "pre_detection_buffer");
     if (pre_detection_buffer && cJSON_IsNumber(pre_detection_buffer) &&
         config.pre_detection_buffer != pre_detection_buffer->valueint) {
+        detection_buffers_changed = true;
         config.pre_detection_buffer = pre_detection_buffer->valueint;
         config_changed = true;
-        non_dynamic_config_changed = true;
     }
 
     cJSON *post_detection_buffer = cJSON_GetObjectItem(stream_json, "post_detection_buffer");
     if (post_detection_buffer && cJSON_IsNumber(post_detection_buffer) &&
         config.post_detection_buffer != post_detection_buffer->valueint) {
+        detection_buffers_changed = true;
         config.post_detection_buffer = post_detection_buffer->valueint;
         config_changed = true;
-        non_dynamic_config_changed = true;
     }
 
     cJSON *detection_object_filter = cJSON_GetObjectItem(stream_json, "detection_object_filter");
@@ -2068,9 +1968,12 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         config.record_audio = cJSON_IsTrue(record_audio);
         if (prev_record_audio != config.record_audio) {
             config_changed = true;
-            non_dynamic_config_changed = true;
-            requires_restart = true;  // Audio recording changes require restart
-            log_info("Audio recording changed from %s to %s - restart required",
+            // A shared recorder changes its tracks at the next segment.
+            if (!mp4_uses_shared_input(&config)) {
+                non_dynamic_config_changed = true;
+                requires_restart = true;
+            }
+            log_info("Audio recording changed from %s to %s",
                     prev_record_audio ? "enabled" : "disabled",
                     config.record_audio ? "enabled" : "disabled");
         }
@@ -2473,7 +2376,6 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
                     sizeof(config.detection_url), 0);
             has_detection_url = true;
             config_changed = true;
-            non_dynamic_config_changed = true;
             log_info("Detection URL changed for stream %s", config.name);
         }
     } else if (detection_url_put && cJSON_IsNull(detection_url_put)) {
@@ -2481,7 +2383,6 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
             config.detection_url[0] = '\0';
             has_detection_url = true;
             config_changed = true;
-            non_dynamic_config_changed = true;
             log_info("Detection URL cleared for stream %s", config.name);
         }
     }
@@ -2678,11 +2579,9 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     task->is_running = is_running;
     task->onvif_test_performed = onvif_test_performed;
     task->onvif_test_success = onvif_test_success;
-    task->original_detection_based_recording = original_detection_based_recording;
-    task->has_detection_based_recording = has_detection_based_recording;
-    task->detection_based_recording_value = detection_based_recording_value;
     task->has_detection_model = has_detection_model;
     task->has_detection_threshold = has_detection_threshold;
+    task->detection_buffers_changed = detection_buffers_changed;
     task->has_detection_interval = has_detection_interval;
     task->has_detection_url = has_detection_url;
     task->has_record = has_record;

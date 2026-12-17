@@ -160,6 +160,8 @@ static void record_and_check_boundary(int expected_camera_seconds,
      * file holds exactly the frames from its own first keyframe up to, but not
      * including, the next boundary keyframe: nothing vanishes, nothing repeats. */
     TEST_ASSERT_EQUAL_INT(expected_segment_seconds * 24, video_packets);
+    TEST_ASSERT_INT64_WITHIN(1000, (int64_t)expected_segment_seconds * AV_TIME_BASE,
+                             segment.video_duration_us);
     av_packet_free(&packet);
     avformat_close_input(&recorded);
 }
@@ -215,6 +217,41 @@ void test_writer_keeps_faststart_snapshot_after_live_update(void) {
         check_faststart_layout(enabled);
         unlink(output_path);
     }
+    av_packet_free(&packet);
+}
+
+// Reordered frames keep their composition offsets when a writer rebases them.
+void test_writer_preserves_reordered_timing(void) {
+    static const int pts[] = {0, 120, 40, 80}, dts[] = {-80, -40, 0, 40};
+    open_fixture(10);
+    AVStream *stream = input->streams[0];
+    const AVRational milli = {1, 1000};
+    mp4_writer_t *writer = mp4_writer_create(output_path, "reorder-test");
+    AVPacket *packet = av_packet_alloc();
+    mp4_writer_set_audio(writer, 0);
+    for (int i = 0; i < 4; i++) {
+        TEST_ASSERT_EQUAL_INT(0, av_read_frame(input, packet));
+        packet->pts = av_rescale_q(5000 + pts[i], milli, stream->time_base);
+        packet->dts = av_rescale_q(5000 + dts[i], milli, stream->time_base);
+        if (!i) TEST_ASSERT_EQUAL_INT(0, mp4_writer_initialize(writer, packet, stream));
+        TEST_ASSERT_EQUAL_INT(0, mp4_writer_write_packet(writer, packet, stream));
+        av_packet_unref(packet);
+    }
+    mp4_writer_close(writer);
+
+    AVFormatContext *recorded = NULL;
+    TEST_ASSERT_EQUAL_INT(0, avformat_open_input(&recorded, output_path, NULL, NULL));
+    AVRational base = recorded->streams[0]->time_base;
+    int64_t first = 0;
+    for (int i = 0; i < 4; i++) {
+        TEST_ASSERT_EQUAL_INT(0, av_read_frame(recorded, packet));
+        if (!i) first = packet->pts;
+        TEST_ASSERT_INT64_WITHIN(1, pts[i], av_rescale_q(packet->pts - first, base, milli));
+        TEST_ASSERT_INT64_WITHIN(1, pts[i] - dts[i],
+                                 av_rescale_q(packet->pts - packet->dts, base, milli));
+        av_packet_unref(packet);
+    }
+    avformat_close_input(&recorded);
     av_packet_free(&packet);
 }
 
@@ -280,6 +317,7 @@ int main(void) {
     RUN_TEST(test_keyframe_at_duration_closes_current_segment_and_starts_next);
     RUN_TEST(test_non_keyframe_at_duration_waits_for_next_keyframe);
     RUN_TEST(test_segments_snapshot_live_faststart_setting_at_open);
+    RUN_TEST(test_writer_preserves_reordered_timing);
     RUN_TEST(test_writer_keeps_faststart_snapshot_after_live_update);
     RUN_TEST(test_read_only_storage_write_stops_the_segment);
     return UNITY_END();

@@ -17,6 +17,8 @@ import urllib.request
 from contextlib import ExitStack, suppress
 
 HOST = "127.0.0.1"
+# Point this at another build tree to leave a running dev server's binary alone.
+BINARY = os.getenv("LIGHTNVR_BIN", "./build/Debug/bin/lightnvr")
 NAMES = ("single", "dual", "dual__low")
 
 
@@ -37,8 +39,8 @@ def stop(proc):
         proc.wait()
 
 
-def launch(stack, cwd, *args):
-    proc = subprocess.Popen(args, cwd=cwd, start_new_session=True,
+def launch(stack, cwd, *args, env=None):
+    proc = subprocess.Popen(args, cwd=cwd, start_new_session=True, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     stack.callback(stop, proc)
     return proc
@@ -328,7 +330,8 @@ def validate_profiles(cwd, camera, proc, api, upstream, rtsp, restart):
     wait_for(lambda: recorders("recorder_writing"), "completed segments", 25)
 
 
-def validate_faults(cwd, camera, proc, api, upstream, url, db_path, relay_binary, publishers, publish):
+def validate_faults(cwd, camera, proc, api, upstream, url, db_path, relay_binary, restart,
+                    publishers, publish):
     """Interrupt inputs under a recorder. Check gaps, isolation and release."""
     def row(name):
         rows = camera(endpoint="health?sparklines=true")["streams_detail"]
@@ -355,6 +358,71 @@ def validate_faults(cwd, camera, proc, api, upstream, url, db_path, relay_binary
         wait_for(lambda: (s := sample(proc, api, upstream))["consumers"] == consumers
                  and s["upstream"] == [1, 1, 1], label, timeout)
 
+    def relay_api(method, name):
+        request = urllib.request.Request(
+            f"http://{HOST}:{api}/api/streams?" + urllib.parse.urlencode({"src": name}), method=method)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5):
+            pass
+
+    def check_transitions():
+        """Walk the dual camera through every schedule and trigger change."""
+        hours = [False] * 168
+        now = time.localtime()
+        # Include the next hour so a run crossing the hour stays inside.
+        slot = ((now.tm_wday + 1) % 7) * 24 + now.tm_hour
+        current = [i in (slot, (slot + 1) % 168) for i in range(168)]
+
+        def runtime():
+            state = camera("dual/recording")
+            return state["capture_method"] if state["recording_active"] else None
+
+        def trigger(expected, label):
+            """A new segment and the runtime API agree on the trigger."""
+            last = newest("dual")
+            wait_for(lambda: newest("dual") > last and runtime() == expected and db.execute(
+                "SELECT trigger_type FROM recordings WHERE id=?", (newest("dual"),)).fetchone()[0]
+                == expected, label, 40)
+
+        def idle(label):
+            wait_for(lambda: runtime() is None, label, 30)
+            last = newest("dual")
+            time.sleep(4)
+            if newest("dual") != last:
+                raise RuntimeError(label + ": recorded while idle")
+
+        camera("dual", {"record": False, "record_on_schedule": False})
+        idle("automatic recording off")
+        camera("dual/recording", {"action": "start"}, method="POST")
+        trigger("manual", "manual start")
+        session = newest("dual")
+        camera("dual", {"recording_schedule": hours})
+        camera("dual", {"record_on_schedule": True, "recording_schedule": current, "record": False})
+        trigger("manual", "manual session after schedule edits")
+        contiguous("dual", session)
+        camera("dual/recording", {"action": "stop"}, method="POST")
+        idle("manual stop")
+
+        camera("dual", {"record": True, "record_on_schedule": False})
+        trigger("continuous", "continuous start")
+        session = newest("dual")
+        camera("dual", {"record_on_schedule": True, "recording_schedule": current})
+        trigger("scheduled", "continuous to scheduled")
+        camera("dual", {"record_on_schedule": False})
+        trigger("continuous", "scheduled to continuous")
+        wait_for(lambda: completed("dual", session, 2), "reclassified segments", 40)
+        contiguous("dual", session)
+        if db.execute("SELECT trigger_type FROM recordings WHERE id=?", (session,)).fetchone()[0] != "continuous":
+            raise RuntimeError("An earlier segment was reclassified")
+        camera("dual", {"record_on_schedule": True, "recording_schedule": hours})
+        idle("schedule excluding now")
+        camera("dual", {"recording_schedule": current})
+        trigger("scheduled", "allowed hour")
+        if db.execute("SELECT COUNT(*) FROM recordings WHERE stream_name='dual' AND is_complete=0").fetchone()[0] > 1:
+            raise RuntimeError("More than one automatic writer")
+        camera("dual", {"record_on_schedule": False})
+        trigger("continuous", "schedule restriction removed")
+        print("Manual, continuous and scheduled transitions matched", flush=True)
+
     try:
         camera("dual", {"record": True, "recording_quality": "low"})
         camera("single", {"record": True})
@@ -369,10 +437,17 @@ def validate_faults(cwd, camera, proc, api, upstream, url, db_path, relay_binary
             wait_for(settled, label, 60)
 
         audio_tracks(1, "audio on")
+        readers = row("single")["profiles"]["main"]["generation"]
+        first = newest("single")
         camera("single", {"record_audio": False})
         audio_tracks(0, "audio off")
         camera("single", {"record_audio": True})
         audio_tracks(1, "audio restored")
+        if row("single")["profiles"]["main"]["generation"] != readers:
+            raise RuntimeError("Audio edit interrupted the reader")
+        done = [r for r in recordings("single") if r[0] >= first and r[4]]
+        if any(b[2] - a[3] > 1 for a, b in zip(done, done[1:])):
+            raise RuntimeError("Audio edit left a recording gap")
         stop(publishers["single"])
         publish("single", "single", "-an")
         audio_tracks(0, "video-only source")
@@ -418,40 +493,156 @@ def validate_faults(cwd, camera, proc, api, upstream, url, db_path, relay_binary
             raise RuntimeError("Secondary outage interrupted main")
         print("Secondary outage kept its selection and the main reader", flush=True)
 
-        # Without streaming only the recorded profile stays open.
-        camera("dual", {"streaming_enabled": False})
-        wait_for(lambda: (p := row("dual")["profiles"]).get("secondary", {}).get("subscribers") == 1,
-                 "recording with streaming off", 30)
-        last = newest("dual")
-        wait_for(lambda: completed("dual", last), "segment with streaming off", 45)
-        open_profiles = len(streams(api)["dual__low"].get("consumers") or [])
-        camera("dual", {"record": False})
-        wait_for(lambda: len(streams(api)["dual__low"].get("consumers") or []) == open_profiles - 1,
-                 "reader released after recording", 30)
-        camera("dual", {"streaming_enabled": True, "record": True})
-        sessions([2, 2, 2], "streaming restored")
-        print("Streaming off kept only the recorded profile until recording stopped", flush=True)
+        # Live View is one output. Turning it off must not touch the readers,
+        # the recorder or health reporting.
+        def playback(name):
+            try:
+                camera(endpoint=f"stream.m3u8?src={name}", base="go2rtc/api", raw=True)
+            except urllib.error.HTTPError as exc:
+                return exc.code
+            return 200
 
-        # Relay loss: one direct read at most, handed back when the relay returns.
+        def steady(label, seconds=12):
+            """Both readers keep their session and keep receiving video."""
+            first = row("dual")["profiles"]
+            time.sleep(seconds)
+            last = row("dual")["profiles"]
+            for role in ("main", "secondary"):
+                if (last[role]["generation"] != generations[role] or not last[role]["current_fps"]
+                        or last[role]["uptime_seconds"] <= first[role]["uptime_seconds"]):
+                    raise RuntimeError(f"{label}: {role} reader interrupted")
+            if sample(proc, api, upstream)["upstream"] != [1, 1, 1]:
+                raise RuntimeError(f"{label}: camera session count changed")
+
+        def contiguous(name, first):
+            done = [r for r in recordings(name) if r[0] >= first and r[4]]
+            if len(done) < 2 or any(b[2] - a[3] > 1 for a, b in zip(done, done[1:])):
+                raise RuntimeError(f"Recording gap: {[r[2:4] for r in done]}")
+
+        generations = {k: v["generation"] for k, v in row("dual")["profiles"].items()}
+        wait_for(lambda: playback("dual") == 200, "live playback", 30)
+        last = newest("dual")
+        camera("dual", {"streaming_enabled": False})
+        wait_for(lambda: playback("dual") == 403 and playback("dual__low") == 403,
+                 "live playback refused")
+        steady("Live View off")
+        wait_for(lambda: completed("dual", last, 2), "segments with Live View off", 45)
+        contiguous("dual", last)
+        camera("dual", {"record": False})
+        wait_for(lambda: not row("dual")["recorder_session_active"], "recorder stop", 30)
+        steady("No outputs")
+        if any(p["subscribers"] for p in row("dual")["profiles"].values()):
+            raise RuntimeError("Recorder left its subscription behind")
+        camera("dual", {"record": True})
+        last = newest("dual")
+        wait_for(lambda: completed("dual", last), "recording started with Live View off", 45)
+        camera("dual", {"streaming_enabled": True})
+        wait_for(lambda: playback("dual") == 200, "live playback restored", 30)
+        steady("Live View restored", 6)
+        print("Live View off refused playback and left both readers and recording alone", flush=True)
+
+        check_transitions()
+
+        # Losing one relay alias is repaired without touching the other role.
+        before = row("dual")["profiles"]
+        relay_api("DELETE", "dual__low")
+        wait_for(lambda: "dual__low" not in streams(api), "alias removal")
+        wait_for(lambda: (p := row("dual")["profiles"])["secondary"]["generation"]
+                 > before["secondary"]["generation"] and p["secondary"]["current_fps"],
+                 "secondary alias repair", 240)
+        current = row("dual")["profiles"]["main"]
+        if (current["generation"] != before["main"]["generation"] or
+                current["uptime_seconds"] <= before["main"]["uptime_seconds"]):
+            raise RuntimeError("Secondary repair interrupted main")
+        last = newest("dual")
+        wait_for(lambda: completed("dual", last), "recording after alias repair", 60)
+        print("Missing secondary alias repaired without interrupting main", flush=True)
+
+        # Hold the relay down across several retries. Cameras must see no VMS
+        # connection until the relay is back.
         last = newest("single")
         children = [c for f in Path(f"/proc/{proc.pid}/task").glob("*/children") for c in f.read_text().split()]
         relays = [int(c) for c in children if Path(f"/proc/{c}/exe").samefile(relay_binary)]
+        held = relay_binary.with_name("held")
+        relay_binary.rename(held)
         os.kill(relays[0], signal.SIGKILL)
-        peak, state, deadline = 0, None, time.monotonic() + 120
+
+        def origin():
+            data = streams(upstream)
+            return [len(data[n].get("consumers") or []) for n in NAMES]
+
+        wait_for(lambda: origin() == [0, 0, 0], "relay sessions closed", 20)
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            with suppress(OSError, KeyError):
-                peak = max(peak, len(streams(upstream)["single"].get("consumers") or []))
-                state = sample(proc, api, upstream)
-                # A revived relay may omit a Live View preload. Require readers only.
-                if min(state["consumers"]) and state["upstream"] == [1, 1, 1]:
-                    break
-            time.sleep(.5)
-        else:
-            raise TimeoutError(f"relay recovery {state}")
-        wait_for(lambda: completed("single", last, 2), "recording after relay loss", 60)
+            if origin() != [0, 0, 0]:
+                raise RuntimeError("VMS opened a direct camera session")
+            time.sleep(.2)
+        for name in NAMES[:2]:
+            for role, profile in row(name)["profiles"].items():
+                if profile["failure"] != "relay_unavailable":
+                    raise RuntimeError(f"{name} {role} reported {profile['failure']}")
+        if newest("single") != last:
+            raise RuntimeError("Recorded a segment without the relay")
+        held.rename(relay_binary)
+        # A revived relay may omit a Live View preload. Require readers only.
+        wait_for(lambda: (s := sample(proc, api, upstream))["upstream"] == [1, 1, 1]
+                 and min(s["consumers"]), "relay recovery", 240)
+        wait_for(lambda: completed("single", last, 2) and completed("dual", last, 1),
+                 "recording after relay loss", 90)
+        wait_for(lambda: not any(p["failure"] for n in NAMES[:2] for p in row(n)["profiles"].values()),
+                 "failures cleared")
         ranges = [r for r in recordings("single") if r[0] >= last]
-        print("Relay loss: gaps", [b[2] - a[3] for a, b in zip(ranges, ranges[1:]) if a[3]],
-              "s, peak camera sessions", peak, flush=True)
+        print("Relay held down 60 s: no camera sessions, gap",
+              [b[2] - a[3] for a, b in zip(ranges, ranges[1:]) if a[3]], "s, recovered", flush=True)
+
+        # A disk that stops accepting writes costs its recorder footage only.
+        last = newest("single")
+        before = {n: row(n)["profiles"] for n in NAMES[:2]}
+        rss = sample(proc, api, upstream)["rss_kib"]
+        (cwd / "stall").write_text("/single/")
+        time.sleep(20)
+        grown = sample(proc, api, upstream)["rss_kib"] - rss
+        stalled = newest("single")
+        (cwd / "stall").unlink()
+        wait_for(lambda: completed("single", stalled, 2), "recording after the disk stall", 60)
+        for name in NAMES[:2]:
+            for role, profile in row(name)["profiles"].items():
+                if profile["generation"] != before[name][role]["generation"]:
+                    raise RuntimeError("Disk stall interrupted a reader")
+        done = [r for r in recordings("single") if r[0] >= last and r[4]]
+        gap, preceding = max((b[2] - a[3], a) for a, b in zip(done, done[1:]))
+        media_seconds = float(video(preceding[1])["duration"])
+        indexed_seconds = preceding[3] - preceding[2]
+        # The timeline has whole-second precision. A blocked write must not
+        # extend the indexed range past the MP4's last presentation time.
+        if indexed_seconds > media_seconds + 1:
+            raise RuntimeError(f"Stalled segment indexed {indexed_seconds}s for {media_seconds}s of video")
+        if gap < 5:
+            raise RuntimeError(f"Timeline hides the disk stall: {[r[2:4] for r in done]}")
+        # One queue is capped at 16 MiB. The rest is allocator noise under ASan.
+        if grown > 96 * 1024:
+            raise RuntimeError(f"Stalled recorder grew RSS by {grown} KiB")
+        contiguous("dual", next(r[0] for r in recordings("dual") if r[2] >= done[0][2]))
+        print("Disk stall 20 s: gap", gap, "s, RSS growth", grown, "KiB, peers unaffected", flush=True)
+
+        # Saved state alone must bring the readers back.
+        camera("single", {"record": False})
+        camera("dual", {"streaming_enabled": False, "record": False})
+        wait_for(lambda: not row("dual")["recorder_session_active"], "recorders stopped", 30)
+        proc = restart()
+        wait_for(lambda: all(p["current_fps"] and not p["subscribers"]
+                             for p in row("dual")["profiles"].values()),
+                 "readers after restart with Live View off", 90)
+        generations = {k: v["generation"] for k, v in row("dual")["profiles"].items()}
+        steady("Restart with Live View off", 6)
+        if playback("dual") != 403:
+            raise RuntimeError("Restart ignored the saved Live View setting")
+        check_transitions()
+        steady("Transitions after restart", 6)
+        camera("single", {"record": True})
+        camera("dual", {"record": True, "streaming_enabled": True})
+        wait_for(lambda: row("single")["recorder_session_active"], "recording after restart", 30)
+        print("Restart with Live View off started both readers and repeated the transitions", flush=True)
 
         camera("dual", {"enabled": False})
         wait_for(lambda: not row("dual")["recorder_session_active"], "recorder stop on disable", 30)
@@ -476,27 +667,39 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, valida
     web = cfg["web"]
     web.update({"port": str(port()), "audio_disabled": str(disable_audio).lower()})
     relay_cfg = cfg["go2rtc"]
-    relay_cfg.update({"binary_path": shutil.which("go2rtc"), "api_port": str(port()),
+    # A private copy lets a test hold the relay down by moving it away.
+    relay_binary = cwd / "bin" / "go2rtc"
+    relay_binary.parent.mkdir()
+    shutil.copy2(shutil.which("go2rtc"), relay_binary)
+    env = dict(os.environ)
+    if faults:
+        # Block writes to recordings whose path contains the text in cwd/stall.
+        library = cwd / "stall.so"
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", library,
+                        "tests/performance/stall-writes.c", "-ldl"], check=True)
+        env.update(LD_PRELOAD=str(library), STALL_FILE=str(cwd / "stall"),
+                   ASAN_OPTIONS=env.get("ASAN_OPTIONS", "") + ":verify_asan_link_order=0")
+    relay_cfg.update({"binary_path": str(relay_binary), "api_port": str(port()),
                       "rtsp_port": str(port()), "webrtc_port": str(port())})
     api = relay_cfg["api_port"] + "/go2rtc"
     ini = cwd / "test.ini"
     with ini.open("w") as output:
         cfg.write(output)
-    proc = launch(stack, Path.cwd(), "./build/Debug/bin/lightnvr", "-c", str(ini))
+    proc = launch(stack, Path.cwd(), BINARY, "-c", str(ini), env=env)
     auth = base64.b64encode(f'{web["username"]}:{web["password"]}'.encode()).decode()
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def camera(name="", data=None, *, endpoint="streams"):
+    def camera(name="", data=None, *, endpoint="streams", base="api", method=None, raw=False):
         if proc.poll() is not None:
             raise RuntimeError("Test backend exited")
-        endpoint = f'http://{HOST}:{web["port"]}/api/{endpoint}'
+        endpoint = f'http://{HOST}:{web["port"]}/{base}/{endpoint}'
         req = urllib.request.Request(endpoint + ("/" + name if name else ""),
                                      data=json.dumps(data).encode() if data else None,
-                                     method=("PUT" if name else "POST") if data else "GET",
+                                     method=method or (("PUT" if name else "POST") if data else "GET"),
                                      headers={"Authorization": "Basic " + auth,
                                               "Content-Type": "application/json"})
         with client.open(req, timeout=10) as response:
-            return json.load(response)
+            return response.read() if raw else json.load(response)
 
     wait_for(lambda: streams(api) is not None and camera() is not None, "backend startup", 45)
 
@@ -511,7 +714,7 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, valida
             proc.terminate()
             if proc.wait(timeout=60) != 0:
                 raise RuntimeError("VMS shutdown failed")
-        proc = launch(stack, Path.cwd(), "./build/Debug/bin/lightnvr", "-c", str(ini))
+        proc = launch(stack, Path.cwd(), BINARY, "-c", str(ini), env=env)
         wait_for(lambda: streams(api) is not None and camera() is not None, "VMS restart", 60)
         return proc
 
@@ -531,7 +734,7 @@ def run_backend(stack, cwd, upstream, url, disable_audio, recovery=False, valida
 
     if faults:
         validate_faults(cwd, camera, proc, api, upstream, url, cfg["database"]["path"],
-                        relay_cfg["binary_path"], *faults)
+                        relay_binary, restart, *faults)
         return
 
     for recording, seconds in ((False, int(os.getenv("INGESTION_IDLE_SECONDS", "10"))), (True, 35)):

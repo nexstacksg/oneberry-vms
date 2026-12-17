@@ -17,7 +17,7 @@ typedef struct profile_reader {
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t wake;
-    atomic_bool stop, recording;
+    atomic_bool stop;
     int64_t deadline_us, start_us;
     profile_stats_t stats;
     profile_description_t *description;

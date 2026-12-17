@@ -258,12 +258,47 @@ docker compose -f docker-compose.dev.yml run --rm --no-deps -T dev python3 tests
 
 `--backend` compares recorded packets with the source, switches quality both
 ways, rejects clearing the selected secondary and closes a schedule.
-`--faults` toggles audio, removes the audio track, changes codec across an
-outage, stops a selected secondary, records with streaming off, kills the
-relay and disables a recording camera. It fails if a segment starts without
-a keyframe, has non-monotonic DTS, fails to decode or lost rejected frames.
+Set `LIGHTNVR_BIN` to test a binary outside `build/Debug`.
 
-Results on 16 December 2026 with the debug build. Earlier legacy runs opened
+`--faults` covers the Phase 4.1 rules. It fails if a segment starts without
+a keyframe, has non-monotonic DTS, fails to decode or lost rejected frames.
+It also checks that
+
+- audio edits change the recorded tracks without a gap or a new reader session
+- a lost source or codec change leaves a visible gap, and an offline secondary
+  never becomes a main recording
+- Live View off refuses playback while both readers, recording and health
+  continue, including after a restart with the setting saved
+- manual, continuous and scheduled transitions match the plan, before and
+  after a VMS restart
+- a deleted secondary alias is repaired without interrupting main
+- a relay held down for 60 seconds causes no direct camera session, then
+  recording recovers
+- a recording disk stalled for 20 seconds leaves a gap for that recorder only.
+  The harness preloads `stall-writes.c` to block its writes.
+
+The Phase 4.1 version of `--faults` has not completed a run yet. Treat a first
+failure as a possible harness error as well as a product fault.
+
+### Phase 4.1 results on 17 December 2026
+
+Debug build of the working tree on 94e050cf. Both `--backend` runs passed, at
+the same time on one host. These are single samples.
+
+| Global audio | Recording | CPU | RSS KiB | FDs | Relay consumers | Origin sessions |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| Allowed | Off | 2.49% | 487588 | 21 | 2/2/2 | 1/1/1 |
+| Allowed | On | 3.00% | 562780 | 25 | 2/2/2 | 1/1/1 |
+| Disabled | Off | 2.29% | 482888 | 21 | 2/2/2 | 1/1/1 |
+| Disabled | On | 2.63% | 555756 | 25 | 2/2/2 | 1/1/1 |
+
+Sampled files had zero video sequence breaks. The largest HEVC PTS step was
+72 ms, previously 93 ms. Audio and video ended within 89 ms. The largest
+H.264 step was 66 ms against a nominal 40 ms.
+
+### Phase 4 results on 16 December 2026
+
+Debug build. Earlier legacy runs opened
 one more relay connection per recorded camera.
 
 | Global audio | Recording | CPU | RSS KiB | FDs | Relay consumers | Origin sessions |

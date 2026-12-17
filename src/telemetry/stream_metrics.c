@@ -528,7 +528,7 @@ void metrics_bind_profiles(const stream_config_t *cfg) {
     if (idx < 0) return;
     stream_metrics_t *m = &g_metrics[idx];
     int count = cfg->secondary_url[0] ? 2 : 1;
-    bool disabled = !cfg->enabled || !cfg->streaming_enabled || cfg->privacy_mode;
+    bool disabled = !cfg->enabled || cfg->privacy_mode;
     profile_metrics_t fresh[2] = {0};
     for (int role = 0; role < count; role++) {
         profile_metrics_t *p = &fresh[role];

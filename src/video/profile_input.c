@@ -2,16 +2,13 @@
 #include "profile_internal.h"
 #include "video/stream_frame_rate.h"
 #include "core/url_utils.h"
+#include "core/logger.h"
 #include <libavutil/time.h>
 #include <errno.h>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define VIDEO_TIMEOUT_US 10000000
-#define RELAY_CHECK_US 5000000
 static atomic_uint_fast64_t generations;
 
 static int interrupted(void *opaque) {
@@ -47,19 +44,29 @@ static bool compatible(const profile_description_t *desc, const AVStream *s, con
     return false;
 }
 
-// Loopback connects resolve at once, so this is safe on the reader thread.
-static bool relay_listening(int port) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
-                               .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    bool up = connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
-    close(fd);
-    return up;
+static void note_failure(profile_reader_t *reader, int error, bool advanced) {
+    if (atomic_load(&reader->stop)) return;
+    profile_failure_t failure = advanced ? PROFILE_FAILURE_INTERRUPTED :
+        error == AVERROR(ECONNREFUSED) ? PROFILE_FAILURE_RELAY_UNAVAILABLE :
+        PROFILE_FAILURE_SOURCE_UNAVAILABLE;
+    pthread_mutex_lock(&reader->mutex);
+    profile_stats_t *stats = &reader->stats;
+    // Relay management confirmed the missing alias. Keep that until it clears.
+    if (failure == PROFILE_FAILURE_SOURCE_UNAVAILABLE &&
+        stats->failure == PROFILE_FAILURE_ALIAS_MISSING) failure = stats->failure;
+    bool changed = stats->failure != failure;
+    stats->failure = failure;
+    stats->failures = advanced ? 1 : stats->failures + 1;
+    pthread_mutex_unlock(&reader->mutex);
+    if (changed) {
+        log_warn("Camera '%s' %s profile lost: %s. Retrying through go2rtc", reader->config.name,
+                 stream_profile_role_name(reader->role), profile_failure_name(failure));
+    }
 }
 
-static bool read_session(profile_reader_t *reader, const char *url, bool direct, bool *refused) {
-    bool advancing = false;
+static bool read_session(profile_reader_t *reader, const char *url, int *error) {
+    bool advancing = false, recovered = false;
+    profile_failure_t failure = PROFILE_FAILURE_NONE;
     stream_frame_rate_measurement_t measurement = {0};
     AVPacket *packet = av_packet_alloc();
     AVFormatContext *input = avformat_alloc_context();
@@ -70,9 +77,8 @@ static bool read_session(profile_reader_t *reader, const char *url, bool direct,
     av_dict_set(&options, "rtsp_transport", "tcp", 0);
     av_dict_set(&options, "timeout", "10000000", 0);
     av_dict_set(&options, "analyzeduration", "2000000", 0);
-    int result = avformat_open_input(&input, url, NULL, &options);
-    *refused = result == AVERROR(ECONNREFUSED);
-    if (result < 0 ||
+    *error = avformat_open_input(&input, url, NULL, &options);
+    if (*error < 0 ||
         avformat_find_stream_info(input, NULL) < 0 || interrupted(reader)) goto done;
 
     profile_description_t *desc = profile_describe(input, atomic_fetch_add(&generations, 1) + 1);
@@ -82,16 +88,7 @@ static bool read_session(profile_reader_t *reader, const char *url, bool direct,
     reader->stats.generation = desc->generation;
     pthread_mutex_unlock(&reader->mutex);
     reader->deadline_us = av_gettime_relative() + VIDEO_TIMEOUT_US;
-    int64_t relay_check = av_gettime_relative() + RELAY_CHECK_US;
     while (!interrupted(reader) && av_read_frame(input, packet) >= 0) {
-        if (direct) {
-            // Hand the camera back once the relay returns, so it is not read twice.
-            if (!atomic_load(&reader->recording)) break;
-            if (av_gettime_relative() >= relay_check) {
-                if (relay_listening(reader->port)) break;
-                relay_check = av_gettime_relative() + RELAY_CHECK_US;
-            }
-        }
         AVStream *s = input->streams[packet->stream_index];
         bool audio = s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
         if (packet->size > 0 && (audio || s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)) {
@@ -113,7 +110,10 @@ static bool read_session(profile_reader_t *reader, const char *url, bool direct,
                         snprintf(meta->codec, sizeof(meta->codec), "%s",
                                  avcodec_get_name(s->codecpar->codec_id));
                     }
-                    advancing = true;
+                    advancing = recovered = true;
+                    failure = reader->stats.failure;
+                    reader->stats.failure = PROFILE_FAILURE_NONE;
+                    reader->stats.failures = 0;
                 }
                 reader->deadline_us = now + VIDEO_TIMEOUT_US;
                 reader->stats.last_video_us = now;
@@ -129,6 +129,11 @@ static bool read_session(profile_reader_t *reader, const char *url, bool direct,
             }
             profile_publish(reader, packet, audio);
             pthread_mutex_unlock(&reader->mutex);
+            if (recovered) {
+                recovered = false;
+                if (failure) log_info("Camera '%s' %s profile recovered after: %s", reader->config.name,
+                                      stream_profile_role_name(reader->role), profile_failure_name(failure));
+            }
         }
         av_packet_unref(packet);
     }
@@ -156,22 +161,11 @@ void *profile_worker(void *arg) {
         pthread_mutex_lock(&reader->mutex);
         reader->stats.attempts++;
         pthread_mutex_unlock(&reader->mutex);
-        bool refused = false;
-        bool advanced = read_session(reader, url, false, &refused);
-        // Only a refused local connection establishes relay unavailability.
-        // A missing alias or an offline secondary must never redirect to main.
-        const stream_config_t *cfg = &reader->config;
-        if (refused && atomic_load(&reader->recording) && !atomic_load(&reader->stop) &&
-            !cfg->go2rtc_source_override[0]) {
-            const char *source = reader->role == PROFILE_MAIN ? cfg->url : cfg->secondary_url;
-            char direct[MAX_URL_LENGTH];
-            if (!strncasecmp(source, "rtsp://", 7) &&
-                url_apply_credentials(source, cfg->onvif_username[0] ? cfg->onvif_username : NULL,
-                                      cfg->onvif_password[0] ? cfg->onvif_password : NULL,
-                                      direct, sizeof(direct)) == 0) {
-                advanced = read_session(reader, direct, true, &refused);
-            }
-        }
+        // Never bypass go2rtc. A second session could overlap its own camera
+        // connection when it returns, so an outage stays a visible gap.
+        int error = 0;
+        bool advanced = read_session(reader, url, &error);
+        note_failure(reader, error, advanced);
         if (advanced) retry_us = 500000;
         next = av_gettime_relative() + retry_us + rand_r(&seed) % 250000;
         retry_us = FFMIN(retry_us * 2, 15000000);

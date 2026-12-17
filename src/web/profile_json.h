@@ -22,6 +22,10 @@ static inline cJSON *profile_json(cJSON *profiles, int role, const profile_metri
     cJSON_AddBoolToObject(item, "stale", meta->observed_at && !p->advancing);
     cJSON_AddNumberToObject(item, "observed_at", meta->observed_at);
     cJSON_AddStringToObject(item, "source", "reader");
+    if (p->stats.failure && p->status != STREAM_HEALTH_DISABLED)
+        cJSON_AddStringToObject(item, "failure", profile_failure_name(p->stats.failure));
+    else
+        cJSON_AddNullToObject(item, "failure");
     if (meta->width && meta->height) {
         cJSON_AddNumberToObject(item, "width", meta->width);
         cJSON_AddNumberToObject(item, "height", meta->height);

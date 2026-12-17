@@ -22,6 +22,8 @@
 #include "video/hls_streaming.h"
 #include "video/mp4_recording.h"
 #include "video/detection.h"
+#include "video/unified_detection_thread.h"
+#include "video/stream_manager.h"
 #include "video/stream_transcoding.h"
 #include "video/streams.h"
 #ifdef USE_GO2RTC
@@ -308,7 +310,6 @@ int update_stream_state_config(stream_state_manager_t *state, const stream_confi
     // Check if features are changing
     bool streaming_changing = (state->config.streaming_enabled != config->streaming_enabled);
     bool recording_changing = (state->config.record != config->record);
-    bool detection_changing = (state->config.detection_based_recording != config->detection_based_recording);
     bool onvif_changing = (state->config.is_onvif != config->is_onvif);
 
     // Log ONVIF flag change
@@ -354,15 +355,21 @@ int update_stream_state_config(stream_state_manager_t *state, const stream_confi
 
     pthread_mutex_unlock(&state->mutex);
 
-    // If stream is active and protocol or features changed, restart it
-    if (old_state == STREAM_STATE_ACTIVE &&
-        (protocol_changing || streaming_changing || recording_changing || detection_changing || onvif_changing)) {
-        log_info("Restarting stream '%s' due to configuration changes", state->name);
+    if (old_state != STREAM_STATE_ACTIVE) return 0;
 
-        // Stop and restart the stream
+    if (protocol_changing || onvif_changing) {
+        log_info("Restarting stream '%s' due to configuration changes", state->name);
         stop_stream_with_state(state, false);
         start_stream_with_state(state);
+        return 0;
     }
+
+    // Live View and recording are separate outputs: neither may restart the other.
+    if (streaming_changing) {
+        if (config->streaming_enabled) stream_start_hls(state->name);
+        else stream_stop_hls(state->name);
+    }
+    if (recording_changing) set_stream_feature(state, "recording", config->record);
 
     return 0;
 }
@@ -421,6 +428,20 @@ int update_stream_protocol(stream_state_manager_t *state, stream_protocol_t prot
     }
 
     return 0;
+}
+
+int reconcile_stream_detection(const stream_config_t *config, bool settings_changed) {
+    bool wanted = config->enabled && !config->privacy_mode &&
+                  config->detection_based_recording && is_detection_recording_scheduled(config);
+    if (is_unified_detection_running(config->name)) {
+        if (wanted && !settings_changed) return 0;
+        if (stop_unified_detection_thread(config->name) != 0) return -1;
+    }
+    if (!wanted) return 0;
+
+    return start_unified_detection_thread(config->name, config->detection_model,
+        config->detection_threshold, config->pre_detection_buffer,
+        config->post_detection_buffer, get_recording_state(config->name) == 1);
 }
 
 /**
@@ -490,13 +511,18 @@ int set_stream_feature(stream_state_manager_t *state, const char *feature, bool 
     // machine, so the stop must happen even when the stream is not ACTIVE.
     if (strcmp(feature, "recording") == 0) {
         int actively_recording = get_recording_state(state->name);
-        if (enabled && !in_schedule) {
+        if (!enabled || !in_schedule) {
+            // The setting and the schedule own automatic recorders only. A manual
+            // session runs until the operator stops it. The trigger is also
+            // reported for a recorder that is between segments.
             recording_runtime_info_t info = {0};
-            if (get_mp4_recording_runtime_info(state->name, &info) == 0 &&
-                (!strcmp(info.trigger_type, "scheduled") || !strcmp(info.trigger_type, "continuous"))) {
+            (void)get_mp4_recording_runtime_info(state->name, &info);
+            if (recording_trigger_is_automatic(info.trigger_type)) {
+                log_info("Stopping %s recording for stream '%s' (state=%d)",
+                         info.trigger_type, state->name, current_state);
                 stop_mp4_recording(state->name);
             }
-        } else if (enabled) {
+        } else {
             // Otherwise start_stream_with_state() will begin recording on the
             // next successful connection.
             if (can_record && actively_recording != 1) {
@@ -510,41 +536,23 @@ int set_stream_feature(stream_state_manager_t *state, const char *feature, bool 
                 log_info("Stream '%s' is not ACTIVE (state=%d), recording will start when stream becomes active",
                         state->name, current_state);
             }
-        } else if (actively_recording == 1) {
-            // Always stop an in-progress recording regardless of stream state.
-            log_info("Stopping recording for stream '%s' (state=%d)", state->name, current_state);
-            stop_mp4_recording(state->name);
         }
+    }
+
+    if (changed && strcmp(feature, "detection") == 0) {
+        pthread_mutex_lock(&state->mutex);
+        stream_config_t config = state->config;
+        pthread_mutex_unlock(&state->mutex);
+        return reconcile_stream_detection(&config, false);
     }
 
     if (changed) {
         log_info("Feature '%s' %s for stream '%s'",
                 feature, enabled ? "enabled" : "disabled", state->name);
 
-        log_info("Stream '%s' current_state=%d (ACTIVE=%d), applying feature change",
-                state->name, current_state, STREAM_STATE_ACTIVE);
-
-        // Recording is handled above, independently of `changed`.
-        if (strcmp(feature, "recording") != 0) {
-            if (current_state == STREAM_STATE_ACTIVE) {
-                // All other feature changes (streaming, detection) are only applied
-                // when the stream is ACTIVE — they rely on live data flow.
-                if (strcmp(feature, "streaming") == 0) {
-                    if (enabled) {
-                        stream_start_hls(state->name);
-                    } else {
-                        stream_stop_hls(state->name);
-                    }
-                } else if (strcmp(feature, "detection") == 0 || strcmp(feature, "motion_detection") == 0) {
-                    // For detection features, we need to restart the stream
-                    log_info("Restarting stream '%s' to apply detection settings", state->name);
-                    stop_stream_with_state(state, false);
-                    start_stream_with_state(state);
-                }
-            } else {
-                log_info("Stream '%s' is not ACTIVE (state=%d), skipping non-recording feature application",
-                        state->name, current_state);
-            }
+        if (current_state == STREAM_STATE_ACTIVE && strcmp(feature, "streaming") == 0) {
+            if (enabled) stream_start_hls(state->name);
+            else stream_stop_hls(state->name);
         }
     }
 
@@ -590,8 +598,9 @@ int start_stream_with_state(stream_state_manager_t *state) {
             recording_enabled ? "enabled" : "disabled",
             detection_enabled ? "enabled" : "disabled");
 
-    // Track if any component started successfully
-    bool any_component_started = false;
+    // Shared readers own ingestion, so a camera with every output off still runs.
+    bool any_component_started = !streaming_enabled && !recording_enabled &&
+                                 mp4_uses_shared_input(&state->config);
 
     // Start HLS streaming if enabled
     if (streaming_enabled) {

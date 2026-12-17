@@ -532,7 +532,7 @@ static void send_stream_statuses(http_response_t *res, const user_t *user,
             if (index < 0) continue;
             // Health selectors must evaluate the same state as the full list.
             fleet_camera_t *current = &inventory[index];
-            if (current->enabled && current->streaming_enabled) current->health = health;
+            if (current->enabled) current->health = health;
             if (authorization_evaluate_in_context(context, user, AUTHZ_LIVE_VIEW, current, &access) != 0)
                 goto done;
             if (access.decision != AUTHZ_DECISION_ALLOW) continue;

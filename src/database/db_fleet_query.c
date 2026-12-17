@@ -196,8 +196,8 @@ static int load_fleet_cameras_on_connection(sqlite3 *db,
             camera->first_video_at = sqlite3_column_int64(stmt, 15);
             camera->last_frame_ts = sqlite3_column_int64(stmt, 16);
             camera->last_recording_at = sqlite3_column_int64(stmt, 17);
-            bool administratively_disabled =
-                !camera->enabled || !camera->streaming_enabled;
+            // Live View being off does not stop ingestion or health monitoring.
+            bool administratively_disabled = !camera->enabled;
             camera->health = administratively_disabled
                 ? FLEET_HEALTH_DISABLED : FLEET_HEALTH_UNKNOWN;
             camera->availability = administratively_disabled
@@ -350,7 +350,7 @@ int fleet_camera_capture_runtime_health(fleet_camera_t *cameras, int count) {
         metric_index[slot] = i;
     }
     for (int i = 0; i < count; i++) {
-        if (!cameras[i].enabled || !cameras[i].streaming_enabled) {
+        if (!cameras[i].enabled) {
             cameras[i].health = FLEET_HEALTH_DISABLED;
             cameras[i].availability = FLEET_AVAILABILITY_DISABLED;
             continue;

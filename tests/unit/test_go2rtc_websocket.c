@@ -356,6 +356,7 @@ void setUp(void) {
         snprintf(camera.name, sizeof(camera.name), "Camera %d", i);
         strcpy(camera.url, "rtsp://test/live");
         camera.enabled = true;
+        camera.streaming_enabled = true;
         TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&camera));
     }
     go2rtc_api_apply_base_path_override(NULL, 0);

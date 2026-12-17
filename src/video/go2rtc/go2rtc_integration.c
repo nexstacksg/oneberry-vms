@@ -33,7 +33,7 @@
 #include "video/go2rtc/go2rtc_api.h"
 #include "core/logger.h"
 #include "core/config.h"
-#include "video/stream_profile.h"
+#include "video/profile_reader.h"
 #include "core/url_utils.h"
 #include "core/shutdown_coordinator.h"  // For is_shutdown_initiated
 #include "utils/strings.h"
@@ -155,7 +155,8 @@ typedef enum {
 #define STREAM_CAMERA_PROBE_TIMEOUT_MS          3000
 
 typedef struct {
-    char stream_name[MAX_STREAM_NAME];
+    // Camera name for main, or the relay alias for an isolated secondary repair
+    char stream_name[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
     bool active;
     int attempts_since_progress;          // scoped recoveries since data last flowed
     time_t last_attempt_time;             // wall time of the last scoped recovery (any outcome)
@@ -165,12 +166,13 @@ typedef struct {
     int proxy_open_failures;              // consecutive local-RTSP open failures reported by consumers
 } stream_recovery_state_t;
 
-static stream_recovery_state_t g_recovery_states[MAX_TRACKED_STREAMS] = {0};
+#define MAX_RECOVERY_STATES (2 * MAX_TRACKED_STREAMS)
+static stream_recovery_state_t g_recovery_states[MAX_RECOVERY_STATES] = {0};
 static pthread_mutex_t g_recovery_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Caller must hold g_recovery_mutex. */
 static stream_recovery_state_t *recovery_state_locked(const char *stream_name, bool create) {
-    for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
+    for (int i = 0; i < MAX_RECOVERY_STATES; i++) {
         if (g_recovery_states[i].active &&
             strcmp(g_recovery_states[i].stream_name, stream_name) == 0) {
             return &g_recovery_states[i];
@@ -179,10 +181,11 @@ static stream_recovery_state_t *recovery_state_locked(const char *stream_name, b
     if (!create) {
         return NULL;
     }
-    for (int i = 0; i < MAX_TRACKED_STREAMS; i++) {
+    for (int i = 0; i < MAX_RECOVERY_STATES; i++) {
         if (!g_recovery_states[i].active) {
             memset(&g_recovery_states[i], 0, sizeof(g_recovery_states[i]));
-            safe_strcpy(g_recovery_states[i].stream_name, stream_name, MAX_STREAM_NAME, 0);
+            safe_strcpy(g_recovery_states[i].stream_name, stream_name,
+                        sizeof(g_recovery_states[i].stream_name), 0);
             g_recovery_states[i].active = true;
             return &g_recovery_states[i];
         }
@@ -253,6 +256,13 @@ static void note_escalation(const char *stream_name) {
         st->attempts_since_progress = 0;
         st->proxy_open_failures = 0;
     }
+    pthread_mutex_unlock(&g_recovery_mutex);
+}
+
+static void clear_recovery_state(const char *stream_name) {
+    pthread_mutex_lock(&g_recovery_mutex);
+    stream_recovery_state_t *st = recovery_state_locked(stream_name, false);
+    if (st) st->active = false;
     pthread_mutex_unlock(&g_recovery_mutex);
 }
 
@@ -795,10 +805,8 @@ static void queue_live_view_preload_if_needed(const stream_config_t *config) {
     // decision above so this fires exactly once per stream and consumes no extra
     // tracking slot.
     //
-    // That keeps a second connection to every camera open all the time. Where
-    // the network between the cameras and this server is short of bandwidth,
-    // [go2rtc] warm_low_streams = false leaves the low stream to be pulled only
-    // while somebody watches it.
+    // The shared secondary reader keeps this stream connected anyway, so
+    // [go2rtc] warm_low_streams = false only skips the extra preload consumer.
     if (config->secondary_url[0] != '\0') {
         char secondary_id[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
         bool valid = stream_profile_alias(config->name, PROFILE_SECONDARY,
@@ -1000,6 +1008,61 @@ static bool stream_needs_reregistration(const char *stream_name) {
     return false;
 }
 
+/* Register one role again from the committed settings. The update lock keeps a
+ * concurrent camera edit from being overwritten with the previous source. */
+static bool repair_alias(const char *stream_name, stream_profile_role_t role) {
+    if (!stream_update_begin()) return false;
+    stream_config_t config;
+    bool ok = get_stream_config_by_name(stream_name, &config) == 0 &&
+              config.enabled && !config.privacy_mode;
+    if (ok && role == PROFILE_SECONDARY) {
+        ok = config.secondary_url[0] && go2rtc_stream_update_secondary(&config);
+    } else if (ok) {
+        ok = go2rtc_stream_update_main(&config);
+        go2rtc_stream_tracking_t *tracking = find_tracked_stream(stream_name);
+        if (ok && (config.streaming_enabled || (tracking && tracking->using_go2rtc_for_hls)) &&
+            !go2rtc_api_preload_stream_async(stream_name)) {
+            log_warn("Failed to queue preload for repaired stream %s", stream_name);
+        }
+    }
+    stream_update_end();
+    return ok;
+}
+
+/* Profile readers report repeated 404s whether go2rtc lost the alias or the
+ * camera is offline. Only a lost alias can be repaired here, and only its own
+ * role, so the other profile keeps its session. */
+static void repair_missing_profiles(const stream_config_t *config) {
+    for (int role = PROFILE_MAIN; role <= PROFILE_SECONDARY; role++) {
+        profile_stats_t stats;
+        char alias[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
+        if (!profile_snapshot(config->camera_uuid, role, &stats) ||
+            !stream_profile_alias(config->name, role, alias, sizeof(alias))) continue;
+        if (stats.last_video_us) {
+            if (role == PROFILE_SECONDARY) clear_recovery_state(alias);
+            continue;
+        }
+        if ((stats.failure != PROFILE_FAILURE_SOURCE_UNAVAILABLE &&
+             stats.failure != PROFILE_FAILURE_ALIAS_MISSING) ||
+            stats.failures < STREAM_PROXY_OPEN_FAILURE_THRESHOLD) continue;
+        bool missing = go2rtc_api_stream_missing(alias);
+        profile_set_alias_missing(config->camera_uuid, role, missing);
+        if (!missing || !recovery_cooldown_elapsed(alias, time(NULL))) continue;
+        note_recovery_attempt(alias);
+        const char *name = stream_profile_role_name(role);
+        if (role == PROFILE_MAIN && !g_config.audio_disabled && config->go2rtc_source_override[0]) {
+            // Only a relay restart reloads YAML, and that interrupts every camera.
+            log_error("Camera '%s' main profile is missing from go2rtc. Its source override "
+                      "needs a go2rtc restart, which is left to the operator", config->name);
+        } else if (repair_alias(config->name, role)) {
+            log_info("Restored the missing %s alias of camera '%s'", name, config->name);
+            reset_stuck_tracker(config->name);
+        } else {
+            log_error("Could not restore the missing %s alias of camera '%s'", name, config->name);
+        }
+    }
+}
+
 /**
  * @brief Recover one unhealthy stream without disrupting healthy streams
  *
@@ -1019,6 +1082,12 @@ static bool recover_stream_scoped(const stream_config_t *config) {
     }
 
     if (g_config.audio_disabled || config->go2rtc_source_override[0] == '\0') {
+        // A full reload drops both aliases. Leave a delivering secondary alone.
+        profile_stats_t secondary;
+        if (profile_snapshot(config->camera_uuid, PROFILE_SECONDARY, &secondary) &&
+            secondary.last_video_us) {
+            return repair_alias(config->name, PROFILE_MAIN);
+        }
         return go2rtc_integration_reload_stream(config->name);
     }
 
@@ -1068,6 +1137,13 @@ static bool check_stream_consensus(void) {
         if (!config.enabled) continue;
 
         total_streams++;
+
+        // Shared readers cover cameras without detection.
+        profile_stats_t reader;
+        if (profile_snapshot(config.camera_uuid, PROFILE_MAIN, &reader)) {
+            if (!reader.last_video_us) failed_streams++;
+            continue;
+        }
 
         stream_state_manager_t *state = get_stream_state_by_name(config.name);
         if (!state) continue;
@@ -1363,6 +1439,8 @@ static void *unified_health_monitor_thread(void *arg) {
                 note_stream_progress(config.name);
             }
 
+            repair_missing_profiles(&config);
+
             // Check 1: state-based re-registration (ERROR/RECONNECTING state,
             // UDT reconnect attempts, or consumer-reported local RTSP open failures).
             bool recovery_needed = stream_needs_reregistration(config.name);
@@ -1391,11 +1469,7 @@ static void *unified_health_monitor_thread(void *arg) {
                     }
                     log_warn("Stream %s is missing from go2rtc; re-registering it", config.name);
                     note_recovery_attempt(config.name);
-                    if (go2rtc_stream_register(config.name, config.url, config.secondary_url,
-                                               config.onvif_username[0] != '\0' ? config.onvif_username : NULL,
-                                               config.onvif_password[0] != '\0' ? config.onvif_password : NULL,
-                                               config.backchannel_enabled, config.protocol,
-                                               config.record_audio, config.codec)) {
+                    if (repair_alias(config.name, PROFILE_MAIN)) {
                         log_info("Re-registered missing stream %s with go2rtc", config.name);
                         reset_stuck_tracker(config.name);
                         signal_mp4_recording_reconnect(config.name);
@@ -2456,6 +2530,13 @@ bool go2rtc_integration_unregister_stream(const char *stream_name) {
     if (!stream_name) {
         log_error("go2rtc_integration_unregister_stream: stream_name is NULL");
         return false;
+    }
+
+    // Release both cooldown slots even when the relay is already down.
+    clear_recovery_state(stream_name);
+    char secondary[MAX_STREAM_NAME + sizeof(STREAM_SECONDARY_SUFFIX)];
+    if (stream_profile_alias(stream_name, PROFILE_SECONDARY, secondary, sizeof(secondary))) {
+        clear_recovery_state(secondary);
     }
 
     if (!go2rtc_stream_is_ready()) {

@@ -11,13 +11,13 @@
 
 static stream_config_t camera;
 static atomic_bool fail_low, stall, blocked, disconnect, wrong_url, resize;
-static atomic_int opens[2];
+static atomic_int opens[2], open_error;
 
 void setUp(void) {
     camera = (stream_config_t){.camera_uuid = "test-camera", .name = "front gate",
         .url = "main", .enabled = true, .streaming_enabled = true};
     fail_low = stall = blocked = disconnect = wrong_url = resize = false;
-    opens[0] = opens[1] = 0;
+    opens[0] = opens[1] = open_error = 0;
 }
 
 void tearDown(void) {
@@ -34,6 +34,7 @@ int __wrap_avformat_open_input(AVFormatContext **input, const char *url,
                           "rtsp://127.0.0.1:8554/front%20gate")) wrong_url = true;
     opens[low]++;
     if (low && fail_low) return AVERROR_EOF;
+    if (open_error) return open_error;
     for (int i = 0; i < 2; i++) {
         AVStream *s = avformat_new_stream(*input, NULL);
         if (!i) s->codecpar->width = resize ? 1280 : 640;
@@ -216,6 +217,40 @@ static void test_cancel_and_remove_in_backoff(void) {
     TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_SECONDARY, &stats));
 }
 
+static void wait_failures(unsigned count) {
+    for (int i = 0; i < 2000 && snapshot(PROFILE_MAIN).failures < count; i++) av_usleep(2000);
+    TEST_ASSERT_TRUE(snapshot(PROFILE_MAIN).failures >= count);
+}
+
+// The wrapped open rejects any URL except the local relay, so a direct camera
+// connection during an outage would fail in tearDown.
+static void test_relay_outage(void) {
+    strcpy(camera.url, "rtsp://camera/main");
+    open_error = AVERROR(ECONNREFUSED);
+    apply();
+    wait_failures(3);
+    TEST_ASSERT_EQUAL(PROFILE_FAILURE_RELAY_UNAVAILABLE, snapshot(PROFILE_MAIN).failure);
+    open_error = AVERROR_HTTP_NOT_FOUND;
+    wait_failures(4);
+    TEST_ASSERT_EQUAL(PROFILE_FAILURE_SOURCE_UNAVAILABLE, snapshot(PROFILE_MAIN).failure);
+    profile_set_alias_missing(camera.camera_uuid, PROFILE_MAIN, true);
+    TEST_ASSERT_EQUAL(PROFILE_FAILURE_ALIAS_MISSING, snapshot(PROFILE_MAIN).failure);
+    open_error = 0;
+    for (int i = 0; i < 5000 && !snapshot(PROFILE_MAIN).first_video_us; i++) av_usleep(2000);
+    profile_stats_t stats = snapshot(PROFILE_MAIN);
+    TEST_ASSERT_TRUE(stats.first_video_us);
+    TEST_ASSERT_EQUAL(PROFILE_FAILURE_NONE, stats.failure);
+    TEST_ASSERT_EQUAL(0, stats.failures);
+    // A late report cannot mark a delivering profile as missing.
+    profile_set_alias_missing(camera.camera_uuid, PROFILE_MAIN, true);
+    TEST_ASSERT_EQUAL(PROFILE_FAILURE_NONE, snapshot(PROFILE_MAIN).failure);
+    open_error = AVERROR(ECONNREFUSED);
+    disconnect = true;
+    wait_failures(1);
+    profile_failure_t failure = snapshot(PROFILE_MAIN).failure;
+    TEST_ASSERT_TRUE(failure == PROFILE_FAILURE_INTERRUPTED || failure == PROFILE_FAILURE_RELAY_UNAVAILABLE);
+}
+
 static void test_shutdown(void) {
     stall = true;
     apply();
@@ -234,24 +269,27 @@ static void test_shutdown(void) {
     TEST_ASSERT_TRUE(av_gettime_relative() - start < 1000000);
 }
 
-static void test_recording_demand(void) {
+// Both readers run without Live View or a consumer, and edits to either
+// setting leave their sessions alone.
+static void test_live_view_off(void) {
     strcpy(camera.secondary_url, "low");
     camera.streaming_enabled = false;
-    stream_profile_role_t role = PROFILE_SECONDARY;
-    profile_stats_t stats;
-    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, &role));
     apply();
-    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
-    TEST_ASSERT_TRUE(profile_snapshot(camera.camera_uuid, PROFILE_SECONDARY, &stats));
-    role = PROFILE_MAIN;
-    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, &role));
-    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_SECONDARY, &stats));
-    TEST_ASSERT_TRUE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
-    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, NULL));
-    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
-    camera.privacy_mode = true;
-    TEST_ASSERT_TRUE(profile_set_recording(&camera, 8554, &role));
-    TEST_ASSERT_FALSE(profile_snapshot(camera.camera_uuid, PROFILE_MAIN, &stats));
+    for (int i = 0; i < 500 && !(snapshot(PROFILE_MAIN).first_video_us &&
+                                 snapshot(PROFILE_SECONDARY).first_video_us); i++) av_usleep(2000);
+    profile_stats_t main = snapshot(PROFILE_MAIN), low = snapshot(PROFILE_SECONDARY);
+    TEST_ASSERT_TRUE(main.first_video_us && low.first_video_us);
+    camera.streaming_enabled = true;
+    apply();
+    camera.record_audio = !camera.record_audio;
+    camera.record = true;
+    apply();
+    av_usleep(20000);
+    TEST_ASSERT_EQUAL_UINT64(main.generation, snapshot(PROFILE_MAIN).generation);
+    TEST_ASSERT_EQUAL_UINT64(low.generation, snapshot(PROFILE_SECONDARY).generation);
+    TEST_ASSERT_TRUE(snapshot(PROFILE_MAIN).video_packets > main.video_packets);
+    TEST_ASSERT_EQUAL(1, opens[0]);
+    TEST_ASSERT_EQUAL(1, opens[1]);
 }
 
 static void test_recording_input(void) {
@@ -267,16 +305,21 @@ static void test_recording_input(void) {
     TEST_ASSERT_EQUAL(0, recording_input_read(&source, tracks, packet));
     TEST_ASSERT_EQUAL(0, packet->stream_index);
     av_packet_unref(packet);
+    TEST_ASSERT_TRUE(profile_continuous(source.subscription, source.generation));
     source.generation++;
+    TEST_ASSERT_FALSE(profile_continuous(source.subscription, source.generation));
     TEST_ASSERT_EQUAL(AVERROR_EOF, recording_input_read(&source, tracks, packet));
     avformat_free_context(tracks);
     recording_input_close(&source);
 
     // A slow writer loses its own queue, never the profile or the other role.
     source.subscription = profile_subscribe(camera.camera_uuid, PROFILE_MAIN, true, 64, 50);
+    source.timing.last_dts = 99; // A new session must not inherit the old clock
     TEST_ASSERT_EQUAL(0, recording_input_open(&source, &tracks));
+    TEST_ASSERT_EQUAL_INT64(AV_NOPTS_VALUE, source.timing.last_dts);
     TEST_ASSERT_EQUAL(2, tracks->nb_streams);
     av_usleep(120000);
+    TEST_ASSERT_FALSE(profile_continuous(source.subscription, source.generation));
     TEST_ASSERT_EQUAL(AVERROR_EOF, recording_input_read(&source, tracks, packet));
     avformat_free_context(tracks);
     recording_input_close(&source);
@@ -295,38 +338,105 @@ static void test_recording_input(void) {
     av_packet_free(&packet);
 }
 
+#define NONE AV_NOPTS_VALUE
+static AVStream *timed_stream;
+static recording_timing_t timing;
+
+static void fix(int64_t pts, int64_t dts, int64_t expected) {
+    AVPacket *packet = av_packet_alloc();
+    packet->pts = pts;
+    packet->dts = dts;
+    bool ok = recording_input_fix_dts(&timing, packet, timed_stream);
+    int64_t actual = packet->dts;
+    av_packet_free(&packet);
+    TEST_ASSERT_EQUAL(expected != NONE, ok);
+    if (ok) TEST_ASSERT_EQUAL_INT64(expected, actual);
+}
+
+// 25 FPS in milliseconds
+static void begin_timing(int delay) {
+    timed_stream->codecpar->video_delay = delay;
+    recording_timing_reset(&timing);
+}
+
 static void test_missing_dts(void) {
     AVFormatContext *tracks = avformat_alloc_context();
-    AVStream *stream = avformat_new_stream(tracks, NULL);
-    AVPacket *packet = av_packet_alloc();
-    stream->time_base = (AVRational){1, 90000};
-    stream->avg_frame_rate = (AVRational){15, 1};
-    TEST_ASSERT_FALSE(recording_input_fix_dts(packet, stream));
-    packet->pts = 163701;
-    TEST_ASSERT_TRUE(recording_input_fix_dts(packet, stream));
-    TEST_ASSERT_EQUAL_INT64(163701, packet->dts);
-    // Two reordered frames at 15 FPS.
-    stream->codecpar->video_delay = 2;
-    packet->dts = AV_NOPTS_VALUE;
-    TEST_ASSERT_TRUE(recording_input_fix_dts(packet, stream));
-    TEST_ASSERT_EQUAL_INT64(163701 - 12000, packet->dts);
-    packet->dts = 5;
-    TEST_ASSERT_TRUE(recording_input_fix_dts(packet, stream));
-    TEST_ASSERT_EQUAL_INT64(5, packet->dts);
-    av_packet_free(&packet);
+    timed_stream = avformat_new_stream(tracks, NULL);
+    timed_stream->time_base = (AVRational){1, 1000};
+    timed_stream->avg_frame_rate = (AVRational){25, 1};
+
+    // No reordering: DTS follows PTS, also across a pause or a lone missing PTS.
+    begin_timing(0);
+    fix(NONE, NONE, NONE);
+    fix(1000, NONE, 1000);
+    fix(1040, NONE, 1040);
+    fix(NONE, NONE, 1080);
+    fix(9000, NONE, 9000);
+    fix(9000, NONE, 9001);
+
+    // Reordered GOP with no DTS at all. A fixed offset would go backwards at 40.
+    begin_timing(2);
+    fix(0, NONE, -80);
+    fix(120, NONE, -40);
+    fix(40, NONE, 0);
+    fix(80, NONE, 40);
+    fix(240, NONE, 80);
+    fix(NONE, NONE, NONE);
+
+    // Session that opens without DTS, then supplies it, then drops it again.
+    begin_timing(1);
+    fix(0, NONE, -40);
+    fix(120, NONE, 0);
+    fix(40, 40, 40);
+    fix(80, 80, 80);
+    fix(240, NONE, 120);
+    fix(160, NONE, 160);
+    fix(200, NONE, 200);
+
+    // Distinct frames with equal DTS must both advance the reorder buffer.
+    begin_timing(1);
+    fix(0, -40, -40);
+    fix(120, -40, -40);
+    fix(40, NONE, 40);
+
+    // Supplied timestamps win. Only an overshooting estimate moves the next one.
+    begin_timing(1);
+    fix(0, NONE, -40);
+    fix(120, -50, -39);
+    fix(40, 5, 5);
+
+    // A supplied step back restarts estimation from the new clock.
+    begin_timing(1);
+    fix(5000, 4960, 4960);
+    fix(100, 60, 60);
+    fix(140, NONE, 100);
+
+    // Unknown frame rate still yields ordered timestamps.
+    timed_stream->avg_frame_rate = (AVRational){0, 1};
+    begin_timing(2);
+    fix(0, NONE, -2);
+    fix(120, NONE, -1);
+    fix(40, NONE, 0);
+    fix(80, NONE, 40);
+    // Deeper reordering than the stream declares leaves no valid slot.
+    begin_timing(0);
+    fix(0, NONE, 0);
+    fix(120, NONE, 120);
+    fix(40, NONE, NONE);
     avformat_free_context(tracks);
 }
 
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_missing_dts);
-    RUN_TEST(test_recording_demand);
+    RUN_TEST(test_live_view_off);
     RUN_TEST(test_recording_input);
     RUN_TEST(test_profiles);
     RUN_TEST(test_subscriptions);
     RUN_TEST(test_format_change);
     RUN_TEST(test_limits);
     RUN_TEST(test_cancel_and_remove_in_backoff);
+    RUN_TEST(test_relay_outage);
     RUN_TEST(test_shutdown);
     return UNITY_END();
 }

@@ -38,6 +38,9 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res);
  */
 void handle_go2rtc_proxy_options(const http_request_t *req, http_response_t *res);
 
+// Reject live playback of a camera or one of its relay aliases while Live View
+// is off (403), the camera is missing (404), or lookup failed (503).
+bool go2rtc_proxy_require_live_view(const char *source, http_response_t *res);
 bool go2rtc_proxy_create_media_lease(const http_request_t *req,
                                     http_response_t *res, char token[37]);
 void handle_internal_media_lease(const http_request_t *req, http_response_t *res);

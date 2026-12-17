@@ -567,9 +567,38 @@ static bool go2rtc_stream_register_with_lifecycle(const char *stream_id, const c
     return result;
 }
 
+bool go2rtc_stream_update_main(const stream_config_t *config) {
+    // With audio disabled globally, source overrides are not used either.
+    if (!config || !config->url[0] ||
+        (config->go2rtc_source_override[0] && !g_config.audio_disabled)) return false;
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_begin(GO2RTC_LIFECYCLE_RECONFIGURE, false, true, &guard)) return false;
+
+    bool ok = g_initialized && go2rtc_stream_is_ready();
+    if (ok) {
+        char variant[URL_BUFFER_SIZE];
+        snprintf(variant, sizeof(variant), "%s%s", config->name, H264_STREAM_SUFFIX);
+        if (go2rtc_api_stream_exists(variant)) go2rtc_api_remove_stream(variant);
+        // Detach the old preload before replacing its producer (#620).
+        go2rtc_api_delete_preload(config->name);
+        if (go2rtc_api_stream_exists(config->name)) ok = go2rtc_api_remove_stream(config->name);
+    }
+    if (ok) {
+        ok = go2rtc_stream_register_locked(config->name, config->url,
+            config->onvif_username[0] ? config->onvif_username : NULL,
+            config->onvif_password[0] ? config->onvif_password : NULL,
+            config->backchannel_enabled, config->protocol, config->record_audio,
+            config->codec, false, false);
+    }
+    go2rtc_lifecycle_end(&guard, ok);
+    return ok;
+}
+
+// The secondary is never part of a YAML source override, so it always goes
+// through the API, whatever defines main.
 bool go2rtc_stream_update_secondary(const stream_config_t *config) {
     char alias[URL_BUFFER_SIZE];
-    if (!config || config->go2rtc_source_override[0] ||
+    if (!config ||
         !build_secondary_stream_id(config->name, alias, sizeof(alias))) {
         return false;
     }

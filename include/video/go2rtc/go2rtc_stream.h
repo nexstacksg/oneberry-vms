@@ -29,6 +29,8 @@ bool go2rtc_stream_init(const char *binary_path, const char *config_dir, int api
 
 // Apply a committed dynamic secondary change and restore its configured warmup.
 bool go2rtc_stream_update_secondary(const stream_config_t *config);
+// Register the main alias again without touching the secondary one.
+bool go2rtc_stream_update_main(const stream_config_t *config);
 
 /**
  * @brief Register a stream with go2rtc

@@ -37,6 +37,8 @@ profile_subscription_t *profile_subscribe(const char *uuid, stream_profile_role_
                                           bool audio, size_t max_bytes, unsigned max_ms);
 profile_event_t profile_next(profile_subscription_t *sub);
 profile_event_t profile_next_timeout(profile_subscription_t *sub, unsigned timeout_ms);
+// Check for queued loss before carrying a boundary packet into another segment.
+bool profile_continuous(profile_subscription_t *sub, uint64_t generation);
 void profile_event_clear(profile_event_t *event);
 // Cancel wakes a blocked consumer. Join it before freeing the handle.
 void profile_cancel(profile_subscription_t *sub);

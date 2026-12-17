@@ -87,6 +87,7 @@ function ProfileHealth({ role, profile: p, expanded }) {
                 </div>
                 <div>{t('streamHealth.uptime')} · {p.video_advancing || p.uptime_seconds ? formatDuration(p.uptime_seconds) : '—'}</div>
                 <div>{t('streamHealth.lastFrame')} · {p.last_frame_ts ? formatTimeAgo(p.last_frame_ts) : '—'}</div>
+                {p.failure && <div class="col-span-2 text-destructive">{t(`streamHealth.failure.${p.failure}`)}</div>}
                 {expanded && <div>{t('streamHealth.reconnects')} · {p.reconnects}</div>}
             </div>
         </section>

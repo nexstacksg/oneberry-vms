@@ -361,7 +361,7 @@ typedef struct {
     int go2rtc_api_port;
     int go2rtc_rtsp_port;                 // RTSP listen port (default: 8554)
     bool go2rtc_force_native_hls;         // Force native HLS instead of go2rtc HLS (default: false)
-    bool go2rtc_warm_low_streams;         // Keep "__low" streams connected while nobody watches them (default: true)
+    bool go2rtc_warm_low_streams;         // Preload "__low" streams in go2rtc (default: true). Shared readers keep them connected either way
     int go2rtc_proxy_max_inflight;        // Max concurrent proxy requests (default: 16)
 
     // go2rtc WebRTC settings for NAT traversal

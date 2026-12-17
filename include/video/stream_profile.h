@@ -12,11 +12,13 @@ typedef enum {
     PROFILE_KEEP, PROFILE_START, PROFILE_REPLACE, PROFILE_STOP
 } stream_profile_action_t;
 
+const char *stream_profile_role_name(stream_profile_role_t role);
 bool stream_profile_alias(const char *name, stream_profile_role_t role,
                           char *out, size_t size);
 
 // Compare committed configurations for one camera UUID. NULL means absent.
-// This plans continuous streaming readers only, independently of recording intent.
+// Readers run while a camera is enabled and not private. Live View, recording,
+// audio and detection settings never start, stop or replace one.
 stream_profile_action_t stream_profile_change(const stream_config_t *before,
                                               const stream_config_t *after,
                                               stream_profile_role_t role);

@@ -113,6 +113,25 @@ static void rights(uint64_t mask) {
     TEST_ASSERT_EQUAL_INT(0, db_authorization_get_policy_version(&version));
     TEST_ASSERT_EQUAL_INT(0, db_authorization_role_update(&role, version, &version));
 }
+static void live_view(bool enabled) {
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("camera", &camera));
+    camera.streaming_enabled = enabled;
+    TEST_ASSERT_EQUAL_INT(0, update_stream_config("camera", &camera));
+}
+void test_live_view_off_rejects_playback_and_ends_leases(void) {
+    issue();
+    live_view(false);
+    check(403, NULL);
+    http_response_free(&response);
+    http_response_init(&response);
+    TEST_ASSERT_FALSE(go2rtc_proxy_authorize_request(&original, &response));
+    TEST_ASSERT_EQUAL_INT(403, response.status_code);
+    TEST_ASSERT_NOT_NULL(strstr(response.body, "Live View is disabled"));
+    live_view(true);
+    http_response_free(&response);
+    http_response_init(&response);
+    TEST_ASSERT_TRUE(go2rtc_proxy_authorize_request(&original, &response));
+}
 void test_malformed_generated_lease_is_bounded_and_not_stored(void) {
     for (uuid_fault = 1; uuid_fault <= 2; ++uuid_fault) {
         TEST_ASSERT_TRUE(go2rtc_proxy_authorize_request(&original, &response));
@@ -125,6 +144,10 @@ void test_malformed_generated_lease_is_bounded_and_not_stored(void) {
     }
 }
 void test_issuance_rejects_missing_camera_and_invalid_principal(void) {
+    TEST_ASSERT_FALSE(go2rtc_proxy_require_live_view("missing_camera", &response));
+    TEST_ASSERT_EQUAL_INT(404, response.status_code);
+    http_response_free(&response);
+    http_response_init(&response);
     strcpy(original.query_string, "src=missing_camera");
     TEST_ASSERT_FALSE(go2rtc_proxy_create_media_lease(&original, &response, lease));
     TEST_ASSERT_EQUAL_INT(404, response.status_code);
@@ -401,6 +424,7 @@ void test_owned_native_hls_segment_preserves_video_and_removes_audio(void) {
 int main(int argc, char **argv) {
     media_fixture = argc > 1 ? argv[1] : NULL;
     UNITY_BEGIN();
+    RUN_TEST(test_live_view_off_rejects_playback_and_ends_leases);
     RUN_TEST(test_malformed_generated_lease_is_bounded_and_not_stored);
     RUN_TEST(test_issuance_rejects_missing_camera_and_invalid_principal);
     RUN_TEST(test_lease_capacity_fails_closed_and_reclaims_only_expired_slot);

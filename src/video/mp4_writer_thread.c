@@ -262,6 +262,7 @@ static void on_segment_started_cb(void *user_ctx, time_t keyframe_time, int64_t 
                     sizeof(metadata.placement_reason), 0);
         metadata.storage_policy_version =
             thread_ctx->writer->placement.policy_version;
+        thread_ctx->writer->recorded_end_time = 0;
         metadata.start_time = start_time;
         metadata.end_time = 0;
         metadata.size_bytes = 0;
@@ -382,12 +383,14 @@ static bool select_profile(mp4_writer_thread_t *ctx, const stream_config_t *conf
     }
     stream_profile_role_t role = !strcmp(config->recording_quality, "low")
         ? PROFILE_SECONDARY : PROFILE_MAIN;
-    bool audio = config->record_audio && !g_config.audio_disabled;
-    if (source->subscription && ctx->input_ctx && source->role == role && source->audio == audio)
+    // Keep available source audio negotiated whatever the camera's recording
+    // setting, so an audio edit only changes the tracks of the next segment.
+    bool audio = !g_config.audio_disabled;
+    if (source->subscription && ctx->input_ctx && source->role == role && source->audio == audio &&
+        profile_continuous(source->subscription, source->generation))
         return true;
 
     release_profile(ctx);
-    if (!stream_profiles_recording(config->name, uuid, &role)) return false;
     source->role = role;
     source->audio = audio;
     source->subscription = profile_subscribe(uuid, role, audio, 16 * 1024 * 1024, 5000);
@@ -542,13 +545,8 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         if (db_config_result == 0) {
             // Classify automatic segments using the current schedule, including
             // transitions that do not stop an already active writer.
-            if (!strcmp(thread_ctx->writer->trigger_type, "continuous") ||
-                !strcmp(thread_ctx->writer->trigger_type, "scheduled")) {
-                thread_ctx->writer->schedule_restricted = db_stream_config.record_on_schedule;
-                safe_strcpy(thread_ctx->writer->trigger_type,
-                            db_stream_config.record_on_schedule ? "scheduled" : "continuous",
-                            sizeof(thread_ctx->writer->trigger_type), 0);
-            }
+            mp4_recording_update_schedule(thread_ctx->writer,
+                                          db_stream_config.record_on_schedule);
             // Update segment duration if available
             if (db_stream_config.segment_duration > 0) {
                 segment_duration = db_stream_config.segment_duration;
@@ -573,7 +571,11 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             // Update audio recording setting if it has changed
             int has_audio = (db_stream_config.record_audio && !g_config.audio_disabled) ? 1 : 0;
             if (thread_ctx->writer->shared_input) {
-                thread_ctx->writer->has_audio = has_audio;
+                if (thread_ctx->writer->has_audio != has_audio) {
+                    // Encoder state from before the change must not leak into new audio.
+                    cleanup_audio_transcoder(stream_name);
+                    thread_ctx->writer->has_audio = has_audio;
+                }
             } else if (thread_ctx->writer->has_audio != has_audio) {
                 log_info("Updating audio recording setting for stream %s from %s to %s (from database)",
                         stream_name,
@@ -723,8 +725,8 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                         log_info("File size for %s: %llu bytes",
                                 current_path, (unsigned long long)size_bytes);
 
-                        // Use the planned boundary (or, after a gap, the time
-                        // record_segment returned) as end_time instead of probing
+                        // Use the planned boundary (or, after a gap, the
+                        // recorded media end) as end_time instead of probing
                         // the MP4 file: probing took ~3-4 seconds of blocking I/O
                         // between segments and caused gaps in continuous recording.
                         time_t end_time = previous_end_time;
@@ -868,12 +870,23 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         on_segment_activity_cb(thread_ctx);
         if (thread_ctx->writer->shared_input && !thread_ctx->segment_info.pending_video_keyframe)
             thread_ctx->pending_segment_start_time = 0;
+        time_t planned_start = thread_ctx->pending_segment_start_time;
         ret = !ready ? AVERROR(EAGAIN) : record_segment(thread_ctx->rtsp_url, thread_ctx->writer->output_path,
                            seconds_until_boundary, thread_ctx->writer->has_audio,
                            &thread_ctx->input_ctx, &thread_ctx->segment_info,
                            on_segment_started_cb, on_segment_activity_cb, thread_ctx,
                            &thread_ctx->shutdown_requested);
         time_t segment_end = time(NULL);
+        if (ret >= 0 && thread_ctx->writer->shared_input) {
+            segment_info_t *segment = &thread_ctx->segment_info;
+            segment_start = planned_start > 0 ? planned_start : segment->first_keyframe_wall_time;
+            if (segment->video_duration_us > 0 && segment_start > 0) {
+                // DB timestamps have second precision. Include the last partial second.
+                time_t seconds = av_rescale_rnd(segment->video_duration_us, 1, AV_TIME_BASE, AV_ROUND_UP);
+                segment_end = FFMIN(segment_end, segment_start + seconds);
+            }
+            thread_ctx->writer->recorded_end_time = segment_end;
+        }
         last_segment_end = segment_end;
         // A completed or failed attempt always gets a new path on the next
         // iteration, including same-second retries and wall-clock rollback.
@@ -884,7 +897,6 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 recording_input_close(&thread_ctx->segment_info.source);
                 last_segment_ok = false;
             }
-            if (ret >= 0) segment_start = thread_ctx->segment_info.first_keyframe_wall_time;
         }
 
         log_info("Finished segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d",
@@ -1040,10 +1052,7 @@ thread_cleanup:
     // MEMORY LEAK FIX: Aggressive cleanup of all FFmpeg resources
     log_info("Performing aggressive cleanup of all FFmpeg resources for stream %s", stream_name);
 
-    if (thread_ctx->writer->shared_input) {
-        release_profile(thread_ctx);
-        stream_profiles_recording(stream_name, thread_ctx->writer->camera_uuid, NULL);
-    }
+    if (thread_ctx->writer->shared_input) release_profile(thread_ctx);
     // Always ensure per-stream input_ctx is properly closed to prevent memory leaks
     if (thread_ctx->input_ctx) {
         // Make a local copy of the context pointer and NULL out the original
