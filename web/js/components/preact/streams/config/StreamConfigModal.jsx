@@ -139,7 +139,8 @@ export function StreamConfigModal({
   const tabs = [
     { value: 'general', label: t('settings.tab.general') },
     { value: 'recording', label: t('streams.recording') },
-    { value: 'detection', label: t('streams.detection') },
+    // Deferred for this version: detection UI hidden, backend kept
+    // { value: 'detection', label: t('streams.detection') },
     { value: 'onvif', label: 'ONVIF' },
     { value: 'advanced', label: t('streamsConfig.tabAdvanced') },
   ];
@@ -176,30 +177,33 @@ export function StreamConfigModal({
             <RecordingSettings currentStream={currentStream} onInputChange={onInputChange} />
           )}
 
-          {tab === 'detection' && (currentStream.detectionEnabled ? (
-            <>
-              <DetectionSettings
-                currentStream={currentStream}
-                detectionModels={detectionModels}
-                onInputChange={onInputChange}
-                onThresholdChange={onThresholdChange}
-                onRefreshModels={onRefreshModels}
-              />
-              {/* Not when cloning: the camera doesn't exist yet, so zones can't be saved */}
-              {!isCloning && (
-                <DetectionZoneSettings detectionZones={detectionZones} onOpenZoneEditor={() => setShowZoneEditor(true)} />
-              )}
-            </>
-          ) : (
-            <EmptyState icon="eyeOff" title={t('streamsConfig.detectionOff')}
-              action={(
-                <Button onClick={() => onInputChange({ target: { name: 'detectionEnabled', type: 'checkbox', checked: true } })}>
-                  {t('streamsConfig.turnOnDetection')}
-                </Button>
-              )}>
-              {t('streamsConfig.detectionOffHelp')}
-            </EmptyState>
-          ))}
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // {tab === 'detection' && (currentStream.detectionEnabled ? (
+          //   <>
+          //     <DetectionSettings
+          //       currentStream={currentStream}
+          //       detectionModels={detectionModels}
+          //       onInputChange={onInputChange}
+          //       onThresholdChange={onThresholdChange}
+          //       onRefreshModels={onRefreshModels}
+          //     />
+          //     {/* Not when cloning: the camera doesn't exist yet, so zones can't be saved */}
+          //     {!isCloning && (
+          //       <DetectionZoneSettings detectionZones={detectionZones} onOpenZoneEditor={() => setShowZoneEditor(true)} />
+          //     )}
+          //   </>
+          // ) : (
+          //   <EmptyState icon="eyeOff" title={t('streamsConfig.detectionOff')}
+          //     action={(
+          //       <Button onClick={() => onInputChange({ target: { name: 'detectionEnabled', type: 'checkbox', checked: true } })}>
+          //         {t('streamsConfig.turnOnDetection')}
+          //       </Button>
+          //     )}>
+          //     {t('streamsConfig.detectionOffHelp')}
+          //   </EmptyState>
+          // ))}
+          }
 
           {tab === 'onvif' && (
             <OnvifSettings currentStream={currentStream} onInputChange={onInputChange} onTestMotion={onTestMotion} />

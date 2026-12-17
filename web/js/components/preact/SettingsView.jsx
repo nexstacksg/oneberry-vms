@@ -24,9 +24,11 @@ const SETTINGS_TABS = [
   { id: 'general', label: 'settings.tab.general' },
   { id: 'storage', label: 'settings.tab.storage' },
   { id: 'web', label: 'settings.tab.webSecurity' },
-  { id: 'recording', label: 'settings.tab.recordingDetection' },
+  // Deferred for this version: this tab only holds detection settings. Its panel below stays, hidden, so saving keeps its values.
+  // { id: 'recording', label: 'settings.tab.recordingDetection' },
   { id: 'streaming', label: 'settings.tab.streaming' },
-  { id: 'mqtt', label: 'settings.tab.mqtt' },
+  // Hidden for this version: no event-driven workflows yet. Its panel below stays, hidden, so saving keeps its values.
+  // { id: 'mqtt', label: 'settings.tab.mqtt' },
 ];
 
 export function SettingsView() {

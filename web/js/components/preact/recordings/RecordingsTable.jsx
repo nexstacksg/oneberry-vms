@@ -14,7 +14,8 @@ const HIDEABLE_COLUMNS = [
   { key: 'capture_method', labelKey: 'recordings.columnCaptureMethod' },
   { key: 'duration', labelKey: 'recordings.columnDuration' },
   { key: 'size', labelKey: 'recordings.columnSize' },
-  { key: 'detections', labelKey: 'recordings.detections' },
+  // Deferred for this version: detection UI hidden, backend kept
+  // { key: 'detections', labelKey: 'recordings.detections' },
   { key: 'tags', labelKey: 'live.tags' },
   { key: 'actions', labelKey: 'common.actions' },
 ];
@@ -308,11 +309,14 @@ export function RecordingsTable({
                   </div>
                 </th>
               )}
-              {isColumnVisible('detections') && (
-                <th className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider">
-                  {t('recordings.detections')}
-                </th>
-              )}
+              {/* Deferred for this version: detection UI hidden, backend kept */}
+              {
+              // {isColumnVisible('detections') && (
+              //   <th className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider">
+              //     {t('recordings.detections')}
+              //   </th>
+              // )}
+              }
               {isColumnVisible('tags') && (
                 <th className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider">
                   {t('live.tags')}
@@ -365,28 +369,31 @@ export function RecordingsTable({
                 {isColumnVisible('size') && (
                   <td className="px-6 py-4 whitespace-nowrap" data-label={t('recordings.columnSize')}>{recording.size || t('common.unknown')}</td>
                 )}
-                {isColumnVisible('detections') && (
-                  <td className="recording-detections-cell px-6 py-4" data-label={t('recordings.detections')}>
-                    {recording.detection_labels && recording.detection_labels.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {recording.detection_labels.map((det, idx) => (
-                          <span key={idx} className="badge-success text-xs" title={`${det.count} detection${det.count !== 1 ? 's' : ''}`}>
-                            {det.label}
-                            {det.count > 1 && <span className="ml-1 opacity-75">({det.count})</span>}
-                          </span>
-                        ))}
-                      </div>
-                    ) : recording.has_detections || recording.has_detection ? (
-                      <span className="badge-success">
-                        <svg className="w-3 h-3 mr-1" fill="currentColor" viewBox="0 0 20 20">
-                          <path d="M10 12a2 2 0 100-4 2 2 0 000 4z"></path>
-                          <path fillRule="evenodd" d="M.458 10C1.732 5.943 5.522 3 10 3s8.268 2.943 9.542 7c-1.274 4.057-5.064 7-9.542 7S1.732 14.057.458 10zM14 10a4 4 0 11-8 0 4 4 0 018 0z" clipRule="evenodd"></path>
-                        </svg>
-                        Yes
-                      </span>
-                    ) : ''}
-                  </td>
-                )}
+                {/* Deferred for this version: detection UI hidden, backend kept */}
+                {
+                // {isColumnVisible('detections') && (
+                //   <td className="recording-detections-cell px-6 py-4" data-label={t('recordings.detections')}>
+                //     {recording.detection_labels && recording.detection_labels.length > 0 ? (
+                //       <div className="flex flex-wrap gap-1">
+                //         {recording.detection_labels.map((det, idx) => (
+                //           <span key={idx} className="badge-success text-xs" title={`${det.count} detection${det.count !== 1 ? 's' : ''}`}>
+                //             {det.label}
+                //             {det.count > 1 && <span className="ml-1 opacity-75">({det.count})</span>}
+                //           </span>
+                //         ))}
+                //       </div>
+                //     ) : recording.has_detections || recording.has_detection ? (
+                //       <span className="badge-success">
+                //         <svg className="w-3 h-3 mr-1" fill="currentColor" viewBox="0 0 20 20">
+                //           <path d="M10 12a2 2 0 100-4 2 2 0 000 4z"></path>
+                //           <path fillRule="evenodd" d="M.458 10C1.732 5.943 5.522 3 10 3s8.268 2.943 9.542 7c-1.274 4.057-5.064 7-9.542 7S1.732 14.057.458 10zM14 10a4 4 0 11-8 0 4 4 0 018 0z" clipRule="evenodd"></path>
+                //         </svg>
+                //         Yes
+                //       </span>
+                //     ) : ''}
+                //   </td>
+                // )}
+                }
                 {isColumnVisible('tags') && (
                   <TagCell recording={recording} onTagsChanged={onTagsChanged} />
                 )}

@@ -78,7 +78,9 @@ const DEFAULT_SECTIONS = {
   display: false
 };
 
-const CAPTURE_METHOD_OPTIONS = ['scheduled', 'detection', 'motion', 'manual'];
+// Deferred for this version: 'detection' and 'motion' removed with the detection UI.
+// const CAPTURE_METHOD_OPTIONS = ['scheduled', 'detection', 'motion', 'manual'];
+const CAPTURE_METHOD_OPTIONS = ['scheduled', 'manual'];
 
 const getCountBadge = (values) => (values.length > 0 ? `${values.length} selected` : null);
 
@@ -118,7 +120,8 @@ export function FiltersSidebar({
 
   useEffect(() => {
     recordingsAPI.getAllRecordingTags().then(setAvailableTags);
-    recordingsAPI.getAllDetectionLabels().then(setAvailableDetectionLabels);
+    // Deferred for this version: detection UI hidden, backend kept
+    // recordingsAPI.getAllDetectionLabels().then(setAvailableDetectionLabels);
   }, []);
 
   const toggleSection = (key) => {
@@ -268,41 +271,47 @@ export function FiltersSidebar({
             />
           </FilterSection>
 
-          <FilterSection title={t('recordings.detections')} badge={typeBadge} isExpanded={sections.recordingType} onToggle={() => toggleSection('recordingType')}>
-            <select
-              id="detection-filter"
-              className="select w-full"
-              value={filters.recordingType}
-              onChange={(e) => setFilters((prev) => ({ ...prev, recordingType: e.target.value }))}
-            >
-              <option value="all">{t('recordings.allRecordings')}</option>
-              <option value="detection">{t('recordings.withDetections')}</option>
-              <option value="no_detection">{t('recordings.withoutDetections')}</option>
-            </select>
-          </FilterSection>
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // <FilterSection title={t('recordings.detections')} badge={typeBadge} isExpanded={sections.recordingType} onToggle={() => toggleSection('recordingType')}>
+          //   <select
+          //     id="detection-filter"
+          //     className="select w-full"
+          //     value={filters.recordingType}
+          //     onChange={(e) => setFilters((prev) => ({ ...prev, recordingType: e.target.value }))}
+          //   >
+          //     <option value="all">{t('recordings.allRecordings')}</option>
+          //     <option value="detection">{t('recordings.withDetections')}</option>
+          //     <option value="no_detection">{t('recordings.withoutDetections')}</option>
+          //   </select>
+          // </FilterSection>
+          }
 
-          <FilterSection title={t('recordings.detectionObjects')} badge={getCountBadge(filters.detectionLabels)} isExpanded={sections.detectionObject} onToggle={() => toggleSection('detectionObject')}>
-            <select
-              id="detection-label-filter"
-              className="select w-full"
-              defaultValue=""
-              onChange={(e) => {
-                if (e.target.value) addMultiFilterValue('detectionLabels', e.target.value);
-                e.target.value = '';
-              }}
-            >
-              <option value="">{t('recordings.addDetectionObject')}</option>
-              {availableDetectionLabels.map((label) => (
-                <option key={label} value={label}>{label}</option>
-              ))}
-            </select>
-            <SelectedValues
-              values={filters.detectionLabels}
-              onRemove={(value) => removeMultiFilterValue('detectionLabels', value)}
-              emptyText={t('recordings.noDetectionObjectsSelected')}
-              t={t}
-            />
-          </FilterSection>
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // <FilterSection title={t('recordings.detectionObjects')} badge={getCountBadge(filters.detectionLabels)} isExpanded={sections.detectionObject} onToggle={() => toggleSection('detectionObject')}>
+          //   <select
+          //     id="detection-label-filter"
+          //     className="select w-full"
+          //     defaultValue=""
+          //     onChange={(e) => {
+          //       if (e.target.value) addMultiFilterValue('detectionLabels', e.target.value);
+          //       e.target.value = '';
+          //     }}
+          //   >
+          //     <option value="">{t('recordings.addDetectionObject')}</option>
+          //     {availableDetectionLabels.map((label) => (
+          //       <option key={label} value={label}>{label}</option>
+          //     ))}
+          //   </select>
+          //   <SelectedValues
+          //     values={filters.detectionLabels}
+          //     onRemove={(value) => removeMultiFilterValue('detectionLabels', value)}
+          //     emptyText={t('recordings.noDetectionObjectsSelected')}
+          //     t={t}
+          //   />
+          // </FilterSection>
+          }
 
           <FilterSection title={t('recordings.captureMethodLabel')} badge={getCountBadge(filters.captureMethods)} isExpanded={sections.captureMethod} onToggle={() => toggleSection('captureMethod')}>
             <select

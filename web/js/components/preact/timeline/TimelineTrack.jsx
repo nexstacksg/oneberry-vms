@@ -86,12 +86,15 @@ export function TimelineTrack({
       return (
         <div
           key={`${segment.id || 'segment'}-${segment.start_timestamp}-${index}`}
-          className={`timeline-segment tl-block${segment.has_detection ? ' tl-block--event' : ''}`}
+          // Deferred for this version: detection highlight hidden. Was:
+          // className={`timeline-segment tl-block${segment.has_detection ? ' tl-block--event' : ''}`}
+          className="timeline-segment tl-block"
           style={{
             left: `${leftPct}%`,
             width: `${Math.max(widthPct, 0.15)}%`
           }}
-          title={`${startLabel} – ${endLabel}  (${durationLabel})${segment.has_detection ? ' · motion/detection' : ''}`}
+          // title={`${startLabel} – ${endLabel}  (${durationLabel})${segment.has_detection ? ' · motion/detection' : ''}`}
+          title={`${startLabel} – ${endLabel}  (${durationLabel})`}
         />
       );
     })

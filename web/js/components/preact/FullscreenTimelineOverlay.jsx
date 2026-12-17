@@ -815,7 +815,8 @@ export function FullscreenTimelineOverlay({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 min-[980px]:grid-cols-[minmax(0,1fr)_230px]">
+            {/* Was grid-cols-[minmax(0,1fr)_230px] at 980px+, with a 230px motion-clips column; detection deferred */}
+            <div className="grid grid-cols-1">
               <div className="min-w-0">
                 <TimelineBarBody
                   segments={segments}
@@ -858,34 +859,40 @@ export function FullscreenTimelineOverlay({
                   footerContent={(
                     <div className="tl-legend" aria-hidden="true">
                       <span><i className="tl-legend-swatch" />{t('timeline.legendRecording')}</span>
-                      <span><i className="tl-legend-swatch tl-legend-swatch--event" />{t('timeline.legendEvent')}</span>
+                      {/* Deferred for this version: detection UI hidden, backend kept */}
+                      {
+                      // <span><i className="tl-legend-swatch tl-legend-swatch--event" />{t('timeline.legendEvent')}</span>
+                      }
                     </div>
                   )}
                 />
               </div>
 
-              <aside className="fto-clips">
-                <div className="fto-clips-title">{t('live.motionClips')}</div>
-                <div className="fto-clips-list">
-                  {isMotionLoading && motionSegments.length === 0 ? (
-                    <div className="fto-clips-empty">{t('common.loading')}</div>
-                  ) : motionSegments.length === 0 ? (
-                    <div className="fto-clips-empty">{t('live.noMotionClips')}</div>
-                  ) : (
-                    motionSegments.map((segment) => (
-                      <button
-                        key={`motion-${segment.id}-${segment.start_timestamp}`}
-                        type="button"
-                        onClick={(event) => handlePreviewSelect(buildPlaybackSample(segment, segment.start_timestamp), event)}
-                        className="fto-clip"
-                      >
-                        <span className="fto-clip-time">{formatClockLabel(segment.start_timestamp)}</span>
-                        <span className="fto-clip-duration">{formatDurationLabel(Number(segment.end_timestamp) - Number(segment.start_timestamp))}</span>
-                      </button>
-                    ))
-                  )}
-                </div>
-              </aside>
+              {/* Deferred for this version: detection UI hidden, backend kept */}
+              {
+              // <aside className="fto-clips">
+              //   <div className="fto-clips-title">{t('live.motionClips')}</div>
+              //   <div className="fto-clips-list">
+              //     {isMotionLoading && motionSegments.length === 0 ? (
+              //       <div className="fto-clips-empty">{t('common.loading')}</div>
+              //     ) : motionSegments.length === 0 ? (
+              //       <div className="fto-clips-empty">{t('live.noMotionClips')}</div>
+              //     ) : (
+              //       motionSegments.map((segment) => (
+              //         <button
+              //           key={`motion-${segment.id}-${segment.start_timestamp}`}
+              //           type="button"
+              //           onClick={(event) => handlePreviewSelect(buildPlaybackSample(segment, segment.start_timestamp), event)}
+              //           className="fto-clip"
+              //         >
+              //           <span className="fto-clip-time">{formatClockLabel(segment.start_timestamp)}</span>
+              //           <span className="fto-clip-duration">{formatDurationLabel(Number(segment.end_timestamp) - Number(segment.start_timestamp))}</span>
+              //         </button>
+              //       ))
+              //     )}
+              //   </div>
+              // </aside>
+              }
             </div>
           </div>
         </div>

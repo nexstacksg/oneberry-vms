@@ -1332,7 +1332,8 @@ export function TimelinePage() {
             footerContent={(
               <div className="tl-legend" aria-hidden="true">
                 <span><i className="tl-legend-swatch" />{t('timeline.legendRecording')}</span>
-                <span><i className="tl-legend-swatch tl-legend-swatch--event" />{t('timeline.legendEvent')}</span>
+                {/* Deferred for this version: detection UI hidden, backend kept */}
+                {/* <span><i className="tl-legend-swatch tl-legend-swatch--event" />{t('timeline.legendEvent')}</span> */}
               </div>
             )}
           />

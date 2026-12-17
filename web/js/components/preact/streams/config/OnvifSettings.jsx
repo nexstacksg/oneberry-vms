@@ -75,7 +75,10 @@ export function OnvifSettings({ currentStream, onInputChange, onTestMotion }) {
               </div>
             </div>
           </SettingsSection>
-          <MotionRecordingSettings currentStream={currentStream} onInputChange={onInputChange} onTestMotion={onTestMotion} />
+          {/* Hidden for this version: the server has no motion recording endpoint */}
+          {
+          // <MotionRecordingSettings currentStream={currentStream} onInputChange={onInputChange} onTestMotion={onTestMotion} />
+          }
           <PTZSettings currentStream={currentStream} onInputChange={onInputChange} />
         </>
       )}

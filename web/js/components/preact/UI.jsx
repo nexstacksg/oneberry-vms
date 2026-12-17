@@ -907,14 +907,17 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
 
                 <div className="absolute inset-x-0 bottom-0 h-[2px] bg-gradient-to-r from-success/40 via-success/70 to-success/40" />
 
-                {timelineDetectionMarkers.map((marker) => (
-                  <div
-                    key={marker.key}
-                    className="absolute top-1/2 z-10 h-5 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-warning"
-                    style={{ left: `${marker.left}%` }}
-                    title={marker.label}
-                  />
-                ))}
+                {/* Deferred for this version: detection UI hidden, backend kept */}
+                {
+                // {timelineDetectionMarkers.map((marker) => (
+                //   <div
+                //     key={marker.key}
+                //     className="absolute top-1/2 z-10 h-5 w-[2px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-warning"
+                //     style={{ left: `${marker.left}%` }}
+                //     title={marker.label}
+                //   />
+                // ))}
+                }
 
                 <div
                   className="absolute top-[-4px] z-20"
@@ -952,9 +955,11 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
               </button>
             </div>
 
-            <div className="mb-2 grid grid-cols-1 gap-3 md:grid-cols-2">
+            {/* Was md:grid-cols-2 with a detection overlay column; detection deferred */}
+            <div className="mb-2 grid grid-cols-1 gap-3">
               {/* Speed controls section */}
-              <div className="border-b border-white/10 pb-3 md:border-b-0 md:border-r md:pr-3 md:pb-0">
+              {/* Was a right-hand divider for the detection overlay column */}
+              <div>
                 <h4 className="mb-2 text-center text-xs font-semibold uppercase tracking-[0.16em] text-white/55">
                   Playback Speed
                 </h4>
@@ -981,63 +986,66 @@ export function VideoModal({ isOpen, onClose, videoUrl, title, downloadUrl }) {
                 </div>
               </div>
 
-              {/* Detection overlay section */}
-              <div className="pt-3 md:pt-0 md:pl-3">
-                <h4 className="mb-2 text-center text-xs font-semibold uppercase tracking-[0.16em] text-white/55">
-                  Detection Overlays
-                </h4>
-
-                <div className="flex flex-col items-center gap-1.5">
-                  <div className="flex items-center gap-2 mb-1">
-                    <input
-                      type="checkbox"
-                      id="detection-overlay-checkbox"
-                      className="checkbox checkbox-sm border-white/20"
-                      checked={detectionOverlayEnabled}
-                      onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
-                      disabled={detections.length === 0}
-                    />
-                    <label
-                      htmlFor="detection-overlay-checkbox"
-                      className="text-xs font-medium text-white/80"
-                    >
-                      Show Detection Overlays
-                    </label>
-                  </div>
-
-                  <div className="flex flex-col w-full mt-1 mb-1">
-                    <label
-                      htmlFor="detection-sensitivity-slider"
-                      className="mb-1 text-xs font-medium text-white/80"
-                    >
-                      Detection Sensitivity
-                    </label>
-
-                    <input
-                      type="range"
-                      id="detection-sensitivity-slider"
-                      className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-white/10 accent-primary"
-                      min="1"
-                      max="10"
-                      step="1"
-                      value={timeWindow}
-                      onChange={handleTimeWindowChange}
-                    />
-
-                    <div id="detection-sensitivity-value" className="mb-1 text-center text-xs text-white/50">
-                      Time Window: {timeWindow} second{timeWindow !== 1 ? 's' : ''}
-                    </div>
-                  </div>
-
-                  <div id="detection-status-indicator" className={`text-center text-xs ${
-                    detections.length > 0
-                      ? 'font-medium text-success'
-                      : 'text-white/50'
-                  }`}>
-                    {detectionStatus}
-                  </div>
-                </div>
-              </div>
+              {/* Deferred for this version: detection UI hidden, backend kept */}
+              {
+              // {/* Detection overlay section */}
+              // <div className="pt-3 md:pt-0 md:pl-3">
+              //   <h4 className="mb-2 text-center text-xs font-semibold uppercase tracking-[0.16em] text-white/55">
+              //     Detection Overlays
+              //   </h4>
+// 
+              //   <div className="flex flex-col items-center gap-1.5">
+              //     <div className="flex items-center gap-2 mb-1">
+              //       <input
+              //         type="checkbox"
+              //         id="detection-overlay-checkbox"
+              //         className="checkbox checkbox-sm border-white/20"
+              //         checked={detectionOverlayEnabled}
+              //         onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
+              //         disabled={detections.length === 0}
+              //       />
+              //       <label
+              //         htmlFor="detection-overlay-checkbox"
+              //         className="text-xs font-medium text-white/80"
+              //       >
+              //         Show Detection Overlays
+              //       </label>
+              //     </div>
+// 
+              //     <div className="flex flex-col w-full mt-1 mb-1">
+              //       <label
+              //         htmlFor="detection-sensitivity-slider"
+              //         className="mb-1 text-xs font-medium text-white/80"
+              //       >
+              //         Detection Sensitivity
+              //       </label>
+// 
+              //       <input
+              //         type="range"
+              //         id="detection-sensitivity-slider"
+              //         className="h-2 w-full cursor-pointer appearance-none rounded-lg bg-white/10 accent-primary"
+              //         min="1"
+              //         max="10"
+              //         step="1"
+              //         value={timeWindow}
+              //         onChange={handleTimeWindowChange}
+              //       />
+// 
+              //       <div id="detection-sensitivity-value" className="mb-1 text-center text-xs text-white/50">
+              //         Time Window: {timeWindow} second{timeWindow !== 1 ? 's' : ''}
+              //       </div>
+              //     </div>
+// 
+              //     <div id="detection-status-indicator" className={`text-center text-xs ${
+              //       detections.length > 0
+              //         ? 'font-medium text-success'
+              //         : 'text-white/50'
+              //     }`}>
+              //       {detectionStatus}
+              //     </div>
+              //   </div>
+              // </div>
+              }
             </div>
 
             {/* Action buttons */}

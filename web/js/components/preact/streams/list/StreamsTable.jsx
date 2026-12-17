@@ -136,11 +136,14 @@ export function StreamsTable({
                   <td className="px-6 py-4 whitespace-nowrap">
                     {stream.record ? t('common.enabled') : t('common.disabled')}
                     {stream.record && stream.record_on_schedule ? ` (${t('streams.schedule')})` : ''}
-                    {stream.detection_based_recording
-                      ? (stream.record
-                        ? ` (${t('streams.detection')} + ${t('streams.continuous', 'Continuous')})`
-                        : ` (${t('streams.detection')})`)
-                      : ''}
+                    {/* Deferred for this version: detection UI hidden, backend kept */}
+                    {
+                    // {stream.detection_based_recording
+                    //   ? (stream.record
+                    //     ? ` (${t('streams.detection')} + ${t('streams.continuous', 'Continuous')})`
+                    //     : ` (${t('streams.detection')})`)
+                    //   : ''}
+                    }
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
                     <div inert={selectionMode} className={selectionMode ? 'opacity-40' : ''}>
@@ -176,27 +179,33 @@ export function StreamsTable({
                               : t('streams.off')}
                           </span>
                         </div>
-                        {/* Detection */}
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-medium text-muted-foreground">{t('streams.detection')}:</span>
-                          <span style={{color: stream.detection_based_recording ? 'hsl(var(--success))' : 'hsl(var(--muted-foreground))'}}>
-                            {stream.detection_based_recording
-                              ? (stream.record
-                                ? `${stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled')} (${t('streams.continuous', 'continuous recording active')})`
-                                : (stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled')))
-                              : t('streams.off')}
-                          </span>
-                        </div>
+                        {/* Deferred for this version: detection UI hidden, backend kept */}
+                        {
+                        // {/* Detection */}
+                        // <div className="flex items-center gap-1.5">
+                        //   <span className="font-medium text-muted-foreground">{t('streams.detection')}:</span>
+                        //   <span style={{color: stream.detection_based_recording ? 'hsl(var(--success))' : 'hsl(var(--muted-foreground))'}}>
+                        //     {stream.detection_based_recording
+                        //       ? (stream.record
+                        //         ? `${stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled')} (${t('streams.continuous', 'continuous recording active')})`
+                        //         : (stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled')))
+                        //       : t('streams.off')}
+                        //   </span>
+                        // </div>
+                        }
                         {/* Codec */}
                         <div className="flex items-center gap-1.5">
                           <span className="font-medium text-muted-foreground">{t('streams.codec')}:</span>
                           <span>{stream.codec || t('streams.notAvailable')}</span>
                         </div>
-                        {/* Priority */}
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-medium text-muted-foreground">{t('streams.priority')}:</span>
-                          <span>{stream.priority || t('streams.notAvailable')}</span>
-                        </div>
+                        {/* Hidden for this version: stream priority is saved but never used */}
+                        {
+                        // {/* Priority */}
+                        // <div className="flex items-center gap-1.5">
+                        //   <span className="font-medium text-muted-foreground">{t('streams.priority')}:</span>
+                        //   <span>{stream.priority || t('streams.notAvailable')}</span>
+                        // </div>
+                        }
                         {/* Segment duration */}
                         {stream.record && (
                           <div className="flex items-center gap-1.5">

@@ -1003,22 +1003,25 @@ export function TimelinePlayer({ videoElementRef = null, autoFullscreen = false,
         </div>
 
         <div className="tl-topbar-actions">
-          <label
-            className={`tl-btn tl-btn--toggle${detectionOverlayEnabled ? ' is-active' : ''}`}
-            data-keyboard-nav-preserve
-            title={t('recordings.detections')}
-          >
-            <input
-              type="checkbox"
-              id="timeline-detection-overlay"
-              className="checkbox checkbox-sm tl-visually-hidden"
-              checked={detectionOverlayEnabled}
-              onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
-            />
-            <ControlIcon type="detections" className="tl-icon" />
-            <span className="tl-btn-label">{t('recordings.detections')}</span>
-            {detections.length > 0 && <span className="tl-badge">{detections.length}</span>}
-          </label>
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // <label
+          //   className={`tl-btn tl-btn--toggle${detectionOverlayEnabled ? ' is-active' : ''}`}
+          //   data-keyboard-nav-preserve
+          //   title={t('recordings.detections')}
+          // >
+          //   <input
+          //     type="checkbox"
+          //     id="timeline-detection-overlay"
+          //     className="checkbox checkbox-sm tl-visually-hidden"
+          //     checked={detectionOverlayEnabled}
+          //     onChange={(e) => setDetectionOverlayEnabled(e.target.checked)}
+          //   />
+          //   <ControlIcon type="detections" className="tl-icon" />
+          //   <span className="tl-btn-label">{t('recordings.detections')}</span>
+          //   {detections.length > 0 && <span className="tl-badge">{detections.length}</span>}
+          // </label>
+          }
 
           {currentSegmentId && (
             <>

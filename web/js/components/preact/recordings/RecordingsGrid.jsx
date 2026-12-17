@@ -15,7 +15,8 @@ import { navigateToAppPage } from '../../../utils/navigation-utils.js';
 const HIDEABLE_ELEMENTS = [
   { key: 'stream', labelKey: 'recordings.columnStreamName' },
   { key: 'duration', labelKey: 'recordings.columnDuration' },
-  { key: 'detections', labelKey: 'recordings.detections' },
+  // Deferred for this version: detection UI hidden, backend kept
+  // { key: 'detections', labelKey: 'recordings.detections' },
   { key: 'tags', labelKey: 'live.tags' },
   { key: 'protected', labelKey: 'recordings.protectedBadge' },
   { key: 'actions', labelKey: 'common.actions' },
@@ -276,7 +277,7 @@ function RecordingCard({
       </div>
 
       {/* Card info — only render if at least one info element is visible */}
-      {(show('stream') || show('detections') || show('actions')) && (
+      {(show('stream') || show('actions')) && ( /* show('detections') removed: detection deferred */
         <div class="p-3">
           {show('stream') && (
             <div class="mb-1">
@@ -296,21 +297,24 @@ function RecordingCard({
             </div>
           )}
 
-          {/* Detection badges */}
-          {show('detections') && (
-            <div class={`flex flex-wrap gap-1 min-h-[22px] ${show('actions') ? 'mb-2' : ''}`}>
-              {recording.detection_labels && recording.detection_labels.length > 0 ? (
-                recording.detection_labels.map((det, idx) => (
-                  <span key={idx} class="badge-success text-xs" title={`${det.count} detection${det.count !== 1 ? 's' : ''}`}>
-                    {det.label}
-                    {det.count > 1 && <span class="ml-0.5 opacity-75">({det.count})</span>}
-                  </span>
-                ))
-              ) : (
-                <span class="text-xs text-muted-foreground/40 select-none">&nbsp;</span>
-              )}
-            </div>
-          )}
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // {/* Detection badges */}
+          // {show('detections') && (
+          //   <div class={`flex flex-wrap gap-1 min-h-[22px] ${show('actions') ? 'mb-2' : ''}`}>
+          //     {recording.detection_labels && recording.detection_labels.length > 0 ? (
+          //       recording.detection_labels.map((det, idx) => (
+          //         <span key={idx} class="badge-success text-xs" title={`${det.count} detection${det.count !== 1 ? 's' : ''}`}>
+          //           {det.label}
+          //           {det.count > 1 && <span class="ml-0.5 opacity-75">({det.count})</span>}
+          //         </span>
+          //       ))
+          //     ) : (
+          //       <span class="text-xs text-muted-foreground/40 select-none">&nbsp;</span>
+          //     )}
+          //   </div>
+          // )}
+          }
 
           {/* Tags */}
           {show('tags') && (

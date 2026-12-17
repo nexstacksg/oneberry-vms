@@ -16,7 +16,7 @@ export function StreamCard({
 }) {
   const { t } = useI18n();
   const getRecordingSummary = (stream) => {
-    if (!stream.record && !stream.detection_based_recording) {
+    if (!stream.record) { // was: !stream.record && !stream.detection_based_recording (detection deferred)
       return t('common.disabled');
     }
 
@@ -24,9 +24,10 @@ export function StreamCard({
     if (stream.record) {
       parts.push(stream.record_on_schedule ? t('streams.schedule') : t('streams.continuous'));
     }
-    if (stream.detection_based_recording) {
-      parts.push(t('streams.detection'));
-    }
+    // Deferred for this version: detection UI hidden, backend kept
+    // if (stream.detection_based_recording) {
+    //   parts.push(t('streams.detection'));
+    // }
     return parts.join(' + ') || t('common.enabled');
   };
 
@@ -48,10 +49,13 @@ export function StreamCard({
         <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.codec')}</div>
         <div className="mt-1 font-medium">{stream.codec || t('streams.notAvailable')}</div>
       </div>
-      <div className="rounded-md bg-muted/35 px-3 py-2">
-        <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.priority')}</div>
-        <div className="mt-1 font-medium">{stream.priority || t('streams.notAvailable')}</div>
-      </div>
+      {/* Hidden for this version: stream priority is saved but never used */}
+      {
+      // <div className="rounded-md bg-muted/35 px-3 py-2">
+      //   <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.priority')}</div>
+      //   <div className="mt-1 font-medium">{stream.priority || t('streams.notAvailable')}</div>
+      // </div>
+      }
       {stream.record && (
         <div className="rounded-md bg-muted/35 px-3 py-2 sm:col-span-2">
           <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.segment')}</div>
@@ -136,14 +140,17 @@ export function StreamCard({
             <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.recording')}</div>
             <div className="mt-1 text-sm font-medium">{getRecordingSummary(stream)}</div>
           </div>
-          <div>
-            <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.detection')}</div>
-            <div className="mt-1 text-sm font-medium">
-              {stream.detection_based_recording
-                ? (stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled'))
-                : t('streams.off')}
-            </div>
-          </div>
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // <div>
+          //   <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.detection')}</div>
+          //   <div className="mt-1 text-sm font-medium">
+          //     {stream.detection_based_recording
+          //       ? (stream.detection_model ? stream.detection_model.split('/').pop() : t('common.enabled'))
+          //       : t('streams.off')}
+          //   </div>
+          // </div>
+          }
         </div>
         {tags.length > 0 && (
           <div className="flex flex-wrap gap-1.5">

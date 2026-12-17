@@ -71,43 +71,52 @@ export function RecordingSettings({
               </div>
             )}
           </div>
-          <label className="flex items-start space-x-3 cursor-pointer p-3 rounded-lg border border-border hover:bg-muted/50 transition-colors">
-            <input
-              type="checkbox"
-              id="stream-detection-enabled"
-              name="detectionEnabled"
-              className="checkbox checkbox-sm mt-0.5"
-              style={primaryAccentStyle}
-              checked={currentStream.detectionEnabled}
-              onChange={onInputChange}
-            />
-            <div>
-              <span className="text-sm font-medium">{t('streamsConfig.enableDetectionRecording')}</span>
-              <p className="text-xs text-muted-foreground mt-1">
-                {t('streamsConfig.enableDetectionRecordingHelp')}
-              </p>
-            </div>
-          </label>
+          {/* Deferred for this version: detection UI hidden, backend kept */}
+          {
+          // <label className="flex items-start space-x-3 cursor-pointer p-3 rounded-lg border border-border hover:bg-muted/50 transition-colors">
+          //   <input
+          //     type="checkbox"
+          //     id="stream-detection-enabled"
+          //     name="detectionEnabled"
+          //     className="checkbox checkbox-sm mt-0.5"
+          //     style={primaryAccentStyle}
+          //     checked={currentStream.detectionEnabled}
+          //     onChange={onInputChange}
+          //   />
+          //   <div>
+          //     <span className="text-sm font-medium">{t('streamsConfig.enableDetectionRecording')}</span>
+          //     <p className="text-xs text-muted-foreground mt-1">
+          //       {t('streamsConfig.enableDetectionRecordingHelp')}
+          //     </p>
+          //   </div>
+          // </label>
+          }
         </div>
         {/* Show info box based on recording mode selection */}
-        {currentStream.record && currentStream.detectionEnabled && (
-          <div className="p-3 rounded-md bg-muted border border-border">
-            <p className="text-sm text-muted-foreground">
-              <strong className="text-foreground">{t('streamsConfig.bothModesEnabled')}</strong> {t('streamsConfig.bothModesEnabledHelp')}
-            </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              Built-in motion detection will annotate the continuous recording. If you want motion-triggered clips only, turn off continuous recording.
-            </p>
-          </div>
-        )}
-        {!currentStream.record && currentStream.detectionEnabled && (
-          <div className="p-3 rounded-md bg-muted border border-border">
-            <p className="text-sm text-muted-foreground">
-              <strong className="text-foreground">{t('streamsConfig.detectionOnlyMode')}</strong> {t('streamsConfig.detectionOnlyModeHelp')}
-            </p>
-          </div>
-        )}
-        {!currentStream.record && !currentStream.detectionEnabled && (
+        {/* Deferred for this version: detection UI hidden, backend kept */}
+        {
+        // {currentStream.record && currentStream.detectionEnabled && (
+        //   <div className="p-3 rounded-md bg-muted border border-border">
+        //     <p className="text-sm text-muted-foreground">
+        //       <strong className="text-foreground">{t('streamsConfig.bothModesEnabled')}</strong> {t('streamsConfig.bothModesEnabledHelp')}
+        //     </p>
+        //     <p className="text-xs text-muted-foreground mt-1">
+        //       Built-in motion detection will annotate the continuous recording. If you want motion-triggered clips only, turn off continuous recording.
+        //     </p>
+        //   </div>
+        // )}
+        }
+        {/* Deferred for this version: detection UI hidden, backend kept */}
+        {
+        // {!currentStream.record && currentStream.detectionEnabled && (
+        //   <div className="p-3 rounded-md bg-muted border border-border">
+        //     <p className="text-sm text-muted-foreground">
+        //       <strong className="text-foreground">{t('streamsConfig.detectionOnlyMode')}</strong> {t('streamsConfig.detectionOnlyModeHelp')}
+        //     </p>
+        //   </div>
+        // )}
+        }
+        {!currentStream.record && (
           <div className="p-3 bg-muted border border-border rounded-md">
             <p className="text-sm text-muted-foreground">
               {t('streamsConfig.noRecordingModeSelected')}

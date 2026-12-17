@@ -192,7 +192,10 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       priority: parseInt(currentStream.priority, 10),
       segment_duration: parseInt(currentStream.segment, 10),
       record: currentStream.record,
-      detection_based_recording: currentStream.detectionEnabled,
+      // Deferred for this version: detection is hidden in the UI, so saving a
+      // camera turns it off rather than leaving it running out of sight.
+      // detection_based_recording: currentStream.detectionEnabled,
+      detection_based_recording: false,
       detection_model: currentStream.detectionModel,
       // Persist ONVIF flag expected by backend (camelCase key)
       isOnvif: !!currentStream.isOnvif,
@@ -248,22 +251,24 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     }, {
       onSuccess: async () => {
         closeModal();
-        try {
-          if (currentStream.isOnvif) {
-            const motionUrl = `/api/motion/config/${encodeURIComponent(currentStream.name)}`;
-            if (currentStream.motionRecordingEnabled) {
-              await saveMotion(motionUrl, 15000);
-            } else {
-              // Delete motion config if disabling
-              await fetchJSON(motionUrl, {
-                method: 'DELETE',
-                timeout: 15000
-              });
-            }
-          }
-        } catch (err) {
-          showStatusMessage(t('streams.motionConfigSaveFailed', { message: err.message }), 'error', 5000);
-        }
+        // Hidden for this version: the server has no /api/motion/config endpoint,
+        // so this call only produced a "Motion config save failed" error.
+        // try {
+        //   if (currentStream.isOnvif) {
+        //     const motionUrl = `/api/motion/config/${encodeURIComponent(currentStream.name)}`;
+        //     if (currentStream.motionRecordingEnabled) {
+        //       await saveMotion(motionUrl, 15000);
+        //     } else {
+        //       // Delete motion config if disabling
+        //       await fetchJSON(motionUrl, {
+        //         method: 'DELETE',
+        //         timeout: 15000
+        //       });
+        //     }
+        //   }
+        // } catch (err) {
+        //   showStatusMessage(t('streams.motionConfigSaveFailed', { message: err.message }), 'error', 5000);
+        // }
         // Ensure both list and details are refreshed after save
         await queryClient.invalidateQueries({ queryKey: ['stream-full', savedStreamName] });
         queryClient.invalidateQueries({ queryKey: ['streams'] });
