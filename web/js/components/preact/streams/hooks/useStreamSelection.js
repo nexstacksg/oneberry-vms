@@ -60,9 +60,8 @@ export function useStreamSelection({ visibleStreams, isSearchingStreams }) {
   useEffect(() => {
     const shown = new Set(order);
     setSelection(({ selected }) => ({
+      ...EMPTY_SELECTION,
       selected: isSearchingStreams ? new Set([...selected].filter(name => shown.has(name))) : selected,
-      anchor: null,
-      rangeAdded: [],
     }));
   }, [isSearchingStreams, orderKey]);
 

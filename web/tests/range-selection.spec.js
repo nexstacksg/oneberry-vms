@@ -31,6 +31,24 @@ describe('range selection', () => {
     expect(names(shift(wide, 'c'))).toBe('bce');
   });
 
+  test('after a deselecting click, Shift+click deselects the range', () => {
+    const all = toggleAllSelection(EMPTY_SELECTION, order);
+    const unpicked = click(all, 'b');
+    expect(names(unpicked)).toBe('acdef');
+    const cleared = shift(unpicked, 'e');
+    expect(names(cleared)).toBe('af');
+    expect(names(shift(cleared, 'a'))).toBe('cdef');
+  });
+
+  test('a deselecting range gives back names it did not clear', () => {
+    const picked = click(click(click(EMPTY_SELECTION, 'b'), 'd'), 'f');
+    const unpicked = click(picked, 'f');
+    expect(names(unpicked)).toBe('bd');
+    const cleared = shift(unpicked, 'c');
+    expect(names(cleared)).toBe('b');
+    expect(names(shift(cleared, 'e'))).toBe('bd');
+  });
+
   test('Shift+click without a usable start is a plain click', () => {
     expect(names(shift(EMPTY_SELECTION, 'c'))).toBe('c');
     const gone = { ...click(EMPTY_SELECTION, 'a'), anchor: 'removed' };
