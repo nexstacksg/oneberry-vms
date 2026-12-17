@@ -3,13 +3,12 @@ import { useI18n } from '../../../../i18n.js';
 
 export function StreamUrl({
   stream,
-  revealedUrls,
+  revealed,
   shouldHideCredentials,
   toggleUrlReveal,
   fullWidth
 }) {
   const { t } = useI18n();
-  const revealed = !shouldHideCredentials && revealedUrls.has(stream.name);
   const url = revealed ? stream.url : obfuscateUrlCredentials(stream.url);
 
   return (

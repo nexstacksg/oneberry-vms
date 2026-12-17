@@ -2,12 +2,17 @@
  * HealthView - Stream Health monitoring page
  * Shows fleet summary, per-stream health cards with sparklines
  */
-import { useState } from 'preact/hooks';
+import { useCallback, useMemo, useRef, useState } from 'preact/hooks';
+import { memo } from 'preact/compat';
 import { useQuery } from '../../../../query-client.js';
 import { useI18n } from '../../../../i18n.js';
 import { formatExpectedFps } from '../ProfileMetadata.jsx';
 import { formatBytes } from '../../system/SystemUtils.js';
 import { Sparkline } from './Sparkline.jsx';
+import { useOnScreen } from './useOnScreen.js';
+
+// Camera names in natural order ("Cam 2" before "Cam 10"), case ignored
+const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 function StatusBadge({ status }) {
     const colors = {
@@ -94,12 +99,33 @@ function ProfileHealth({ role, profile: p, expanded }) {
     );
 }
 
-function StreamCard({ stream, expanded, onToggle }) {
+// Off screen, a card keeps showing what it last drew and ignores new data; it
+// catches up with the latest poll when it scrolls back into view. On screen,
+// it redraws only when its camera's data or expanded state changes.
+function skipCardUpdate(prev, next) {
+    return prev.expanded === next.expanded
+        && prev.onToggle === next.onToggle
+        && prev.onScreen === next.onScreen
+        && (prev.stream === next.stream || !next.onScreen);
+}
+
+// The grid item: watches whether the card is on screen
+function StreamCardSlot(props) {
+    const ref = useRef(null);
+    const onScreen = useOnScreen(ref);
+    return (
+        <div ref={ref}>
+            <StreamCard {...props} onScreen={onScreen} />
+        </div>
+    );
+}
+
+const StreamCard = memo(function StreamCard({ stream, expanded, onToggle }) {
     const { t } = useI18n();
 
     return (
-        <div class="ui-card p-4 cursor-pointer hover:shadow-md transition-shadow"
-             onClick={onToggle}>
+        <div class="ui-card h-full p-4 cursor-pointer hover:shadow-md transition-shadow"
+             onClick={() => onToggle(stream.name)}>
             {/* Header */}
             <div class="flex items-center justify-between mb-2">
                 <h3 class="text-sm font-semibold truncate mr-2">{stream.name}</h3>
@@ -127,7 +153,7 @@ function StreamCard({ stream, expanded, onToggle }) {
             )}
         </div>
     );
-}
+}, skipCardUpdate);
 
 function FleetSummary({ health }) {
     const { t } = useI18n();
@@ -176,15 +202,38 @@ function FleetSummary({ health }) {
 export function HealthView() {
     const { t } = useI18n();
     const [expandedStream, setExpandedStream] = useState(null);
+    const toggleExpanded = useCallback(
+        (name) => setExpandedStream(current => (current === name ? null : name)), []);
+    const previousStreams = useRef(new Map());
 
     const { data: health, isLoading, error } = useQuery(
         ['streamHealth'],
         '/api/health?sparklines=true',
         { timeout: 10000, retries: 1 },
         // Live data: refetch every time the tab opens instead of showing the cached
-        // result (fresh for 5 minutes by default) until the first interval tick
-        { refetchInterval: 5000, staleTime: 0 }
+        // result (fresh for 5 minutes by default) until the first interval tick.
+        // Polling stops while the browser tab is hidden and catches up as soon
+        // as it is shown again.
+        { refetchInterval: 5000, refetchIntervalInBackground: false, refetchOnWindowFocus: true, staleTime: 0 }
     );
+
+    // The server lists cameras in the order they were registered; show them by
+    // name. A camera whose data is the same as last poll keeps its old object,
+    // so its memoised card is skipped. "Last frame … ago" is counted from now,
+    // so it is part of the comparison too.
+    const streamsDetail = useMemo(() => {
+        const reused = new Map();
+        const list = (health?.streams_detail || []).map(stream => {
+            const ago = Object.values(stream.profiles || { main: stream }).map(p => formatTimeAgo(p.last_frame_ts));
+            const key = JSON.stringify([stream, ago]);
+            const last = previousStreams.current.get(stream.name);
+            const kept = last && last.key === key ? last : { key, stream };
+            reused.set(stream.name, kept);
+            return kept.stream;
+        });
+        previousStreams.current = reused;
+        return list.sort((a, b) => nameCollator.compare(String(a.name || ''), String(b.name || '')));
+    }, [health?.streams_detail]);
 
     if (isLoading && !health) {
         return (
@@ -202,7 +251,6 @@ export function HealthView() {
         );
     }
 
-    const streamsDetail = health?.streams_detail || [];
     return (
         <div>
             <FleetSummary health={health} />
@@ -214,13 +262,11 @@ export function HealthView() {
             ) : (
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                     {streamsDetail.map(stream => (
-                        <StreamCard
+                        <StreamCardSlot
                             key={stream.name}
                             stream={stream}
                             expanded={expandedStream === stream.name}
-                            onToggle={() => setExpandedStream(
-                                expandedStream === stream.name ? null : stream.name
-                            )}
+                            onToggle={toggleExpanded}
                         />
                     ))}
                 </div>

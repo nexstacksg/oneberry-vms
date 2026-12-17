@@ -9,12 +9,11 @@ export function StreamActions({
   openEditStreamModal,
   openCloneStreamModal,
   handleToggleStreamEnabled,
-  enablingStream,
+  isEnabling,
   openDeleteModal,
   compact
 }) {
   const { t } = useI18n();
-  const isEnabling = enablingStream === stream.name;
   const hasAdminLauncher = !shouldHideCredentials && /^https?:\/\//i.test(stream.admin_url || '');
 
   return (

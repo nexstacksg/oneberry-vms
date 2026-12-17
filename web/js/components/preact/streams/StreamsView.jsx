@@ -21,6 +21,7 @@ import { useStreamStatuses } from './hooks/useStreamStatuses.js';
 import { useStreamForm } from './config/useStreamForm.js';
 import { useStreamMutations } from './hooks/useStreamMutations.js';
 import { useStreamSelection } from './hooks/useStreamSelection.js';
+import { useStableHandlers } from './hooks/useStableHandlers.js';
 import { useI18n } from '../../../i18n.js';
 import { useSortableData } from '../useSortableData.js';
 import { matchCameraSearch, parseCameraSearch } from '../../../utils/camera-search-utils.js';
@@ -313,25 +314,31 @@ export function StreamsView() {
     return { statusColor, statusLabel };
   };
 
-  const listProps = {
-    selectionMode: canModifyStreams && selectionMode,
-    selectedStreams,
+  // Rows and cards are memoised: give them handlers that keep their identity
+  // and only the per-camera flags they show, so a refresh skips unchanged ones
+  const handlers = useStableHandlers({
     selectStream,
-    expandedStreams,
     toggleStreamExpand,
+    toggleUrlReveal,
     getStreamStatusMeta,
-    actions: {
-      canModifyStreams,
-      canCreateStreams,
-      shouldHideCredentials,
-      openEditStreamModal,
-      openCloneStreamModal,
-      handleToggleStreamEnabled,
-      enablingStream,
-      openDeleteModal
-    },
-    urlProps: { revealedUrls, shouldHideCredentials, toggleUrlReveal }
-  };
+    openEditStreamModal,
+    openCloneStreamModal,
+    handleToggleStreamEnabled,
+    openDeleteModal
+  });
+  const listMode = canModifyStreams && selectionMode;
+  const rowProps = (stream) => ({
+    stream,
+    selectionMode: listMode,
+    isSelected: selectedStreams.has(stream.name),
+    isExpanded: !!expandedStreams[stream.name],
+    isRevealed: !shouldHideCredentials && revealedUrls.has(stream.name),
+    isEnabling: enablingStream === stream.name,
+    canModifyStreams,
+    canCreateStreams,
+    shouldHideCredentials,
+    handlers
+  });
 
   return (
     <section id="streams-page" className="page">
@@ -414,7 +421,9 @@ export function StreamsView() {
                   handleSort={handleSort}
                   sortColumn={sortColumn}
                   sortDirection={sortDirection}
-                  {...listProps}
+                  selectionMode={listMode}
+                  selectedCount={selectedStreams.size}
+                  rowProps={rowProps}
                 />
               ) : (
                 <div id="streams-grid" className="grid gap-4 p-4 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
@@ -425,7 +434,7 @@ export function StreamsView() {
                     </div>
                   )}
                   {visibleStreams.map(stream => (
-                    <StreamCard key={stream.name} stream={stream} {...listProps} />
+                    <StreamCard key={stream.name} {...rowProps(stream)} />
                   ))}
                 </div>
               )}

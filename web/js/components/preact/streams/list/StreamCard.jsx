@@ -1,20 +1,25 @@
+import { memo } from 'preact/compat';
 import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
 import { useI18n } from '../../../../i18n.js';
 
-export function StreamCard({
+// Memoised: the list passes stable handlers, so a card only redraws when its
+// own camera or flags change
+export const StreamCard = memo(function StreamCard({
   stream,
   selectionMode,
-  selectedStreams,
-  selectStream,
-  expandedStreams,
-  toggleStreamExpand,
-  getStreamStatusMeta,
-  actions,
-  urlProps
+  isSelected,
+  isExpanded,
+  isRevealed,
+  isEnabling,
+  canModifyStreams,
+  canCreateStreams,
+  shouldHideCredentials,
+  handlers
 }) {
   const { t } = useI18n();
+  const { selectStream, toggleStreamExpand, getStreamStatusMeta } = handlers;
   const getRecordingSummary = (stream) => {
     if (!stream.record) { // was: !stream.record && !stream.detection_based_recording (detection deferred)
       return t('common.disabled');
@@ -69,14 +74,13 @@ export function StreamCard({
     </div>
   );
 
-  const isExpanded = expandedStreams[stream.name];
   const { statusColor, statusLabel } = getStreamStatusMeta(stream);
   const tags = String(stream.tags || '').split(',').map(tag => tag.trim()).filter(Boolean);
 
   return (
     <article
       className={`rounded-lg border bg-card p-4 shadow-sm transition-all hover:border-primary/30 hover:shadow-md ${
-        selectedStreams.has(stream.name) ? 'border-primary ring-2 ring-primary/20' : 'border-border'
+        isSelected ? 'border-primary ring-2 ring-primary/20' : 'border-border'
       } ${selectionMode ? 'cursor-pointer select-none' : ''}`}
       onClick={(event) => (selectionMode ? selectStream(event, stream.name) : toggleStreamExpand(stream.name))}
     >
@@ -88,7 +92,7 @@ export function StreamCard({
               <input
                 type="checkbox"
                 className="checkbox checkbox-sm flex-shrink-0"
-                checked={selectedStreams.has(stream.name)}
+                checked={isSelected}
                 aria-label={`${t('streams.select')} ${stream.name}`}
               />
             )}
@@ -132,7 +136,7 @@ export function StreamCard({
         <div>
           <div className="mb-1 text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('common.url')}</div>
           <div inert={selectionMode} onClick={(event) => event.stopPropagation()}>
-            <StreamUrl stream={stream} {...urlProps} fullWidth />
+            <StreamUrl stream={stream} revealed={isRevealed} shouldHideCredentials={shouldHideCredentials} toggleUrlReveal={handlers.toggleUrlReveal} fullWidth />
           </div>
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
@@ -177,9 +181,9 @@ export function StreamCard({
       <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-3">
         <span className="text-xs text-muted-foreground">{isExpanded ? 'Details open' : selectionMode ? '' : 'Click for details'}</span>
         <div inert={selectionMode} className={selectionMode ? 'opacity-40' : ''}>
-          <StreamActions stream={stream} {...actions} compact />
+          <StreamActions stream={stream} isEnabling={isEnabling} canModifyStreams={canModifyStreams} canCreateStreams={canCreateStreams} shouldHideCredentials={shouldHideCredentials} {...handlers} compact />
         </div>
       </div>
     </article>
   );
-}
+});
