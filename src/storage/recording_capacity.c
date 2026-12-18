@@ -94,30 +94,40 @@ static bool volume_identity(const char *root, const struct stat *st, bool bind) 
     return ok;
 }
 
+static const char *volume_problem(const char *root, struct stat *st, struct statvfs *fs, bool bind) {
+    if (!root || root[0] != '/' || !root[1] || lstat(root, st) || !S_ISDIR(st->st_mode))
+        return "not_found";
+    if (!(st->st_mode & 0222) || access(root, W_OK | X_OK) || statvfs(root, fs) ||
+        !fs->f_blocks || !fs->f_frsize || (fs->f_flag & ST_RDONLY)) return "not_writable";
+    return volume_identity(root, st, bind) ? NULL : "wrong_volume";
+}
+
+const char *recording_volume_check(const char *root, int reserve_pct, int segment_seconds) {
+    struct stat st;
+    struct statvfs fs;
+    const char *problem = volume_problem(root, &st, &fs, false);
+    if (problem) return problem;
+    long double remaining = (long double)fs.f_bavail * fs.f_frsize - TRAILER_BYTES -
+                            INITIAL_BYTES_PER_SECOND * segment_seconds;
+    long double total = (long double)fs.f_blocks * fs.f_frsize;
+    if (100 * remaining < total * (reserve_pct + 1)) return "no_space";
+    char file[MAX_PATH_LENGTH];
+    if (snprintf(file, sizeof(file), "%s/.recording-XXXXXX", root) >= (int)sizeof(file)) return "not_found";
+    int fd = mkstemp(file);
+    if (fd < 0) return "not_writable";
+    bool ok = write(fd, "1", 1) == 1 && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (unlink(file) || !ok) return "not_writable";
+    struct stat current;
+    return !lstat(root, &current) && same_directory(&st, &current) ? NULL : "wrong_volume";
+}
+
 bool recording_volume_valid(const char *root, bool probe) {
     if (!started && !probe) return true;
     struct stat st;
     struct statvfs fs;
-    if (!root || root[0] != '/' || !root[1] || lstat(root, &st) ||
-        !S_ISDIR(st.st_mode) || !(st.st_mode & 0222) || access(root, W_OK | X_OK) ||
-        statvfs(root, &fs) || !fs.f_blocks || !fs.f_frsize || (fs.f_flag & ST_RDONLY) ||
-        !volume_identity(root, &st, !probe)) return false;
-    if (!probe) return true;
-
-    long double remaining = (long double)fs.f_bavail * fs.f_frsize - TRAILER_BYTES -
-                            INITIAL_BYTES_PER_SECOND * g_config.recording_segment_seconds;
-    long double total = (long double)fs.f_blocks * fs.f_frsize;
-    if (100 * remaining < total * (g_config.storage_min_free_pct + 1)) return false;
-    char file[MAX_PATH_LENGTH];
-    if (snprintf(file, sizeof(file), "%s/.recording-XXXXXX", root) >= (int)sizeof(file)) return false;
-    int fd = mkstemp(file);
-    if (fd < 0) return false;
-    bool ok = write(fd, "1", 1) == 1 && fsync(fd) == 0;
-    if (close(fd)) ok = false;
-    if (unlink(file) || !ok) return false;
-    struct stat current;
-    return !lstat(root, &current) && same_directory(&st, &current) &&
-           volume_identity(root, &current, true);
+    return (!probe || !recording_volume_check(root, g_config.storage_min_free_pct,
+            g_config.recording_segment_seconds)) && !volume_problem(root, &st, &fs, true);
 }
 
 void recording_capacity_start(const char *root) {
@@ -237,6 +247,42 @@ void recording_status_json(cJSON *item, const stream_config_t *config) {
     pthread_mutex_unlock(&lock);
 }
 
+// One row per interruption. The pause row holds the cause because the closing
+// row is written after the reason is cleared.
+int recording_gaps_json(cJSON *array, int limit) {
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db)) return -1;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db,
+        "SELECT s.name,e.gap_start,max(e.gap_end),"
+        "CASE WHEN max(e.gap_end)=0 THEN "
+        "(SELECT p.reason FROM recording_events p WHERE p.camera_uuid=e.camera_uuid"
+        " AND p.gap_start=e.gap_start AND p.event='paused' ORDER BY p.id DESC LIMIT 1) ELSE "
+        "(SELECT p.reason FROM recording_events p WHERE p.camera_uuid=e.camera_uuid"
+        " AND p.gap_start=e.gap_start AND p.event='paused' ORDER BY p.id LIMIT 1) END,"
+        "EXISTS(SELECT 1 FROM recording_events p WHERE p.camera_uuid=e.camera_uuid"
+        " AND p.gap_start=e.gap_start AND p.event='recovered')"
+        " FROM recording_events e JOIN streams s ON s.camera_uuid=e.camera_uuid"
+        " WHERE e.gap_start>0 GROUP BY e.camera_uuid,e.gap_start"
+        " ORDER BY max(e.gap_end)=0 DESC,e.gap_start DESC LIMIT ?", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int(stmt, 1, limit);
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const char *reason = (const char *)sqlite3_column_text(stmt, 3);
+            cJSON *gap = cJSON_CreateObject();
+            cJSON_AddItemToArray(array, gap);
+            cJSON_AddStringToObject(gap, "camera", (const char *)sqlite3_column_text(stmt, 0));
+            cJSON_AddNumberToObject(gap, "started_at", (double)sqlite3_column_int64(stmt, 1));
+            cJSON_AddNumberToObject(gap, "ended_at", (double)sqlite3_column_int64(stmt, 2));
+            cJSON_AddStringToObject(gap, "reason", reason ? reason : "");
+            cJSON_AddBoolToObject(gap, "recovered", sqlite3_column_int(stmt, 4));
+        }
+    }
+    sqlite3_finalize(stmt);
+    db_close_readonly_connection(db);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
 // Refresh after catalog changes and while paused. Open files are counted
 // from their descriptors until final metadata has been published.
 static bool measure(void) {
@@ -295,6 +341,51 @@ static bool charge(uint64_t *remaining, uint64_t amount) {
     if (amount > *remaining) return false;
     *remaining -= amount;
     return true;
+}
+
+static uint64_t segment_reservation(uint64_t rate, int seconds) {
+    uint64_t duration = seconds > 0 ? (uint64_t)seconds : 60;
+    if (rate > (UINT64_MAX - TRAILER_BYTES) / duration) return UINT64_MAX;
+    return TRAILER_BYTES + rate * duration;
+}
+
+const char *recording_quota_pause_estimate(const char *uuid, uint64_t camera_limit,
+        uint64_t server_limit, uint64_t camera_bytes, uint64_t server_bytes, int seconds) {
+    if (!camera_limit && !server_limit) return NULL;
+    // The preview has just read these totals. Do not let a cached recorder
+    // measurement hide a quota that the catalog already exceeds.
+    if (camera_limit && camera_bytes >= camera_limit) return "camera_limit";
+    if (server_limit && server_bytes >= server_limit) return "server_limit";
+    pthread_mutex_lock(&lock);
+    const camera_t *camera = NULL;
+    for (int i = 0; i < MAX_STREAMS && cameras[i].uuid[0]; i++) {
+        if (!strcmp(cameras[i].uuid, uuid)) {
+            camera = &cameras[i];
+            break;
+        }
+    }
+    // The recorder's measurement excludes open claims, whose full reservations
+    // are charged below. On failure, use the catalog estimate conservatively.
+    if (started && measure()) {
+        server_bytes = server_used;
+        if (camera) camera_bytes = camera->used;
+    }
+    uint64_t local = camera_limit ? camera_limit : UINT64_MAX;
+    uint64_t server = server_limit ? server_limit : UINT64_MAX;
+    const char *reason = NULL;
+    if (camera_limit && !charge(&local, camera_bytes)) reason = "camera_limit";
+    else if (server_limit && !charge(&server, server_bytes)) reason = "server_limit";
+    for (recording_claim_t *p = claims; !reason && p; p = p->next) {
+        if (camera_limit && p->camera == camera && !charge(&local, p->reserved))
+            reason = "camera_limit";
+        else if (server_limit && !charge(&server, p->reserved))
+            reason = "server_limit";
+    }
+    uint64_t next = segment_reservation(camera ? camera->rate : INITIAL_BYTES_PER_SECOND, seconds);
+    if (!reason && camera_limit && !charge(&local, next)) reason = "camera_limit";
+    if (!reason && server_limit && !charge(&server, next)) reason = "server_limit";
+    pthread_mutex_unlock(&lock);
+    return reason;
 }
 
 static const char *capacity(recording_claim_t *claim, uint64_t proposed, bool opening) {
@@ -389,12 +480,11 @@ int recording_claim_open(recording_claim_t **out, const char *stream,
     snprintf(claim->root, sizeof(claim->root), "%s", target.root_path);
     snprintf(claim->path, sizeof(claim->path), "%s", path);
     camera->limit = config.max_storage_bytes;
-    uint64_t duration = seconds > 0 ? (uint64_t)seconds : 60;
-    if (camera->rate > (UINT64_MAX - TRAILER_BYTES) / duration) {
+    claim->reserved = segment_reservation(camera->rate, seconds);
+    if (claim->reserved == UINT64_MAX) {
         deny(claim, "disk_full");
         goto failed;
     }
-    claim->reserved = TRAILER_BYTES + camera->rate * duration;
     if (lstat(claim->root, &claim->identity) || !volume_identity(claim->root, &claim->identity, false)) {
         deny(claim, "storage_unavailable");
         goto failed;

@@ -72,246 +72,7 @@
   "x-lightnvr-coverage": {
     "partial": true,
     "canonical_revision": "eng-api-four-pr-v1",
-    "covered_operations": [
-      "listStreams",
-      "getStreamFull",
-      "updateStream",
-      "getOpenApi",
-      "getLoginConfig",
-      "login",
-      "logout",
-      "verifyIdentity",
-      "getClientConfig",
-      "listUserTokens",
-      "createUserToken",
-      "revokeUserToken",
-      "listRecordings",
-      "getRecording",
-      "listRecordingTags",
-      "listRecordingDetectionLabels",
-      "getRecordingTags",
-      "getTimelineSegments",
-      "getTimelineSegmentsByIds",
-      "playRecording",
-      "getRecordingThumbnail",
-      "setRecordingProtection",
-      "setRecordingRetention",
-      "protectRecordings",
-      "setRecordingTags",
-      "updateRecordingTagsBatch",
-      "deleteRecording",
-      "deleteRecordings",
-      "getRecordingDeletionProgress",
-      "createRecordingExport",
-      "getRecordingExportStatus",
-      "downloadRecording",
-      "downloadRecordingExport",
-      "listAuthSessions",
-      "revokeAuthSession",
-      "listTrustedDevices",
-      "revokeTrustedDevice",
-      "completeTotpLogin",
-      "legacyLogout",
-      "changePassword",
-      "disableTotp",
-      "getTotpStatus",
-      "setupTotp",
-      "verifyTotp",
-      "queryFleetCameras",
-      "previewFleetSelector",
-      "listFleetViews",
-      "getFleetView",
-      "listCameraCollections",
-      "getCameraCollection",
-      "getCameraCollectionMembers",
-      "previewCameraCollection",
-      "listFleetLocations",
-      "getFleetLocation",
-      "listFleetTags",
-      "getFleetTag",
-      "getCameraTagAssignments",
-      "getSystemSettings",
-      "updateSystemSettings",
-      "validateGo2rtcConfiguration",
-      "getSystemInformationLegacy",
-      "getSystemInformation",
-      "getSystemStatus",
-      "getHostHealth",
-      "getHostHealthIncidents",
-      "getSystemLogs",
-      "clearSystemLogs",
-      "createSystemBackup",
-      "restartSystem",
-      "shutdownSystem",
-      "getGo2rtcEffectiveConfiguration",
-      "getGo2rtcOverrideDiagnostics",
-      "getWorkspaces",
-      "updateWorkspaces",
-      "getSetupStatus",
-      "updateSetupStatus",
-      "getStreamHealth",
-      "getHlsHealth",
-      "getMetrics",
-      "recordPlayerTelemetry",
-      "getEventCatalog",
-      "listEventDestinations",
-      "createEventDestination",
-      "getEventDestination",
-      "updateEventDestination",
-      "deleteEventDestination",
-      "listEventRoutes",
-      "createEventRoute",
-      "getEventRoute",
-      "updateEventRoute",
-      "deleteEventRoute",
-      "previewEventRoute",
-      "triggerMotion",
-      "createFleetLocation",
-      "updateFleetLocation",
-      "deleteFleetLocation",
-      "createFleetTag",
-      "updateFleetTag",
-      "deleteFleetTag",
-      "createCameraCollection",
-      "updateCameraCollection",
-      "deleteCameraCollection",
-      "setCameraLocation",
-      "setCameraTags",
-      "mergeFleetTag",
-      "setCameraCollectionMembers",
-      "createFleetView",
-      "updateFleetView",
-      "deleteFleetView",
-      "listLiveLayouts",
-      "createLiveLayout",
-      "updateLiveLayout",
-      "deleteLiveLayout",
-      "listCameraFavorites",
-      "addCameraFavorite",
-      "deleteCameraFavorite",
-      "listFloorPlans",
-      "getFloorPlan",
-      "createFloorPlan",
-      "updateFloorPlan",
-      "deleteFloorPlan",
-      "getFloorPlanBackground",
-      "setFloorPlanBackground",
-      "deleteFloorPlanBackground",
-      "listAdminUsers",
-      "createAdminUser",
-      "getAdminUser",
-      "updateAdminUser",
-      "deleteAdminUser",
-      "createLegacyApiKey",
-      "setUserPasswordLock",
-      "clearUserLoginLockout",
-      "listAuthorizationActions",
-      "simulateAuthorization",
-      "listAuthorizationRoles",
-      "createAuthorizationRole",
-      "updateAuthorizationRole",
-      "deleteAuthorizationRole",
-      "getUserAuthorizationPolicy",
-      "setUserAuthorizationPolicy",
-      "listAuditEvents",
-      "exportAuditEvents",
-      "getAuditSettings",
-      "updateAuditSettings",
-      "listStorageTargets",
-      "createStorageTarget",
-      "getStorageTarget",
-      "updateStorageTarget",
-      "deleteStorageTarget",
-      "listStoragePools",
-      "createStoragePool",
-      "getStoragePool",
-      "updateStoragePool",
-      "deleteStoragePool",
-      "listStoragePolicies",
-      "createStoragePolicy",
-      "getStoragePolicy",
-      "updateStoragePolicy",
-      "deleteStoragePolicy",
-      "probeStorageTarget",
-      "previewStoragePolicy",
-      "applyStoragePolicy",
-      "listStorageMigrations",
-      "createStorageMigration",
-      "getStorageMigration",
-      "cancelStorageMigration",
-      "retryStorageMigration",
-      "getStorageArchive",
-      "retryStorageArchive",
-      "getStorageCompliance",
-      "getStorageHealth",
-      "triggerStorageCleanup",
-      "getEvidenceDetections",
-      "listEvidenceModels",
-      "searchEvidenceLpr",
-      "exportEvidenceLpr",
-      "deleteEvidenceLpr",
-      "checkEvidenceRecordingFile",
-      "deleteEvidenceRecordingFile",
-      "countEvidenceProtected",
-      "syncEvidenceRecordings",
-      "queryEvidenceTimeline",
-      "resolveEvidenceSegment",
-      "searchEvidence",
-      "previewEvidenceRecordings",
-      "sampleEvidenceThumbnails",
-      "listEvidenceBookmarks",
-      "createEvidenceBookmark",
-      "getEvidenceBookmark",
-      "updateEvidenceBookmark",
-      "deleteEvidenceBookmark",
-      "getEvidenceSnapshot",
-      "getEvidenceThumbnail",
-      "getEvidenceManifest",
-      "redirectEvidencePlayback",
-      "getPtzCapabilities",
-      "getPtzPresets",
-      "movePtz",
-      "absolutePtz",
-      "relativePtz",
-      "stopPtz",
-      "homePtz",
-      "setPtzHome",
-      "gotoPtzPreset",
-      "deletePtzPreset",
-      "setPtzPreset",
-      "getImagingSettings",
-      "setImagingSettings",
-      "getImagingOptions",
-      "getDaynight",
-      "setDaynight",
-      "getOnvifDiscoveryStatus",
-      "getOnvifDevices",
-      "discoverOnvifDevices",
-      "getOnvifProfiles",
-      "addOnvifDevice",
-      "claimOnvifDevice",
-      "testOnvifDevice",
-      "createStream",
-      "probeStream",
-      "getStream",
-      "deleteStream",
-      "refreshStream",
-      "getStreamRecording",
-      "controlStreamRecording",
-      "getStreamZones",
-      "saveStreamZones",
-      "deleteStreamZones",
-      "getStreamRetention",
-      "setStreamRetention",
-      "getStreamDetectionEngines",
-      "setStreamDetectionEngines",
-      "getIceServers",
-      "getIntegrationCapabilities",
-      "listObservations",
-      "getObservation",
-      "getObservationSnapshot",
-      "putObservationClassification"
-    ],
+    "covered_operations": 240,
     "description": "237 reviewed OpenAPI operations; eight registered media-protocol surfaces and one internal callback have explicit inventory dispositions outside this document. Discovery is filtered by current authority and never grants access."
   },
   "x-lightnvr-validators": [
@@ -631,7 +392,10 @@
     "ObservationClassificationResult",
     "IntegrationCapabilities",
     "ObservationError",
-    "ObservationPipelineDiagnostics"
+    "ObservationPipelineDiagnostics",
+    "RecordingPolicyPreview",
+    "ServerRecordingPolicyDraft",
+    "CameraRecordingPolicyDraft"
   ],
   "paths": {
     "/api/streams": {
@@ -13974,6 +13738,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Shorter retention needs confirm_retention_reduction. Nothing is saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -13986,6 +13760,112 @@
             }
           }
         }
+      }
+    },
+    "/api/settings/recording/preview": {
+      "post": {
+        "operationId": "previewServerRecordingPolicy",
+        "summary": "Preview a server recording policy",
+        "tags": [
+          "System"
+        ],
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          },
+          {
+            "apiKeyHeader": []
+          },
+          {
+            "bearerToken": []
+          }
+        ],
+        "x-lightnvr-authorization": {
+          "version": 1,
+          "kind": "global",
+          "requirements": [
+            {
+              "action": "system.admin",
+              "resource": "raw"
+            }
+          ]
+        },
+        "responses": {
+          "400": {
+            "description": "Invalid request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Required authority denied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Server or persistence failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Effect of the draft. Nothing is saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingPolicyPreview"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerRecordingPolicyDraft"
+              }
+            }
+          }
+        },
+        "description": "Reports affected cameras, recordings already past the draft retention, drive usage and any problem with a new storage_path. Omitted fields use the saved policy."
       }
     },
     "/api/settings/go2rtc/validate": {
@@ -28815,6 +28695,135 @@
         }
       }
     },
+    "/api/streams/{name}/retention/preview": {
+      "parameters": [
+        {
+          "name": "name",
+          "in": "path",
+          "required": true,
+          "description": "Current stream name, percent-encoded as one URL segment. The runtime stores up to 255 UTF-8 bytes. Embedded slash is unsupported by the full-read suffix parser; normal creation restricts names to letters, digits, dot, hyphen and underscore. Legacy configured names may require encoding. UUID is not accepted in place of the name.",
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          }
+        }
+      ],
+      "post": {
+        "operationId": "previewStreamRetention",
+        "summary": "Preview a camera recording policy",
+        "tags": [
+          "Streams"
+        ],
+        "security": [
+          {
+            "sessionCookie": []
+          },
+          {
+            "basicAuth": []
+          },
+          {
+            "apiKeyHeader": []
+          },
+          {
+            "bearerToken": []
+          }
+        ],
+        "x-lightnvr-authorization": {
+          "version": 1,
+          "kind": "camera",
+          "requirements": [
+            {
+              "action": "camera.configure",
+              "resource": "raw"
+            }
+          ]
+        },
+        "responses": {
+          "200": {
+            "description": "Effect of the draft. Nothing is saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingPolicyPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input. No mutation is applied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No usable authentication credential.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Action or camera denied. No mutation is applied.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Camera unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Database, scheduling or internal failure.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service temporarily unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CameraRecordingPolicyDraft"
+              }
+            }
+          }
+        },
+        "description": "Same report for one camera, without server usage."
+      }
+    },
     "/api/streams/{name}/detection-engines": {
       "parameters": [
         {
@@ -30131,9 +30140,6 @@
           "priority": {
             "type": "integer"
           },
-          "segment_duration": {
-            "type": "integer"
-          },
           "detection_threshold": {
             "type": "integer",
             "description": "Integer percentage emitted from stored float confidence, including zero. The existing update handler does not clamp this to 0\u2013100."
@@ -30153,15 +30159,9 @@
           },
           "retention_days": {
             "type": "integer",
-            "description": "-1 inherits the global policy; 0 means unlimited; positive values are days. PUT validates the truncated integer to -1 through 365."
-          },
-          "detection_retention_days": {
-            "type": "integer",
-            "description": "-1 inherits the global policy; 0 means unlimited; positive values are days. PUT validates the truncated integer to -1 through 365."
-          },
-          "max_storage_mb": {
-            "type": "integer",
-            "description": "Storage quota in MB; zero means unlimited."
+            "minimum": -1,
+            "maximum": 365,
+            "description": "-1 uses the server default, 0 keeps footage until it is deleted, otherwise days."
           },
           "storage_priority": {
             "type": "integer"
@@ -30231,6 +30231,59 @@
             "maximum": 1099511627776,
             "default": 2147483648,
             "description": "Evidence media byte budget for this camera, 64 MiB..1 TiB (contract section 13)."
+          },
+          "effective_retention_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Days in force after inheritance. 0 keeps footage until it is deleted."
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
+          },
+          "recording_active": {
+            "type": "boolean",
+            "description": "Video is being written now."
+          },
+          "recording_state": {
+            "type": "string",
+            "enum": [
+              "recording",
+              "paused",
+              "waiting",
+              "outside_schedule",
+              "disabled"
+            ],
+            "description": "What the camera is saving, independent of whether it is connected."
+          },
+          "recording_pause_reason": {
+            "type": "string",
+            "enum": [
+              "",
+              "camera_limit",
+              "server_limit",
+              "disk_full",
+              "storage_unavailable",
+              "write_failed"
+            ],
+            "description": "Empty unless paused."
+          },
+          "last_write_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix time of the last saved video, or 0."
+          },
+          "gap_started_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Start of the latest recording gap, or 0."
+          },
+          "gap_ended_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "End of the latest gap, or 0 while it is open."
           }
         },
         "required": [
@@ -30265,15 +30318,12 @@
           "height",
           "fps",
           "priority",
-          "segment_duration",
           "detection_threshold",
           "detection_interval",
           "pre_detection_buffer",
           "post_detection_buffer",
           "protocol",
           "retention_days",
-          "detection_retention_days",
-          "max_storage_mb",
           "storage_priority",
           "ptz_max_x",
           "ptz_max_y",
@@ -30285,7 +30335,9 @@
           "playback_transport",
           "recording_schedule",
           "detection_recording_schedule",
-          "status"
+          "status",
+          "effective_retention_days",
+          "max_storage_bytes"
         ],
         "additionalProperties": true,
         "description": "Fields shared by compatibility-list rows and full detail. Strings use empty values rather than null; additional fields are preserved for additive compatibility."
@@ -30514,7 +30566,8 @@
             "type": "boolean"
           },
           "recording_active": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Video is being written now."
           },
           "width": {
             "type": "integer"
@@ -30554,6 +30607,44 @@
               "never_connected",
               "disabled"
             ]
+          },
+          "recording_state": {
+            "type": "string",
+            "enum": [
+              "recording",
+              "paused",
+              "waiting",
+              "outside_schedule",
+              "disabled"
+            ],
+            "description": "What the camera is saving, independent of whether it is connected."
+          },
+          "recording_pause_reason": {
+            "type": "string",
+            "enum": [
+              "",
+              "camera_limit",
+              "server_limit",
+              "disk_full",
+              "storage_unavailable",
+              "write_failed"
+            ],
+            "description": "Empty unless paused."
+          },
+          "last_write_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix time of the last saved video, or 0."
+          },
+          "gap_started_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Start of the latest recording gap, or 0."
+          },
+          "gap_ended_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "End of the latest gap, or 0 while it is open."
           }
         },
         "required": [
@@ -31074,7 +31165,7 @@
               "boolean",
               "null"
             ],
-            "description": "Omission or null preserves the current value."
+            "description": "Omission or null preserves the current value. With record on, a schedule with no selected hours is refused with 400."
           },
           "detection_record_on_schedule": {
             "type": [
@@ -31104,13 +31195,6 @@
             ],
             "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
           },
-          "segment_duration": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
-          },
           "detection_threshold": {
             "type": [
               "number",
@@ -31133,13 +31217,6 @@
             "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
           },
           "post_detection_buffer": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
-          },
-          "max_storage_mb": {
             "type": [
               "number",
               "null"
@@ -31210,22 +31287,10 @@
             "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
           },
           "retention_days": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "exclusiveMinimum": -2,
-            "exclusiveMaximum": 366,
-            "description": "Numeric input is truncated toward zero and must yield -1..365: -1 inherits global, 0 unlimited, positive days. Null/omission preserves. For predictable clients, send an integer."
-          },
-          "detection_retention_days": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "exclusiveMinimum": -2,
-            "exclusiveMaximum": 366,
-            "description": "Numeric input is truncated toward zero and must yield -1..365: -1 inherits global, 0 unlimited, positive days. Null/omission preserves. For predictable clients, send an integer."
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 365,
+            "description": "-1 uses the server default, 0 keeps footage until it is deleted, otherwise days."
           },
           "tags": {
             "type": [
@@ -31334,6 +31399,15 @@
             "minimum": 67108864,
             "maximum": 1099511627776,
             "description": "Evidence media byte budget; must be an integer 67108864 (64 MiB)..1099511627776 (1 TiB) (default 2 GiB). Requires camera.configure (all stream writes do). Null or a wrong type is rejected with 400; omission preserves the current value. Takes effect without a restart."
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
+          },
+          "confirm_retention_reduction": {
+            "type": "boolean",
+            "description": "Required as true when the effective retention becomes shorter, otherwise the request is refused with 409. Show the preview first."
           }
         },
         "required": [],
@@ -31917,7 +31991,22 @@
           "password_hash": false,
           "token_hash": false,
           "totp_secret": false,
-          "totp_token": false
+          "totp_token": false,
+          "retention_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Server default retention."
+          },
+          "recorder_utc_offset_minutes": {
+            "type": "integer",
+            "minimum": -1440,
+            "maximum": 1440,
+            "description": "Current offset of the recorder's clock, which recording schedules follow."
+          },
+          "recorder_timezone": {
+            "type": "string"
+          }
         },
         "required": [
           "go2rtc_enabled",
@@ -31936,7 +32025,10 @@
           "webrtc_ice_recovery_timeout_ms",
           "thumbnails_per_recording",
           "go2rtc_base_path",
-          "default_playback_transport"
+          "default_playback_transport",
+          "retention_days",
+          "recorder_utc_offset_minutes",
+          "recorder_timezone"
         ],
         "additionalProperties": false,
         "description": "Safe browser playback configuration only. Deliberately closed shape: no storage paths, integrations, private settings or credentials. go2rtc_available may stay true while its lifecycle guard is busy."
@@ -37313,11 +37405,11 @@
           "mp4_directory_format": {
             "type": "string"
           },
-          "max_storage_size": {
-            "type": "number"
-          },
           "retention_days": {
-            "type": "number"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Default for cameras that inherit. 0 keeps footage until it is deleted."
           },
           "auto_delete_oldest": {
             "type": "boolean"
@@ -37729,6 +37821,17 @@
           },
           "mp4_faststart": {
             "type": "boolean"
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
+          },
+          "segment_duration": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "description": "Length of each recorded file in seconds, for all cameras."
           }
         },
         "additionalProperties": true,
@@ -37740,7 +37843,6 @@
           "storage_path",
           "storage_path_hls",
           "mp4_directory_format",
-          "max_storage_size",
           "retention_days",
           "auto_delete_oldest",
           "storage_min_free_pct",
@@ -37844,7 +37946,9 @@
           "lpr_retention_days",
           "webrtc_connection_timeout_ms",
           "webrtc_ice_recovery_timeout_ms",
-          "mp4_faststart"
+          "mp4_faststart",
+          "max_storage_bytes",
+          "segment_duration"
         ]
       },
       "SystemSettingsUpdate": {
@@ -37871,20 +37975,24 @@
           "mp4_directory_format": {
             "type": "string"
           },
-          "max_storage_size": {
-            "type": "number"
-          },
           "retention_days": {
-            "type": "number"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Default for cameras that inherit. 0 keeps footage until it is deleted."
           },
           "auto_delete_oldest": {
             "type": "boolean"
           },
           "storage_min_free_pct": {
-            "type": "number"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 90,
+            "description": "Free space kept as a reserve. Recording pauses when it is reached."
           },
           "storage_pressure_warning_pct": {
-            "type": "number"
+            "type": "number",
+            "description": "Must be above storage_min_free_pct and at most 100. Send the warning, critical and emergency thresholds together, strictly decreasing and above 0."
           },
           "storage_pressure_critical_pct": {
             "type": "number"
@@ -38229,6 +38337,21 @@
           },
           "mp4_faststart": {
             "type": "boolean"
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
+          },
+          "segment_duration": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "description": "Length of each recorded file in seconds, for all cameras."
+          },
+          "confirm_retention_reduction": {
+            "type": "boolean",
+            "description": "Required as true when the effective retention becomes shorter, otherwise the request is refused with 409. Show the preview first."
           }
         },
         "additionalProperties": true,
@@ -43683,6 +43806,12 @@
           "capacity_target_free_pct": {
             "type": "integer",
             "minimum": 0
+          },
+          "recording_gaps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecordingGap"
+            }
           }
         },
         "required": [
@@ -43699,7 +43828,8 @@
           "last_deep_time",
           "last_cleanup_deleted",
           "last_cleanup_freed",
-          "capacity_target_free_pct"
+          "capacity_target_free_pct",
+          "recording_gaps"
         ],
         "additionalProperties": false
       },
@@ -47904,7 +48034,7 @@
               "boolean",
               "null"
             ],
-            "description": "Omission or null preserves the current value."
+            "description": "Omission or null preserves the current value. With record on, a schedule with no selected hours is refused with 400."
           },
           "detection_record_on_schedule": {
             "type": [
@@ -47934,13 +48064,6 @@
             ],
             "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
           },
-          "segment_duration": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
-          },
           "detection_threshold": {
             "type": [
               "number",
@@ -47963,13 +48086,6 @@
             "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
           },
           "post_detection_buffer": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
-          },
-          "max_storage_mb": {
             "type": [
               "number",
               "null"
@@ -48040,22 +48156,10 @@
             "description": "Omission or null preserves the current value. Integer-backed fields truncate numeric input toward zero."
           },
           "retention_days": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "exclusiveMinimum": -2,
-            "exclusiveMaximum": 366,
-            "description": "Numeric input is truncated toward zero and must yield -1..365: -1 inherits global, 0 unlimited, positive days. Null/omission preserves. For predictable clients, send an integer."
-          },
-          "detection_retention_days": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "exclusiveMinimum": -2,
-            "exclusiveMaximum": 366,
-            "description": "Numeric input is truncated toward zero and must yield -1..365: -1 inherits global, 0 unlimited, positive days. Null/omission preserves. For predictable clients, send an integer."
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 365,
+            "description": "-1 uses the server default, 0 keeps footage until it is deleted, otherwise days."
           },
           "tags": {
             "type": [
@@ -48166,6 +48270,11 @@
             "minimum": 67108864,
             "maximum": 1099511627776,
             "description": "Evidence media byte budget; must be an integer 67108864 (64 MiB)..1099511627776 (1 TiB) (default 2 GiB). Requires camera.configure (all stream writes do). Null or a wrong type is rejected with 400; omission preserves the current value. Takes effect without a restart."
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room. Segment length is a system setting."
           }
         },
         "required": [
@@ -48392,6 +48501,44 @@
               "continuous_recording",
               null
             ]
+          },
+          "recording_state": {
+            "type": "string",
+            "enum": [
+              "recording",
+              "paused",
+              "waiting",
+              "outside_schedule",
+              "disabled"
+            ],
+            "description": "What the camera is saving, independent of whether it is connected."
+          },
+          "recording_pause_reason": {
+            "type": "string",
+            "enum": [
+              "",
+              "camera_limit",
+              "server_limit",
+              "disk_full",
+              "storage_unavailable",
+              "write_failed"
+            ],
+            "description": "Empty unless paused."
+          },
+          "last_write_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Unix time of the last saved video, or 0."
+          },
+          "gap_started_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Start of the latest recording gap, or 0."
+          },
+          "gap_ended_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "End of the latest gap, or 0 while it is open."
           }
         },
         "required": [
@@ -48661,17 +48808,17 @@
           "retention_days": {
             "type": "integer",
             "minimum": -1,
-            "maximum": 365
+            "maximum": 365,
+            "description": "-1 uses the server default, 0 keeps footage until it is deleted, otherwise days."
           },
-          "detection_retention_days": {
-            "type": "integer",
-            "minimum": -1,
-            "maximum": 365
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
           },
-          "max_storage_mb": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
+          "confirm_retention_reduction": {
+            "type": "boolean",
+            "description": "Required as true when the effective retention becomes shorter, otherwise the request is refused with 409. Show the preview first."
           }
         },
         "required": [],
@@ -48686,27 +48833,29 @@
           "retention_days": {
             "type": "integer",
             "minimum": -1,
-            "maximum": 365
-          },
-          "detection_retention_days": {
-            "type": "integer",
-            "minimum": -1,
-            "maximum": 365
-          },
-          "max_storage_mb": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
+            "maximum": 365,
+            "description": "-1 uses the server default, 0 keeps footage until it is deleted, otherwise days."
           },
           "message": {
             "type": "string"
+          },
+          "effective_retention_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Days in force after inheritance. 0 keeps footage until it is deleted."
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
           }
         },
         "required": [
           "stream_name",
           "retention_days",
-          "detection_retention_days",
-          "max_storage_mb"
+          "effective_retention_days",
+          "max_storage_bytes"
         ],
         "additionalProperties": true
       },
@@ -50133,6 +50282,291 @@
         ],
         "additionalProperties": true,
         "description": "Capability document scoped to the calling principal (contract \u00a79)."
+      },
+      "RecordingGap": {
+        "type": "object",
+        "properties": {
+          "camera": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ended_at": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "0 while recording is still paused."
+          },
+          "reason": {
+            "type": "string",
+            "description": "First cause of the gap."
+          },
+          "recovered": {
+            "type": "boolean",
+            "description": "True when recording resumed. False on a closed gap means recording was no longer due."
+          }
+        },
+        "required": [
+          "camera",
+          "started_at",
+          "ended_at",
+          "reason",
+          "recovered"
+        ],
+        "additionalProperties": false
+      },
+      "RecordingPolicyImpact": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "records": {
+            "type": "boolean"
+          },
+          "previous_retention_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365
+          },
+          "retention_reduced": {
+            "type": "boolean"
+          },
+          "eligible_recordings": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Recordings the next cleanup could delete under the draft policy."
+          },
+          "eligible_bytes": {
+            "type": "number",
+            "minimum": 0
+          },
+          "used_bytes": {
+            "type": "number",
+            "minimum": 0
+          },
+          "daily_bytes": {
+            "type": "number",
+            "minimum": 0
+          },
+          "capacity_days": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Days of footage that fit at the current rate. Null when unknown."
+          },
+          "pauses": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "camera_limit",
+              "server_limit",
+              null
+            ],
+            "description": "Estimated quota that may prevent admission of the next segment after save, including current usage, live reservations and estimated segment bytes."
+          },
+          "warning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "capacity",
+              "indefinite",
+              null
+            ],
+            "description": "capacity: space runs out before the retention. indefinite: footage never expires."
+          }
+        },
+        "required": [
+          "name",
+          "records",
+          "previous_retention_days",
+          "retention_days",
+          "retention_reduced",
+          "eligible_recordings",
+          "eligible_bytes",
+          "used_bytes",
+          "daily_bytes",
+          "capacity_days",
+          "pauses",
+          "warning"
+        ],
+        "additionalProperties": false
+      },
+      "RecordingPolicyPreview": {
+        "type": "object",
+        "properties": {
+          "cameras": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RecordingPolicyImpact"
+            }
+          },
+          "retention_reduced": {
+            "type": "boolean"
+          },
+          "eligible_recordings": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "eligible_bytes": {
+            "type": "number",
+            "minimum": 0
+          },
+          "capacity_days": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "usage": {
+            "type": "object",
+            "properties": {
+              "available": {
+                "type": "boolean"
+              },
+              "recordings_bytes": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Allocated recording bytes on the selected filesystem"
+              },
+              "server_recordings_bytes": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Server-wide recording quota usage in bytes"
+              },
+              "cache_bytes": {
+                "type": "number",
+                "minimum": 0
+              },
+              "database_bytes": {
+                "type": "number",
+                "minimum": 0
+              },
+              "other_bytes": {
+                "type": "number",
+                "minimum": 0
+              },
+              "free_bytes": {
+                "type": "number",
+                "minimum": 0
+              },
+              "total_bytes": {
+                "type": "number",
+                "minimum": 0
+              },
+              "reserve_bytes": {
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "available",
+              "recordings_bytes",
+              "server_recordings_bytes",
+              "cache_bytes",
+              "database_bytes",
+              "other_bytes",
+              "free_bytes",
+              "total_bytes",
+              "reserve_bytes"
+            ],
+            "additionalProperties": false
+          },
+          "storage_path_problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "invalid",
+              "not_found",
+              "not_writable",
+              "wrong_volume",
+              "no_space",
+              null
+            ],
+            "description": "Why a storage_path in the draft cannot be used. Null when it can, or when none was sent."
+          }
+        },
+        "required": [
+          "cameras",
+          "retention_reduced",
+          "eligible_recordings",
+          "eligible_bytes",
+          "storage_path_problem"
+        ],
+        "additionalProperties": false
+      },
+      "ServerRecordingPolicyDraft": {
+        "type": "object",
+        "properties": {
+          "retention_days": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 365,
+            "description": "Default for cameras that inherit. 0 keeps footage until it is deleted."
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
+          },
+          "storage_path": {
+            "type": "string"
+          },
+          "storage_min_free_pct": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 90
+          },
+          "segment_duration": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "description": "Length of each recorded file in seconds, for all cameras."
+          }
+        },
+        "additionalProperties": true
+      },
+      "CameraRecordingPolicyDraft": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Proposed camera enablement. Omitted uses the stored value."
+          },
+          "record": {
+            "type": "boolean",
+            "description": "Proposed continuous or scheduled recording enablement. Omitted uses the stored value."
+          },
+          "detection_based_recording": {
+            "type": "boolean",
+            "description": "Proposed detection recording enablement. Omitted uses the stored value."
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 365,
+            "description": "-1 uses the server default, 0 keeps footage until it is deleted, otherwise days."
+          },
+          "max_storage_bytes": {
+            "type": "string",
+            "pattern": "^(0|[1-9][0-9]{0,19})$",
+            "description": "Storage limit as an unsigned decimal string of bytes, up to 18446744073709551615. \"0\" means no limit. Recording pauses at the limit; footage is not deleted to make room."
+          }
+        },
+        "additionalProperties": true
       }
     }
   }

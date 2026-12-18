@@ -10,9 +10,13 @@
  */
 
 import { formatQuotaGiB, quotaBytes } from '../../utils/recording-quota.js';
+import { quotaLowered, retentionDays } from '../../utils/recording-policy.js';
+import { useI18n } from '../../i18n.js';
+import { QuotaField, RetentionField } from './recording/PolicyFields.jsx';
+import { previewRecordingPolicy, RecordingImpactDialog } from './recording/RecordingImpact.jsx';
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
-import { Button, Dialog, DialogBody } from '../ui/index.js';
+import { Banner, Button, Dialog, DialogBody } from '../ui/index.js';
 
 const MAX_STREAMS_DEFAULT = 128;
 
@@ -75,37 +79,39 @@ function WelcomeStep() {
   );
 }
 
-function StorageStep({ form, onChange }) {
+function StorageStep({ form, onChange, problem, disabled }) {
+  const { t } = useI18n();
   return (
     <div>
-      <h2 class="text-xl font-bold mb-1">Storage &amp; Database</h2>
-      <p class="text-sm text-muted-foreground mb-5">
-        Where should recordings and the database be stored?
-      </p>
-      <Field label="Recordings storage path" hint="Absolute path where video files are written.">
+      <h2 class="text-xl font-bold mb-1">{t('setup.storageTitle')}</h2>
+      <p class="text-sm text-muted-foreground mb-5">{t('setup.storageIntro')}</p>
+      {problem && <Banner tone="danger" class="mb-5">{problem}</Banner>}
+      <Field label={t('settings.recordingLocation')} hint={t('settings.recordingLocationHelp')}>
         <input
           type="text"
           class="input w-full"
+          aria-label={t('settings.recordingLocation')}
           value={form.storagePath}
+          disabled={disabled}
           onInput={e => onChange('storagePath', e.target.value)}
           placeholder="/var/lib/lightnvr/recordings"
         />
       </Field>
-      <Field label="Max storage size (GiB)" hint="0 = unlimited.">
-        <input
-          type="number"
-          min="0"
-          class="input w-full"
-          step="any"
-          value={form.maxStorageSize}
-          onInput={e => onChange('maxStorageSize', e.target.value)}
-        />
+      <Field label={t('settings.defaultRetention')} hint={t('settings.defaultRetentionHelp')}>
+        <RetentionField id="setup-retention" label={t('settings.defaultRetention')} value={form.retention}
+          disabled={disabled} onChange={value => onChange('retention', value)} />
       </Field>
-      <Field label="Database path" hint="SQLite database file location.">
+      <Field label={t('settings.serverLimit')} hint={t('settings.serverLimitHelp')}>
+        <QuotaField id="setup-max-storage" label={t('settings.serverLimit')} value={form.maxStorageSize}
+          disabled={disabled} onChange={value => onChange('maxStorageSize', value)} />
+      </Field>
+      <Field label={t('settings.databasePath')} hint={t('setup.databaseHint')}>
         <input
           type="text"
           class="input w-full"
+          aria-label={t('settings.databasePath')}
           value={form.dbPath}
+          disabled={disabled}
           onInput={e => onChange('dbPath', e.target.value)}
           placeholder="/var/lib/lightnvr/lightnvr.db"
         />
@@ -201,7 +207,13 @@ function CompleteStep({ saved, restartRequired }) {
 ───────────────────────────────────────────── */
 
 export function SetupWizard({ onClose }) {
+  const { t } = useI18n();
   const TOTAL_STEPS = 4;
+  const [current, setCurrent] = useState(null);
+  const [problem, setProblem] = useState('');
+  // A policy change waiting on the user's answer: {impact, lowered, draft}
+  const [review, setReview] = useState(null);
+  const [reviewed, setReviewed] = useState(null);
   const [step, setStep] = useState(0);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -211,6 +223,7 @@ export function SetupWizard({ onClose }) {
   const [form, setForm] = useState({
     storagePath: '',
     maxStorageSize: '0',
+    retention: '30',
     dbPath: '',
     threadPoolSize: '',
     maxStreams: MAX_STREAMS_DEFAULT.toString(),
@@ -221,10 +234,12 @@ export function SetupWizard({ onClose }) {
       .then(r => r.ok ? r.json() : null)
       .then(data => {
         if (!data) return;
+        setCurrent(data);
         setForm(f => ({
           ...f,
           storagePath:    data.storage_path   || f.storagePath,
           maxStorageSize: formatQuotaGiB(data.max_storage_bytes),
+          retention:      String(data.retention_days ?? f.retention),
           dbPath:         data.db_path         || f.dbPath,
           threadPoolSize: data.web_thread_pool_size != null ? String(data.web_thread_pool_size) : f.threadPoolSize,
           maxStreams:     data.max_streams     != null ? String(data.max_streams)      : f.maxStreams,
@@ -245,12 +260,58 @@ export function SetupWizard({ onClose }) {
     setForm(f => ({ ...f, [key]: value }));
   }, []);
 
+  const recordingDraft = () => ({
+    storage_path: form.storagePath,
+    retention_days: retentionDays(form.retention),
+    max_storage_bytes: quotaBytes(form.maxStorageSize),
+  });
+
+  // Leaving the storage step checks it, so a problem is shown next to the fields
+  const checkStorage = async () => {
+    setReviewed(null);
+    const draft = recordingDraft();
+    if (draft.retention_days === null || draft.max_storage_bytes === null) {
+      setProblem(t(draft.retention_days === null ? 'recording.error.retention' : 'recording.error.quota'));
+      return;
+    }
+    setSaving(true);
+    try {
+      const impact = await previewRecordingPolicy({
+        retention_days: draft.retention_days,
+        max_storage_bytes: draft.max_storage_bytes,
+        ...(form.storagePath !== current?.storage_path && { storage_path: form.storagePath }),
+      });
+      if (impact.storage_path_problem) {
+        setProblem(t(`recording.path.${impact.storage_path_problem}`));
+        return;
+      }
+      setProblem('');
+      const lowered = quotaLowered(current?.max_storage_bytes, draft.max_storage_bytes);
+      if (impact.retention_reduced || lowered) {
+        setReview({ impact, lowered, draft });
+      } else {
+        setReviewed({ draft, confirmed: false });
+        setStep(s => s + 1);
+      }
+    } catch (err) {
+      setProblem(t('recording.previewFailed', { message: err.message }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const saveSettings = async () => {
+    // A late settings load or a changed draft requires a fresh review.
+    if (!reviewed || JSON.stringify(reviewed.draft) !== JSON.stringify(recordingDraft())) {
+      setReviewed(null);
+      setStep(1);
+      return false;
+    }
     setSaving(true);
     try {
       const payload = {
-        storage_path:         form.storagePath    || undefined,
-        max_storage_bytes:    quotaBytes(form.maxStorageSize),
+        ...reviewed.draft,
+        ...(reviewed.confirmed && { confirm_retention_reduction: true }),
         db_path:              form.dbPath         || undefined,
         web_thread_pool_size: form.threadPoolSize ? parseInt(form.threadPoolSize, 10) : undefined,
         max_streams:          parseInt(form.maxStreams, 10) || MAX_STREAMS_DEFAULT,
@@ -262,19 +323,29 @@ export function SetupWizard({ onClose }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => null);
+        if (res.status === 409) {
+          setReviewed(null);
+          setStep(1);
+        }
+        throw new Error(body?.error || `HTTP ${res.status}`);
+      }
 
       setRestartRequired(!!(payload.web_thread_pool_size || payload.max_streams));
       setSaved(true);
+      return true;
     } catch (err) {
       showStatusMessage('Failed to save settings: ' + err.message, 'error');
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
   const handleNext = async () => {
-    if (step === TOTAL_STEPS - 2) await saveSettings();
+    if (step === 1) return checkStorage();
+    if (step === TOTAL_STEPS - 2 && !await saveSettings()) return;
     if (step < TOTAL_STEPS - 1) setStep(s => s + 1);
   };
 
@@ -290,7 +361,7 @@ export function SetupWizard({ onClose }) {
     <Dialog data-testid="setup-wizard" size="md" header={false} aria-label="Setup wizard">
       <DialogBody class="p-8">
         {step === 0 && <WelcomeStep />}
-        {step === 1 && <StorageStep     form={form} onChange={handleChange} />}
+        {step === 1 && <StorageStep     form={form} onChange={handleChange} problem={problem} disabled={saving || !!review} />}
         {step === 2 && <PerformanceStep form={form} onChange={handleChange} cpuCores={cpuCores} />}
         {step === 3 && <CompleteStep    saved={saved} restartRequired={restartRequired} />}
 
@@ -298,10 +369,10 @@ export function SetupWizard({ onClose }) {
 
         <div class={`mt-6 flex ${step > 0 && !isConfirmStep ? 'justify-between' : 'justify-end'}`}>
           {step > 0 && !isConfirmStep && (
-            <Button onClick={() => setStep(s => s - 1)} disabled={saving}>Back</Button>
+            <Button onClick={() => setStep(s => s - 1)} disabled={saving || !!review}>Back</Button>
           )}
           {!isConfirmStep && (
-            <Button variant="primary" onClick={handleNext} loading={saving} disabled={saving}>
+            <Button variant="primary" onClick={handleNext} loading={saving} disabled={saving || !!review}>
               {saving ? 'Saving…' : isLastDataStep ? 'Save & Continue' : 'Next →'}
             </Button>
           )}
@@ -321,6 +392,14 @@ export function SetupWizard({ onClose }) {
           </p>
         )}
       </DialogBody>
+      {review && (
+        <RecordingImpactDialog {...review} onClose={() => setReview(null)}
+          onConfirm={() => {
+            setReviewed({ draft: review.draft, confirmed: review.impact.retention_reduced });
+            setReview(null);
+            setStep(s => s + 1);
+          }} />
+      )}
     </Dialog>
   );
 }

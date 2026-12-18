@@ -170,11 +170,23 @@ void handle_put_stream_retention(const http_request_t *req, http_response_t *res
         http_response_set_json_error(res, 400, "Invalid camera retention or byte quota");
         return;
     }
+    if (!retention_confirmed(json,
+            effective_retention_days(config.configured_days, g_config.retention_days),
+            effective_retention_days(config.retention_days, g_config.retention_days))) {
+        cJSON_Delete(json);
+        http_response_set_json_error(res, 409, RETENTION_UNCONFIRMED);
+        return;
+    }
     config.detection_retention_days = config.retention_days;
+    int result = set_stream_retention_config_checked(stream_name, &config,
+        cJSON_HasObjectItem(json, "retention_days"), cJSON_HasObjectItem(json, "max_storage_bytes"),
+        cJSON_IsTrue(cJSON_GetObjectItem(json, "confirm_retention_reduction")));
     cJSON_Delete(json);
-
-    // Save config
-    if (set_stream_retention_config(stream_name, &config) != 0) {
+    if (result == 1) {
+        http_response_set_json_error(res, 409, RETENTION_UNCONFIRMED);
+        return;
+    }
+    if (result != 0 || get_stream_retention_config(stream_name, &config) != 0) {
         http_response_set_json_error(res, 500, "Failed to save retention config");
         return;
     }
@@ -182,7 +194,7 @@ void handle_put_stream_retention(const http_request_t *req, http_response_t *res
     // Return updated config
     cJSON *response = cJSON_CreateObject();
     cJSON_AddStringToObject(response, "stream_name", stream_name);
-    add_camera_policy(response, config.retention_days, config.max_storage_bytes);
+    add_camera_policy(response, config.configured_days, config.max_storage_bytes);
     cJSON_AddStringToObject(response, "message", "Retention config updated successfully");
 
     char *json_str = cJSON_PrintUnformatted(response);

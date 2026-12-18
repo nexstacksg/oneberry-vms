@@ -1,4 +1,7 @@
 import { formatQuotaGiB, quotaBytes } from '../../../../utils/recording-quota.js';
+import { cameraSchedule, sameSchedule, scheduleFields, SCHEDULE_PRESETS } from '../../../../utils/recording-schedule.js';
+import { quotaLowered } from '../../../../utils/recording-policy.js';
+import { previewRecordingPolicy } from '../../recording/RecordingImpact.jsx';
 import { useRef, useState } from 'preact/hooks';
 import { fetchJSON, useQueryClient } from '../../../../query-client.js';
 import { useI18n } from '../../../../i18n.js';
@@ -15,6 +18,13 @@ function buildStreamFormState(stream, motion, {
     name,
     // The saved name, so an edit can tell whether the camera is being renamed
     originalName: stream.name || '',
+    // The saved policy, so an edit sends only a changed schedule and asks
+    // before shortening retention or lowering the limit
+    savedPolicy: {
+      retentionDays: stream.retention_days ?? -1,
+      quota: stream.max_storage_bytes || '0',
+      schedule: cameraSchedule(stream),
+    },
     profiles: resetVideo ? undefined : stream.profiles,
     protocol: (stream.protocol != null ? stream.protocol : 0).toString(),
     priority: (stream.priority != null ? stream.priority : 5).toString(),
@@ -54,21 +64,11 @@ function buildStreamFormState(stream, motion, {
     detectionObjectFilterList: stream.detection_object_filter_list || '',
     retentionDays: stream.retention_days ?? -1,
     maxStorageGiB: formatQuotaGiB(stream.max_storage_bytes),
-    recordOnSchedule: stream.record_on_schedule || false,
-    recordingSchedule: (Array.isArray(stream.recording_schedule) && stream.recording_schedule.length === 168)
-      ? stream.recording_schedule
-      : Array(168).fill(true),
+    recordingSchedule: cameraSchedule(stream),
     tags: stream.tags || '',
     motionTriggerSource: resetVideo ? '' : (stream.motion_trigger_source || '')
   };
 }
-
-const normalizeRecordingSchedule = (recordingSchedule) => {
-  if (Array.isArray(recordingSchedule) && recordingSchedule.length === 168) {
-    return recordingSchedule;
-  }
-  return Array(168).fill(true);
-};
 
 // What identifies one test: the URL plus anything that changes how it connects.
 // A result is only shown while these still match, so editing the URL clears it.
@@ -136,8 +136,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     retentionDays: -1,
     maxStorageGiB: '0',
     // Recording schedule
-    recordOnSchedule: false,
-    recordingSchedule: Array(168).fill(true),
+    recordingSchedule: SCHEDULE_PRESETS[0].hours,
     // Tags
     tags: '',
     // Cross-stream motion trigger: name of another stream whose ONVIF motion
@@ -151,6 +150,9 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
   const [newCameraFolderId, setNewCameraFolderId] = useState('');
   const probeAbortRef = useRef(null);
   const [isCloning, setIsCloning] = useState(false);
+  // A policy change waiting on the user's answer: {impact, lowered, streamData}
+  const [policyReview, setPolicyReview] = useState(null);
+  const [isCheckingPolicy, setIsCheckingPolicy] = useState(false);
 
   // Handle form submission
   const saveMotion = (motionUrl, timeout) => {
@@ -171,7 +173,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     });
   };
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
 
     // Prepare stream data for API
@@ -214,9 +216,9 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       // Retention policy settings
       retention_days: currentStream.retentionDays === '' ? null : Number(currentStream.retentionDays),
       max_storage_bytes: quotaBytes(currentStream.maxStorageGiB),
-      // Recording schedule
-      record_on_schedule: !!currentStream.recordOnSchedule,
-      recording_schedule: normalizeRecordingSchedule(currentStream.recordingSchedule),
+      // Recording schedule: an untouched one is left as it was saved
+      ...(isEditing && sameSchedule(currentStream.savedPolicy.schedule, currentStream.recordingSchedule)
+        ? {} : scheduleFields(currentStream.recordingSchedule)),
       // Tags
       tags: currentStream.tags || '',
       // Cross-stream motion trigger source
@@ -228,6 +230,43 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       streamData.is_deleted = false;
     }
 
+    // A new camera has no footage to lose
+    const saved = currentStream.savedPolicy;
+    const daysChanged = !isEditing || streamData.retention_days !== saved.retentionDays;
+    const quotaChanged = !isEditing || streamData.max_storage_bytes !== saved.quota;
+    if (!daysChanged) delete streamData.retention_days;
+    if (!quotaChanged) delete streamData.max_storage_bytes;
+    if (isEditing && (daysChanged || quotaChanged)) {
+      setIsCheckingPolicy(true);
+      try {
+        const impact = await previewRecordingPolicy({
+          retention_days: streamData.retention_days,
+          max_storage_bytes: streamData.max_storage_bytes,
+          enabled: !!streamData.enabled,
+          record: !!streamData.record,
+          detection_based_recording: !!streamData.detection_based_recording,
+        }, currentStream.originalName);
+        const lowered = quotaChanged && quotaLowered(saved.quota, streamData.max_storage_bytes);
+        if (impact.retention_reduced || lowered) {
+          setPolicyReview({ impact, lowered, streamData });
+          return;
+        }
+      } catch (error) {
+        showStatusMessage(t('recording.previewFailed', { message: error.message }), 'error', 6000);
+        return;
+      } finally {
+        setIsCheckingPolicy(false);
+      }
+    }
+    submitStream(streamData);
+  };
+
+  const confirmPolicyReview = () => {
+    const { impact, streamData } = policyReview;
+    submitStream(impact.retention_reduced ? { ...streamData, confirm_retention_reduction: true } : streamData);
+  };
+
+  const submitStream = (streamData) => {
     // Use mutation to save stream and then handle motion config if applicable
     const savedStreamName = streamData.name;
     saveStream({
@@ -259,7 +298,8 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
         // Ensure both list and details are refreshed after save
         await queryClient.invalidateQueries({ queryKey: ['stream-full', savedStreamName] });
         queryClient.invalidateQueries({ queryKey: ['streams'] });
-      }
+      },
+      onSettled: () => setPolicyReview(null)
     });
   };
 
@@ -426,6 +466,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
   const closeModal = () => {
     resetUrlProbe();
     setNewCameraFolderId('');
+    setPolicyReview(null);
     setModalVisible(false);
     setIsEditing(false);
     setIsCloning(false);
@@ -509,6 +550,10 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       onDisplayAspectRatioChange: setDisplayAspectRatio,
       onTestMotion: triggerTestMotionEvent,
       onSave: handleSubmit,
+      isCheckingPolicy,
+      policyReview,
+      onPolicyConfirm: confirmPolicyReview,
+      onPolicyCancel: () => setPolicyReview(null),
       onClose: closeModal,
       onRefreshModels: loadDetectionModels
     }

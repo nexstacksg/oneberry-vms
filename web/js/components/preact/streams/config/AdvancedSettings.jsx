@@ -1,12 +1,26 @@
 import { useI18n } from '../../../../i18n.js';
 import { SettingsSection } from './SettingsSection.jsx';
+import { primaryAccentStyle } from './styles.js';
 
 export function AdvancedSettings({ currentStream, onInputChange }) {
   const { t } = useI18n();
 
   return (
-    <SettingsSection title={t('streamsConfig.processingSettings')}>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <SettingsSection title={t('streamsConfig.liveAudio')}>
+      <label className="flex w-fit cursor-pointer items-center gap-2">
+        <input
+          type="checkbox"
+          id="stream-backchannel-enabled"
+          name="backchannelEnabled"
+          className="checkbox checkbox-sm"
+          style={primaryAccentStyle}
+          checked={currentStream.backchannelEnabled}
+          onChange={onInputChange}
+        />
+        <span className="text-sm font-medium">{t('streamsConfig.twoWayAudio')}</span>
+      </label>
+      <p className="text-xs text-muted-foreground">{t('streamsConfig.liveAudioHelp')}</p>
+      <div>
         {/* Hidden for this version: stream priority is saved but never used */}
         {
         // <div>

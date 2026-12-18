@@ -1,6 +1,6 @@
 # Local recording and storage policy
 
-Decision record · 17 December 2026 · Section 0 reviewed 18 December 2026 · [Phase 1 verified](SECTION-1.md) · [Phase 2 verified](SECTION-2.md)
+Decision record · 17 December 2026 · Section 0 reviewed 18 December 2026 · [Phase 1 verified](SECTION-1.md) · [Phase 2 verified](SECTION-2.md) · [Phase 3 verified](SECTION-3.md)
 
 [Implementation checklist and acceptance tests](TASKS.md) · [Development and testing](TESTING.md)
 

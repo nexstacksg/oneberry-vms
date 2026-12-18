@@ -17,9 +17,10 @@ int get_stream_storage_usage(const char *stream_name, uint64_t *size_bytes);
 
 // Structure
 typedef struct {
-    int retention_days;              // -1 global, 0 unlimited, >0 days
-    int detection_retention_days;    // -1 global, 0 unlimited, >0 days
-    uint64_t max_storage_mb;        // Storage quota (0 = unlimited)
+    int retention_days;              // Days in force: 0 no expiry, >0 days
+    int detection_retention_days;    // Same as retention_days
+    int configured_days;             // Stored value: -1 server default, 0 no expiry, >0 days
+    uint64_t max_storage_bytes;      // Camera limit (0 = no limit)
 } stream_retention_config_t;
 ```
 
@@ -48,19 +49,18 @@ int apply_retention_policy(void);
 
 #### Update Stream Retention Settings
 ```http
-PATCH /api/streams/:name
+PUT /api/streams/:name
 Content-Type: application/json
 
 {
   "retention_days": 30,
-  "detection_retention_days": 90,
-  "max_storage_mb": 10240
+  "max_storage_bytes": "10737418240"
 }
 
 Response: 200 OK
 {
   "success": true,
-  "message": "Stream updated successfully"
+  "message": "Stream update request accepted and processing"
 }
 ```
 
@@ -73,8 +73,7 @@ Response: 200 OK
   "name": "camera1",
   "url": "rtsp://...",
   "retention_days": 30,
-  "detection_retention_days": 90,
-  "max_storage_mb": 10240,
+  "max_storage_bytes": "10737418240",
   ...
 }
 ```
@@ -197,8 +196,7 @@ WHERE stream_name = ?
 ```json
 {
   "retention_days": 90,
-  "detection_retention_days": 365,
-  "max_storage_mb": 102400
+  "max_storage_bytes": "107374182400"
 }
 ```
 
@@ -206,21 +204,20 @@ WHERE stream_name = ?
 ```json
 {
   "retention_days": 7,
-  "detection_retention_days": 30,
-  "max_storage_mb": 10240
+  "max_storage_bytes": "10737418240"
 }
 ```
 
-### Example 3: Archive Camera (Unlimited)
+### Example 3: Archive Camera (No Expiry)
 ```json
 {
   "retention_days": 0,
-  "detection_retention_days": 0,
-  "max_storage_mb": 0
+  "max_storage_bytes": "0"
 }
 ```
-`-1` inherits the live global setting, `0` means unlimited retention, and a
-positive number sets a per-stream day limit. New streams default to `-1`.
+`-1` uses the server default, `0` keeps footage until it is deleted, and a
+positive number sets a per-camera day limit. New cameras default to `-1`. Shorter
+retention needs `"confirm_retention_reduction": true`; see [API.md](API.md).
 
 ## Error Codes
 
@@ -230,4 +227,5 @@ positive number sets a per-stream day limit. New streams default to `-1`.
 | 400 | Invalid parameters |
 | 403 | Permission denied |
 | 404 | Recording/Stream not found |
+| 409 | Shorter retention was not confirmed |
 | 500 | Internal server error |

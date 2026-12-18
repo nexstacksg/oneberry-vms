@@ -546,6 +546,12 @@ static void send_stream_statuses(http_response_t *res, const user_t *user,
         cJSON_AddStringToObject(item, "camera_uuid", row->camera_uuid);
         cJSON_AddStringToObject(item, "status", table_status(health));
         add_profile_metadata(item, row->profiles, row->profile_count);
+        stream_config_t recording = {
+            .enabled = !row->disabled, .record = row->record, .record_on_schedule = row->scheduled
+        };
+        memcpy(recording.camera_uuid, row->camera_uuid, sizeof(recording.camera_uuid));
+        memcpy(recording.recording_schedule, row->schedule, sizeof(recording.recording_schedule));
+        recording_status_json(item, &recording);
     }
     encoded = cJSON_PrintUnformatted(result);
 done:

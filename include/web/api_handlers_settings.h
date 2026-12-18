@@ -22,6 +22,10 @@ void handle_get_client_config(const http_request_t *request,
  */
 void handle_post_settings(const http_request_t *request, http_response_t *response);
 
+/** Why a path cannot be the recording location, or NULL: invalid, not_found,
+ *  not_writable, wrong_volume or no_space. */
+const char *recording_path_problem(const char *path, int reserve_pct, int segment_seconds);
+
 /**
  * Oneberry manual building/area catalog and Live View sidebar layouts.
  *

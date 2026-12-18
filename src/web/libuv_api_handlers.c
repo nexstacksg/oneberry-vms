@@ -53,6 +53,7 @@
 #include "web/api_handlers_metrics.h"
 #include "web/api_handlers_motion.h"
 #include "web/api_handlers_recording_control.h"
+#include "web/api_handlers_recording_preview.h"
 #include "web/api_handlers_locations.h"
 #include "web/api_handlers_camera_tags.h"
 #include "web/api_handlers_fleet.h"
@@ -236,6 +237,8 @@ int register_all_libuv_handlers(http_server_handle_t server) {
     // Stream Retention API
     http_server_register_handler(server, "/api/streams/#/retention", "GET", handle_get_stream_retention);
     http_server_register_handler(server, "/api/streams/#/retention", "PUT", handle_put_stream_retention);
+    http_server_register_handler(server, "/api/streams/#/retention/preview", "POST",
+                                 handle_post_stream_retention_preview);
     http_server_register_handler(server, "/api/streams/#/detection-engines", "GET",
                                  handle_get_detection_engines);
     http_server_register_handler(server, "/api/streams/#/detection-engines", "PUT",
@@ -277,6 +280,8 @@ int register_all_libuv_handlers(http_server_handle_t server) {
     http_server_register_handler(server, "/api/client-config", "GET",
                                  handle_get_client_config);
     http_server_register_handler(server, "/api/settings", "POST", handle_post_settings);
+    http_server_register_handler(server, "/api/settings/recording/preview", "POST",
+                                 handle_post_recording_settings_preview);
     // Oneberry building/area catalog and Live View sidebar layouts (web UI)
     http_server_register_handler(server, "/api/locations", "GET", handle_get_location_catalog);
     http_server_register_handler(server, "/api/locations", "PUT", handle_put_location_catalog);

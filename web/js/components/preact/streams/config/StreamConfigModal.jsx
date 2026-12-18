@@ -6,6 +6,8 @@
 
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { ZoneEditor } from '../ZoneEditor.jsx';
+import { cameraPolicyError } from '../../../../utils/recording-policy.js';
+import { RecordingImpactDialog } from '../../recording/RecordingImpact.jsx';
 import { useI18n } from '../../../../i18n.js';
 import { showStatusMessage } from '../../ToastContainer.jsx';
 import { Button, Dialog, DialogBody, DialogFooter, EmptyState, Tabs } from '../../../ui/index.js';
@@ -38,6 +40,10 @@ export function StreamConfigModal({
   onSave,
   onClose,
   isSaving = false,
+  isCheckingPolicy = false,
+  policyReview = null,
+  onPolicyConfirm,
+  onPolicyCancel,
   onRefreshModels,
   hideCredentials = false,
   streams = [],
@@ -137,9 +143,17 @@ export function StreamConfigModal({
   };
 
   const handleSave = (event) => {
-    if (isSaving) return;
+    if (isSaving || isCheckingPolicy) return;
     // Show the required fields when one is missing; saving reports the error
     if (!String(currentStream.name || '').trim() || !String(currentStream.url || '').trim()) setTab('general');
+    else {
+      const problem = cameraPolicyError(currentStream);
+      if (problem) {
+        setTab('recording');
+        showStatusMessage(t(problem), 'error', 6000);
+        return;
+      }
+    }
     onSave(event);
   };
 
@@ -181,7 +195,7 @@ export function StreamConfigModal({
           )}
 
           {tab === 'recording' && (
-            <RecordingSettings currentStream={currentStream} onInputChange={onInputChange} />
+            <RecordingSettings isEditing={isEditing} currentStream={currentStream} onInputChange={onInputChange} />
           )}
 
           {/* Deferred for this version: detection UI hidden, backend kept */}
@@ -231,11 +245,15 @@ export function StreamConfigModal({
 
         <DialogFooter>
           <Button id="stream-cancel-btn" onClick={onClose} disabled={isSaving}>{t('common.cancel')}</Button>
-          <Button id="stream-save-btn" variant="primary" onClick={handleSave} loading={isSaving} disabled={isSaving}>
+          <Button id="stream-save-btn" variant="primary" onClick={handleSave} loading={isSaving || isCheckingPolicy} disabled={isSaving || isCheckingPolicy}>
             {isEditing ? t('streamsConfig.updateStream') : t('streams.addStream')}
           </Button>
         </DialogFooter>
       </Dialog>
+
+      {policyReview && (
+        <RecordingImpactDialog {...policyReview} busy={isSaving} onConfirm={onPolicyConfirm} onClose={onPolicyCancel} />
+      )}
 
       {/* After the settings window, so it is drawn on top */}
       {showZoneEditor && (

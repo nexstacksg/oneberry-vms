@@ -52,6 +52,13 @@
 #include "web/api_handlers_camera_display.h"
 #include "utils/yaml_validate.h"
 
+#define EMPTY_SCHEDULE "Select at least one hour in the recording schedule, or turn recording off"
+
+static bool records_nothing(const stream_config_t *config) {
+    return config->record && config->record_on_schedule &&
+           !memchr(config->recording_schedule, 1, sizeof(config->recording_schedule));
+}
+
 static bool check_stream_write_access(const http_request_t *req,
                                       http_response_t *res,
                                       stream_config_t *config) {
@@ -101,6 +108,7 @@ typedef struct {
     bool non_dynamic_config_changed;           // Whether non-dynamic fields changed
     bool credentials_changed;                  // Whether ONVIF credentials changed
     bool recording_quality_changed;            // Whether recording source quality changed
+    bool write_retention_days, write_quota, retention_confirmed;
     bool retention_policy_changed;             // Whether retention/quota policy changed
     bool go2rtc_override_changed;              // Whether go2rtc_source_override changed
     bool sub_stream_changed;                   // Whether sub_stream_url changed
@@ -284,10 +292,18 @@ static void put_stream_worker_locked(put_stream_task_t *task) {
     // is preserved.
 
     // Update stream configuration in database first
-    if (update_stream_config(task->stream_id, &task->config) != 0) {
+    if (update_stream_config_policy(task->stream_id, &task->config,
+            task->write_retention_days, task->write_quota, task->retention_confirmed) != 0) {
         log_error("Failed to update stream configuration in database for %s", task->stream_id);
         put_stream_task_free(task);
         return;
+    }
+
+    stream_retention_config_t current_policy;
+    if (!get_stream_retention_config(task->stream_id, &current_policy)) {
+        task->config.retention_days = current_policy.configured_days;
+        task->config.detection_retention_days = current_policy.configured_days;
+        task->config.max_storage_bytes = current_policy.max_storage_bytes;
     }
 
     // Keep the runtime stream state aligned with manually selected video parameters.
@@ -1125,6 +1141,11 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
                 config.recording_schedule[j] = (item && cJSON_IsTrue(item)) ? 1 : 0;
             }
         }
+    }
+    if (records_nothing(&config)) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, EMPTY_SCHEDULE);
+        return;
     }
 
     cJSON *detection_record_on_schedule =
@@ -1982,6 +2003,13 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         http_response_set_json_error(res, 400, "Invalid camera policy. Use retention_days and decimal string max_storage_bytes. Segment duration is system-wide.");
         return;
     }
+    if (!retention_confirmed(stream_json,
+            effective_retention_days(previous_days, g_config.retention_days),
+            effective_retention_days(config.retention_days, g_config.retention_days))) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 409, RETENTION_UNCONFIRMED);
+        return;
+    }
     if (previous_days != config.retention_days || previous_bytes != config.max_storage_bytes) {
         config_changed = true;
         retention_policy_changed = true;
@@ -2113,6 +2141,11 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
                 log_info("Recording schedule updated for stream %s", config.name);
             }
         }
+    }
+    if ((record || record_on_schedule || recording_schedule) && records_nothing(&config)) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, EMPTY_SCHEDULE);
+        return;
     }
 
     cJSON *detection_record_on_schedule =
@@ -2486,7 +2519,9 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
         }
     }
 
-    // Clean up JSON
+    bool write_days = cJSON_HasObjectItem(stream_json, "retention_days");
+    bool write_quota = cJSON_HasObjectItem(stream_json, "max_storage_bytes");
+    bool confirmed = cJSON_IsTrue(cJSON_GetObjectItem(stream_json, "confirm_retention_reduction"));
     cJSON_Delete(stream_json);
 
     // Check if stream is running - we'll need this information for detection settings changes
@@ -2532,7 +2567,10 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     task->non_dynamic_config_changed = non_dynamic_config_changed;
     task->credentials_changed = credentials_changed;
     task->recording_quality_changed = recording_quality_changed;
-    task->retention_policy_changed = retention_policy_changed;
+    task->write_retention_days = write_days;
+    task->write_quota = write_quota;
+    task->retention_confirmed = confirmed;
+    task->retention_policy_changed = retention_policy_changed || write_days || write_quota;
     task->go2rtc_override_changed = go2rtc_override_changed;
     task->sub_stream_changed = sub_stream_changed;
     task->publish_changed = publish_changed;

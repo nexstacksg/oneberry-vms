@@ -2,7 +2,7 @@
 
 [Executive decisions, scope and defaults](README.md) · 17 December 2026 · [Development and testing](TESTING.md)
 
-See [section 0 findings](SECTION-0.md), [phase 1 verification](SECTION-1.md) and [phase 2 verification](SECTION-2.md). Phase 3 is next. Complete phases in order. Each item has a stable ID for issue tracking. Record test evidence before checking an item. Use isolated databases, disposable recordings and simulated disk conditions. Never exercise cleanup against a live archive.
+See [section 0 findings](SECTION-0.md), [phase 1](SECTION-1.md), [phase 2](SECTION-2.md) and [phase 3 verification](SECTION-3.md). Phase 4 is next. Complete phases in order. Each item has a stable ID for issue tracking. Record test evidence before checking an item. Use isolated databases, disposable recordings and simulated disk conditions. Never exercise cleanup against a live archive.
 
 ## 0 · Verify risks and settle fresh-install rules
 
@@ -32,12 +32,12 @@ See [section 0 findings](SECTION-0.md), [phase 1 verification](SECTION-1.md) and
 
 ## 3 · System Settings and camera workflow
 
-- [ ] UI01 — Add local path validation, usage breakdown, default retention, server quota, reserve, warnings and segment duration to System Settings. Restrict writes to authorised settings users. Align setup wizard, labels, units, localisation and API documentation.
-- [ ] UI02 — Preview affected cameras and eligible footage before reducing retention. Distinguish quota reductions from expiry changes. Warn when estimated capacity cannot sustain retention or indefinite retention may require manual intervention.
-- [ ] UI03 — Remove camera duration controls and payload defaults from add, edit and clone. Keep relevant Advanced video settings. Show effective retention, individual quota, recording source and audio on Recording.
-- [ ] UI04 — Replace nested recording switches with one enable switch and weekly editor. Default Add and Clone to recording off. Keep the schedule separate from the switch. Use the preset table in README.md. Preserve existing full-week, partial and disabled schedules when opening, saving and cloning. Keep Continuous and Scheduled list indicators accurate.
-- [ ] UI05 — Implement exact preset matching, Custom, Clear, accessible cell input, recorder timezone and weekly totals. Validate empty enabled schedules even when saving from another tab.
-- [ ] UI06 — Show recording state and actionable pause reasons on camera cards, tables and storage health. Show recording gaps and recovery separately from connectivity.
+- [x] UI01 — Add local path validation, usage breakdown, default retention, server quota, reserve, warnings and segment duration to System Settings. Restrict writes to authorised settings users. Align setup wizard, labels, units, localisation and API documentation.
+- [x] UI02 — Preview affected cameras and eligible footage before reducing retention. Distinguish quota reductions from expiry changes. Warn when estimated capacity cannot sustain retention or indefinite retention may require manual intervention.
+- [x] UI03 — Remove camera duration controls and payload defaults from add, edit and clone. Keep relevant Advanced video settings. Show effective retention, individual quota, recording source and audio on Recording.
+- [x] UI04 — Replace nested recording switches with one enable switch and weekly editor. Default Add and Clone to recording off. Keep the schedule separate from the switch. Use the preset table in README.md. Preserve existing full-week, partial and disabled schedules when opening, saving and cloning. Keep Continuous and Scheduled list indicators accurate.
+- [x] UI05 — Implement exact preset matching, Custom, Clear, accessible cell input, recorder timezone and weekly totals. Validate empty enabled schedules even when saving from another tab.
+- [x] UI06 — Show recording state and actionable pause reasons on camera cards, tables and storage health. Show recording gaps and recovery separately from connectivity.
 
 ## 4 · Release gates
 

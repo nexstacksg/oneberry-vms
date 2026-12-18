@@ -43,13 +43,12 @@ syslog_facility = LOG_USER  ; Syslog facility
 path = /var/lib/lightnvr/data/recordings
 max_size = 0  ; 0 means unlimited, otherwise bytes
 retention_days = 30
-auto_delete_oldest = true
 
 ; New recording format options
 record_mp4_directly = false
 mp4_path = /var/lib/lightnvr/data/recordings/mp4
 mp4_directory_format = year_month_day
-mp4_segment_duration = 900
+mp4_segment_duration = 60
 mp4_retention_days = 30
 
 [database]
@@ -230,31 +229,29 @@ On traditional syslog systems, logs will appear in `/var/log/syslog` or `/var/lo
 path = /var/lib/lightnvr/data/recordings
 max_size = 0  ; 0 means unlimited, otherwise bytes
 retention_days = 30
-auto_delete_oldest = true
 record_mp4_directly = false
 mp4_path = /var/lib/lightnvr/data/recordings/mp4
 mp4_directory_format = year_month_day
-mp4_segment_duration = 900
+mp4_segment_duration = 60
 mp4_retention_days = 30
 ```
 
 - `path`: Directory where recordings are stored
-- `max_size`: Maximum storage size in bytes (0 means unlimited)
-- `retention_days`: Number of days to keep recordings. Age-based retention
+- `max_size`: Limit for all recordings together, in bytes (0 means no limit). Recording pauses at the limit; footage is not deleted to make room.
+- `retention_days`: Number of days to keep recordings, 0 to 365 (default: 30; 0 keeps them until they are deleted). Age-based retention
   applies to every configured camera, enabled or disabled (deleting a camera
   from the UI without "permanent" only disables it), and to recordings whose
   camera was permanently deleted; per-camera overrides still apply, and
   protected recordings are never expired by age.
-- `auto_delete_oldest`: Whether to automatically delete the oldest recordings when storage is full
 - `mp4_faststart`: Whether to rewrite each finished MP4 segment with its index (moov) at the front (default `true`). The rewrite re-reads and re-writes the whole segment, which roughly triples I/O on network storage (NFS/SMB) or a slow HDD; players that use HTTP range requests play either layout, so set `false` when recording to a NAS.
 - `record_mp4_directly`: Enable direct MP4 recording (instead of HLS-to-MP4 conversion)
 - `mp4_path`: Directory for direct MP4 recordings
 - `mp4_directory_format`: Recording folder layout: `flat`, `year_month` (`YYYY/MM`), or `year_month_day` (`YYYY/MM/DD`, default)
-- `mp4_segment_duration`: Duration of each MP4 segment in seconds
+- `mp4_segment_duration`: Duration of each recorded file in seconds, for all cameras (default: 60, range 60-3600)
 - `mp4_retention_days`: Number of days to keep MP4 recordings
 - `path_hls`: Separate directory for live HLS segments (default: empty, meaning under `path`). Useful for putting short-lived segments on tmpfs or a faster disk.
-- `min_free_pct`: Keep at least this percentage of the recording volume free; storage cleanup deletes recordings to restore it (default: 10, range 0-90, 0 disables the cap).
-- `pressure_warning_pct`, `pressure_critical_pct`, `pressure_emergency_pct`: Free-space percentages below which the storage pressure level becomes warning, critical and emergency (defaults: 20, 10, 5). They must decrease strictly from warning to emergency; invalid values reset all three to the defaults.
+- `min_free_pct`: Keep at least this percentage of the recording volume free; recording pauses when it is reached, and footage is not deleted to make room (default: 6, range 0-90, 0 disables the reserve).
+- `pressure_warning_pct`, `pressure_critical_pct`, `pressure_emergency_pct`: Free-space percentages below which the storage pressure level becomes warning, critical and emergency (defaults: 8, 4, 2). Warning must be above `min_free_pct`. They must decrease strictly from warning to emergency; invalid values reset all three to the defaults.
 - `generate_thumbnails`: Generate preview thumbnails for recordings (default: true)
 - `thumbnails_per_recording`: `1` or `3` thumbnails per recording (default: 3; any other value rounds to the nearer of the two)
 

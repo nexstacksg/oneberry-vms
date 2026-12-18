@@ -724,6 +724,7 @@ message(STATUS "Building Unity unit tests (Layer 1 + Layer 2 + Layer 3)")
 add_layer3_test(test_recording_export_io CI_UNIT CI_SANITIZER)
 target_link_options(test_recording_export_io PRIVATE
     "-Wl,--wrap=get_recording_metadata_by_id" "-Wl,--wrap=storage_source_resolve")
+add_layer3_test(test_api_handlers_recording_preview CI_UNIT CI_SANITIZER)
 add_layer3_test(test_recording_capacity CI_UNIT CI_SANITIZER)
 target_link_options(test_recording_capacity PRIVATE "-Wl,--wrap=write" "-Wl,--wrap=statvfs" "-Wl,--wrap=time")
 add_layer3_test(test_recording_file CI_UNIT CI_SANITIZER)

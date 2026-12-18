@@ -633,7 +633,8 @@ int set_stream_privacy_mode(const char *name, bool privacy_mode) {
  * @param stream Updated stream configuration
  * @return 0 on success, non-zero on failure
  */
-int update_stream_config(const char *name, const stream_config_t *stream) {
+int update_stream_config_policy(const char *name, const stream_config_t *stream,
+                                bool write_days, bool write_quota, bool confirmed) {
     int rc;
     sqlite3_stmt *stmt;
 
@@ -668,7 +669,7 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
                       "detection_interval = ?, pre_detection_buffer = ?, post_detection_buffer = ?, "
                       "detection_api_url = ?, detection_object_filter = ?, detection_object_filter_list = ?, "
                       "protocol = ?, is_onvif = ?, record_audio = ?, "
-                      "backchannel_enabled = ?, retention_days = ?, detection_retention_days = ?, max_storage_bytes = ?, "
+                      "backchannel_enabled = ?, retention_days = COALESCE(?,retention_days), detection_retention_days = COALESCE(?,detection_retention_days), max_storage_bytes = COALESCE(?,max_storage_bytes), "
                       "tier_critical_multiplier = ?, tier_important_multiplier = ?, tier_ephemeral_multiplier = ?, storage_priority = ?, "
                       "ptz_enabled = ?, ptz_max_x = ?, ptz_max_y = ?, ptz_max_z = ?, ptz_has_home = ?, "
                       "onvif_username = ?, onvif_password = ?, onvif_profile = ?, onvif_port = ?, "
@@ -681,7 +682,9 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
                       "observation_evidence_enabled = ?, observation_labels = ?, "
                       "observation_max_age_days = ?, observation_max_bytes = ?, "
                       "secondary_url = ?, recording_quality = ? "
-                      "WHERE name = ?;";
+                      "WHERE name = ? AND (?63 OR ?25 IS NULL OR camera_retention_days(?25)=0 "
+                      "OR (camera_retention_days(retention_days)>0 AND "
+                      "camera_retention_days(?25)>=camera_retention_days(retention_days)));";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -729,9 +732,12 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
     sqlite3_bind_int(stmt, 24, stream->backchannel_enabled ? 1 : 0);
 
     // Bind retention policy parameters
-    sqlite3_bind_int(stmt, 25, stream->retention_days);
-    sqlite3_bind_int(stmt, 26, stream->detection_retention_days);
-    bind_quota(stmt, 27, stream->max_storage_bytes);
+    if (write_days) {
+        sqlite3_bind_int(stmt, 25, stream->retention_days);
+        sqlite3_bind_int(stmt, 26, stream->retention_days);
+    }
+    if (write_quota) bind_quota(stmt, 27, stream->max_storage_bytes);
+    sqlite3_bind_int(stmt, 63, confirmed);
 
     // Bind tier multiplier parameters
     sqlite3_bind_double(stmt, 28, stream->tier_critical_multiplier);
@@ -798,8 +804,8 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
 
     // Execute statement
     rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-        log_error("Failed to update stream configuration: %s", sqlite3_errmsg(db));
+    if (rc != SQLITE_DONE || sqlite3_changes(db) == 0) {
+        log_error("Stream update failed or its retention confirmation is no longer valid: %s", sqlite3_errmsg(db));
 
         // Finalize the prepared statement
         if (stmt) {
@@ -841,6 +847,10 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
     pthread_mutex_unlock(db_mutex);
 
     return 0;
+}
+
+int update_stream_config(const char *name, const stream_config_t *stream) {
+    return update_stream_config_policy(name, stream, true, true, true);
 }
 
 /**
@@ -1440,9 +1450,9 @@ int get_stream_config_by_uuid(const char *camera_uuid, stream_config_t *stream) 
  * @param max_count Maximum number of streams to return
  * @return Number of streams found, or -1 on error
  */
-static int get_all_stream_configs_on_connection(sqlite3 *db,
-                                                stream_config_t *streams,
-                                                int max_count) {
+int get_all_stream_configs_on_connection(sqlite3 *db,
+                                         stream_config_t *streams,
+                                         int max_count) {
     int rc;
     sqlite3_stmt *stmt;
     int count = 0;
@@ -1972,7 +1982,8 @@ int get_stream_retention_config(const char *stream_name, stream_retention_config
  * @param config Pointer to retention config structure with new values
  * @return 0 on success, non-zero on failure
  */
-int set_stream_retention_config(const char *stream_name, const stream_retention_config_t *config) {
+int set_stream_retention_config_checked(const char *stream_name, const stream_retention_config_t *config,
+                                        bool write_days, bool write_quota, bool confirmed) {
     int rc;
     sqlite3_stmt *stmt;
 
@@ -1991,8 +2002,12 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
 
     pthread_mutex_lock(db_mutex);
 
-    const char *sql = "UPDATE streams SET retention_days = ?, detection_retention_days = ?, "
-                      "max_storage_bytes = ? WHERE name = ?;";
+    const char *sql = "UPDATE streams SET retention_days = COALESCE(?,retention_days), "
+                      "detection_retention_days = COALESCE(?,detection_retention_days), "
+                      "max_storage_bytes = COALESCE(?,max_storage_bytes) WHERE name = ? "
+                      "AND (?5 OR ?1 IS NULL OR camera_retention_days(?1)=0 "
+                      "OR (camera_retention_days(retention_days)>0 AND "
+                      "camera_retention_days(?1)>=camera_retention_days(retention_days)));";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -2001,15 +2016,20 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
         return -1;
     }
 
-    sqlite3_bind_int(stmt, 1, config->retention_days);
-    sqlite3_bind_int(stmt, 2, config->retention_days);
-    bind_quota(stmt, 3, config->max_storage_bytes);
+    if (write_days) {
+        sqlite3_bind_int(stmt, 1, config->retention_days);
+        sqlite3_bind_int(stmt, 2, config->retention_days);
+    }
+    if (write_quota) bind_quota(stmt, 3, config->max_storage_bytes);
+    sqlite3_bind_int(stmt, 5, confirmed);
     sqlite3_bind_text(stmt, 4, stream_name, -1, SQLITE_STATIC);
 
     rc = sqlite3_step(stmt);
+    int changed = sqlite3_changes(db);
     sqlite3_finalize(stmt);
     pthread_mutex_unlock(db_mutex);
 
+    if (rc == SQLITE_DONE && !changed) return 1;
     if (rc != SQLITE_DONE) {
         log_error("Failed to update stream retention config: %s", sqlite3_errmsg(db));
         return -1;
@@ -2019,6 +2039,10 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
              stream_name, config->retention_days, (unsigned long long)config->max_storage_bytes);
 
     return 0;
+}
+
+int set_stream_retention_config(const char *stream_name, const stream_retention_config_t *config) {
+    return set_stream_retention_config_checked(stream_name, config, true, true, true);
 }
 
 /**

@@ -100,7 +100,6 @@
   "streamsConfig.streamName": "Nom du flux",
   "streamsConfig.streamUrl": "URL du flux",
   "settings.general": "Paramètres généraux",
-  "settings.storage": "Paramètres de stockage",
   "settings.webInterface": "Paramètres de l'interface Web",
   "settings.appearance": "Apparence",
   "settings.sessionAndDeviceManagement": "Gestion des sessions et des appareils",

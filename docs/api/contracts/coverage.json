@@ -744,6 +744,18 @@
       "canonical_path": "/api/streams/{name}/retention"
     },
     {
+      "method": "POST",
+      "route_pattern": "/api/streams/#/retention/preview",
+      "handler": "handle_post_stream_retention_preview",
+      "source": "src/web/libuv_api_handlers.c",
+      "line": 240,
+      "coverage": "local-recording-policy",
+      "classification": "protected-review-per-route",
+      "operation_id": "previewStreamRetention",
+      "eligibility": "camera",
+      "canonical_path": "/api/streams/{name}/retention/preview"
+    },
+    {
       "method": "GET",
       "route_pattern": "/api/streams/#/detection-engines",
       "handler": "handle_get_detection_engines",
@@ -1051,6 +1063,18 @@
       "classification": "protected-review-per-route",
       "operation_id": "updateSystemSettings",
       "canonical_path": "/api/settings"
+    },
+    {
+      "method": "POST",
+      "route_pattern": "/api/settings/recording/preview",
+      "handler": "handle_post_recording_settings_preview",
+      "source": "src/web/libuv_api_handlers.c",
+      "line": 283,
+      "coverage": "local-recording-policy",
+      "classification": "protected-review-per-route",
+      "operation_id": "previewServerRecordingPolicy",
+      "eligibility": "global",
+      "canonical_path": "/api/settings/recording/preview"
     },
     {
       "method": "POST",

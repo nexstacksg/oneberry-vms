@@ -2,6 +2,7 @@ import { memo } from 'preact/compat';
 import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
+import { RecordingState } from '../../recording/RecordingState.jsx';
 import { useI18n } from '../../../../i18n.js';
 
 // Memoised: the list passes stable handlers, so a card only redraws when its
@@ -20,22 +21,6 @@ export const StreamCard = memo(function StreamCard({
 }) {
   const { t } = useI18n();
   const { selectStream, toggleStreamExpand, getStreamStatusMeta } = handlers;
-  const getRecordingSummary = (stream) => {
-    if (!stream.record) { // was: !stream.record && !stream.detection_based_recording (detection deferred)
-      return t('common.disabled');
-    }
-
-    const parts = [];
-    if (stream.record) {
-      parts.push(stream.record_on_schedule ? t('streams.schedule') : t('streams.continuous'));
-    }
-    // Deferred for this version: detection UI hidden, backend kept
-    // if (stream.detection_based_recording) {
-    //   parts.push(t('streams.detection'));
-    // }
-    return parts.join(' + ') || t('common.enabled');
-  };
-
   const renderStreamDetailChips = (stream) => (
     <div className="grid gap-2 text-sm sm:grid-cols-2">
       <div className="rounded-md bg-muted/35 px-3 py-2">
@@ -132,7 +117,7 @@ export const StreamCard = memo(function StreamCard({
         <div className="grid gap-3 sm:grid-cols-2">
           <div>
             <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.recording')}</div>
-            <div className="mt-1 text-sm font-medium">{getRecordingSummary(stream)}</div>
+            <div className="mt-1 text-sm font-medium"><RecordingState stream={stream} detailed={isExpanded} /></div>
           </div>
           {/* Deferred for this version: detection UI hidden, backend kept */}
           {

@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <sqlite3.h>
 #include "core/config.h"
 
 /**
@@ -39,6 +40,9 @@ uint64_t add_stream_config(const stream_config_t *stream);
  * @return 0 on success, non-zero on failure
  */
 int update_stream_config(const char *name, const stream_config_t *stream);
+// Omitted recording policy fields are preserved; unconfirmed reductions fail at the write.
+int update_stream_config_policy(const char *name, const stream_config_t *stream,
+                                bool write_days, bool write_quota, bool confirmed);
 
 /**
  * Set a stream's privacy mode (the only writer of privacy_mode for an
@@ -105,6 +109,9 @@ int get_all_stream_configs(stream_config_t *streams, int max_count);
  * waiting for the application's writer mutex. Intended for HTTP inventory. */
 int get_all_stream_configs_readonly(stream_config_t *streams, int max_count);
 
+/* Read configurations using a caller-owned connection and transaction. */
+int get_all_stream_configs_on_connection(sqlite3 *db, stream_config_t *streams, int max_count);
+
 /**
  * Count the number of stream configurations in the database
  *
@@ -144,6 +151,8 @@ int get_stream_retention_config(const char *stream_name, stream_retention_config
  * @return 0 on success, non-zero on failure
  */
 int set_stream_retention_config(const char *stream_name, const stream_retention_config_t *config);
+int set_stream_retention_config_checked(const char *stream_name, const stream_retention_config_t *config,
+                                        bool write_days, bool write_quota, bool confirmed);
 
 /**
  * Get all stream names for retention policy processing

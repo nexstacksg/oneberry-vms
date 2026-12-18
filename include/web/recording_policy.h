@@ -20,6 +20,19 @@ static inline void add_camera_policy(cJSON *object, int days, uint64_t bytes) {
     add_quota_bytes(object, bytes);
 }
 
+static inline bool retention_shortened(int from, int to) {
+    return to != RETENTION_FOREVER && (from == RETENTION_FOREVER || to < from);
+}
+
+// Shorter retention can expire saved footage at the next cleanup, so a client
+// must show the preview and say so. Takes effective days.
+static inline bool retention_confirmed(const cJSON *object, int from, int to) {
+    return !retention_shortened(from, to) ||
+           cJSON_IsTrue(cJSON_GetObjectItem(object, "confirm_retention_reduction"));
+}
+
+#define RETENTION_UNCONFIRMED "Shorter retention can delete saved recordings. Review the preview and send confirm_retention_reduction"
+
 // All arguments are in/out. Omitted fields preserve the stored raw values.
 static inline bool parse_recording_policy(cJSON *object, int *days, uint64_t *bytes,
                                           int *system_seconds) {

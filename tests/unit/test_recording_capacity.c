@@ -76,6 +76,10 @@ static void test_independent_limits_and_inflight_bytes(void) {
     expect_status("small", "camera_limit");
     g_config.max_storage_size = 10 * 1024 * 1024;
     TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&a, first, "a", 60));
+    stream_config_t config;
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("b", &config));
+    TEST_ASSERT_EQUAL_STRING("server_limit", recording_quota_pause_estimate(
+        config.camera_uuid, 0, g_config.max_storage_size, 0, 0, 60));
     TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&b, second, "b", 60));
     expect_status("b", "server_limit");
     TEST_ASSERT_EQUAL_INT(-1, access(second, F_OK));
@@ -216,6 +220,55 @@ static void test_write_failure_and_recovery_events(void) {
     TEST_ASSERT_EQUAL_INT(recoveries + 1, events("recovered"));
 }
 
+// Every interruption keeps its first cause, and is closed by what ended it.
+static void test_gap_history(void) {
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(get_db_handle(), "DELETE FROM recording_events;"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,100,'paused','camera_limit',100,0,90 FROM streams WHERE name='a';"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,150,'paused','disk_full',100,0,90 FROM streams WHERE name='a';"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,200,'recovered','',100,200,200 FROM streams WHERE name='a';"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,300,'paused','server_limit',300,0,290 FROM streams WHERE name='b';"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,400,'idle','',300,400,290 FROM streams WHERE name='b';"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,50,'paused','write_failed',50,0,40 FROM streams WHERE name='small';"
+        "INSERT INTO recording_events SELECT NULL,camera_uuid,60,'paused','disk_full',50,0,40 FROM streams WHERE name='small';",
+        NULL, NULL, NULL));
+    cJSON *gaps = cJSON_CreateArray();
+    TEST_ASSERT_EQUAL_INT(0, recording_gaps_json(gaps, 10));
+    char *text = cJSON_PrintUnformatted(gaps);
+    TEST_ASSERT_EQUAL_STRING(
+        "[{\"camera\":\"small\",\"started_at\":50,\"ended_at\":0,\"reason\":\"disk_full\",\"recovered\":false},"
+        "{\"camera\":\"b\",\"started_at\":300,\"ended_at\":400,\"reason\":\"server_limit\",\"recovered\":false},"
+        "{\"camera\":\"a\",\"started_at\":100,\"ended_at\":200,\"reason\":\"camera_limit\",\"recovered\":true}]", text);
+    free(text);
+    cJSON_Delete(gaps);
+}
+
+static void test_path_check_does_not_claim_the_volume(void) {
+    char path[160], old[180];
+    snprintf(path, sizeof(path), "%s-candidate", root);
+    snprintf(old, sizeof(old), "%s-old", path);
+    TEST_ASSERT_EQUAL_STRING("not_found", recording_volume_check(path, 6, 60));
+    TEST_ASSERT_EQUAL_INT(0, mkdir(path, 0700));
+    TEST_ASSERT_NULL(recording_volume_check(path, 6, 60));
+    // A different directory at the same path, as when its drive is mounted.
+    TEST_ASSERT_EQUAL_INT(0, rename(path, old));
+    TEST_ASSERT_EQUAL_INT(0, mkdir(path, 0700));
+    TEST_ASSERT_NULL(recording_volume_check(path, 6, 60));
+    TEST_ASSERT_TRUE(recording_volume_valid(path, true));
+    TEST_ASSERT_EQUAL_INT(0, rmdir(path));
+    TEST_ASSERT_EQUAL_INT(0, rename(old, path));
+    TEST_ASSERT_EQUAL_STRING("wrong_volume", recording_volume_check(path, 6, 60));
+    TEST_ASSERT_EQUAL_INT(0, chmod(path, 0500));
+    TEST_ASSERT_EQUAL_STRING("not_writable", recording_volume_check(path, 6, 60));
+    TEST_ASSERT_EQUAL_INT(0, rmdir(path));
+}
+
+static void test_path_check_uses_draft_policy(void) {
+    free_pct = 8;
+    TEST_ASSERT_NULL(recording_volume_check(root, 6, 60));
+    TEST_ASSERT_EQUAL_STRING("no_space", recording_volume_check(root, 7, 60));
+    TEST_ASSERT_EQUAL_STRING("no_space", recording_volume_check(root, 6, 3600));
+}
+
 static void test_missing_and_replaced_directory(void) {
     char old[128];
     snprintf(old, sizeof(old), "%s-old", root);
@@ -258,6 +311,9 @@ int main(void) {
     RUN_TEST(test_write_failure_and_recovery_events);
     RUN_TEST(test_concurrent_admission);
     RUN_TEST(test_missing_and_replaced_directory);
+    RUN_TEST(test_path_check_does_not_claim_the_volume);
+    RUN_TEST(test_path_check_uses_draft_policy);
+    RUN_TEST(test_gap_history);
     int result = UNITY_END();
     shutdown_database();
     unlink(db);

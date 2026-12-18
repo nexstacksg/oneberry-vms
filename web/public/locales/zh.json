@@ -100,7 +100,6 @@
   "streamsConfig.streamName": "视频流名称",
   "streamsConfig.streamUrl": "视频流 URL",
   "settings.general": "常规设置",
-  "settings.storage": "存储设置",
   "settings.webInterface": "Web 界面设置",
   "settings.appearance": "外观",
   "settings.sessionAndDeviceManagement": "会话和设备管理",

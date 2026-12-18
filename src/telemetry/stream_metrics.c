@@ -739,6 +739,10 @@ int metrics_snapshot_statuses(metrics_status_t *out, int capacity) {
             row->status = m->health_status;
             row->profile_count = m->profile_count;
             memcpy(row->profiles, m->profiles, sizeof(row->profiles));
+            row->disabled = m->disabled;
+            row->record = m->record;
+            row->scheduled = m->scheduled;
+            memcpy(row->schedule, m->schedule, sizeof(row->schedule));
         }
         pthread_rwlock_unlock(&m->lock);
     }

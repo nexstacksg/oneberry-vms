@@ -4,11 +4,15 @@
  */
 
 import { formatQuotaGiB, quotaBytes } from '../../utils/recording-quota.js';
+import { quotaLowered, serverPolicyError } from '../../utils/recording-policy.js';
+import { QuotaField, RetentionField } from './recording/PolicyFields.jsx';
+import { previewRecordingPolicy, RecordingImpactDialog, useRecordingPreview } from './recording/RecordingImpact.jsx';
+import { StorageUsage } from './recording/StorageUsage.jsx';
 import { useState, useEffect } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
-import { useQuery, useMutation, fetchJSON } from '../../query-client.js';
-import { Tabs, ThemeToggle } from '../ui/index.js';
+import { useQuery, useMutation, useQueryClient, fetchJSON } from '../../query-client.js';
+import { Banner, Tabs, ThemeToggle } from '../ui/index.js';
 import { NasStorageSettings } from './NasStorageSettings.jsx';
 import { CloudStorageSettings } from './CloudStorageSettings.jsx';
 import { validateSession } from '../../utils/auth-utils.js';
@@ -16,6 +20,16 @@ import { formatLocalDateTime } from '../../utils/date-utils.js';
 import { useI18n } from '../../i18n.js';
 
 const MAX_STREAMS_DEFAULT = 128;
+
+/** Form values of the local recording policy, from the settings the server returned. */
+const savedPolicy = (data) => ({
+  storagePath: data?.storage_path || '',
+  maxStorage: formatQuotaGiB(data?.max_storage_bytes),
+  retention: String(data?.retention_days ?? 30),
+  segmentDuration: String(data?.segment_duration ?? 60),
+  reserve: String(data?.storage_min_free_pct ?? 6),
+  warning: String(data?.storage_pressure_warning_pct ?? 8),
+});
 
 /**
  * SettingsView component
@@ -34,6 +48,7 @@ const SETTINGS_TABS = [
 
 export function SettingsView() {
   const { t } = useI18n();
+  const queryClient = useQueryClient();
   const showThemeCustomization = true;
   const [userRole, setUserRole] = useState(null);
   const [restartNotice, setRestartNotice] = useState(null);
@@ -47,6 +62,8 @@ export function SettingsView() {
     maxStorage: '0',
     retention: '30',
     segmentDuration: '60',
+    reserve: '6',
+    warning: '8',
     generateThumbnails: true,
     dbPath: '/var/lib/lightnvr/lightnvr.db',
     dbBackupIntervalMinutes: '60',
@@ -194,6 +211,8 @@ export function SettingsView() {
         showStatusMessage(t('settings.saved'));
       }
       refetch(); // Refresh settings after saving
+      queryClient.invalidateQueries({ queryKey: ['recording-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['client-config'] });
     },
     onError: (error) => {
       console.error('Error saving settings:', error);
@@ -265,11 +284,8 @@ export function SettingsView() {
         syslogEnabled: settingsData.syslog_enabled || false,
         syslogIdent: settingsData.syslog_ident || 'lightnvr',
         syslogFacility: settingsData.syslog_facility || 'LOG_USER',
-        storagePath: settingsData.storage_path || '',
+        ...savedPolicy(settingsData),
         storagePathHls: settingsData.storage_path_hls || '', // Map the HLS storage path
-        maxStorage: formatQuotaGiB(settingsData.max_storage_bytes),
-        retention: settingsData.retention_days?.toString() || '',
-        segmentDuration: String(settingsData.segment_duration ?? 60),
         generateThumbnails: settingsData.generate_thumbnails !== false,
         dbPath: settingsData.db_path || '',
         dbBackupIntervalMinutes: settingsData.db_backup_interval_minutes?.toString() || '60',
@@ -349,8 +365,32 @@ export function SettingsView() {
     }
   }, [settingsData]);
   
+  // Local recording policy: check the draft and preview its effect as it is edited
+  const loadedPolicy = savedPolicy(settingsData);
+  const policyEdited = !!settingsData && Object.keys(loadedPolicy).some((key) => settings[key] !== loadedPolicy[key]);
+  const policyProblem = policyEdited ? serverPolicyError(settings) : null;
+  const policy = !settingsData || policyProblem ? null : {
+    retention_days: Number(settings.retention),
+    max_storage_bytes: quotaBytes(settings.maxStorage),
+    storage_min_free_pct: Number(settings.reserve),
+    segment_duration: Number(settings.segmentDuration),
+    // Left out when unchanged, so only a new location is tested
+    ...(settings.storagePath !== loadedPolicy.storagePath && { storage_path: settings.storagePath }),
+  };
+  const { impact: policyImpact, latest: shownImpact } = useRecordingPreview(policy, { enabled: userRole === 'admin' });
+  const pathProblem = policyImpact?.storage_path_problem;
+  const setPolicyValue = (name) => (value) => setSettings((prev) => ({ ...prev, [name]: value }));
+  // A policy change waiting on the user's answer: {impact, lowered, body}
+  const [policyReview, setPolicyReview] = useState(null);
+  const [isCheckingPolicy, setIsCheckingPolicy] = useState(false);
+
   // Save settings
-  const saveSettings = () => {
+  const saveSettings = async () => {
+    if (policyProblem) {
+      selectSettingsTab('storage');
+      showStatusMessage(t(policyProblem), 'error', 6000);
+      return;
+    }
     // Map frontend property names to backend property names
     const webThreadPoolSize = parseInt(settings.webThreadPoolSize, 10);
     const parsedMaxStreams = parseInt(settings.maxStreams, 10);
@@ -366,6 +406,11 @@ export function SettingsView() {
       max_storage_bytes: quotaBytes(settings.maxStorage),
       retention_days: settings.retention === '' ? null : Number(settings.retention),
       segment_duration: Number(settings.segmentDuration),
+      storage_min_free_pct: Number(settings.reserve),
+      // The server takes the three thresholds together
+      storage_pressure_warning_pct: Number(settings.warning),
+      storage_pressure_critical_pct: settingsData?.storage_pressure_critical_pct,
+      storage_pressure_emergency_pct: settingsData?.storage_pressure_emergency_pct,
       generate_thumbnails: settings.generateThumbnails,
       db_path: settings.dbPath,
       db_backup_interval_minutes: Number.isNaN(parsedDbBackupIntervalMinutes) ? 0 : parsedDbBackupIntervalMinutes,
@@ -437,8 +482,35 @@ export function SettingsView() {
       onvif_discovery_network: settings.onvifDiscoveryNetwork
     };
     
-    // Use mutation to save settings
+    if (policyEdited) {
+      setIsCheckingPolicy(true);
+      try {
+        const impact = await previewRecordingPolicy(policy);
+        if (impact.storage_path_problem) {
+          selectSettingsTab('storage');
+          showStatusMessage(t(`recording.path.${impact.storage_path_problem}`), 'error', 6000);
+          return;
+        }
+        const lowered = quotaLowered(settingsData.max_storage_bytes, policy.max_storage_bytes);
+        if (impact.retention_reduced || lowered) {
+          setPolicyReview({ impact, lowered, body: mappedSettings });
+          return;
+        }
+      } catch (error) {
+        showStatusMessage(t('recording.previewFailed', { message: error.message }), 'error', 6000);
+        return;
+      } finally {
+        setIsCheckingPolicy(false);
+      }
+    }
     saveSettingsMutation.mutate(mappedSettings);
+  };
+
+  const confirmPolicyReview = () => {
+    const { impact, body } = policyReview;
+    saveSettingsMutation.mutate(impact.retention_reduced ? { ...body, confirm_retention_reduction: true } : body, {
+      onSettled: () => setPolicyReview(null)
+    });
   };
   
   // Handle input change
@@ -679,19 +751,113 @@ export function SettingsView() {
           )}
           </div>
           <div class="ui-card settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
-          <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.storage')}</h3>
-          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
-            <label for="setting-storage-path" class="font-medium">{t('settings.storagePath')}</label>
-            <input
-              type="text"
-              id="setting-storage-path"
-              name="storagePath"
-              class="input col-span-2"
-              value={settings.storagePath}
-              onChange={handleInputChange}
-              disabled={!canModifySettings}
-            />
+          <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.localRecording')}</h3>
+          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
+            <label for="setting-storage-path" class="font-medium">{t('settings.recordingLocation')}</label>
+            <div class="col-span-2">
+              <input
+                type="text"
+                id="setting-storage-path"
+                name="storagePath"
+                class="input w-full"
+                value={settings.storagePath}
+                onInput={handleInputChange}
+                disabled={!canModifySettings}
+                aria-describedby="setting-storage-path-help"
+                aria-invalid={!!pathProblem}
+              />
+              <span id="setting-storage-path-help" class={`hint text-sm block mt-1 ${pathProblem ? 'text-destructive' : 'text-muted-foreground'}`}>
+                {t(pathProblem ? `recording.path.${pathProblem}`
+                  : policy?.storage_path && policyImpact ? 'recording.path.ok' : 'settings.recordingLocationHelp')}
+              </span>
+            </div>
           </div>
+          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
+            <span class="font-medium">{t('settings.defaultRetention')}</span>
+            <div class="col-span-2">
+              <RetentionField id="setting-retention" label={t('settings.defaultRetention')} describedBy="setting-retention-help"
+                value={settings.retention} onChange={setPolicyValue('retention')} disabled={!canModifySettings} />
+              <span id="setting-retention-help" class="hint text-sm text-muted-foreground block mt-1">{t('settings.defaultRetentionHelp')}</span>
+            </div>
+          </div>
+          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
+            <span class="font-medium">{t('settings.serverLimit')}</span>
+            <div class="col-span-2">
+              <QuotaField id="setting-max-storage" label={t('settings.serverLimit')} describedBy="setting-max-storage-help"
+                value={settings.maxStorage} onChange={setPolicyValue('maxStorage')} disabled={!canModifySettings} />
+              <span id="setting-max-storage-help" class="hint text-sm text-muted-foreground block mt-1">{t('settings.serverLimitHelp')}</span>
+            </div>
+          </div>
+          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
+            <label for="setting-reserve" class="font-medium">{t('settings.freeReserve')}</label>
+            <div class="col-span-2">
+              <span class="inline-flex items-center gap-2 text-sm">
+                <input
+                  type="number"
+                  id="setting-reserve"
+                  name="reserve"
+                  class="input !w-28"
+                  min="0" max="90" step="1"
+                  value={settings.reserve}
+                  onInput={handleInputChange}
+                  disabled={!canModifySettings}
+                  aria-describedby="setting-reserve-help"
+                />
+                %
+              </span>
+              <span id="setting-reserve-help" class="hint text-sm text-muted-foreground block mt-1">{t('settings.freeReserveHelp')}</span>
+            </div>
+          </div>
+          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
+            <label for="setting-warning" class="font-medium">{t('settings.lowSpaceWarning')}</label>
+            <div class="col-span-2">
+              <span class="inline-flex items-center gap-2 text-sm">
+                <input
+                  type="number"
+                  id="setting-warning"
+                  name="warning"
+                  class="input !w-28"
+                  min="1" max="100" step="any"
+                  value={settings.warning}
+                  onInput={handleInputChange}
+                  disabled={!canModifySettings}
+                  aria-describedby="setting-warning-help"
+                />
+                %
+              </span>
+              <span id="setting-warning-help" class="hint text-sm text-muted-foreground block mt-1">{t('settings.lowSpaceWarningHelp')}</span>
+            </div>
+          </div>
+          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
+            <label for="setting-segment" class="font-medium">{t('settings.segmentDuration')}</label>
+            <div class="col-span-2">
+              <span class="inline-flex items-center gap-2 text-sm">
+                <input
+                  type="number"
+                  id="setting-segment"
+                  name="segmentDuration"
+                  class="input !w-28"
+                  min="60" max="3600" step="1"
+                  value={settings.segmentDuration}
+                  onInput={handleInputChange}
+                  disabled={!canModifySettings}
+                  aria-describedby="setting-segment-help"
+                />
+                {t('settings.seconds')}
+              </span>
+              <span id="setting-segment-help" class="hint text-sm text-muted-foreground block mt-1">{t('settings.segmentDurationHelp')}</span>
+            </div>
+          </div>
+          {policyProblem && <Banner tone="danger" class="mb-4">{t(policyProblem)}</Banner>}
+          {shownImpact && (
+            <>
+              <h4 class="mb-3 mt-6 font-semibold">{t('settings.usage.title')}</h4>
+              <StorageUsage impact={shownImpact} />
+            </>
+          )}
+          </div>
+          <div class="ui-card settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
+          <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.cacheAndDatabase')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-storage-path-hls" class="font-medium">{t('settings.hlsStoragePath')}</label>
             <div class="col-span-2">
@@ -705,54 +871,6 @@ export function SettingsView() {
                 disabled={!canModifySettings}
               />
               <span class="hint text-sm text-muted-foreground">{t('settings.hlsStoragePathHelp')}</span>
-            </div>
-          </div>
-          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
-            <label for="setting-max-storage" class="font-medium">{t('settings.maxStorageGb')}</label>
-            <div class="col-span-2 flex items-center">
-              <input
-                type="number"
-                id="setting-max-storage"
-                name="maxStorage" step="any"
-                min="0"
-                class="input"
-                value={settings.maxStorage}
-                onChange={handleInputChange}
-                disabled={!canModifySettings}
-              />
-              <span class="hint ml-2 text-sm text-muted-foreground">{t('settings.zeroUnlimited')}</span>
-            </div>
-          </div>
-          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
-            <label for="setting-retention" class="font-medium">{t('settings.retentionDays')}</label>
-            <div class="col-span-2">
-              <input
-                type="number"
-                id="setting-retention"
-                name="retention"
-                min="0"
-                class="input col-span-2 w-full"
-                value={settings.retention}
-                onChange={handleInputChange}
-                disabled={!canModifySettings}
-              />
-              <span class="hint text-sm text-muted-foreground block mt-1">{t('settings.retentionDaysHelp')}</span>
-            </div>
-          </div>
-          <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
-            <label for="setting-segment" class="font-medium">{t('streamsConfig.segmentDurationSeconds')}</label>
-            <div class="col-span-2">
-              <input
-                type="number"
-                id="setting-segment"
-                name="segmentDuration"
-                class="input"
-                min="60"
-                max="3600"
-                value={settings.segmentDuration}
-                onChange={handleInputChange}
-                disabled={!canModifySettings}
-              />
             </div>
           </div>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
@@ -1966,6 +2084,7 @@ export function SettingsView() {
                 id="save-settings-btn"
                 class="btn btn-primary"
                 onClick={saveSettings}
+                disabled={isCheckingPolicy || saveSettingsMutation.isLoading}
               >
                 {t('settings.saveSettings')}
               </button>
@@ -1973,6 +2092,10 @@ export function SettingsView() {
           )}
         </div>
       </ContentLoader>
+      {policyReview && (
+        <RecordingImpactDialog impact={policyReview.impact} lowered={policyReview.lowered} busy={saveSettingsMutation.isLoading}
+          onConfirm={confirmPolicyReview} onClose={() => setPolicyReview(null)} />
+      )}
     </section>
   );
 }

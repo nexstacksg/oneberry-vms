@@ -98,12 +98,15 @@ typedef struct {
     bool available, advancing, dirty;
 } profile_metrics_t;
 
-// Compact, UUID-keyed table refresh. Excludes history and configuration.
+// Compact, UUID-keyed table refresh. Excludes history and all configuration
+// but the recording intent, which the recording state depends on.
 typedef struct {
     char camera_uuid[CAMERA_UUID_STRING_SIZE];
     stream_health_status_t status;
     int profile_count;
     profile_metrics_t profiles[2];
+    bool disabled, record, scheduled;
+    uint8_t schedule[168];
 } metrics_status_t;
 
 int metrics_snapshot_statuses(metrics_status_t *out, int capacity);

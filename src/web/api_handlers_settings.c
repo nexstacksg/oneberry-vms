@@ -17,6 +17,7 @@
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
+#include <math.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -1800,6 +1801,21 @@ static void send_client_config(http_response_t *res) {
     // Most cameras on one Live View layout (read by the live view of every user)
     cJSON_AddNumberToObject(config, "live_layout_max_items",
                             g_config.live_layout_max_items);
+    // The camera form shows the inherited retention, and schedule hours are in
+    // the recorder's clock, not the browser's.
+    cJSON_AddNumberToObject(config, "retention_days",
+                            effective_retention_days(RETENTION_INHERIT, g_config.retention_days));
+    time_t now = time(NULL);
+    struct tm local;
+    char abbreviation[16] = "";
+    const char *zone = getenv("TZ");
+    if (localtime_r(&now, &local)) {
+        strftime(abbreviation, sizeof(abbreviation), "%Z", &local);
+        cJSON_AddNumberToObject(config, "recorder_utc_offset_minutes", (double)local.tm_gmtoff / 60);
+    }
+    if (zone && *zone == ':') zone++;
+    cJSON_AddStringToObject(config, "recorder_timezone",
+                            zone && *zone && *zone != '/' ? zone : abbreviation);
     char *json = cJSON_PrintUnformatted(config);
     cJSON_Delete(config);
     if (!json) {
@@ -2085,6 +2101,52 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     log_info("Successfully handled GET /api/settings request");
 }
 
+const char *recording_path_problem(const char *path, int reserve_pct, int segment_seconds) {
+    char canonical[PATH_MAX];
+    if (!is_safe_storage_path(path) || strlen(path) >= MAX_PATH_LENGTH) return "invalid";
+    if (!realpath(path, canonical)) return "not_found";
+    return strcmp(canonical, path) ? "invalid" :
+           recording_volume_check(path, reserve_pct, segment_seconds);
+}
+
+static const char *recording_path_message(const char *problem) {
+    if (!strcmp(problem, "invalid"))
+        return "Recording location must be an absolute path without links, quotes or shell characters";
+    if (!strcmp(problem, "not_found")) return "Recording location does not exist on the server";
+    if (!strcmp(problem, "not_writable")) return "Recording location is not writable";
+    if (!strcmp(problem, "wrong_volume")) return "Recording location is not on the expected drive";
+    return "Recording location does not have enough free space";
+}
+
+// Checked before anything is applied. The warning must come before the pause.
+static const char *free_space_limits_error(const cJSON *settings) {
+    const char *names[] = {"storage_min_free_pct", "storage_pressure_warning_pct",
+                           "storage_pressure_critical_pct", "storage_pressure_emergency_pct"};
+    double current[] = {g_config.storage_min_free_pct, g_config.storage_pressure_warning_pct,
+                        g_config.storage_pressure_critical_pct, g_config.storage_pressure_emergency_pct};
+    bool changed = false;
+    int thresholds = 0;
+    for (int i = 0; i < 4; i++) {
+        const cJSON *item = cJSON_GetObjectItem(settings, names[i]);
+        if (!item) continue;
+        if (!cJSON_IsNumber(item) || !isfinite(item->valuedouble))
+            return "Free space limits must be numbers";
+        changed |= item->valuedouble != current[i];
+        current[i] = item->valuedouble;
+        thresholds += i > 0;
+    }
+    if (!changed) return NULL;
+    if (thresholds && thresholds < 3)
+        return "Send the warning, critical and emergency free space thresholds together";
+    if (current[0] != floor(current[0]) || current[0] < 0 || current[0] > 90)
+        return "storage_min_free_pct must be a whole number from 0 to 90";
+    if (current[1] > 100 || current[1] <= current[0])
+        return "The low space warning must be above the free space reserve and at most 100";
+    if (current[3] <= 0 || current[2] <= current[3] || current[1] <= current[2])
+        return "Free space thresholds must satisfy 0 < emergency < critical < warning";
+    return NULL;
+}
+
 // Serialize validation, persistence and activation of settings changes.
 static void apply_settings(const http_request_t *req, http_response_t *res);
 
@@ -2134,6 +2196,19 @@ static void apply_settings(const http_request_t *req, http_response_t *res) {
         return;
     }
 
+    if (!retention_confirmed(settings,
+            effective_retention_days(RETENTION_INHERIT, g_config.retention_days), new_days)) {
+        cJSON_Delete(settings);
+        http_response_set_json_error(res, 409, RETENTION_UNCONFIRMED);
+        return;
+    }
+    const char *limits_error = free_space_limits_error(settings);
+    if (limits_error) {
+        cJSON_Delete(settings);
+        http_response_set_json_error(res, 400, limits_error);
+        return;
+    }
+
     const cJSON *storage_path = cJSON_GetObjectItem(settings, "storage_path");
     bool switch_root = storage_path && (!cJSON_IsString(storage_path) ||
         strcmp(storage_path->valuestring, g_config.storage_path));
@@ -2141,13 +2216,12 @@ static void apply_settings(const http_request_t *req, http_response_t *res) {
     safe_strcpy(prior_root, g_config.storage_path, sizeof(prior_root), 0);
     safe_strcpy(prior_mp4, g_config.mp4_storage_path, sizeof(prior_mp4), 0);
     if (switch_root) {
-        char canonical[PATH_MAX];
-        const char *path = storage_path->valuestring;
-        if (!cJSON_IsString(storage_path) || !is_safe_storage_path(path) ||
-            strlen(path) >= MAX_PATH_LENGTH || !realpath(path, canonical) ||
-            strcmp(canonical, path) || !recording_volume_valid(path, true)) {
+        const cJSON *reserve = cJSON_GetObjectItem(settings, "storage_min_free_pct");
+        const char *problem = recording_path_problem(cJSON_GetStringValue(storage_path),
+            reserve ? reserve->valueint : g_config.storage_min_free_pct, new_seconds);
+        if (problem) {
             cJSON_Delete(settings);
-            http_response_set_json_error(res, 400, "Recording directory must be an existing writable absolute path on the expected volume with sufficient space");
+            http_response_set_json_error(res, 400, recording_path_message(problem));
             return;
         }
     }
@@ -2448,17 +2522,10 @@ static void apply_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated mp4_directory_format: %s", g_config.mp4_directory_format);
     }
     
-    // Max storage size
-    if (new_bytes != old_max_storage_size || new_days != old_retention_days) {
-        g_config.max_storage_size = new_bytes;
-        g_config.retention_days = new_days;
-        storage_manager_changed = true;
-        settings_changed = true;
-    }
-    if (new_seconds != g_config.recording_segment_seconds) {
-        g_config.recording_segment_seconds = new_seconds;
-        settings_changed = true;
-    }
+    // Keep the proposed recording policy private until all validation and
+    // persistence have succeeded. Cleanup reads the live retention directly.
+    storage_manager_changed = new_bytes != old_max_storage_size || new_days != old_retention_days;
+    settings_changed |= storage_manager_changed || new_seconds != g_config.recording_segment_seconds;
 
     cJSON *lpr_retention_days = cJSON_GetObjectItem(
         settings, "lpr_retention_days");
@@ -2502,34 +2569,21 @@ static void apply_settings(const http_request_t *req, http_response_t *res) {
         log_info("Updated mp4_faststart: %s", enabled ? "true" : "false");
     }
 
-    // Capacity-based retention: minimum free-space headroom to maintain (%)
-    cJSON *min_free_pct = cJSON_GetObjectItem(settings, "storage_min_free_pct");
-    if (min_free_pct && cJSON_IsNumber(min_free_pct)) {
-        int v = min_free_pct->valueint;
-        if (v < 0) v = 0;
-        if (v > 90) v = 90;
-        g_config.storage_min_free_pct = v;
-        settings_changed = true;
-        log_info("Updated storage_min_free_pct: %d", g_config.storage_min_free_pct);
-    }
-
-    // Disk-pressure thresholds (%). Only apply the trio if it stays well-ordered.
-    cJSON *warn = cJSON_GetObjectItem(settings, "storage_pressure_warning_pct");
-    cJSON *crit = cJSON_GetObjectItem(settings, "storage_pressure_critical_pct");
-    cJSON *emerg = cJSON_GetObjectItem(settings, "storage_pressure_emergency_pct");
-    if (warn && crit && emerg && cJSON_IsNumber(warn) && cJSON_IsNumber(crit) && cJSON_IsNumber(emerg)) {
-        double w = warn->valuedouble, c = crit->valuedouble, e = emerg->valuedouble;
-        if (e > 0.0 && c > e && w > c && w <= 100.0) {
-            g_config.storage_pressure_warning_pct = w;
-            g_config.storage_pressure_critical_pct = c;
-            g_config.storage_pressure_emergency_pct = e;
-            settings_changed = true;
-            log_info("Updated disk pressure thresholds: warning=%.1f critical=%.1f emergency=%.1f", w, c, e);
-        } else {
-            log_warn("Ignoring disk pressure thresholds (must satisfy 0 < emergency < critical < warning <= 100): "
-                     "warning=%.1f critical=%.1f emergency=%.1f", w, c, e);
-        }
-    }
+    const cJSON *min_free_pct = cJSON_GetObjectItem(settings, "storage_min_free_pct");
+    const cJSON *warn = cJSON_GetObjectItem(settings, "storage_pressure_warning_pct");
+    const cJSON *crit = cJSON_GetObjectItem(settings, "storage_pressure_critical_pct");
+    const cJSON *emerg = cJSON_GetObjectItem(settings, "storage_pressure_emergency_pct");
+    int new_reserve = min_free_pct ? min_free_pct->valueint : g_config.storage_min_free_pct;
+    double new_warning = warn ? warn->valuedouble : g_config.storage_pressure_warning_pct;
+    double new_critical = crit ? crit->valuedouble : g_config.storage_pressure_critical_pct;
+    double new_emergency = emerg ? emerg->valuedouble : g_config.storage_pressure_emergency_pct;
+    bool recording_policy_changed = storage_manager_changed ||
+        new_seconds != g_config.recording_segment_seconds ||
+        new_reserve != g_config.storage_min_free_pct ||
+        new_warning != g_config.storage_pressure_warning_pct ||
+        new_critical != g_config.storage_pressure_critical_pct ||
+        new_emergency != g_config.storage_pressure_emergency_pct;
+    settings_changed |= recording_policy_changed;
 
     // Generate thumbnails (grid view)
     cJSON *generate_thumbnails = cJSON_GetObjectItem(settings, "generate_thumbnails");
@@ -3658,26 +3712,6 @@ static void apply_settings(const http_request_t *req, http_response_t *res) {
         log_info("Database path changed successfully");
     }
 
-        if (storage_manager_changed) {
-            if (set_max_storage_size(g_config.max_storage_size) != 0) {
-                log_warn("Failed to update storage manager max storage size");
-            } else {
-                log_info("Runtime max storage size updated to %" PRIu64, g_config.max_storage_size);
-            }
-
-            if (set_retention_days(g_config.retention_days) != 0) {
-                log_warn("Failed to update storage manager retention days");
-            } else {
-                log_info("Runtime retention days updated to %d", g_config.retention_days);
-            }
-
-            if (g_config.max_storage_size != old_max_storage_size ||
-                g_config.retention_days != old_retention_days) {
-                trigger_storage_cleanup(false);
-                log_info("Triggered storage cleanup after storage policy change");
-            }
-        }
-
         // Health settings are staged as one complete policy after every other
         // request validation path above. Nothing active changes on a bad
         // scalar, partial override, wrong unit, or invalid threshold order.
@@ -3771,21 +3805,65 @@ static void apply_settings(const http_request_t *req, http_response_t *res) {
                 safe_strcpy(g_config.storage_path, path, MAX_PATH_LENGTH, 0);
                 if (g_config.record_mp4_directly)
                     safe_strcpy(g_config.mp4_storage_path, path, MAX_PATH_LENGTH, 0);
-                if (!recording_volume_valid(path, true) ||
+                if (recording_volume_check(path, new_reserve, new_seconds) ||
+                    !recording_volume_valid(path, false) ||
                     db_storage_target_bootstrap_default(path, uuid) ||
                     storage_target_probe_and_publish(uuid, true, &target) != DB_STORAGE_TARGET_OK ||
-                    strcmp(target.health_status, "healthy") || save_config(&g_config, config_path)) {
+                    strcmp(target.health_status, "healthy") ||
+                    (!recording_policy_changed && save_config(&g_config, config_path))) {
                     safe_strcpy(g_config.storage_path, prior_root, MAX_PATH_LENGTH, 0);
                     safe_strcpy(g_config.mp4_storage_path, prior_mp4, MAX_PATH_LENGTH, 0);
                     const char *old = g_config.record_mp4_directly && prior_mp4[0] ? prior_mp4 : prior_root;
                     if (db_storage_target_bootstrap_default(old, uuid))
                         log_error("Failed to restore previous default recording target");
+                    free(health_canonical);
                     cJSON_Delete(settings);
                     http_response_set_json_error(res, 500, "Failed to switch recording directory");
                     return;
                 }
-                storage_set_recording_root(path);
             }
+
+            if (recording_policy_changed) {
+                config_t candidate = g_config;
+                candidate.retention_days = new_days;
+                candidate.max_storage_size = new_bytes;
+                candidate.recording_segment_seconds = new_seconds;
+                candidate.storage_min_free_pct = new_reserve;
+                candidate.storage_pressure_warning_pct = new_warning;
+                candidate.storage_pressure_critical_pct = new_critical;
+                candidate.storage_pressure_emergency_pct = new_emergency;
+                if (save_config(&candidate, config_path)) {
+                    if (switch_root) {
+                        char uuid[LIGHTNVR_UUID_STRING_SIZE];
+                        safe_strcpy(g_config.storage_path, prior_root, MAX_PATH_LENGTH, 0);
+                        safe_strcpy(g_config.mp4_storage_path, prior_mp4, MAX_PATH_LENGTH, 0);
+                        const char *old = g_config.record_mp4_directly && prior_mp4[0] ? prior_mp4 : prior_root;
+                        if (db_storage_target_bootstrap_default(old, uuid))
+                            log_error("Failed to restore previous default recording target");
+                    }
+                    free(health_canonical);
+                    cJSON_Delete(settings);
+                    http_response_set_json_error(res, 500, "Failed to save recording policy");
+                    return;
+                }
+                // Serialize the effective-default change with camera policy writes.
+                pthread_mutex_lock(get_db_mutex());
+                g_config.retention_days = new_days;
+                g_config.max_storage_size = new_bytes;
+                g_config.recording_segment_seconds = new_seconds;
+                g_config.storage_min_free_pct = new_reserve;
+                g_config.storage_pressure_warning_pct = new_warning;
+                g_config.storage_pressure_critical_pct = new_critical;
+                g_config.storage_pressure_emergency_pct = new_emergency;
+                pthread_mutex_unlock(get_db_mutex());
+                if (storage_manager_changed) {
+                    set_max_storage_size(new_bytes);
+                    set_retention_days(new_days);
+                    trigger_storage_cleanup(false);
+                }
+            }
+
+            if (switch_root) storage_set_recording_root(storage_path->valuestring);
 
             // Do NOT re-read the config from disk here. Every setting above is
             // already applied to g_config in place and persisted by

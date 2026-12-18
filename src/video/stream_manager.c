@@ -582,7 +582,7 @@ int set_stream_detection_recording(stream_handle_t stream, bool enabled, const c
     pthread_mutex_unlock(&s->mutex);
 
     // Update the database directly
-    if (update_stream_config(config_copy.name, &config_copy) != 0) {
+    if (update_stream_config_policy(config_copy.name, &config_copy, false, false, false) != 0) {
         log_error("Failed to update stream configuration in database for stream %s", config_copy.name);
         return -1;
     }
@@ -668,7 +668,7 @@ int set_stream_detection_params(stream_handle_t stream, int interval, float thre
     pthread_mutex_unlock(&s->mutex);
 
     // Update the database directly
-    if (update_stream_config(config_copy.name, &config_copy) != 0) {
+    if (update_stream_config_policy(config_copy.name, &config_copy, false, false, false) != 0) {
         log_error("Failed to update stream configuration in database for stream %s", config_copy.name);
         return -1;
     }
@@ -1132,7 +1132,7 @@ int set_stream_priority(stream_handle_t handle, int priority) {
     pthread_mutex_unlock(&s->mutex);
 
     // Persist to the database; log a warning if unavailable but keep the in-memory update
-    if (update_stream_config(config_copy.name, &config_copy) != 0) {
+    if (update_stream_config_policy(config_copy.name, &config_copy, false, false, false) != 0) {
         log_warn("Failed to update stream configuration in database for stream %s (in-memory updated)", config_copy.name);
     }
 
@@ -1199,7 +1199,7 @@ int set_stream_recording(stream_handle_t handle, bool enable) {
     pthread_mutex_unlock(&s->mutex);
 
     // Update the database directly
-    if (update_stream_config(config_copy.name, &config_copy) != 0) {
+    if (update_stream_config_policy(config_copy.name, &config_copy, false, false, false) != 0) {
         log_error("Failed to update stream configuration in database for stream %s", config_copy.name);
         return -1;
     }
@@ -1285,7 +1285,7 @@ int set_stream_streaming_enabled(stream_handle_t handle, bool enabled) {
     pthread_mutex_unlock(&s->mutex);
 
     // Update the database directly
-    if (update_stream_config(config_copy.name, &config_copy) != 0) {
+    if (update_stream_config_policy(config_copy.name, &config_copy, false, false, false) != 0) {
         log_error("Failed to update stream configuration in database for stream %s", config_copy.name);
         return -1;
     }
@@ -1339,7 +1339,7 @@ int set_stream_onvif_flag(stream_handle_t handle, bool is_onvif) {
     pthread_mutex_unlock(&s->mutex);
 
     // Update the database directly
-    if (update_stream_config(config_copy.name, &config_copy) != 0) {
+    if (update_stream_config_policy(config_copy.name, &config_copy, false, false, false) != 0) {
         log_error("Failed to update stream configuration in database for stream %s", config_copy.name);
         return -1;
     }

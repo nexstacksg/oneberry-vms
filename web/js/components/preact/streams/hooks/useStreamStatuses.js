@@ -42,7 +42,7 @@ export function useStreamStatuses(inventory, updatedAt, active) {
       }
       const main = row.profiles.main;
       const next = {
-        ...stream, status: row.status, profiles: row.profiles,
+        ...stream, ...recordingFields(row), status: row.status, profiles: row.profiles,
         width: main.width || 0, height: main.height || 0,
         fps: main.expected_fps || 0, codec: main.codec || '',
       };
@@ -54,11 +54,25 @@ export function useStreamStatuses(inventory, updatedAt, active) {
   }, [inventory, statuses]);
 }
 
+function recordingFields(row) {
+  if (!row.recording_state) return {};
+  return {
+    recording_state: row.recording_state,
+    recording_pause_reason: row.recording_pause_reason,
+    gap_started_at: row.gap_started_at,
+    gap_ended_at: row.gap_ended_at,
+    last_write_at: row.last_write_at,
+  };
+}
+
 // What the list shows of a status row (see ProfileMetadata); other fields,
 // such as timestamps, change on every poll without changing the row
 function statusKey(row) {
   const profiles = Object.entries(row.profiles || {}).map(([role, p]) => [
     role, p.width, p.height, p.codec, p.expected_fps, p.status, p.stale, p.stale ? p.observed_at : 0,
   ]);
-  return JSON.stringify([row.status, profiles]);
+  // While recording, the last write changes on every poll and is not shown
+  const recording = recordingFields(row);
+  if (recording.recording_state === 'recording') delete recording.last_write_at;
+  return JSON.stringify([row.status, profiles, recording]);
 }

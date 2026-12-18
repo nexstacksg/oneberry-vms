@@ -7,8 +7,17 @@ typedef struct recording_claim recording_claim_t;
 
 void recording_capacity_start(const char *root);
 bool recording_volume_valid(const char *root, bool probe);
+// Why a directory cannot hold recordings, or NULL. Never records the volume as
+// expected, so trying a path before its drive is mounted has no lasting effect.
+const char *recording_volume_check(const char *root, int reserve_pct, int segment_seconds);
+// Estimate quota admission for the next segment using live commitments and
+// the proposed limits. The catalog usage is the fallback when not recording.
+const char *recording_quota_pause_estimate(const char *uuid, uint64_t camera_limit,
+    uint64_t server_limit, uint64_t camera_bytes, uint64_t server_bytes, int seconds);
 void recording_unavailable(const char *stream);
 void recording_status_json(cJSON *item, const stream_config_t *config);
+// Newest interruptions, ongoing ones first: camera, cause, start, end.
+int recording_gaps_json(cJSON *array, int limit);
 void recording_schedule_idle(const stream_config_t *config);
 int recording_claim_open(recording_claim_t **claim, const char *stream,
                          const char *path, int seconds);

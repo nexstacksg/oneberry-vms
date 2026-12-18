@@ -6,7 +6,9 @@
 
 import { useState } from 'preact/hooks';
 import { useQuery, useMutation, fetchJSON } from '../../../query-client.js';
-import { nowMilliseconds } from '../../../utils/date-utils.js';
+import { formatLocalDateTime, nowMilliseconds } from '../../../utils/date-utils.js';
+import { pauseReason } from '../../../utils/recording-status.js';
+import { Badge } from '../../ui/index.js';
 import { useI18n } from '../../../i18n.js';
 
 /**
@@ -32,6 +34,37 @@ function formatTimeAgo(epochSeconds, t) {
   return t('system.daysAgo', { count: Math.floor(diff / 86400) });
 }
 
+/** Cameras that missed footage: paused ones first, then what has recovered. */
+function RecordingGaps({ gaps }) {
+  const { t } = useI18n();
+  return (
+    <div data-testid="recording-gaps">
+      <h4 className="mb-2 font-medium">{t('system.recordingGaps')}</h4>
+      {gaps.length === 0 && <p className="text-sm text-muted-foreground">{t('system.noRecordingGaps')}</p>}
+      <ul className="max-h-64 space-y-2 overflow-y-auto text-sm">
+        {gaps.map((gap) => {
+          const ongoing = !gap.ended_at;
+          const reason = pauseReason(gap.reason);
+          return (
+            <li key={`${gap.camera}-${gap.started_at}`} className="rounded-md border border-border p-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{gap.camera}</span>
+                <Badge tone={ongoing ? 'danger' : 'muted'} dot>{t(reason.label)}</Badge>
+              </div>
+              <div className="mt-1 text-xs text-muted-foreground">
+                {ongoing
+                  ? `${t('recording.gapSince', { start: formatLocalDateTime(gap.started_at) })} ${t(reason.hint)}`
+                  : t(gap.recovered ? 'system.gapRecovered' : 'system.gapClosed',
+                    { start: formatLocalDateTime(gap.started_at), end: formatLocalDateTime(gap.ended_at) })}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 /**
  * StorageHealth component
  * @param {Object} props Component props
@@ -51,11 +84,11 @@ export function StorageHealth({ formatBytes }) {
   );
 
   const cleanupMutation = useMutation({
-    mutationFn: async (aggressive) => {
+    mutationFn: async () => {
       return await fetchJSON('/api/storage/cleanup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ aggressive: !!aggressive }),
+        body: JSON.stringify({ aggressive: false }),
         timeout: 15000
       });
     },
@@ -126,6 +159,8 @@ export function StorageHealth({ formatBytes }) {
           </div>
         </div>
 
+        <RecordingGaps gaps={health.recording_gaps || []} />
+
         {/* Last cleanup stats */}
         <div className="flex justify-between text-sm">
           <span className="text-muted-foreground">{t('system.lastCleanup')}:</span>
@@ -154,21 +189,13 @@ export function StorageHealth({ formatBytes }) {
           <button
             className="btn btn-primary btn-sm"
             title={t('system.runCleanupTitle')}
-            onClick={() => cleanupMutation.mutate(false)}
+            onClick={() => cleanupMutation.mutate()}
             disabled={cleanupPending}>
             {cleanupPending ? t('system.running') : t('system.runCleanup')}
           </button>
-          <button
-            className="btn btn-warning btn-sm"
-            title={t('system.forceFreeSpaceTitle')}
-            onClick={() => cleanupMutation.mutate(true)}
-            disabled={cleanupPending}>
-            {t('system.forceFreeSpace')}
-          </button>
         </div>
         <div className="text-xs text-muted-foreground">
-          <em>{t('system.runCleanup')}</em> {t('system.runCleanupRespectsRetention')}&nbsp;
-          <em>{t('system.forceFreeSpace')}</em> {t('system.forceFreeSpaceDeletesOldest')}
+          <em>{t('system.runCleanup')}</em> {t('system.runCleanupRespectsRetention')}
         </div>
         {cleanupTriggeredAt && (
           <div className="text-xs text-muted-foreground">

@@ -20,6 +20,7 @@
 #include "web/request_response.h"
 #include "web/httpd_utils.h"
 #include "web/audit_log.h"
+#include "storage/recording_capacity.h"
 #include "storage/storage_manager.h"
 #include "core/config.h"
 #define LOG_COMPONENT "StorageAPI"
@@ -109,6 +110,10 @@ void handle_get_storage_health(const http_request_t *req, http_response_t *res) 
     }
     cJSON_AddNumberToObject(root, "fill_rate_bytes_per_day", fill_rate_bytes_per_day);
     cJSON_AddNumberToObject(root, "projected_seconds_to_target", projected_seconds_to_target);
+
+    cJSON *gaps = cJSON_AddArrayToObject(root, "recording_gaps");
+    if (recording_gaps_json(gaps, 50))
+        log_warn("Recording interruptions could not be read");
 
     char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

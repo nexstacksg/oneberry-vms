@@ -3,6 +3,7 @@ import { memo } from 'preact/compat';
 import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
+import { RecordingState } from '../../recording/RecordingState.jsx';
 import { useI18n } from '../../../../i18n.js';
 
 export function StreamsTable({
@@ -151,9 +152,8 @@ const StreamRow = memo(function StreamRow({
         </td>
         <td className="px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="resolution" /></td>
         <td className="px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="fps" /></td>
-        <td className="px-6 py-4 whitespace-nowrap">
-          {stream.record ? t('common.enabled') : t('common.disabled')}
-          {stream.record && stream.record_on_schedule ? ` (${t('streams.schedule')})` : ''}
+        <td className="min-w-[11rem] px-6 py-4">
+          <RecordingState stream={stream} />
           {/* Deferred for this version: detection UI hidden, backend kept */}
           {
           // {stream.detection_based_recording
@@ -189,13 +189,9 @@ const StreamRow = memo(function StreamRow({
                 </span>
               </div>
               {/* Recording */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-start gap-1.5">
                 <span className="font-medium text-muted-foreground">{t('streams.recording')}:</span>
-                <span style={{color: stream.record ? 'hsl(var(--success))' : 'hsl(var(--muted-foreground))'}}>
-                  {stream.record
-                    ? (stream.record_on_schedule ? t('streams.scheduled') : t('streams.continuous'))
-                    : t('streams.off')}
-                </span>
+                <RecordingState stream={stream} detailed />
               </div>
               {/* Deferred for this version: detection UI hidden, backend kept */}
               {

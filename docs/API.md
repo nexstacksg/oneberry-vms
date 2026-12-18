@@ -486,7 +486,6 @@ where the caller has both `lpr.read` and `lpr.search`; it does not require
       "codec": "h264",
       "priority": 10,
       "record": true,
-      "segment_duration": 900,
       "protocol": 0,
       "record_audio": true,
       "detection_based_recording": 0,
@@ -503,7 +502,14 @@ where the caller has both `lpr.read` and `lpr.search`; it does not require
       "ptz_enabled": false,
       "backchannel_enabled": false,
       "retention_days": -1,
-      "detection_retention_days": -1,
+      "effective_retention_days": 30,
+      "max_storage_bytes": "0",
+      "recording_active": true,
+      "recording_state": "recording",
+      "recording_pause_reason": "",
+      "last_write_at": 1766048400,
+      "gap_started_at": 0,
+      "gap_ended_at": 0,
       "record_on_schedule": false,
       "detection_record_on_schedule": false,
       "status": "connected",
@@ -530,8 +536,20 @@ GET /api/streams/{name}/full
 
 Returns complete stream information including all configuration fields.
 
-Per-stream retention values are tri-state: `-1` inherits the current global
-retention value, `0` is unlimited, and a positive value is a day override.
+`retention_days` is `-1` to use the server default, `0` to keep footage until it
+is deleted, or 1 to 365 days. `effective_retention_days` is the value in force.
+`max_storage_bytes` is the camera's limit as a decimal string of bytes, where
+`"0"` means no limit. Segment duration is a system setting, so camera requests
+that send `segment_duration` are rejected.
+
+`recording_state` says what is being saved, independent of whether the camera is
+connected: `recording`, `paused`, `waiting`, `outside_schedule` or `disabled`.
+When it is `paused`, `recording_pause_reason` is `camera_limit`, `server_limit`,
+`disk_full`, `storage_unavailable` or `write_failed`. Times are Unix seconds, and
+`gap_ended_at` is `0` while a gap is open.
+
+With `record` on, a schedule that has no selected hours is rejected with HTTP 400.
+
 Continuous and detection-triggered recording have independent weekly schedule
 toggles and 168-element Sunday-through-Saturday hour grids.
 
@@ -602,7 +620,8 @@ coalesced requests return `202` with `coalesced: true`.
 GET /api/streams/{name}/retention
 ```
 
-Returns retention settings for a specific stream.
+Returns `retention_days`, `effective_retention_days` and `max_storage_bytes`
+for a specific stream.
 
 #### Update Stream Retention
 
@@ -610,7 +629,56 @@ Returns retention settings for a specific stream.
 PUT /api/streams/{name}/retention
 ```
 
-Updates retention settings for a specific stream.
+Updates `retention_days` and `max_storage_bytes` for a specific stream. Omitted
+fields keep their value.
+
+Shorter retention can delete saved footage at the next cleanup, so it is refused
+with HTTP 409 until the request includes `"confirm_retention_reduction": true`.
+The same rule applies to `PUT /api/streams/{name}` and to the server default in
+`POST /api/settings`. Lowering a storage limit never deletes footage and needs no
+confirmation.
+
+#### Preview a Retention Change
+
+```
+POST /api/streams/{name}/retention/preview
+```
+
+Reports what a draft `retention_days` and `max_storage_bytes` would do to this
+camera. Optional boolean fields `enabled`, `record` and `detection_based_recording`
+override the saved recording intent for this estimate. Nothing is saved.
+Requires `camera.configure` on the camera.
+
+```json
+{
+  "cameras": [
+    {
+      "name": "Front Door",
+      "records": true,
+      "previous_retention_days": 30,
+      "retention_days": 7,
+      "retention_reduced": true,
+      "eligible_recordings": 2,
+      "eligible_bytes": 10000000,
+      "used_bytes": 15000000,
+      "daily_bytes": 5000000,
+      "capacity_days": null,
+      "pauses": null,
+      "warning": null
+    }
+  ],
+  "retention_reduced": true,
+  "eligible_recordings": 2,
+  "eligible_bytes": 10000000,
+  "storage_path_problem": null
+}
+```
+
+`eligible_recordings` counts recordings that the next cleanup could delete.
+Protected recordings are never counted. `pauses` identifies a quota that may
+prevent admission of the next segment, including current usage, live reservations
+and estimated segment bytes. `warning` is `capacity` when space runs out before the
+retention is reached, or `indefinite` when footage never expires.
 
 ### Detection Zones
 
@@ -1850,7 +1918,11 @@ Viewer/player bootstrap code must not use this endpoint.
 
 The `audio_disabled` boolean is the instance-wide audio compliance policy.
 
-The storage fields include `mp4_directory_format`, one of `flat`,
+Recording policy fields are `storage_path`, `retention_days`, `max_storage_bytes`
+(a decimal string of bytes, `"0"` for no limit), `segment_duration` in seconds,
+`storage_min_free_pct` and the `storage_pressure_*_pct` thresholds.
+
+The storage fields also include `mp4_directory_format`, one of `flat`,
 `year_month`, or `year_month_day`.
 
 #### Get Safe Client Runtime Configuration
@@ -1862,7 +1934,9 @@ GET /api/client-config
 Requires authentication but no global administrative action. Returns only the
 browser runtime contract: authentication/demo flags, go2rtc readiness and safe
 player flags/port/timeouts (including `audio_disabled` so Live View can remove
-audio controls), plus thumbnail controls. It intentionally omits
+audio controls), plus thumbnail controls, the default `retention_days`, and the
+recorder's clock (`recorder_timezone`, `recorder_utc_offset_minutes`), which
+recording schedules follow. It intentionally omits
 paths, credentials, integration settings, and go2rtc stream inventory.
 
 #### Update Settings
@@ -1878,6 +1952,42 @@ audio in newly written recordings. Existing recording files are unchanged.
 
 `mp4_directory_format` accepts only the three safe presets returned by the
 GET endpoint; arbitrary `strftime` templates are rejected with HTTP 400.
+
+Recording policy values are checked before anything is saved:
+
+- `storage_path` must be an existing, writable, absolute local folder.
+- `retention_days` is 0 to 365. Shortening it needs
+  `"confirm_retention_reduction": true`, otherwise the response is HTTP 409.
+- `segment_duration` is 60 to 3600 whole seconds.
+- `storage_min_free_pct` is a whole number from 0 to 90. The warning threshold
+  must be above it. Send the three `storage_pressure_*_pct` thresholds together.
+
+#### Preview a Recording Policy
+
+```
+POST /api/settings/recording/preview
+```
+
+Reports the effect of a draft server policy without saving it. Requires
+`system.admin`. Accepts `retention_days`, `max_storage_bytes`, `storage_path`,
+`storage_min_free_pct` and `segment_duration`. The response has the same shape as
+the camera preview, covers every camera, and adds `capacity_days` and `usage`.
+The usage breakdown reports allocated recording, cache and database bytes on
+the selected filesystem, plus other, free, total and reserved space.
+`usage.server_recordings_bytes` reports quota consumption across all local
+recording locations. Capacity estimates account for held and inactive footage. When a draft `storage_path` cannot be used, `storage_path_problem` is
+`invalid`, `not_found`, `not_writable`, `wrong_volume` or `no_space`.
+
+#### Storage Health
+
+```
+GET /api/storage/health
+```
+
+Returns drive space, the pressure level and the last cleanup. `recording_gaps`
+lists interruptions, open ones first, each with `camera`, `started_at`, `ended_at`
+(`0` while open), `reason` and `recovered`. The reason is the current
+pause cause for open gaps and the initial cause for closed gaps.
 
 ### Health
 

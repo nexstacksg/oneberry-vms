@@ -108,7 +108,7 @@ describe('payloads', () => {
       name: 'Gate',
       url: 'rtsp://admin:pw@192.168.1.64:554/main',
       secondary_url: 'rtsp://admin:pw@192.168.1.64:554/sub',
-      record: true,
+      record: false,
       isOnvif: true,
       onvif_username: 'admin',
       onvif_profile: 'Profile_1',
@@ -132,6 +132,6 @@ describe('payloads', () => {
     const payload = buildUrlCameraPayload({
       name: 'Lobby', mainUrl: 'rtsp://10.0.0.5/live', subUrl: '', username: 'u', password: 'p',
     });
-    expect(payload).toMatchObject({ url: 'rtsp://u:p@10.0.0.5/live', secondary_url: '', isOnvif: false, record: true });
+    expect(payload).toMatchObject({ url: 'rtsp://u:p@10.0.0.5/live', secondary_url: '', isOnvif: false, record: false });
   });
 });
