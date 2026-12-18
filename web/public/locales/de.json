@@ -169,7 +169,6 @@
   "login.verificationHint": "Geben Sie den 6-stelligen Code aus Ihrer Authenticator-App ein. Wenn dieses Gerät gespeichert ist, wird dieser Code bei zukünftigen Anmeldungen möglicherweise nicht abgefragt.",
   "login.enterAuthenticatorCode": "Geben Sie den 6-stelligen Code aus Ihrer Authenticator-App ein",
   "login.defaultCredentials": "Standardzugangsdaten: {username} / {password}",
-  "login.changePasswordHint": "Sie können dieses Passwort nach der Anmeldung unter Benutzer ändern",
   "login.error.rateLimited": "Zu viele Anmeldeversuche. Bitte versuchen Sie es später erneut.",
   "login.error.invalidUsernamePassword": "Ungültiger Benutzername oder Passwort",
   "login.error.loggedOut": "Sie wurden erfolgreich abgemeldet.",

@@ -19,11 +19,17 @@ import { StreamsView } from '../components/preact/streams/StreamsView.jsx';
 import { SystemView } from '../components/preact/SystemView.jsx';
 import { TimelinePage } from '../components/preact/timeline/TimelinePage.jsx';
 import { ToastContainer } from '../components/preact/ToastContainer.jsx';
+import { RequiredPasswordChange } from '../components/preact/RequiredPasswordChange.jsx';
 import { UsersView } from '../components/preact/UsersView.jsx';
 import { WebRTCView } from '../components/preact/WebRTCView.jsx';
 import { QueryClientProvider, queryClient, prefetchQuery } from '../query-client.js';
 import { initI18n } from '../i18n.js';
-import { setupSessionValidation } from '../utils/auth-utils.js';
+import {
+  clearAuthState,
+  redirectToLogin,
+  setupSessionValidation,
+  validateSession,
+} from '../utils/auth-utils.js';
 import { getSettings } from '../utils/settings-utils.js';
 import { startLiveWarmup } from '../utils/live-warmup.js';
 
@@ -264,13 +270,30 @@ function SpaApp() {
   );
 }
 
-export function mountSpaApp() {
+export async function mountSpaApp() {
   const container = document.getElementById('main-content');
   if (!container) {
     return;
   }
 
   window.__oneberrySpaMounted = true;
+
+  // A user who must replace the default password gets 401 from every other
+  // API, which the fetch helpers report as an expired session. Check before
+  // any prefetch and show only the password form until it is changed.
+  const session = await validateSession();
+  if (!session.valid) {
+    clearAuthState();
+    redirectToLogin('session_expired');
+    return;
+  }
+  if (session.must_change_password && !session.demo_mode) {
+    // No sidebar is shown, so use the login layout instead of reserving its width.
+    document.body.classList.add('login-page-body');
+    render(<RequiredPasswordChange session={session} />, container);
+    return;
+  }
+
   prefetchLiveViewData();
   setupSessionValidation();
   render(<SpaApp />, container);
@@ -278,5 +301,5 @@ export function mountSpaApp() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   await initI18n();
-  mountSpaApp();
+  await mountSpaApp();
 });

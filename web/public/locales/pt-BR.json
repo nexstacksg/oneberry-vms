@@ -88,7 +88,6 @@
   "login.enterAuthenticatorCode": "Digite o código de 6 dígitos do seu aplicativo autenticador",
   "login.backToLogin": "← Voltar ao login",
   "login.defaultCredentials": "Credenciais padrão: {username} / {password}",
-  "login.changePasswordHint": "Você pode alterar esta senha em Usuários após o login",
   "login.error.rateLimited": "Muitas tentativas de login. Tente novamente mais tarde.",
   "login.error.invalidUsernamePassword": "Nome de usuário ou senha inválidos",
   "login.error.loggedOut": "Você saiu com sucesso.",

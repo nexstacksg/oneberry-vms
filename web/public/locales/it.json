@@ -169,7 +169,6 @@
   "login.verificationHint": "Inserisci il codice a 6 cifre dalla tua app di autenticazione. Se questo dispositivo viene ricordato, potresti non dover inserire questo codice nei prossimi accessi.",
   "login.enterAuthenticatorCode": "Inserisci il codice a 6 cifre dalla tua app di autenticazione",
   "login.defaultCredentials": "Credenziali predefinite: {username} / {password}",
-  "login.changePasswordHint": "Puoi cambiare questa password in Utenti dopo l’accesso",
   "login.error.rateLimited": "Troppi tentativi di accesso. Riprova più tardi.",
   "login.error.invalidUsernamePassword": "Nome utente o password non validi",
   "login.error.loggedOut": "Disconnessione avvenuta con successo.",

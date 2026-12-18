@@ -169,7 +169,6 @@
   "login.verificationHint": "请输入验证器应用中的 6 位代码。如果此设备已被记住，以后的登录可能不会再要求输入此代码。",
   "login.enterAuthenticatorCode": "请输入验证器应用中的 6 位代码",
   "login.defaultCredentials": "默认凭据：{username} / {password}",
-  "login.changePasswordHint": "登录后可在“用户”中更改此密码",
   "login.error.rateLimited": "登录尝试次数过多。请稍后再试。",
   "login.error.invalidUsernamePassword": "用户名或密码无效",
   "login.error.loggedOut": "您已成功退出登录。",

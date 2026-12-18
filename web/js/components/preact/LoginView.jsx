@@ -97,6 +97,8 @@ export function LoginView() {
       }
     } else if (urlParams.has('logout')) {
       setErrorMessage(t('login.error.loggedOut'));
+    } else if (urlParams.has('password_changed')) {
+      setErrorMessage(t('login.passwordChanged'));
     } else {
       setErrorMessage('');
     }
@@ -253,7 +255,8 @@ export function LoginView() {
 
     // Check for success messages
     const isSuccess = (
-      errorMessage === t('login.error.loggedOut')
+      errorMessage === t('login.error.loggedOut') ||
+      errorMessage === t('login.passwordChanged')
     );
 
     return baseClass + (
