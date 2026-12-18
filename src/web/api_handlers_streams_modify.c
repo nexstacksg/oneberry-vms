@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -869,8 +870,8 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     config.fps = 0;     // Auto-detected from stream
     config.codec[0] = '\0'; // Auto-detected from stream
     config.priority = 5;
-    config.record = true;
-    config.segment_duration = 30;
+    config.record = false;
+    config.segment_duration = g_config.recording_segment_seconds;
     safe_strcpy(config.recording_quality, "high", sizeof(config.recording_quality), 0);
     config.detection_based_recording = false;
     config.detection_interval = 10;
@@ -879,8 +880,8 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     config.post_detection_buffer = 5;
     config.protocol = STREAM_PROTOCOL_TCP;
     config.record_audio = false; // Default to false for new streams; users can enable if the camera has audio
-    config.retention_days = 1;
-    config.detection_retention_days = 1;
+    config.retention_days = -1;
+    config.detection_retention_days = -1;
     safe_strcpy(config.playback_transport,
                 playback_transport_is_valid(g_config.default_playback_transport)
                     ? g_config.default_playback_transport : "auto",
@@ -974,11 +975,6 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
         config.recording_quality[sizeof(config.recording_quality) - 1] = '\0';
     }
 
-    cJSON *segment_duration = cJSON_GetObjectItem(stream_json, "segment_duration");
-    if (segment_duration && cJSON_IsNumber(segment_duration)) {
-        config.segment_duration = segment_duration->valueint;
-    }
-
     cJSON *detection_based_recording = cJSON_GetObjectItem(stream_json, "detection_based_recording");
     if (detection_based_recording && cJSON_IsBool(detection_based_recording)) {
         config.detection_based_recording = cJSON_IsTrue(detection_based_recording);
@@ -1059,31 +1055,10 @@ void handle_post_stream(const http_request_t *req, http_response_t *res) {
     }
 
     // Parse retention policy settings
-    cJSON *retention_days = cJSON_GetObjectItem(stream_json, "retention_days");
-    if (retention_days && cJSON_IsNumber(retention_days)) {
-        if (retention_days->valueint < -1 || retention_days->valueint > 365) {
-            cJSON_Delete(stream_json);
-            http_response_set_json_error(res, 400, "retention_days must be between -1 and 365");
-            return;
-        }
-        config.retention_days = retention_days->valueint;
-    }
-
-    cJSON *detection_retention_days = cJSON_GetObjectItem(stream_json, "detection_retention_days");
-    if (detection_retention_days && cJSON_IsNumber(detection_retention_days)) {
-        if (detection_retention_days->valueint < -1 ||
-            detection_retention_days->valueint > 365) {
-            cJSON_Delete(stream_json);
-            http_response_set_json_error(res, 400,
-                "detection_retention_days must be between -1 and 365");
-            return;
-        }
-        config.detection_retention_days = detection_retention_days->valueint;
-    }
-
-    cJSON *max_storage_mb = cJSON_GetObjectItem(stream_json, "max_storage_mb");
-    if (max_storage_mb && cJSON_IsNumber(max_storage_mb)) {
-        config.max_storage_mb = max_storage_mb->valueint;
+    if (!parse_recording_policy(stream_json, &config.retention_days, &config.max_storage_bytes, NULL)) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, "Invalid camera policy. Use retention_days and decimal string max_storage_bytes. Segment duration is system-wide.");
+        return;
     }
 
     // Parse tier multiplier settings
@@ -1888,14 +1863,6 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     }
 
     // The Streams form submits all settings. Only actual changes require a restart.
-    cJSON *segment_duration = cJSON_GetObjectItem(stream_json, "segment_duration");
-    if (segment_duration && cJSON_IsNumber(segment_duration) &&
-        config.segment_duration != segment_duration->valueint) {
-        config.segment_duration = segment_duration->valueint;
-        config_changed = true;
-        non_dynamic_config_changed = true;
-    }
-
     cJSON *detection_based_recording_json = cJSON_GetObjectItem(stream_json, "detection_based_recording");
     if (detection_based_recording_json && cJSON_IsBool(detection_based_recording_json) &&
         config.detection_based_recording != cJSON_IsTrue(detection_based_recording_json)) {
@@ -2008,52 +1975,16 @@ void handle_put_stream(const http_request_t *req, http_response_t *res) {
     }
 
     // Parse retention policy settings - these are metadata only, don't require restart
-    cJSON *retention_days = cJSON_GetObjectItem(stream_json, "retention_days");
-    if (retention_days && cJSON_IsNumber(retention_days)) {
-        int new_retention = retention_days->valueint;
-        if (new_retention < -1 || new_retention > 365) {
-            cJSON_Delete(stream_json);
-            http_response_set_json_error(res, 400,
-                "retention_days must be between -1 and 365");
-            return;
-        }
-        if (config.retention_days != new_retention) {
-            config.retention_days = new_retention;
-            config_changed = true;
-            retention_policy_changed = true;
-            // Retention is metadata only, doesn't require restart
-            log_info("Retention days changed to %d for stream %s", new_retention, config.name);
-        }
+    int previous_days = config.retention_days;
+    uint64_t previous_bytes = config.max_storage_bytes;
+    if (!parse_recording_policy(stream_json, &config.retention_days, &config.max_storage_bytes, NULL)) {
+        cJSON_Delete(stream_json);
+        http_response_set_json_error(res, 400, "Invalid camera policy. Use retention_days and decimal string max_storage_bytes. Segment duration is system-wide.");
+        return;
     }
-
-    cJSON *detection_retention_days = cJSON_GetObjectItem(stream_json, "detection_retention_days");
-    if (detection_retention_days && cJSON_IsNumber(detection_retention_days)) {
-        int new_detection_retention = detection_retention_days->valueint;
-        if (new_detection_retention < -1 || new_detection_retention > 365) {
-            cJSON_Delete(stream_json);
-            http_response_set_json_error(res, 400,
-                "detection_retention_days must be between -1 and 365");
-            return;
-        }
-        if (config.detection_retention_days != new_detection_retention) {
-            config.detection_retention_days = new_detection_retention;
-            config_changed = true;
-            retention_policy_changed = true;
-            // Retention is metadata only, doesn't require restart
-            log_info("Detection retention days changed to %d for stream %s", new_detection_retention, config.name);
-        }
-    }
-
-    cJSON *max_storage_mb = cJSON_GetObjectItem(stream_json, "max_storage_mb");
-    if (max_storage_mb && cJSON_IsNumber(max_storage_mb)) {
-        int new_max_storage = max_storage_mb->valueint;
-        if (config.max_storage_mb != new_max_storage) {
-            config.max_storage_mb = new_max_storage;
-            config_changed = true;
-            retention_policy_changed = true;
-            // Storage limit is metadata only, doesn't require restart
-            log_info("Max storage MB changed to %d for stream %s", new_max_storage, config.name);
-        }
+    if (previous_days != config.retention_days || previous_bytes != config.max_storage_bytes) {
+        config_changed = true;
+        retention_policy_changed = true;
     }
 
     // Parse tier multiplier settings - metadata only, don't require restart

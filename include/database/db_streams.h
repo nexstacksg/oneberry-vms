@@ -17,13 +17,10 @@
  * Used for per-stream recording retention policies
  */
 typedef struct {
-    // Oneberry: <= 0 = use the global retention (the UI saves 0 for "use
-    // global"), > 0 = days. get_stream_retention_config() returns the value
-    // already resolved: global (30 when the global is unset) for recordings,
-    // three times the recording retention for detection recordings.
+    int configured_days; // Raw camera setting on read. Writes use retention_days.
     int retention_days;
     int detection_retention_days;
-    uint64_t max_storage_mb;         // Storage quota in MB (0 = unlimited)
+    uint64_t max_storage_bytes;         // Storage quota in bytes (0 = unlimited)
 } stream_retention_config_t;
 
 /**

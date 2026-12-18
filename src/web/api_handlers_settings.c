@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -1864,7 +1865,8 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     
     cJSON_AddStringToObject(settings, "storage_path", g_config.storage_path);
     cJSON_AddStringToObject(settings, "storage_path_hls", g_config.storage_path_hls);
-    cJSON_AddNumberToObject(settings, "max_storage_size", (double)g_config.max_storage_size);
+    add_quota_bytes(settings, g_config.max_storage_size);
+    cJSON_AddNumberToObject(settings, "segment_duration", g_config.recording_segment_seconds);
     cJSON_AddNumberToObject(settings, "retention_days", g_config.retention_days);
     {
         char lpr_retention[32] = {0};
@@ -2112,6 +2114,15 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             http_response_set_json_error(res, 400, "Invalid api_detection_format: expected light-object-detect or doods2");
             return;
         }
+    }
+
+    int new_days = g_config.retention_days;
+    uint64_t new_bytes = g_config.max_storage_size;
+    int new_seconds = g_config.recording_segment_seconds;
+    if (!parse_recording_policy(settings, &new_days, &new_bytes, &new_seconds)) {
+        cJSON_Delete(settings);
+        http_response_set_json_error(res, 400, "Expected integer retention_days (0-365), segment_duration (60-3600) and unsigned decimal string max_storage_bytes");
+        return;
     }
 
     // Update settings
@@ -2428,35 +2439,17 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
     }
     
     // Max storage size
-    cJSON *max_storage_size = cJSON_GetObjectItem(settings, "max_storage_size");
-    if (max_storage_size && cJSON_IsNumber(max_storage_size)) {
-        g_config.max_storage_size = max_storage_size->valueint;
-        if (g_config.max_storage_size != old_max_storage_size) {
-            storage_manager_changed = true;
-        }
+    if (new_bytes != old_max_storage_size || new_days != old_retention_days) {
+        g_config.max_storage_size = new_bytes;
+        g_config.retention_days = new_days;
+        storage_manager_changed = true;
         settings_changed = true;
-        log_info("Updated max_storage_size: %" PRIu64, g_config.max_storage_size);
     }
-    
-    // Retention days
-    cJSON *retention_days = cJSON_GetObjectItem(settings, "retention_days");
-    if (retention_days && cJSON_IsNumber(retention_days)) {
-        if (retention_days->valueint < 0 || retention_days->valueint > 365) {
-            cJSON_Delete(settings);
-            http_response_set_json_error(res, 400,
-                "retention_days must be between 0 and 365");
-            return;
-        }
-        g_config.retention_days = retention_days->valueint;
-        // Applied to the storage manager below, together with max_storage_size
-        if (g_config.retention_days != old_retention_days) {
-            storage_manager_changed = true;
-        }
+    if (new_seconds != g_config.recording_segment_seconds) {
+        g_config.recording_segment_seconds = new_seconds;
         settings_changed = true;
-        log_info("Updated retention_days: %d", g_config.retention_days);
     }
 
-    // Protected LPR metadata is retained independently of video.
     cJSON *lpr_retention_days = cJSON_GetObjectItem(
         settings, "lpr_retention_days");
     if (lpr_retention_days) {

@@ -6,6 +6,7 @@
  */
 
 #define _POSIX_C_SOURCE 200809L
+#include "database/recording_expiry.h"
 #include "storage/storage_deletion.h"
 
 #include <errno.h>
@@ -583,9 +584,17 @@ static int inventory_derivatives(sqlite3 *db, const char *uuid, const derivative
     return 0;
 }
 
+typedef enum {
+    DELETE_EXPLICIT,
+    EXPIRE_LOCAL,
+    EXPIRE_STORAGE_POLICY,
+    EXPIRE_LEGACY_AGE,
+    DELETE_STALE_INCOMPLETE,
+    DELETE_ARCHIVE_BUDGET
+} deletion_mode_t;
+
 static int recording_delete(uint64_t id, const char *reason, uint64_t *removed,
-                            bool require_policy_expiry, int64_t age_cutoff,
-                            bool stale_incomplete, bool require_archive_budget) {
+                            deletion_mode_t mode, int64_t age_cutoff) {
     if (recovery_read_only()) return -1;
     if (removed) *removed = 0;
     sqlite3 *db = get_db_handle();
@@ -616,16 +625,18 @@ static int recording_delete(uint64_t id, const char *reason, uint64_t *removed,
      * must not take archived copies with a row whose local media is gone. */
     bool blocked = result == SQLITE_ROW && (sqlite3_column_int(statement, 0) ||
         sqlite3_column_int(statement, 1) ||
-        (stale_incomplete ? (sqlite3_column_int(statement, 3) || sqlite3_column_int(statement, 4))
+        (mode == DELETE_STALE_INCOMPLETE ? (sqlite3_column_int(statement, 3) || sqlite3_column_int(statement, 4))
                           : !sqlite3_column_int(statement, 3)));
     bool pending = result == SQLITE_ROW && sqlite3_column_int(statement, 2);
     if (statement) sqlite3_finalize(statement);
+    if ((mode == EXPIRE_LOCAL || mode == EXPIRE_LEGACY_AGE || mode == EXPIRE_STORAGE_POLICY) &&
+        !recording_expiry_allowed(db, id, mode != EXPIRE_LOCAL)) blocked = true;
     if (blocked || pending || result != SQLITE_ROW) {
         sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
         pthread_mutex_unlock(mutex);
         return blocked ? -2 : (pending ? 1 : (result == SQLITE_DONE ? 0 : -1));
     }
-    if (age_cutoff) {
+    if (mode == EXPIRE_LEGACY_AGE) {
         statement = NULL;
         result = sqlite3_prepare_v2(db,
             "SELECT 1 FROM recordings r LEFT JOIN storage_recording_policies p ON p.recording_id=r.id "
@@ -642,7 +653,7 @@ static int recording_delete(uint64_t id, const char *reason, uint64_t *removed,
             return result == SQLITE_DONE ? -2 : -1;
         }
     }
-    if (require_policy_expiry) {
+    if (mode == EXPIRE_STORAGE_POLICY) {
         /* Keep this predicate consistent with db_storage_lifecycle_expire. A
          * policy application or override edit may occur after candidate selection. */
         statement = NULL;
@@ -664,7 +675,7 @@ static int recording_delete(uint64_t id, const char *reason, uint64_t *removed,
             return result == SQLITE_DONE ? -2 : -1;
         }
     }
-    if (require_archive_budget) {
+    if (mode == DELETE_ARCHIVE_BUDGET) {
         /* Candidate selection happens on a separate snapshot. Recheck under
          * the deletion transaction so policy edits and queued deletions cannot
          * turn a previously eligible recording into an excess deletion. */
@@ -764,22 +775,26 @@ static int recording_delete(uint64_t id, const char *reason, uint64_t *removed,
 }
 
 int storage_recording_delete(uint64_t id, const char *reason, uint64_t *removed) {
-    return recording_delete(id, reason, removed, false, 0, false, false);
+    return recording_delete(id, reason, removed, DELETE_EXPLICIT, 0);
+}
+
+int storage_recording_expire_local(uint64_t id, uint64_t *removed) {
+    return recording_delete(id, "local age expiry", removed, EXPIRE_LOCAL, 0);
 }
 
 int storage_recording_delete_archive_budget(uint64_t id) {
-    return recording_delete(id, "archive budget", NULL, false, 0, false, true);
+    return recording_delete(id, "archive budget", NULL, DELETE_ARCHIVE_BUDGET, 0);
 }
 
 int storage_recording_expire_policy(uint64_t id) {
-    return recording_delete(id, "policy expiry", NULL, true, 0, false, false);
+    return recording_delete(id, "policy expiry", NULL, EXPIRE_STORAGE_POLICY, 0);
 }
 
 int storage_recording_expire_age(uint64_t id, int64_t cutoff) {
     if (!cutoff) return -2;
-    return recording_delete(id, "legacy age retention", NULL, false, cutoff, false, false);
+    return recording_delete(id, "legacy age retention", NULL, EXPIRE_LEGACY_AGE, cutoff);
 }
 
 int storage_recording_delete_stale_incomplete(uint64_t id) {
-    return recording_delete(id, "stale incomplete recording", NULL, false, 0, true, false);
+    return recording_delete(id, "stale incomplete recording", NULL, DELETE_STALE_INCOMPLETE, 0);
 }

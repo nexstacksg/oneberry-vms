@@ -1286,8 +1286,8 @@ int start_unified_detection_thread(const char *stream_name, const char *model_pa
     ctx->detection_threshold = threshold;
     ctx->pre_buffer_seconds = pre_buffer_seconds > 0 ? pre_buffer_seconds : 10;
     ctx->post_buffer_seconds = post_buffer_seconds > 0 ? post_buffer_seconds : 5;
-    // Use the global segment_duration config for chunking detection recordings (same as continuous recordings)
-    ctx->segment_duration = (global_cfg && global_cfg->mp4_segment_duration > 0) ? global_cfg->mp4_segment_duration : 30;
+    // Use the global segment_duration config for chunking detection recordings
+    ctx->segment_duration = (global_cfg && global_cfg->mp4_segment_duration > 0) ? global_cfg->mp4_segment_duration : 900;
     ctx->detection_interval = config.detection_interval > 0 ? config.detection_interval : DEFAULT_DETECTION_INTERVAL;
     load_runtime_engine_config(ctx, model_path, threshold, ctx->detection_interval);
     ctx->record_audio = detection_should_record_audio(&config, global_cfg);

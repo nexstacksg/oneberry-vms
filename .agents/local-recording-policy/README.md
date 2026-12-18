@@ -1,6 +1,6 @@
 # Local recording and storage policy
 
-Decision record · 17 December 2026 · Section 0 reviewed 18 December 2026 · Implementation pending
+Decision record · 17 December 2026 · Section 0 reviewed 18 December 2026 · [Phase 1 verified](SECTION-1.md)
 
 [Implementation checklist and acceptance tests](TASKS.md) · [Development and testing](TESTING.md)
 
@@ -80,7 +80,7 @@ Keep recorded stream, record audio, retention and quota together in Recording. C
 
 **The product owner confirmed there are no deployments to migrate.** These rules apply to the first local-policy build after the [development baseline](SECTION-0.md). Use a fresh database and matching config, server and client. No legacy client, upgrade or downgrade support is required. Recreate disposable development state when switching incompatible builds. Keep normal schema setup working from empty. Never automatically reset operator data.
 
-The following defaults are recorded for review. Implementation is pending.
+See the [implementation checklist](TASKS.md) for progress against these decisions.
 
 ### Q1 · Retention
 

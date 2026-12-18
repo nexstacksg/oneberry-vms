@@ -512,8 +512,7 @@ static void test_damaged_recordings_keep_protection_and_can_be_deleted(void) {
     TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 1, 1, eligible, 1));
     TEST_ASSERT_EQUAL_INT(0, get_recordings_for_pressure_cleanup(eligible, 1));
     exec_sql("UPDATE recordings SET protected=0;");
-    TEST_ASSERT_EQUAL_INT(1, get_recordings_for_retention("cam", 1, 1, eligible, 1));
-    TEST_ASSERT_EQUAL_UINT64(rows[0].id, eligible[0].id);
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 1, 1, eligible, 1));
     TEST_ASSERT_EQUAL_INT(1, get_recordings_for_pressure_cleanup(eligible, 1));
     TEST_ASSERT_EQUAL_INT(0, delete_recording_metadata(rows[0].id));
     TEST_ASSERT_EQUAL_INT(0, query_count("SELECT COUNT(*) FROM recordings;"));

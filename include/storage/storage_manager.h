@@ -166,7 +166,7 @@ int list_recordings(const char *stream_name, time_t start_time, time_t end_time,
 int delete_recording(const char *path);
 
 /**
- * Apply retention policy (delete oldest recordings if storage limit is reached)
+ * Apply age expiry to eligible completed recordings
  *
  * @return Number of recordings deleted, or -1 on error
  */
@@ -233,7 +233,7 @@ bool ensure_disk_space(uint64_t min_free_bytes);
  *
  * This thread implements a tiered wake cycle:
  * - Heartbeat (60s): Disk pressure detection via statvfs()
- * - Standard cleanup (15min): Tiered retention, quota enforcement, cache refresh
+ * - Standard cleanup (15min): Age expiry and cache refresh
  * - Deep maintenance (6h): Full analytics, daily stats update
  *
  * @param interval_seconds Base interval (used for standard cleanup cycle)
@@ -276,12 +276,7 @@ void trigger_storage_cleanup(bool force_aggressive);
 /**
  * Emergency startup reclaim.
  *
- * If the recordings volume is critically low on free space, delete the oldest
- * recording files directly from the filesystem (no database dependency) so the
- * database can be opened/restored and the service can resume. This is the fix
- * for the "full disk -> corrupt DB -> restore can't write -> crash loop" trap:
- * call it BEFORE init_database(), using the loaded config (g_config is not yet
- * populated at that point).
+ * Trim disposable cache and wake migration. Never scan loose media for expiry.
  *
  * Safe to call before the storage manager or database are initialized.
  *
@@ -319,8 +314,7 @@ int storage_reconcile_startup_recordings(uint64_t maximum_id);
 bool storage_should_pause_recording(void);
 
 /**
- * Enforce one configured target's high/low watermark hysteresis. Only rows
- * assigned to storage_target_uuid are considered for deletion.
+ * Probe target pressure and wake migration without evicting video.
  *
  * @return 0 when evaluated, 1 when no cleanup was needed, or -1 on error
  */
@@ -329,11 +323,6 @@ int storage_cleanup_target_pressure(
 
 /**
  * Report whether two paths resolve to the same mounted filesystem.
- *
- * Deleting a file only relieves pressure on the filesystem that holds it, so
- * the pressure paths use this to check that the recordings they are about to
- * evict live on the volume whose free space they measured. Returns false when
- * either path cannot be stat'd, which callers treat as "do not delete".
  *
  * @param first First absolute path
  * @param second Second absolute path

@@ -80,12 +80,10 @@ export function buildDiscoveredStreamPayload({
     fps,
     protocol: '0', // TCP
     priority: '5', // Medium
-    segment_duration: 60,
-    record: true,
+    record: false,
     record_audio: false,
     backchannel_enabled: false,
-    retention_days: 1,
-    detection_retention_days: 1,
+    retention_days: -1,
     // Backend expects camelCase key 'isOnvif'
     isOnvif: !!isOnvif,
     onvif_username: isOnvif ? username : '',

@@ -889,16 +889,16 @@ int add_onvif_device_as_stream(const onvif_device_info_t *device_info,
     
     // Set default values
     config.priority = 5;
-    config.record = true;  // Enable recording by default
-    config.segment_duration = 30;
-    config.detection_based_recording = true;  // Enable detection-based recording by default
+    config.record = false;
+    config.segment_duration = g_config.recording_segment_seconds;
+    config.detection_based_recording = false;
     config.detection_interval = 10;
     config.detection_threshold = 0.5f;
     config.pre_detection_buffer = 5;
     config.post_detection_buffer = 10;
     config.streaming_enabled = true;  // Enable live streaming by default
-    config.retention_days = 1;
-    config.detection_retention_days = 1;
+    config.retention_days = -1;
+    config.detection_retention_days = -1;
     
     // Set default detection model to "motion" which doesn't require a separate model file
     safe_strcpy(config.detection_model, "motion", sizeof(config.detection_model), 0);

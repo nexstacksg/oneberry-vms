@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,7 +41,7 @@ char* create_json_string(const config_t *config) {
     // Add config properties
     cJSON_AddNumberToObject(json, "log_level", config->log_level);
     cJSON_AddStringToObject(json, "storage_path", config->storage_path);
-    cJSON_AddNumberToObject(json, "max_storage", (double)config->max_storage_size / (double)(1024ULL * 1024ULL * 1024ULL)); // Convert to GB
+    add_quota_bytes(json, config->max_storage_size);
     cJSON_AddNumberToObject(json, "retention", config->retention_days);
     cJSON_AddBoolToObject(json, "auto_delete", config->auto_delete_oldest);
     cJSON_AddNumberToObject(json, "web_port", config->web_port);

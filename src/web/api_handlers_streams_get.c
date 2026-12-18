@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -735,7 +736,6 @@ void handle_get_streams(const http_request_t *req, http_response_t *res) {
         add_video_metadata(stream_obj, &db_streams[i]);
         cJSON_AddNumberToObject(stream_obj, "priority", db_streams[i].priority);
         cJSON_AddBoolToObject(stream_obj, "record", db_streams[i].record);
-        cJSON_AddNumberToObject(stream_obj, "segment_duration", db_streams[i].segment_duration);
 
         // Add detection settings
         cJSON_AddBoolToObject(stream_obj, "detection_based_recording", db_streams[i].detection_based_recording);
@@ -756,9 +756,7 @@ void handle_get_streams(const http_request_t *req, http_response_t *res) {
         cJSON_AddBoolToObject(stream_obj, "audio_voice_enhancement", db_streams[i].audio_voice_enhancement);
         cJSON_AddBoolToObject(stream_obj, "isOnvif", db_streams[i].is_onvif);
         cJSON_AddBoolToObject(stream_obj, "backchannel_enabled", db_streams[i].backchannel_enabled);
-        cJSON_AddNumberToObject(stream_obj, "retention_days", db_streams[i].retention_days);
-        cJSON_AddNumberToObject(stream_obj, "detection_retention_days", db_streams[i].detection_retention_days);
-        cJSON_AddNumberToObject(stream_obj, "max_storage_mb", db_streams[i].max_storage_mb);
+        add_camera_policy(stream_obj, db_streams[i].retention_days, db_streams[i].max_storage_bytes);
         cJSON_AddNumberToObject(stream_obj, "tier_critical_multiplier", db_streams[i].tier_critical_multiplier);
         cJSON_AddNumberToObject(stream_obj, "tier_important_multiplier", db_streams[i].tier_important_multiplier);
         cJSON_AddNumberToObject(stream_obj, "tier_ephemeral_multiplier", db_streams[i].tier_ephemeral_multiplier);
@@ -958,7 +956,6 @@ void handle_get_stream(const http_request_t *req, http_response_t *res) {
     add_video_metadata(stream_obj, &config);
     cJSON_AddNumberToObject(stream_obj, "priority", config.priority);
     cJSON_AddBoolToObject(stream_obj, "record", config.record);
-    cJSON_AddNumberToObject(stream_obj, "segment_duration", config.segment_duration);
 
     // Add detection settings
     cJSON_AddBoolToObject(stream_obj, "detection_based_recording", config.detection_based_recording);
@@ -979,9 +976,7 @@ void handle_get_stream(const http_request_t *req, http_response_t *res) {
     cJSON_AddBoolToObject(stream_obj, "audio_voice_enhancement", config.audio_voice_enhancement);
     cJSON_AddBoolToObject(stream_obj, "isOnvif", config.is_onvif);
     cJSON_AddBoolToObject(stream_obj, "backchannel_enabled", config.backchannel_enabled);
-    cJSON_AddNumberToObject(stream_obj, "retention_days", config.retention_days);
-    cJSON_AddNumberToObject(stream_obj, "detection_retention_days", config.detection_retention_days);
-    cJSON_AddNumberToObject(stream_obj, "max_storage_mb", config.max_storage_mb);
+    add_camera_policy(stream_obj, config.retention_days, config.max_storage_bytes);
     cJSON_AddNumberToObject(stream_obj, "tier_critical_multiplier", config.tier_critical_multiplier);
     cJSON_AddNumberToObject(stream_obj, "tier_important_multiplier", config.tier_important_multiplier);
     cJSON_AddNumberToObject(stream_obj, "tier_ephemeral_multiplier", config.tier_ephemeral_multiplier);
@@ -1170,7 +1165,6 @@ void handle_get_stream_full(const http_request_t *req, http_response_t *res) {
     add_video_metadata(stream_obj, &config);
     cJSON_AddNumberToObject(stream_obj, "priority", config.priority);
     cJSON_AddBoolToObject(stream_obj, "record", config.record);
-    cJSON_AddNumberToObject(stream_obj, "segment_duration", config.segment_duration);
 
     // Detection settings
     cJSON_AddBoolToObject(stream_obj, "detection_based_recording", config.detection_based_recording);
@@ -1188,9 +1182,7 @@ void handle_get_stream_full(const http_request_t *req, http_response_t *res) {
     cJSON_AddBoolToObject(stream_obj, "audio_voice_enhancement", config.audio_voice_enhancement);
     cJSON_AddBoolToObject(stream_obj, "isOnvif", config.is_onvif);
     cJSON_AddBoolToObject(stream_obj, "backchannel_enabled", config.backchannel_enabled);
-    cJSON_AddNumberToObject(stream_obj, "retention_days", config.retention_days);
-    cJSON_AddNumberToObject(stream_obj, "detection_retention_days", config.detection_retention_days);
-    cJSON_AddNumberToObject(stream_obj, "max_storage_mb", config.max_storage_mb);
+    add_camera_policy(stream_obj, config.retention_days, config.max_storage_bytes);
     cJSON_AddNumberToObject(stream_obj, "tier_critical_multiplier", config.tier_critical_multiplier);
     cJSON_AddNumberToObject(stream_obj, "tier_important_multiplier", config.tier_important_multiplier);
     cJSON_AddNumberToObject(stream_obj, "tier_ephemeral_multiplier", config.tier_ephemeral_multiplier);

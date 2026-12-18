@@ -18,6 +18,7 @@
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
 
+#include "core/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -431,7 +432,7 @@ static void *mp4_recording_thread(void *arg) {
     log_info("Registered MP4 writer for stream %s", stream_name);
 
     // Set segment duration in the MP4 writer
-    int segment_duration = ctx->config.segment_duration > 0 ? ctx->config.segment_duration : 60;
+    int segment_duration = g_config.recording_segment_seconds > 0 ? g_config.recording_segment_seconds : RECORDING_DEFAULT_SECONDS;
     mp4_writer_set_segment_duration(ctx->mp4_writer, segment_duration);
     log_info("Set segment duration to %d seconds for MP4 writer for stream %s",
              segment_duration, stream_name);

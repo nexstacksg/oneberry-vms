@@ -138,9 +138,8 @@ void test_protected_recording_is_never_returned(void) {
     TEST_ASSERT_EQUAL_INT(0, n);
 }
 
-void test_detection_recording_uses_longer_detection_retention(void) {
+void test_detection_recording_uses_camera_retention(void) {
     time_t now = time(NULL);
-    /* 10 days old, detection retention = 14 → still within window, not returned */
     recording_metadata_t m = make_recording("cam1", "/rec/d.mp4",
                                             now - 10 * 86400,
                                             "detection", false);
@@ -148,9 +147,7 @@ void test_detection_recording_uses_longer_detection_retention(void) {
     TEST_ASSERT_NOT_EQUAL(0, id);
 
     recording_metadata_t out[10];
-    /* regular=7, detection=14: the recording is 10 days old, detection window=14 → kept */
-    int n = get_recordings_for_retention("cam1", 7, 14, out, 10);
-    TEST_ASSERT_EQUAL_INT(0, n);
+    TEST_ASSERT_EQUAL_INT(1, get_recordings_for_retention("cam1", 7, 14, out, 10));
 }
 
 void test_detection_recording_expired_detection_retention(void) {
@@ -167,7 +164,7 @@ void test_detection_recording_expired_detection_retention(void) {
     TEST_ASSERT_EQUAL_INT(1, n);
 }
 
-void test_old_incomplete_recording_is_returned_by_retention(void) {
+void test_old_incomplete_recording_is_held_by_retention(void) {
     time_t now = time(NULL);
     recording_metadata_t m = make_recording("cam1", "/rec/incomplete-old.mp4",
                                             now - 10 * 86400,
@@ -179,9 +176,7 @@ void test_old_incomplete_recording_is_returned_by_retention(void) {
 
     recording_metadata_t out[10];
     int n = get_recordings_for_retention("cam1", 7, 14, out, 10);
-    TEST_ASSERT_EQUAL_INT(1, n);
-    TEST_ASSERT_FALSE(out[0].is_complete);
-    TEST_ASSERT_EQUAL_STRING("/rec/incomplete-old.mp4", out[0].file_path);
+    TEST_ASSERT_EQUAL_INT(0, n);
 }
 
 void test_recent_incomplete_recording_is_not_returned_by_retention(void) {
@@ -318,7 +313,7 @@ void test_quota_enforcement_deprioritizes_overrides_and_detection(void) {
     TEST_ASSERT_EQUAL_STRING("/rec/quota-critical.mp4", out[4].file_path);
 }
 
-void test_tiered_retention_orders_by_tier_then_age(void) {
+void test_tiered_retention_uses_only_age(void) {
     time_t now = time(NULL);
     const double multipliers[4] = {3.0, 2.0, 1.0, 0.25};
 
@@ -344,11 +339,10 @@ void test_tiered_retention_orders_by_tier_then_age(void) {
 
     recording_metadata_t out[10];
     int n = get_recordings_for_tiered_retention("cam3", 10, multipliers, out, 10);
-    TEST_ASSERT_EQUAL_INT(4, n);
-    TEST_ASSERT_EQUAL_STRING("/rec/tier-ephemeral.mp4", out[0].file_path);
-    TEST_ASSERT_EQUAL_STRING("/rec/tier-standard.mp4", out[1].file_path);
-    TEST_ASSERT_EQUAL_STRING("/rec/tier-important.mp4", out[2].file_path);
-    TEST_ASSERT_EQUAL_STRING("/rec/tier-critical.mp4", out[3].file_path);
+    TEST_ASSERT_EQUAL_INT(3, n);
+    TEST_ASSERT_EQUAL_STRING("/rec/tier-critical.mp4", out[0].file_path);
+    TEST_ASSERT_EQUAL_STRING("/rec/tier-important.mp4", out[1].file_path);
+    TEST_ASSERT_EQUAL_STRING("/rec/tier-standard.mp4", out[2].file_path);
 }
 
 void test_tiered_retention_respects_retention_override_days(void) {
@@ -571,6 +565,25 @@ void test_delete_recording_removes_it(void) {
  * main — init DB once, run all tests, shutdown DB
  * ================================================================ */
 
+void test_verified_end_and_longest_hold(void) {
+    time_t now = time(NULL);
+    recording_metadata_t clip = make_recording("cam", "/rec/boundary.mp4",
+                                              now - 86400 - 120, "scheduled", false);
+    clip.end_time = now - 86400 + 60;
+    uint64_t id = add_recording_metadata(&clip);
+    recording_metadata_t out[2];
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 1, 1, out, 2));
+    TEST_ASSERT_EQUAL_INT(0, update_recording_metadata(id, now - 86400, 123, true));
+    TEST_ASSERT_EQUAL_INT(1, get_recordings_for_retention("cam", 1, 1, out, 2));
+    TEST_ASSERT_EQUAL_INT(0, set_recording_retention_override(id, 2));
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 1, 1, out, 2));
+    TEST_ASSERT_EQUAL_INT(0, set_recording_retention_override(id, 1));
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 2, 1, out, 2));
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 0, 1, out, 2));
+    TEST_ASSERT_EQUAL_INT(0, set_recording_retention_override(id, 0));
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("cam", 1, 1, out, 2));
+}
+
 int main(void) {
     /* Remove stale test DB from a previous run */
     unlink(TEST_DB_PATH);
@@ -581,19 +594,20 @@ int main(void) {
     }
 
     UNITY_BEGIN();
+    RUN_TEST(test_verified_end_and_longest_hold);
 
     RUN_TEST(test_empty_db_returns_zero_for_retention);
     RUN_TEST(test_old_recording_is_returned_by_retention);
     RUN_TEST(test_recent_recording_is_not_returned_by_retention);
     RUN_TEST(test_protected_recording_is_never_returned);
-    RUN_TEST(test_detection_recording_uses_longer_detection_retention);
+    RUN_TEST(test_detection_recording_uses_camera_retention);
     RUN_TEST(test_detection_recording_expired_detection_retention);
-    RUN_TEST(test_old_incomplete_recording_is_returned_by_retention);
+    RUN_TEST(test_old_incomplete_recording_is_held_by_retention);
     RUN_TEST(test_recent_incomplete_recording_is_not_returned_by_retention);
     RUN_TEST(test_missing_stream_recordings_are_returned_for_cleanup);
     RUN_TEST(test_quota_enforcement_returns_oldest_first);
     RUN_TEST(test_quota_enforcement_deprioritizes_overrides_and_detection);
-    RUN_TEST(test_tiered_retention_orders_by_tier_then_age);
+    RUN_TEST(test_tiered_retention_uses_only_age);
     RUN_TEST(test_tiered_retention_respects_retention_override_days);
     RUN_TEST(test_tiered_retention_with_null_stream_name_includes_all_streams);
     RUN_TEST(test_pressure_cleanup_filters_and_orders_candidates);

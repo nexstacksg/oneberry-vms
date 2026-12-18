@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1404,7 +1405,7 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
     cJSON_AddStringToObject(config, "pid_file", g_config.pid_file);
     cJSON_AddStringToObject(config, "db_path", g_config.db_path);
     cJSON_AddStringToObject(config, "storage_path", g_config.storage_path);
-    cJSON_AddNumberToObject(config, "max_storage_size", (double)g_config.max_storage_size);
+    add_quota_bytes(config, g_config.max_storage_size);
     cJSON_AddNumberToObject(config, "max_streams", g_config.max_streams);
 
     // Add streams array
@@ -1442,7 +1443,6 @@ void handle_post_system_backup(const http_request_t *req, http_response_t *res) 
             cJSON_AddStringToObject(stream, "codec", g_config.streams[i].codec);
             cJSON_AddBoolToObject(stream, "record", g_config.streams[i].record);
             cJSON_AddNumberToObject(stream, "priority", g_config.streams[i].priority);
-            cJSON_AddNumberToObject(stream, "segment_duration", g_config.streams[i].segment_duration);
             cJSON_AddBoolToObject(stream, "is_onvif", g_config.streams[i].is_onvif);
             cJSON_AddStringToObject(stream, "onvif_username", g_config.streams[i].onvif_username);
             cJSON_AddStringToObject(stream, "onvif_password", g_config.streams[i].onvif_password);

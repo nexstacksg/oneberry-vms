@@ -61,16 +61,6 @@ export const StreamCard = memo(function StreamCard({
       //   <div className="mt-1 font-medium">{stream.priority || t('streams.notAvailable')}</div>
       // </div>
       }
-      {stream.record && (
-        <div className="rounded-md bg-muted/35 px-3 py-2 sm:col-span-2">
-          <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.segment')}</div>
-          <div className="mt-1 font-medium">
-            {stream.segment_duration
-              ? (stream.segment_duration >= 60 ? `${Math.round(stream.segment_duration / 60)}min` : `${stream.segment_duration}s`)
-              : t('streams.notAvailable')}
-          </div>
-        </div>
-      )}
     </div>
   );
 

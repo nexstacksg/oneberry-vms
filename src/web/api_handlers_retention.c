@@ -13,6 +13,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -116,9 +117,7 @@ void handle_get_stream_retention(const http_request_t *req, http_response_t *res
     // Build JSON response
     cJSON *json = cJSON_CreateObject();
     cJSON_AddStringToObject(json, "stream_name", stream_name);
-    cJSON_AddNumberToObject(json, "retention_days", config.retention_days);
-    cJSON_AddNumberToObject(json, "detection_retention_days", config.detection_retention_days);
-    cJSON_AddNumberToObject(json, "max_storage_mb", (double)config.max_storage_mb);
+    add_camera_policy(json, config.configured_days, config.max_storage_bytes);
 
     char *json_str = cJSON_PrintUnformatted(json);
     http_response_set_json(res, 200, json_str);
@@ -165,54 +164,13 @@ void handle_put_stream_retention(const http_request_t *req, http_response_t *res
         return;
     }
 
-    /* Validate before narrowing or applying any member. In particular, negative
-     * or oversized doubles must never be converted to uint64_t. */
-    const char *fields[] = {"retention_days", "detection_retention_days", "max_storage_mb"};
-    bool valid = cJSON_IsObject(json);
-    for (size_t i = 0; valid && i < sizeof(fields) / sizeof(fields[0]); ++i) {
-        const cJSON *value = cJSON_GetObjectItemCaseSensitive(json, fields[i]);
-        if (!value) continue;
-        const double minimum = i == 2 ? 0.0 : -1.0;
-        const double maximum = i == 2 ? 9007199254740991.0 : 365.0;
-        valid = cJSON_IsNumber(value) && isfinite(value->valuedouble) &&
-                floor(value->valuedouble) == value->valuedouble &&
-                value->valuedouble >= minimum && value->valuedouble <= maximum;
-    }
-    if (!valid) {
+    config.retention_days = config.configured_days;
+    if (!parse_recording_policy(json, &config.retention_days, &config.max_storage_bytes, NULL)) {
         cJSON_Delete(json);
-        http_response_set_json_error(res, 400, "Invalid retention configuration values");
+        http_response_set_json_error(res, 400, "Invalid camera retention or byte quota");
         return;
     }
-
-    // Update with provided values
-    cJSON *retention_days = cJSON_GetObjectItem(json, "retention_days");
-    if (retention_days && cJSON_IsNumber(retention_days)) {
-        if (retention_days->valueint < -1 || retention_days->valueint > 365) {
-            cJSON_Delete(json);
-            http_response_set_json_error(res, 400,
-                "retention_days must be between -1 and 365");
-            return;
-        }
-        config.retention_days = retention_days->valueint;
-    }
-
-    cJSON *detection_retention_days = cJSON_GetObjectItem(json, "detection_retention_days");
-    if (detection_retention_days && cJSON_IsNumber(detection_retention_days)) {
-        if (detection_retention_days->valueint < -1 ||
-            detection_retention_days->valueint > 365) {
-            cJSON_Delete(json);
-            http_response_set_json_error(res, 400,
-                "detection_retention_days must be between -1 and 365");
-            return;
-        }
-        config.detection_retention_days = detection_retention_days->valueint;
-    }
-
-    cJSON *max_storage_mb = cJSON_GetObjectItem(json, "max_storage_mb");
-    if (max_storage_mb && cJSON_IsNumber(max_storage_mb)) {
-        config.max_storage_mb = (uint64_t)max_storage_mb->valuedouble;
-    }
-
+    config.detection_retention_days = config.retention_days;
     cJSON_Delete(json);
 
     // Save config
@@ -224,9 +182,7 @@ void handle_put_stream_retention(const http_request_t *req, http_response_t *res
     // Return updated config
     cJSON *response = cJSON_CreateObject();
     cJSON_AddStringToObject(response, "stream_name", stream_name);
-    cJSON_AddNumberToObject(response, "retention_days", config.retention_days);
-    cJSON_AddNumberToObject(response, "detection_retention_days", config.detection_retention_days);
-    cJSON_AddNumberToObject(response, "max_storage_mb", (double)config.max_storage_mb);
+    add_camera_policy(response, config.retention_days, config.max_storage_bytes);
     cJSON_AddStringToObject(response, "message", "Retention config updated successfully");
 
     char *json_str = cJSON_PrintUnformatted(response);
@@ -234,10 +190,6 @@ void handle_put_stream_retention(const http_request_t *req, http_response_t *res
 
     free(json_str);
     cJSON_Delete(response);
-
-    log_info("Updated retention config for stream %s: retention=%d, detection_retention=%d, max_storage=%lu MB",
-             stream_name, config.retention_days, config.detection_retention_days,
-             (unsigned long)config.max_storage_mb);
 }
 
 /**
@@ -358,7 +310,8 @@ void handle_put_recording_retention(const http_request_t *req, http_response_t *
 
     // Get retention_days (-1 to remove override)
     cJSON *days_json = cJSON_GetObjectItem(json, "retention_days");
-    if (!days_json || !cJSON_IsNumber(days_json)) {
+    if (!cJSON_IsNumber(days_json) || days_json->valuedouble != days_json->valueint ||
+        days_json->valueint < -1 || days_json->valueint > 36500) {
         cJSON_Delete(json);
         http_response_set_json_error(res, 400, "Missing or invalid 'retention_days' field (number required, -1 to remove override)");
         return;

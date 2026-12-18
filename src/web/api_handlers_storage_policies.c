@@ -7,6 +7,8 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "core/config.h"
+#include "database/recording_expiry.h"
 #include "web/api_handlers_storage_policies.h"
 
 #include <cjson/cJSON.h>
@@ -841,12 +843,16 @@ void handle_post_storage_policy_apply(const http_request_t *req, http_response_t
     int rc = sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
     sqlite3_stmt *stmt = NULL;
     if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(db, "SELECT p.revision,count(r.id),COALESCE(sum(r.size_bytes),0),"
-        "COALESCE(sum(r.protected=0 AND COALESCE(r.retention_override_days,-1)<>0 AND "
-        "CASE WHEN r.retention_override_days>0 THEN r.start_time+r.retention_override_days*86400<strftime('%s','now') "
-        "ELSE p.maximum_retention_days>0 AND r.start_time+p.maximum_retention_days*86400<strftime('%s','now') END),0),"
-        "COALESCE(sum(EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=r.id AND j.state<>'completed')),0) "
+        "COALESCE(sum(" LOCAL_CLIP_EXPIRED("d.days") "AND NOT " LOCAL_POLICY_HOLD "),0),"
+        "COALESCE(sum(EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=r.id AND j.state<>'completed')),0),"
+        "COALESCE(sum(r.id IS NOT NULL AND p.maximum_retention_days>0 AND "
+        "(COALESCE(r.removed_camera_days,d.days,0)=0 OR r.retention_override_days=0 OR "
+        "max(COALESCE(r.removed_camera_days,d.days,0),COALESCE(r.retention_override_days,0),"
+        "p.minimum_retention_days)>p.maximum_retention_days)),0) "
         "FROM storage_policies p LEFT JOIN recordings r ON r.storage_policy_uuid=p.uuid AND r.deletion_pending=0 "
-        "AND r.storage_policy_version<>p.revision WHERE p.uuid=? GROUP BY p.uuid;", -1, &stmt, NULL);
+        "AND r.storage_policy_version<>p.revision "
+        "LEFT JOIN (SELECT name,camera_retention_days(retention_days) days FROM streams) d "
+        "ON d.name=r.stream_name WHERE p.uuid=?1 GROUP BY p.uuid;", -1, &stmt, NULL);
     int64_t current = 0, active = 0;
     if (rc == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, uuid, -1, SQLITE_TRANSIENT);
@@ -858,6 +864,7 @@ void handle_post_storage_policy_apply(const http_request_t *req, http_response_t
             cJSON_AddNumberToObject(root, "bytes", (double)sqlite3_column_int64(stmt, 2));
             cJSON_AddNumberToObject(root, "past_new_retention_limit", (double)sqlite3_column_int64(stmt, 3));
             active = sqlite3_column_int64(stmt, 4);
+            cJSON_AddNumberToObject(root, "retention_conflicts", (double)sqlite3_column_int64(stmt, 5));
             cJSON_AddNumberToObject(root, "unfinished_transfers", (double)active);
         }
     }

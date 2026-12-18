@@ -3,6 +3,7 @@
  * Displays storage usage per stream with slivers in a progress bar
  */
 
+import { formatQuotaGiB } from '../../../utils/recording-quota.js';
 import { useI18n } from '../../../i18n.js';
 
 /**
@@ -34,20 +35,14 @@ export function StreamStorage({ systemInfo, formatBytes }) {
   const totalStreamStoragePercent = totalDiskSpace ?
     (totalStreamStorage / totalDiskSpace * 100).toFixed(1) : 0;
 
-  // Resolve effective retention: 0 means use global default
-  const globalRetentionDays = systemInfo.global_retention_days || 30;
-
   // Calculate the percentage of each stream relative to the total stream storage
   const streamStorageData = systemInfo.streamStorage.map(stream => ({
     name: stream.name,
     size: stream.size,
     count: stream.count,
     slicePercent: totalStreamStorage ? (stream.size / totalStreamStorage * 100).toFixed(1) : 0,
-    retentionDays: stream.retention_days || 0,
-    detectionRetentionDays: stream.detection_retention_days || 0,
-    maxStorageMb: stream.max_storage_mb || 0,
-    // Effective retention: per-stream value if set, otherwise global
-    effectiveRetentionDays: stream.retention_days > 0 ? stream.retention_days : globalRetentionDays,
+    effectiveRetentionDays: stream.effective_retention_days,
+    quota: formatQuotaGiB(stream.max_storage_bytes),
   }));
 
   // Sort streams by size (largest first)
@@ -116,12 +111,9 @@ export function StreamStorage({ systemInfo, formatBytes }) {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
               {streamStorageData.map((stream, index) => {
                 const color = getStreamColor(index);
-                const retentionLabel = stream.retentionDays > 0
-                  ? `${stream.retentionDays}d`
-                  : t('system.retentionGlobalDays', { days: globalRetentionDays });
-                const quotaLabel = stream.maxStorageMb > 0
-                  ? t('system.quotaMbLimit', { mb: stream.maxStorageMb })
-                  : t('system.noQuota');
+                const days = stream.effectiveRetentionDays;
+                const retentionLabel = days == null ? '—' : days === 0 ? '∞' : `${days}d`;
+                const quotaLabel = stream.quota === '0' ? t('system.noQuota') : `${stream.quota} GiB`;
                 return (
                   <a
                     key={stream.name}

@@ -265,8 +265,8 @@ describe('discovered stream payload', () => {
     })).toEqual({
       name: 'front', url: 'rtsp://u:p%40ss@10.0.0.5/s1', secondary_url: 'rtsp://u:p%40ss@10.0.0.5/s2',
       enabled: true, streaming_enabled: true, width: 1280, height: 720, fps: 15,
-      protocol: '0', priority: '5', segment_duration: 60, record: true, record_audio: false,
-      backchannel_enabled: false, retention_days: 1, detection_retention_days: 1,
+      protocol: '0', priority: '5', record: false, record_audio: false,
+      backchannel_enabled: false, retention_days: -1,
       isOnvif: true, onvif_username: 'u', onvif_password: 'p@ss', onvif_profile: 'tok', onvif_port: 0,
     });
   });

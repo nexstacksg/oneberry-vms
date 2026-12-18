@@ -450,7 +450,7 @@ void test_replication_policy_schedules_copy_and_persists_violation(void) {
     TEST_ASSERT_EQUAL_STRING(default_uuid, jobs[0].destination_target_uuid);
 }
 
-void test_policy_maximum_retention_joins_tiered_cleanup(void) {
+void test_policy_maximum_cannot_shorten_camera_retention(void) {
     storage_policy_t policy = policy_value("Short maximum",
                                            primary_target.uuid);
     policy.maximum_retention_days = 1;
@@ -474,7 +474,7 @@ void test_policy_maximum_retention_joins_tiered_cleanup(void) {
     TEST_ASSERT_NOT_EQUAL_UINT64(0, add_recording_metadata(&recording));
     const double multipliers[] = {1.0, 1.0, 1.0, 1.0};
     recording_metadata_t candidates[4];
-    TEST_ASSERT_EQUAL_INT(1, get_recordings_for_tiered_retention(
+    TEST_ASSERT_EQUAL_INT(0, get_recordings_for_tiered_retention(
                                  NULL, 365, multipliers, candidates, 4));
 }
 
@@ -495,7 +495,7 @@ int main(void) {
     RUN_TEST(test_policy_revision_validation_and_target_reference_safety);
     RUN_TEST(test_pool_placement_and_round_robin_allocation);
     RUN_TEST(test_replication_policy_schedules_copy_and_persists_violation);
-    RUN_TEST(test_policy_maximum_retention_joins_tiered_cleanup);
+    RUN_TEST(test_policy_maximum_cannot_shorten_camera_retention);
     int result = UNITY_END();
     shutdown_database();
     unlink(TEST_DB_PATH);

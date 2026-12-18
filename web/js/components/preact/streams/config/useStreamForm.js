@@ -1,3 +1,4 @@
+import { formatQuotaGiB, quotaBytes } from '../../../../utils/recording-quota.js';
 import { useRef, useState } from 'preact/hooks';
 import { fetchJSON, useQueryClient } from '../../../../query-client.js';
 import { useI18n } from '../../../../i18n.js';
@@ -17,7 +18,7 @@ function buildStreamFormState(stream, motion, {
     profiles: resetVideo ? undefined : stream.profiles,
     protocol: (stream.protocol != null ? stream.protocol : 0).toString(),
     priority: (stream.priority != null ? stream.priority : 5).toString(),
-    segment: stream.segment_duration || 60,
+    record: !resetVideo && !!stream.record,
     detectionThreshold: stream.detection_threshold || 50,
     detectionInterval: stream.detection_interval || 10,
     preBuffer: stream.pre_detection_buffer || 10,
@@ -31,13 +32,13 @@ function buildStreamFormState(stream, motion, {
     onvifPassword: stream.onvif_password || '',
     onvifProfile: stream.onvif_profile || '',
     onvifPort: stream.onvif_port || 0,
-    detectionEnabled: stream.detection_based_recording || false,
+    detectionEnabled: !resetVideo && !!stream.detection_based_recording,
     detectionModel: stream.detection_model || '',
     recordAudio: stream.record_audio !== undefined ? stream.record_audio : true,
     // Which stream is recorded: main (high) or sub (low). Live View picks its own per tile.
     recordingQuality: stream.recording_quality === 'low' ? 'low' : 'high',
     backchannelEnabled: stream.backchannel_enabled !== undefined ? stream.backchannel_enabled : false,
-    motionRecordingEnabled: motion ? !!motion.enabled : false,
+    motionRecordingEnabled: !resetVideo && motion ? !!motion.enabled : false,
     motionPreBuffer: motion ? (motion.pre_buffer_seconds || 5) : 5,
     motionPostBuffer: motion ? (motion.post_buffer_seconds || 10) : 10,
     motionMaxDuration: motion ? (motion.max_file_duration || 300) : 300,
@@ -51,22 +52,18 @@ function buildStreamFormState(stream, motion, {
     ptzHasHome: stream.ptz_has_home !== undefined ? stream.ptz_has_home : false,
     detectionObjectFilter: stream.detection_object_filter || 'none',
     detectionObjectFilterList: stream.detection_object_filter_list || '',
-    retentionDays: stream.retention_days || 0,
-    detectionRetentionDays: stream.detection_retention_days || 0,
-    maxStorageMb: stream.max_storage_mb || 0,
+    retentionDays: stream.retention_days ?? -1,
+    maxStorageGiB: formatQuotaGiB(stream.max_storage_bytes),
     recordOnSchedule: stream.record_on_schedule || false,
     recordingSchedule: (Array.isArray(stream.recording_schedule) && stream.recording_schedule.length === 168)
       ? stream.recording_schedule
       : Array(168).fill(true),
     tags: stream.tags || '',
-    motionTriggerSource: stream.motion_trigger_source || ''
+    motionTriggerSource: resetVideo ? '' : (stream.motion_trigger_source || '')
   };
 }
 
-const normalizeRecordingSchedule = (recordingSchedule, recordOnSchedule) => {
-  if (!recordOnSchedule) {
-    return Array(168).fill(true);
-  }
+const normalizeRecordingSchedule = (recordingSchedule) => {
   if (Array.isArray(recordingSchedule) && recordingSchedule.length === 168) {
     return recordingSchedule;
   }
@@ -99,8 +96,7 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     streamingEnabled: true,
     protocol: '0',
     priority: '5',
-    segment: 60,
-    record: true,
+    record: false,
     recordAudio: false,
     recordingQuality: 'high',
     backchannelEnabled: false,
@@ -137,9 +133,8 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
     ptzMaxZ: 0,
     ptzHasHome: false,
     // Retention policy settings
-    retentionDays: 1,
-    detectionRetentionDays: 1,
-    maxStorageMb: 0,
+    retentionDays: -1,
+    maxStorageGiB: '0',
     // Recording schedule
     recordOnSchedule: false,
     recordingSchedule: Array(168).fill(true),
@@ -190,12 +185,8 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       streaming_enabled: currentStream.streamingEnabled,
       protocol: parseInt(currentStream.protocol, 10),
       priority: parseInt(currentStream.priority, 10),
-      segment_duration: parseInt(currentStream.segment, 10),
       record: currentStream.record,
-      // Deferred for this version: detection is hidden in the UI, so saving a
-      // camera turns it off rather than leaving it running out of sight.
-      // detection_based_recording: currentStream.detectionEnabled,
-      detection_based_recording: false,
+      detection_based_recording: currentStream.detectionEnabled,
       detection_model: currentStream.detectionModel,
       // Persist ONVIF flag expected by backend (camelCase key)
       isOnvif: !!currentStream.isOnvif,
@@ -221,15 +212,11 @@ export function useStreamForm({ canCreateStreams, cameraDisplayData, saveStream 
       detection_object_filter: currentStream.detectionObjectFilter || 'none',
       detection_object_filter_list: currentStream.detectionObjectFilterList || '',
       // Retention policy settings
-      retention_days: parseInt(currentStream.retentionDays, 10) || 0,
-      detection_retention_days: parseInt(currentStream.detectionRetentionDays, 10) || 0,
-      max_storage_mb: parseInt(currentStream.maxStorageMb, 10) || 0,
+      retention_days: currentStream.retentionDays === '' ? null : Number(currentStream.retentionDays),
+      max_storage_bytes: quotaBytes(currentStream.maxStorageGiB),
       // Recording schedule
       record_on_schedule: !!currentStream.recordOnSchedule,
-      recording_schedule: normalizeRecordingSchedule(
-        currentStream.recordingSchedule,
-        currentStream.recordOnSchedule
-      ),
+      recording_schedule: normalizeRecordingSchedule(currentStream.recordingSchedule),
       // Tags
       tags: currentStream.tags || '',
       // Cross-stream motion trigger source

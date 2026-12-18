@@ -324,6 +324,9 @@ void test_policy_revision_is_frozen_until_explicit_apply(void) {
     json = call(handle_put_storage_policy, HTTP_METHOD_PUT, path, NULL,
         "{\"revision\":1,\"minimum_retention_days\":0,\"maximum_retention_days\":1}", 200);
     cJSON_Delete(json);
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(get_db_handle(),
+        "INSERT INTO streams(name,url,retention_days,camera_uuid) VALUES('snapshot-camera','test',1,'11000000-1111-4111-8111-111111111112')",
+        NULL, NULL, NULL));
     recording_metadata_t expired[2];
     TEST_ASSERT_EQUAL_INT(0, get_recordings_for_retention("snapshot-camera", 1, 1, expired, 2));
     snprintf(path, sizeof(path), "/api/storage-policies/%s/apply", uuid);

@@ -132,7 +132,7 @@ void setUp(void) {
 
 void tearDown(void) {}
 
-void test_cleanup_deletes_only_recordings_on_pressured_target(void) {
+void test_cleanup_preserves_recordings_on_pressured_target(void) {
     char path_a[MAX_PATH_LENGTH];
     char path_b[MAX_PATH_LENGTH];
     uint64_t id_a = add_target_recording(
@@ -147,12 +147,12 @@ void test_cleanup_deletes_only_recordings_on_pressured_target(void) {
         0, storage_cleanup_target_pressure(target_a.uuid, &result));
     TEST_ASSERT_EQUAL_INT(STORAGE_TARGET_PRESSURE_RESERVE,
                           result.initial_pressure);
-    TEST_ASSERT_EQUAL_INT(1, result.deleted_recordings);
-    TEST_ASSERT_EQUAL_INT(-1, access(path_a, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, result.deleted_recordings);
+    TEST_ASSERT_EQUAL_INT(0, access(path_a, F_OK));
     TEST_ASSERT_EQUAL_INT(0, access(path_b, F_OK));
 
     recording_metadata_t metadata;
-    TEST_ASSERT_NOT_EQUAL_INT(0, get_recording_metadata_by_id(id_a, &metadata));
+    TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_id(id_a, &metadata));
     TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_id(id_b, &metadata));
     TEST_ASSERT_EQUAL_STRING(target_b.uuid, metadata.storage_target_uuid);
 }
@@ -175,8 +175,8 @@ void test_target_cleanup_ignores_unattributed_recordings(void) {
     storage_target_cleanup_result_t result;
     TEST_ASSERT_EQUAL_INT(
         0, storage_cleanup_target_pressure(target_a.uuid, &result));
-    TEST_ASSERT_EQUAL_INT(1, result.deleted_recordings);
-    TEST_ASSERT_EQUAL_INT(-1, access(path_a, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, result.deleted_recordings);
+    TEST_ASSERT_EQUAL_INT(0, access(path_a, F_OK));
     TEST_ASSERT_EQUAL_INT(0, access(path_legacy, F_OK));
 
     recording_metadata_t metadata;
@@ -257,7 +257,7 @@ int main(void) {
     unlink(TEST_DB_PATH);
     if (init_database(TEST_DB_PATH) != 0) return 1;
     UNITY_BEGIN();
-    RUN_TEST(test_cleanup_deletes_only_recordings_on_pressured_target);
+    RUN_TEST(test_cleanup_preserves_recordings_on_pressured_target);
     RUN_TEST(test_target_cleanup_ignores_unattributed_recordings);
     RUN_TEST(test_default_target_query_includes_unattributed_recordings);
     RUN_TEST(test_paths_share_filesystem_detects_same_and_missing_roots);

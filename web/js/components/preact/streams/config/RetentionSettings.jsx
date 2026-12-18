@@ -16,32 +16,13 @@ export function RetentionSettings({ currentStream, onInputChange }) {
             id="retention-days"
             name="retentionDays"
             className="input w-full"
-            min="0"
+            min="-1"
             max="365"
             value={currentStream.retentionDays || 0}
             onChange={onInputChange}
           />
           <p className="mt-1 text-xs text-muted-foreground">{t('streamsConfig.retentionDaysHelp')}</p>
         </div>
-        {/* Deferred for this version: detection UI hidden, backend kept */}
-        {
-        // <div>
-        //   <label htmlFor="detection-retention-days" className="block text-sm font-medium mb-2">
-        //     {t('streamsConfig.detectionRetentionDays')}
-        //   </label>
-        //   <input
-        //     type="number"
-        //     id="detection-retention-days"
-        //     name="detectionRetentionDays"
-        //     className="input w-full"
-        //     min="0"
-        //     max="365"
-        //     value={currentStream.detectionRetentionDays || 0}
-        //     onChange={onInputChange}
-        //   />
-        //   <p className="mt-1 text-xs text-muted-foreground">{t('streamsConfig.detectionRetentionDaysHelp')}</p>
-        // </div>
-        }
         <div>
           <label htmlFor="max-storage-mb" className="block text-sm font-medium mb-2">
             {t('streamsConfig.maxStorageMb')}
@@ -49,11 +30,11 @@ export function RetentionSettings({ currentStream, onInputChange }) {
           <input
             type="number"
             id="max-storage-mb"
-            name="maxStorageMb"
+            name="maxStorageGiB"
             className="input w-full"
             min="0"
-            step="100"
-            value={currentStream.maxStorageMb || 0}
+            step="any"
+            value={currentStream.maxStorageGiB}
             onChange={onInputChange}
           />
           <p className="mt-1 text-xs text-muted-foreground">{t('streamsConfig.maxStorageMbHelp')}</p>

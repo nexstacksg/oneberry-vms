@@ -28,23 +28,6 @@ export function AdvancedSettings({ currentStream, onInputChange }) {
         // </div>
         }
 
-        <div>
-          <label htmlFor="stream-segment" className="block text-sm font-medium mb-2">
-            {t('streamsConfig.segmentDurationSeconds')}
-          </label>
-          <input
-            type="number"
-            id="stream-segment"
-            name="segment"
-            className="input w-full"
-            min="60"
-            max="3600"
-            value={currentStream.segment}
-            onChange={onInputChange}
-          />
-          <p className="mt-1 text-xs text-muted-foreground">{t('streamsConfig.segmentDurationHelp')}</p>
-        </div>
-
         {/* Deferred for this version: detection UI hidden, backend kept */}
         {
         // <div className="md:col-span-2">

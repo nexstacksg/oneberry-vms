@@ -843,7 +843,7 @@ static void test_policy_view_preserves_revision_and_legacy_fallback(void) {
 static void test_historical_policy_survives_current_policy_deletion(void) {
     recording(false);
     create_history_policy();
-    sql("DELETE FROM storage_policies;");
+    sql("UPDATE recordings SET removed_camera_days=1; DELETE FROM storage_policies;");
     TEST_ASSERT_EQUAL_INT(0, scalar("SELECT count(*) FROM storage_policies;"));
     TEST_ASSERT_EQUAL_INT(1, scalar("SELECT count(*) FROM storage_policy_versions;"));
     TEST_ASSERT_EQUAL_INT(1, scalar("SELECT count(*) FROM storage_recording_policies;"));
@@ -3070,9 +3070,12 @@ static void test_legacy_age_cleanup_honors_archive_retention_override(void) {
     TEST_ASSERT_EQUAL_INT(0, scalar("SELECT count(*) FROM recordings;"));
 }
 
-static void test_policy_retention_overrides_global_age_cutoff(void) {
+static void test_policy_maximum_respects_camera_deadline(void) {
     uint64_t first = recording(false);
     create_history_policy();
+    sql("UPDATE recordings SET removed_camera_days=30;");
+    TEST_ASSERT_EQUAL_INT(0, delete_old_recording_metadata(30 * 86400));
+    sql("UPDATE recordings SET removed_camera_days=1;");
     TEST_ASSERT_EQUAL_INT(1, delete_old_recording_metadata(30 * 86400));
     char query[256];
     snprintf(query, sizeof(query),
@@ -3926,7 +3929,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_s3_single_put_rejects_oversized_source_without_job);
     RUN_TEST(test_batch_export_waits_for_verified_archive_source);
     RUN_TEST(test_legacy_age_cleanup_honors_archive_retention_override);
-    RUN_TEST(test_policy_retention_overrides_global_age_cutoff);
+    RUN_TEST(test_policy_maximum_respects_camera_deadline);
     RUN_TEST(test_expired_multipart_upload_restarts_from_source);
     RUN_TEST(test_unpublished_corrupt_destination_is_retained_size_mismatch);
     RUN_TEST(test_unpublished_corrupt_destination_is_retained_hash_mismatch);

@@ -9,6 +9,7 @@
  *   3 – Complete / summary
  */
 
+import { formatQuotaGiB, quotaBytes } from '../../utils/recording-quota.js';
 import { useState, useEffect, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { Button, Dialog, DialogBody } from '../ui/index.js';
@@ -90,11 +91,12 @@ function StorageStep({ form, onChange }) {
           placeholder="/var/lib/lightnvr/recordings"
         />
       </Field>
-      <Field label="Max storage size (GB)" hint="0 = unlimited.">
+      <Field label="Max storage size (GiB)" hint="0 = unlimited.">
         <input
           type="number"
           min="0"
           class="input w-full"
+          step="any"
           value={form.maxStorageSize}
           onInput={e => onChange('maxStorageSize', e.target.value)}
         />
@@ -222,7 +224,7 @@ export function SetupWizard({ onClose }) {
         setForm(f => ({
           ...f,
           storagePath:    data.storage_path   || f.storagePath,
-          maxStorageSize: data.max_storage_size != null ? String(data.max_storage_size) : f.maxStorageSize,
+          maxStorageSize: formatQuotaGiB(data.max_storage_bytes),
           dbPath:         data.db_path         || f.dbPath,
           threadPoolSize: data.web_thread_pool_size != null ? String(data.web_thread_pool_size) : f.threadPoolSize,
           maxStreams:     data.max_streams     != null ? String(data.max_streams)      : f.maxStreams,
@@ -248,7 +250,7 @@ export function SetupWizard({ onClose }) {
     try {
       const payload = {
         storage_path:         form.storagePath    || undefined,
-        max_storage_size:     parseInt(form.maxStorageSize, 10) || 0,
+        max_storage_bytes:    quotaBytes(form.maxStorageSize),
         db_path:              form.dbPath         || undefined,
         web_thread_pool_size: form.threadPoolSize ? parseInt(form.threadPoolSize, 10) : undefined,
         max_streams:          parseInt(form.maxStreams, 10) || MAX_STREAMS_DEFAULT,

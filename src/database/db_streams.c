@@ -9,6 +9,7 @@
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
 
+#include "core/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,6 +161,21 @@ static bool stream_transaction_finish(sqlite3 *db, bool owns_transaction,
     return false;
 }
 
+// SQLite INTEGER is signed. Decimal text preserves the entire uint64_t domain.
+static void bind_quota(sqlite3_stmt *stmt, int index, uint64_t bytes) {
+    char value[21];
+    snprintf(value, sizeof(value), "%llu", (unsigned long long)bytes);
+    sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT);
+}
+
+static uint64_t read_quota(sqlite3_stmt *stmt, int column) {
+    uint64_t bytes;
+    if (parse_quota_bytes((const char *)sqlite3_column_text(stmt, column), &bytes))
+        return bytes;
+    log_error("Invalid camera quota in database");
+    return 1; // Corrupt limits must not silently become unlimited.
+}
+
 /**
  * Add a stream configuration to the database
  *
@@ -224,7 +240,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
                                 "detection_interval = ?, pre_detection_buffer = ?, post_detection_buffer = ?, "
                                 "detection_api_url = ?, detection_object_filter = ?, detection_object_filter_list = ?, "
                                 "protocol = ?, is_onvif = ?, record_audio = ?, "
-                                "backchannel_enabled = ?, retention_days = ?, detection_retention_days = ?, max_storage_mb = ?, "
+                                "backchannel_enabled = ?, retention_days = ?, detection_retention_days = ?, max_storage_bytes = ?, "
                                 "tier_critical_multiplier = ?, tier_important_multiplier = ?, tier_ephemeral_multiplier = ?, storage_priority = ?, "
                                 "ptz_enabled = ?, ptz_max_x = ?, ptz_max_y = ?, ptz_max_z = ?, ptz_has_home = ?, "
                                 "onvif_username = ?, onvif_password = ?, onvif_profile = ?, onvif_port = ?, "
@@ -256,7 +272,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
         sqlite3_bind_text(stmt, 7, stream->codec, -1, SQLITE_STATIC);
         sqlite3_bind_int(stmt, 8, stream->priority);
         sqlite3_bind_int(stmt, 9, stream->record ? 1 : 0);
-        sqlite3_bind_int(stmt, 10, stream->segment_duration);
+        sqlite3_bind_int(stmt, 10, g_config.recording_segment_seconds);
 
         // Bind parameters for detection settings
         sqlite3_bind_int(stmt, 11, stream->detection_based_recording ? 1 : 0);
@@ -286,7 +302,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
         // Bind retention policy parameters
         sqlite3_bind_int(stmt, 24, stream->retention_days);
         sqlite3_bind_int(stmt, 25, stream->detection_retention_days);
-        sqlite3_bind_int(stmt, 26, stream->max_storage_mb);
+        bind_quota(stmt, 26, stream->max_storage_bytes);
 
         // Bind tier multiplier parameters
         sqlite3_bind_double(stmt, 27, stream->tier_critical_multiplier);
@@ -409,7 +425,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
           "pre_detection_buffer, post_detection_buffer, detection_api_url, "
           "detection_object_filter, detection_object_filter_list, "
           "protocol, is_onvif, record_audio, backchannel_enabled, "
-          "retention_days, detection_retention_days, max_storage_mb, "
+          "retention_days, detection_retention_days, max_storage_bytes, "
           "tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
           "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, "
           "onvif_username, onvif_password, onvif_profile, onvif_port, "
@@ -445,7 +461,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
     sqlite3_bind_text(stmt, 8, stream->codec, -1, SQLITE_STATIC);
     sqlite3_bind_int(stmt, 9, stream->priority);
     sqlite3_bind_int(stmt, 10, stream->record ? 1 : 0);
-    sqlite3_bind_int(stmt, 11, stream->segment_duration);
+    sqlite3_bind_int(stmt, 11, g_config.recording_segment_seconds);
 
     // Bind parameters for detection settings
     sqlite3_bind_int(stmt, 12, stream->detection_based_recording ? 1 : 0);
@@ -475,7 +491,7 @@ uint64_t add_stream_config(const stream_config_t *stream) {
     // Bind retention policy parameters
     sqlite3_bind_int(stmt, 25, stream->retention_days);
     sqlite3_bind_int(stmt, 26, stream->detection_retention_days);
-    sqlite3_bind_int(stmt, 27, stream->max_storage_mb);
+    bind_quota(stmt, 27, stream->max_storage_bytes);
 
     // Bind tier multiplier parameters
     sqlite3_bind_double(stmt, 28, stream->tier_critical_multiplier);
@@ -652,7 +668,7 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
                       "detection_interval = ?, pre_detection_buffer = ?, post_detection_buffer = ?, "
                       "detection_api_url = ?, detection_object_filter = ?, detection_object_filter_list = ?, "
                       "protocol = ?, is_onvif = ?, record_audio = ?, "
-                      "backchannel_enabled = ?, retention_days = ?, detection_retention_days = ?, max_storage_mb = ?, "
+                      "backchannel_enabled = ?, retention_days = ?, detection_retention_days = ?, max_storage_bytes = ?, "
                       "tier_critical_multiplier = ?, tier_important_multiplier = ?, tier_ephemeral_multiplier = ?, storage_priority = ?, "
                       "ptz_enabled = ?, ptz_max_x = ?, ptz_max_y = ?, ptz_max_z = ?, ptz_has_home = ?, "
                       "onvif_username = ?, onvif_password = ?, onvif_profile = ?, onvif_port = ?, "
@@ -685,7 +701,7 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
     sqlite3_bind_text(stmt, 8, stream->codec, -1, SQLITE_STATIC);
     sqlite3_bind_int(stmt, 9, stream->priority);
     sqlite3_bind_int(stmt, 10, stream->record ? 1 : 0);
-    sqlite3_bind_int(stmt, 11, stream->segment_duration);
+    sqlite3_bind_int(stmt, 11, g_config.recording_segment_seconds);
 
     // Bind parameters for detection settings
     sqlite3_bind_int(stmt, 12, stream->detection_based_recording ? 1 : 0);
@@ -715,7 +731,7 @@ int update_stream_config(const char *name, const stream_config_t *stream) {
     // Bind retention policy parameters
     sqlite3_bind_int(stmt, 25, stream->retention_days);
     sqlite3_bind_int(stmt, 26, stream->detection_retention_days);
-    sqlite3_bind_int(stmt, 27, stream->max_storage_mb);
+    bind_quota(stmt, 27, stream->max_storage_bytes);
 
     // Bind tier multiplier parameters
     sqlite3_bind_double(stmt, 28, stream->tier_critical_multiplier);
@@ -981,7 +997,22 @@ int delete_stream_config_internal(const char *name, bool permanent) {
 
     const char *sql;
     if (permanent) {
-        // Permanently delete the stream
+        // Freeze each row independently so reusing the name cannot change history.
+        if (sqlite3_exec(db, "SAVEPOINT remove_camera", NULL, NULL, NULL) != SQLITE_OK) {
+            pthread_mutex_unlock(db_mutex);
+            return -1;
+        }
+        const char *snapshot =
+            "UPDATE recordings SET removed_camera_days=(SELECT camera_retention_days(retention_days) "
+            "FROM streams WHERE name=?1) WHERE stream_name=?1 AND removed_camera_days IS NULL";
+        rc = sqlite3_prepare_v2(db, snapshot, -1, &stmt, NULL);
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+            rc = sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+        }
+        if (rc != SQLITE_DONE) goto rollback_removal;
+
         sql = "DELETE FROM streams WHERE name = ?;";
         log_info("Preparing to permanently delete stream: %s", name);
     } else {
@@ -993,6 +1024,7 @@ int delete_stream_config_internal(const char *name, bool permanent) {
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare statement: %s", sqlite3_errmsg(db));
+        if (permanent) goto rollback_removal;
         pthread_mutex_unlock(db_mutex);
         return -1;
     }
@@ -1012,6 +1044,7 @@ int delete_stream_config_internal(const char *name, bool permanent) {
             sqlite3_finalize(stmt);
             stmt = NULL;
         }
+        if (permanent) goto rollback_removal;
         pthread_mutex_unlock(db_mutex);
         return -1;
     }
@@ -1020,6 +1053,13 @@ int delete_stream_config_internal(const char *name, bool permanent) {
     if (stmt) {
         sqlite3_finalize(stmt);
         stmt = NULL;
+    }
+
+    if (permanent && sqlite3_exec(db, "RELEASE remove_camera", NULL, NULL, NULL) != SQLITE_OK) {
+rollback_removal:
+        sqlite3_exec(db, "ROLLBACK TO remove_camera; RELEASE remove_camera", NULL, NULL, NULL);
+        pthread_mutex_unlock(db_mutex);
+        return -1;
     }
 
     if (permanent) {
@@ -1068,7 +1108,7 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         "pre_detection_buffer, post_detection_buffer, detection_api_url, "
         "detection_object_filter, detection_object_filter_list, "
         "protocol, is_onvif, record_audio, backchannel_enabled, "
-        "retention_days, detection_retention_days, max_storage_mb, "
+        "retention_days, detection_retention_days, max_storage_bytes, "
         "tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
         "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, "
         "onvif_username, onvif_password, onvif_profile, onvif_port, "
@@ -1086,7 +1126,7 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
         COL_PRE_DETECTION_BUFFER, COL_POST_DETECTION_BUFFER, COL_DETECTION_API_URL,
         COL_DETECTION_OBJECT_FILTER, COL_DETECTION_OBJECT_FILTER_LIST,
         COL_PROTOCOL, COL_IS_ONVIF, COL_RECORD_AUDIO, COL_BACKCHANNEL_ENABLED,
-        COL_RETENTION_DAYS, COL_DETECTION_RETENTION_DAYS, COL_MAX_STORAGE_MB,
+        COL_RETENTION_DAYS, COL_DETECTION_RETENTION_DAYS, COL_MAX_STORAGE_BYTES,
         COL_TIER_CRITICAL_MULTIPLIER, COL_TIER_IMPORTANT_MULTIPLIER, COL_TIER_EPHEMERAL_MULTIPLIER, COL_STORAGE_PRIORITY,
         COL_PTZ_ENABLED, COL_PTZ_MAX_X, COL_PTZ_MAX_Y, COL_PTZ_MAX_Z, COL_PTZ_HAS_HOME,
         COL_ONVIF_USERNAME, COL_ONVIF_PASSWORD, COL_ONVIF_PROFILE, COL_ONVIF_PORT,
@@ -1159,7 +1199,7 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
 
         stream->priority = sqlite3_column_int(stmt, COL_PRIORITY);
         stream->record = sqlite3_column_int(stmt, COL_RECORD) != 0;
-        stream->segment_duration = sqlite3_column_int(stmt, COL_SEGMENT_DURATION);
+        stream->segment_duration = g_config.recording_segment_seconds;
 
         // Detection settings
         stream->detection_based_recording = sqlite3_column_int(stmt, COL_DETECTION_BASED_RECORDING) != 0;
@@ -1208,8 +1248,7 @@ int get_stream_config_by_name(const char *name, stream_config_t *stream) {
             ? sqlite3_column_int(stmt, COL_RETENTION_DAYS) : 0;
         stream->detection_retention_days = (sqlite3_column_type(stmt, COL_DETECTION_RETENTION_DAYS) != SQLITE_NULL)
             ? sqlite3_column_int(stmt, COL_DETECTION_RETENTION_DAYS) : 0;
-        stream->max_storage_mb = (sqlite3_column_type(stmt, COL_MAX_STORAGE_MB) != SQLITE_NULL)
-            ? sqlite3_column_int(stmt, COL_MAX_STORAGE_MB) : 0;
+        stream->max_storage_bytes = read_quota(stmt, COL_MAX_STORAGE_BYTES);
 
         // Tier multiplier settings
         stream->tier_critical_multiplier = (sqlite3_column_type(stmt, COL_TIER_CRITICAL_MULTIPLIER) != SQLITE_NULL)
@@ -1425,7 +1464,7 @@ static int get_all_stream_configs_on_connection(sqlite3 *db,
         "pre_detection_buffer, post_detection_buffer, detection_api_url, "
         "detection_object_filter, detection_object_filter_list, "
         "protocol, is_onvif, record_audio, backchannel_enabled, "
-        "retention_days, detection_retention_days, max_storage_mb, "
+        "retention_days, detection_retention_days, max_storage_bytes, "
         "tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
         "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, "
         "onvif_username, onvif_password, onvif_profile, onvif_port, "
@@ -1443,7 +1482,7 @@ static int get_all_stream_configs_on_connection(sqlite3 *db,
         COL_PRE_DETECTION_BUFFER, COL_POST_DETECTION_BUFFER, COL_DETECTION_API_URL,
         COL_DETECTION_OBJECT_FILTER, COL_DETECTION_OBJECT_FILTER_LIST,
         COL_PROTOCOL, COL_IS_ONVIF, COL_RECORD_AUDIO, COL_BACKCHANNEL_ENABLED,
-        COL_RETENTION_DAYS, COL_DETECTION_RETENTION_DAYS, COL_MAX_STORAGE_MB,
+        COL_RETENTION_DAYS, COL_DETECTION_RETENTION_DAYS, COL_MAX_STORAGE_BYTES,
         COL_TIER_CRITICAL_MULTIPLIER, COL_TIER_IMPORTANT_MULTIPLIER, COL_TIER_EPHEMERAL_MULTIPLIER, COL_STORAGE_PRIORITY,
         COL_PTZ_ENABLED, COL_PTZ_MAX_X, COL_PTZ_MAX_Y, COL_PTZ_MAX_Z, COL_PTZ_HAS_HOME,
         COL_ONVIF_USERNAME, COL_ONVIF_PASSWORD, COL_ONVIF_PROFILE, COL_ONVIF_PORT,
@@ -1514,7 +1553,7 @@ static int get_all_stream_configs_on_connection(sqlite3 *db,
 
         s->priority = sqlite3_column_int(stmt, COL_PRIORITY);
         s->record = sqlite3_column_int(stmt, COL_RECORD) != 0;
-        s->segment_duration = sqlite3_column_int(stmt, COL_SEGMENT_DURATION);
+        s->segment_duration = g_config.recording_segment_seconds;
 
         // Detection settings
         s->detection_based_recording = sqlite3_column_int(stmt, COL_DETECTION_BASED_RECORDING) != 0;
@@ -1563,8 +1602,7 @@ static int get_all_stream_configs_on_connection(sqlite3 *db,
             ? sqlite3_column_int(stmt, COL_RETENTION_DAYS) : 0;
         s->detection_retention_days = (sqlite3_column_type(stmt, COL_DETECTION_RETENTION_DAYS) != SQLITE_NULL)
             ? sqlite3_column_int(stmt, COL_DETECTION_RETENTION_DAYS) : 0;
-        s->max_storage_mb = (sqlite3_column_type(stmt, COL_MAX_STORAGE_MB) != SQLITE_NULL)
-            ? sqlite3_column_int(stmt, COL_MAX_STORAGE_MB) : 0;
+        s->max_storage_bytes = read_quota(stmt, COL_MAX_STORAGE_BYTES);
 
         // Tier multiplier settings
         s->tier_critical_multiplier = (sqlite3_column_type(stmt, COL_TIER_CRITICAL_MULTIPLIER) != SQLITE_NULL)
@@ -1897,16 +1935,9 @@ int get_stream_retention_config(const char *stream_name, stream_retention_config
         return -1;
     }
 
-    // Set defaults from current global retention policy.
-    // Stream-level zero values are treated as "inherit global".
-    // Keep compatibility with existing behavior when global config is unset.
-    config->retention_days = g_config.retention_days > 0 ? g_config.retention_days : 30;
-    config->detection_retention_days = config->retention_days > 0 ? config->retention_days * 3 : 90;
-    config->max_storage_mb = 0;
-
     pthread_mutex_lock(db_mutex);
 
-    const char *sql = "SELECT retention_days, detection_retention_days, max_storage_mb "
+    const char *sql = "SELECT retention_days, camera_retention_days(retention_days), max_storage_bytes "
                       "FROM streams WHERE name = ?;";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
@@ -1919,24 +1950,12 @@ int get_stream_retention_config(const char *stream_name, stream_retention_config
     sqlite3_bind_text(stmt, 1, stream_name, -1, SQLITE_STATIC);
 
     if (sqlite3_step(stmt) == SQLITE_ROW) {
-        if (sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
-            config->retention_days = sqlite3_column_int(stmt, 0);
-        }
-        if (sqlite3_column_type(stmt, 1) != SQLITE_NULL) {
-            config->detection_retention_days = sqlite3_column_int(stmt, 1);
-        }
-        if (sqlite3_column_type(stmt, 2) != SQLITE_NULL) {
-            config->max_storage_mb = (uint64_t)sqlite3_column_int64(stmt, 2);
-        }
-
-        if (config->retention_days <= 0) {
-            config->retention_days = g_config.retention_days > 0 ? g_config.retention_days : 30;
-        }
-        if (config->detection_retention_days <= 0) {
-            config->detection_retention_days = config->retention_days > 0
-                ? (config->retention_days * 3)
-                : (g_config.retention_days > 0 ? g_config.retention_days * 3 : 90);
-        }
+        sqlite3_int64 raw = sqlite3_column_int64(stmt, 0);
+        config->configured_days = sqlite3_column_type(stmt, 0) == SQLITE_INTEGER &&
+            raw >= RETENTION_INHERIT && raw <= 365 ? (int)raw : RETENTION_FOREVER;
+        config->retention_days = sqlite3_column_int(stmt, 1);
+        config->detection_retention_days = config->retention_days;
+        config->max_storage_bytes = read_quota(stmt, 2);
         result = 0;
     }
 
@@ -1973,7 +1992,7 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
     pthread_mutex_lock(db_mutex);
 
     const char *sql = "UPDATE streams SET retention_days = ?, detection_retention_days = ?, "
-                      "max_storage_mb = ? WHERE name = ?;";
+                      "max_storage_bytes = ? WHERE name = ?;";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -1983,8 +2002,8 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
     }
 
     sqlite3_bind_int(stmt, 1, config->retention_days);
-    sqlite3_bind_int(stmt, 2, config->detection_retention_days);
-    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)config->max_storage_mb);
+    sqlite3_bind_int(stmt, 2, config->retention_days);
+    bind_quota(stmt, 3, config->max_storage_bytes);
     sqlite3_bind_text(stmt, 4, stream_name, -1, SQLITE_STATIC);
 
     rc = sqlite3_step(stmt);
@@ -1996,9 +2015,8 @@ int set_stream_retention_config(const char *stream_name, const stream_retention_
         return -1;
     }
 
-    log_info("Updated retention config for stream %s: retention_days=%d, detection_retention_days=%d, max_storage_mb=%lu",
-             stream_name, config->retention_days, config->detection_retention_days,
-             (unsigned long)config->max_storage_mb);
+    log_info("Updated retention config for stream %s: retention_days=%d, max_storage_bytes=%llu",
+             stream_name, config->retention_days, (unsigned long long)config->max_storage_bytes);
 
     return 0;
 }

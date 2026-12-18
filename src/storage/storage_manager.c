@@ -48,6 +48,7 @@
 
 // Retention must consider every stream supported by this NVR instance.
 #define MAX_STREAMS_BATCH MAX_STREAMS
+#define MAX_RECORDING_PATH_LENGTH 768
 // Maximum recordings to delete per stream per batch (loop fetches multiple batches)
 #define MAX_RECORDINGS_PER_STREAM 100
 // Rows per detections-prune statement. Bounded so a large backlog is worked
@@ -57,24 +58,11 @@
 // batch to a few tens of milliseconds and pacing yields between batches.
 #define MAX_DETECTIONS_PER_BATCH 500
 
-// Maximum orphaned recordings to process per run
-#define MAX_ORPHANED_BATCH 500
-
 // Time budget (seconds) for the entire retention policy pass.
 // Prevents the cleanup thread from blocking indefinitely on massive backlogs.
 #define RETENTION_TIME_BUDGET_SEC 300
 
-// Default retention period (in days) when no global or stream-specific value is configured
-#define DEFAULT_RETENTION_DAYS 30
-// Multiplier for detection retention default (detection = N * regular retention)
-// Orphan safety parameters
-#define ORPHAN_SAFETY_THRESHOLD 0.5
-#define MIN_RECORDINGS_FOR_THRESHOLD 10
-#define MP4_SUBDIR "mp4"
-#define MAX_RECORDING_PATH_LENGTH    768
-
-// Forward declarations
-static int apply_legacy_retention_policy(void);
+static bool stale_media_target_is_available(const recording_metadata_t *recording);
 
 // Storage manager state
 static struct {
@@ -136,14 +124,13 @@ static bool delete_recording_file_and_metadata_now(const recording_metadata_t *r
     uint64_t removed = 0;
     if (freed_bytes) *freed_bytes = 0;
 
-    /* Backed up to the NAS: only the local file goes; the recording stays and
-       plays from the backup copy (main and backup retention are separate) */
-    if (recording && recording->file_path[0] != '\0' &&
-        nas_backup_take_over(recording->id, recording->file_path)) {
-        if (unlink(recording->file_path) != 0 && errno != ENOENT) {
-            log_warn("%s: recording %llu moved to its NAS backup, but the local file could not be deleted: %s",
-                     context, (unsigned long long)recording->id, strerror(errno));
-        }
+    struct stat media;
+    if (!recording || !stale_media_target_is_available(recording) ||
+        lstat(recording->file_path, &media) != 0 || !S_ISREG(media.st_mode))
+        return false;
+    int takeover = nas_backup_take_over(recording->id, recording->file_path);
+    if (takeover < 0) return false;
+    if (takeover > 0) {
         update_stream_storage_cache_remove_recording(recording->stream_name, recording->size_bytes);
         if (freed_bytes) {
             *freed_bytes = recording->size_bytes;
@@ -152,7 +139,7 @@ static bool delete_recording_file_and_metadata_now(const recording_metadata_t *r
         return true;
     }
 
-    if (!recording || storage_recording_delete(recording->id, context, &removed) != 0)
+    if (storage_recording_expire_local(recording->id, &removed) != 0)
         return false;
     bool file_deleted = removed > 0;
 
@@ -184,80 +171,6 @@ static bool delete_recording_file_and_metadata(const recording_metadata_t *recor
     bool deleted = delete_recording_file_and_metadata_now(recording, context, freed_bytes);
     cleanup_pace_end(&started);
     return deleted;
-}
-
-/*
- * Delete a pressure-cleanup candidate, cross-checking its storage identity
- * first. A row that carries a target UUID and object key must resolve back to
- * exactly its file_path; a mismatch means the two representations disagree
- * about which file this row owns, and deleting either one risks destroying an
- * unrelated recording.
- *
- * A row with no attribution at all is a different case: it predates storage
- * targets, or the bootstrap backfill could not classify its path. There is no
- * second representation to disagree with, so it is deleted by path exactly the
- * way tiered retention already deletes it. Only the default target's cleanup
- * asks for such rows -- see
- * get_recordings_for_pressure_cleanup_default_target().
- */
-static bool delete_pressure_recording_file_and_metadata(
-    const recording_metadata_t *recording, const char *context,
-    uint64_t *freed_bytes) {
-    if (!recording) {
-        log_error("%s: refusing NULL recording",
-                  context ? context : "Pressure cleanup");
-        if (freed_bytes) *freed_bytes = 0;
-        return false;
-    }
-
-    bool has_identity = recording->storage_target_uuid[0] != '\0' ||
-        recording->object_key[0] != '\0';
-    if (has_identity) {
-        char resolved[MAX_PATH_LENGTH];
-        if (recording->storage_target_uuid[0] == '\0' ||
-            recording->object_key[0] == '\0' ||
-            db_storage_target_resolve_path(recording->storage_target_uuid,
-                                           recording->object_key,
-                                           resolved) != 0 ||
-            strcmp(resolved, recording->file_path) != 0) {
-            log_error("%s: refusing recording with inconsistent target identity "
-                      "(id=%llu, target=%s, object=%s, path=%s)",
-                      context ? context : "Pressure cleanup",
-                      (unsigned long long)recording->id,
-                      recording->storage_target_uuid,
-                      recording->object_key, recording->file_path);
-            if (freed_bytes) *freed_bytes = 0;
-            return false;
-        }
-    } else {
-        /*
-         * An unattributed row was never classified against any target root, so
-         * its file could sit on any volume. Only the legacy pressure paths ask
-         * for these, and they measure storage_manager.storage_path, so reclaim
-         * it only when it is on that filesystem. A row whose file is already
-         * gone still passes: dropping the stale metadata frees nothing on
-         * either volume.
-         */
-        struct stat file_info;
-        struct stat measured_info;
-        if (stat(recording->file_path, &file_info) == 0 &&
-            (stat(storage_manager.storage_path, &measured_info) != 0 ||
-             file_info.st_dev != measured_info.st_dev)) {
-            log_warn("%s: skipping unattributed recording %llu; %s is not on "
-                     "the filesystem being relieved (%s)",
-                     context ? context : "Pressure cleanup",
-                     (unsigned long long)recording->id, recording->file_path,
-                     storage_manager.storage_path);
-            if (freed_bytes) *freed_bytes = 0;
-            return false;
-        }
-        log_debug("%s: recording %llu predates storage target attribution; "
-                  "deleting by path %s",
-                  context ? context : "Pressure cleanup",
-                  (unsigned long long)recording->id, recording->file_path);
-    }
-    return delete_recording_file_and_metadata(recording, context,
-                                               freed_bytes);
 }
 
 // Initialize the storage manager
@@ -473,8 +386,7 @@ int delete_recording(const char *path) {
  * listing used to leave all of it to disk-pressure cleanup.
  *
  * Names that survive only in `recordings` (permanently deleted cameras) are
- * appended after the configured streams so their footage expires under the
- * global policy.
+ * appended after the configured streams so their footage expires under their saved policy.
  *
  * @param names          Buffer of max_count MAX_STREAM_NAME entries
  * @param max_count      Capacity of names
@@ -511,18 +423,11 @@ static int collect_retention_stream_names(char names[][MAX_STREAM_NAME],
 /**
  * Apply per-stream retention policy
  *
- * This function processes each stream individually, applying:
- * 1. Time-based retention (regular recordings vs detection recordings)
- * 2. Storage quota enforcement per stream
- * 3. Orphaned database entry cleanup
- *
- * Disabled streams are processed like enabled ones, and recordings whose
- * stream was permanently deleted follow the global retention.
- * Protected recordings are never deleted.
+ * All recording types share one deadline. Deleted cameras use their frozen policy.
  *
  * @return Number of recordings deleted, or -1 on error
  */
-int apply_retention_policy(void) {
+static int expire_recordings(uint64_t *removed_bytes) {
     log_info("Applying per-stream retention policy");
 
     int total_deleted = 0;
@@ -577,51 +482,17 @@ int apply_retention_policy(void) {
         }
 
         const char *stream_name = stream_names[s];
-        stream_retention_config_t config;
+        stream_retention_config_t config = {0};
 
-        // Get stream-specific retention config. Entries past configured_count
-        // belong to permanently deleted cameras: no streams row survives, so
-        // their footage inherits the global policy and has no quota.
-        if (s >= configured_count) {
-            config.retention_days = -1;
-            config.detection_retention_days = -1;
-            config.max_storage_mb = 0;
-        } else if (get_stream_retention_config(stream_name, &config) != 0) {
-            log_warn("Failed to get retention config for stream %s, using defaults", stream_name);
-            config.retention_days = storage_manager.retention_days;
-            config.detection_retention_days = config.retention_days;
-            config.max_storage_mb = 0; // No quota
-        }
-
-        // Oneberry semantics: a per-stream value <= 0 means "use the global
-        // retention" (the UI saves 0 for that). get_stream_retention_config()
-        // has already resolved it for a configured stream, so its values are
-        // positive here; there is no per-stream "unlimited". Only the -1
-        // placeholders set above (deleted cameras) are resolved here: they
-        // follow the live global value and are left alone when it is 0.
-        if (config.retention_days < 0) {
-            config.retention_days = storage_manager.retention_days;
-        }
-        if (config.detection_retention_days < 0) {
-            config.detection_retention_days = storage_manager.retention_days;
-        }
-
-        log_debug("Stream %s: effective retention=%d days, detection_retention=%d days, max_storage=%lu MB",
-                  stream_name, config.retention_days, config.detection_retention_days,
-                  (unsigned long)config.max_storage_mb);
-
-        // Skip if no retention policy configured
-        if (config.retention_days <= 0 && config.detection_retention_days <= 0 && config.max_storage_mb == 0) {
-            log_debug("No retention policy for stream %s, skipping", stream_name);
+        // Missing cameras can expire only through the per-recording snapshot.
+        if (s < configured_count && get_stream_retention_config(stream_name, &config) != 0)
             continue;
-        }
 
-        // Phase 1: Time-based retention cleanup
-        // Loop until all expired recordings for this stream are deleted
-        if (config.retention_days > 0 || config.detection_retention_days > 0) {
+        {
             int stream_deleted = 0;
-            int count;
+            int count, before;
             do {
+                before = stream_deleted;
                 if (time(NULL) - budget_start >= RETENTION_TIME_BUDGET_SEC) break;
 
                 count = get_recordings_for_retention(stream_name,
@@ -642,14 +513,14 @@ int apply_retention_policy(void) {
                         }
                     }
                 }
-            } while (count == MAX_RECORDINGS_PER_STREAM);
+            } while (count == MAX_RECORDINGS_PER_STREAM && stream_deleted > before);
 
             if (stream_deleted > 0) {
                 log_info("Stream %s: deleted %d recordings past retention", stream_name, stream_deleted);
             }
         }
 
-        // Phase 1b: Prune the detections rows themselves.
+        // Prune detection metadata separately from the recording files.
         //
         // Recording retention above only removes rows from `recordings`; the
         // per-detection rows outlive the footage they describe and are written
@@ -682,96 +553,9 @@ int apply_retention_policy(void) {
             }
         }
 
-        // Phase 2: Storage quota enforcement
-        // Loop until usage is within quota or no more eligible recordings
-        if (config.max_storage_mb > 0) {
-            uint64_t current_usage = get_stream_storage_bytes(stream_name);
-            uint64_t max_bytes = config.max_storage_mb * 1024 * 1024;
-
-            if (current_usage > max_bytes) {
-                uint64_t to_free = current_usage - max_bytes;
-                log_info("Stream %s: over quota by %lu bytes, need to free space",
-                        stream_name, (unsigned long)to_free);
-
-                uint64_t freed = 0;
-                int count;
-                do {
-                    if (time(NULL) - budget_start >= RETENTION_TIME_BUDGET_SEC) break;
-
-                    count = get_recordings_for_quota_enforcement(stream_name,
-                                                                  batch,
-                                                                  MAX_RECORDINGS_PER_STREAM);
-
-                    for (int i = 0; i < count && freed < to_free; i++) {
-                        uint64_t freed_bytes = 0;
-                        if (delete_recording_file_and_metadata(&batch[i],
-                                                              "Quota cleanup",
-                                                              &freed_bytes)) {
-                            freed += freed_bytes;
-                            total_freed += freed_bytes;
-                            total_deleted++;
-                        }
-                    }
-                } while (count == MAX_RECORDINGS_PER_STREAM && freed < to_free);
-
-                log_info("Stream %s: freed %lu bytes for quota enforcement",
-                        stream_name, (unsigned long)freed);
-            }
-        }
     }
-
     free(batch);
     free(stream_names);
-
-    // Phase 2b: Apply the global max-size policy across all streams (oldest
-    // recordings first). Recordings kept only on the NAS backup do not count.
-    if (storage_manager.max_size > 0 &&
-        time(NULL) - budget_start < RETENTION_TIME_BUDGET_SEC) {
-        int64_t usage_bytes = get_stream_storage_bytes(NULL);
-        if (usage_bytes < 0) {
-            log_warn("Failed to read global stream storage usage for max-size policy");
-        } else if ((uint64_t)usage_bytes > storage_manager.max_size) {
-            uint64_t target_freed = ((uint64_t)usage_bytes - storage_manager.max_size);
-            uint64_t freed_so_far = 0;
-            int deleted_for_global = 0;
-
-            recording_metadata_t *global_batch =
-                calloc(MAX_RECORDINGS_PER_STREAM, sizeof(recording_metadata_t));
-            while (global_batch && freed_so_far < target_freed) {
-                if (time(NULL) - budget_start >= RETENTION_TIME_BUDGET_SEC) break;
-
-                int count = get_recordings_for_global_quota(global_batch, MAX_RECORDINGS_PER_STREAM);
-                if (count <= 0) {
-                    break;
-                }
-
-                int deleted_this_round = 0;
-                for (int i = 0; i < count && freed_so_far < target_freed; i++) {
-                    uint64_t freed_bytes = 0;
-                    if (delete_recording_file_and_metadata(&global_batch[i],
-                                                          "Global max-size cleanup",
-                                                          &freed_bytes)) {
-                        freed_so_far += freed_bytes;
-                        total_freed += freed_bytes;
-                        total_deleted++;
-                        deleted_for_global++;
-                        deleted_this_round++;
-                    }
-                }
-
-                if (count < MAX_RECORDINGS_PER_STREAM || deleted_this_round == 0) {
-                    break;
-                }
-            }
-            free(global_batch);
-
-            log_info("Global max-size policy deleted %d recordings and freed %lu bytes (target=%lu)",
-                     deleted_for_global, (unsigned long)freed_so_far, (unsigned long)target_freed);
-        } else {
-            log_debug("Global max-size policy not required (usage=%lu, limit=%lu)",
-                      (unsigned long)usage_bytes, (unsigned long)storage_manager.max_size);
-        }
-    }
 
     // LPR metadata has an independent policy because its sensitivity and
     // deletion obligations do not necessarily match either video or generic
@@ -804,175 +588,19 @@ int apply_retention_policy(void) {
         }
     }
 
-    // Phase 3: Clean up orphaned database entries (files that no longer exist)
-    // Safety check: verify storage is actually accessible before orphan cleanup.
-    // If storage is unavailable (mount lost, etc.), every recording looks "orphaned"
-    // and we'd incorrectly wipe the entire database.
-    if (time(NULL) - budget_start < RETENTION_TIME_BUDGET_SEC) {
-        bool storage_accessible = false;
-        {
-            char mp4_path[MAX_PATH_LENGTH];
-            snprintf(mp4_path, sizeof(mp4_path), "%s/%s", storage_manager.storage_path, MP4_SUBDIR);
-            struct stat st;
-            if (stat(storage_manager.storage_path, &st) == 0 && S_ISDIR(st.st_mode) &&
-                stat(mp4_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-                storage_accessible = true;
-            }
-        }
-
-        if (!storage_accessible) {
-            log_error("Storage path %s or mp4 subdirectory is not accessible - "
-                      "skipping orphan cleanup to prevent incorrect mass deletion",
-                      storage_manager.storage_path);
-        } else if (nas_unavailable()) {
-            // Recordings on the NAS look missing while it is unreachable
-            log_warn("NAS storage is not available - skipping orphan cleanup so NAS recordings are not "
-                     "removed from the list");
-        } else {
-            int total_checked = 0;
-            recording_metadata_t *orphaned = calloc(MAX_ORPHANED_BATCH, sizeof(recording_metadata_t));
-            if (orphaned) {
-                int orphan_count = get_orphaned_db_entries(orphaned, MAX_ORPHANED_BATCH, &total_checked);
-
-                // Recordings on a NAS that is disconnected or down are not missing,
-                // only out of reach: keep them (they play again once it is back)
-                int kept_on_nas = 0;
-                for (int i = 0; i < orphan_count; i++) {
-                    if (!nas_path_out_of_reach(orphaned[i].file_path)) orphaned[kept_on_nas++] = orphaned[i];
-                }
-                if (orphan_count > 0 && kept_on_nas < orphan_count) {
-                    log_info("Keeping %d recordings stored on the NAS while it is not connected",
-                             orphan_count - kept_on_nas);
-                    total_checked -= orphan_count - kept_on_nas;
-                    orphan_count = kept_on_nas;
-                }
-
-                if (orphan_count > 0 && total_checked > 0) {
-                    // Safety threshold: if more than 50% of checked recordings appear orphaned,
-                    // this is almost certainly a storage availability problem, not genuine orphans.
-                    double orphan_ratio = (double)orphan_count / (double)total_checked;
-                    if (orphan_ratio > ORPHAN_SAFETY_THRESHOLD &&
-                        total_checked >= MIN_RECORDINGS_FOR_THRESHOLD) {
-                        log_error("Orphan safety threshold exceeded: %d of %d checked recordings (%.0f%%) "
-                                  "appear orphaned - this likely indicates a storage availability issue, "
-                                  "skipping orphan cleanup to protect database integrity",
-                                  orphan_count, total_checked, orphan_ratio * 100.0);
-                    } else {
-                        log_info("Found %d orphaned database entries (checked %d, ratio %.0f%%), cleaning up",
-                                 orphan_count, total_checked, orphan_ratio * 100.0);
-
-                        for (int i = 0; i < orphan_count; i++) {
-                            if (delete_recording_metadata(orphaned[i].id) == 0) {
-                                log_debug("Deleted orphaned DB entry: ID %llu, path %s",
-                                         (unsigned long long)orphaned[i].id, orphaned[i].file_path);
-                            }
-                        }
-                    }
-                }
-                free(orphaned);
-            }
-        }
-    }
-
-    // Also apply global retention policy as fallback (for files not in database)
-    if (storage_manager.retention_days > 0 || storage_manager.max_size > 0) {
-        int legacy_deleted = apply_legacy_retention_policy();
-        if (legacy_deleted > 0) {
-            total_deleted += legacy_deleted;
-            log_info("Legacy retention policy deleted %d additional files", legacy_deleted);
-        }
-    }
-
+    // Absence, file mtime and capacity pressure cannot establish expiry.
     int kept = __atomic_exchange_n(&kept_on_backup, 0, __ATOMIC_RELAXED);
     log_info("Retention policy complete: deleted %d recordings (%d of them only locally, kept on the NAS backup), "
              "freed %lu bytes", total_deleted, kept, (unsigned long)total_freed);
 
+    if (removed_bytes) *removed_bytes = total_freed;
     return total_deleted;
 }
 
-/**
- * Legacy retention policy for files not tracked in database
- * This handles cleanup of files that may have been created before database tracking
- *
- * @return Number of files deleted
- */
-static int apply_legacy_retention_policy(void) {
-    // Calculate cutoff time for retention days
-    time_t now = time(NULL);
-    time_t cutoff_time = now - ((time_t)storage_manager.retention_days * 86400);
-
-    int deleted_count = 0;
-
-    // Scan the storage directory
-    DIR *dir = opendir(storage_manager.storage_path);
-    if (!dir) {
-        log_error("Failed to open storage directory: %s", strerror(errno));
-        return 0;
-    }
-
-    const struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
-        // Skip . and ..
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-            continue;
-        }
-
-        // Check if it's a directory (stream directory)
-        char stream_path[MAX_RECORDING_PATH_LENGTH];
-        snprintf(stream_path, sizeof(stream_path), "%s/%s", storage_manager.storage_path, entry->d_name);
-
-        struct stat st;
-        if (stat(stream_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-            // Scan stream directory for recordings
-            DIR *stream_dir = opendir(stream_path);
-            if (stream_dir) {
-                struct dirent *rec_entry;
-
-                while ((rec_entry = readdir(stream_dir)) != NULL) {
-                    // Skip . and ..
-                    if (strcmp(rec_entry->d_name, ".") == 0 || strcmp(rec_entry->d_name, "..") == 0) {
-                        continue;
-                    }
-
-                    // Check if it's a file.
-                    // Use fstatat+unlinkat with the directory fd to eliminate the TOCTOU
-                    // race between lstat() and unlink() on the same path (#27).
-                    int dir_fd = dirfd(stream_dir);
-                    if (dir_fd == -1) continue;
-                    struct stat rec_st;
-                    if (fstatat(dir_fd, rec_entry->d_name, &rec_st, AT_SYMLINK_NOFOLLOW) == 0
-                            && S_ISREG(rec_st.st_mode)) {
-                        // Build path only for database lookup and logging (not for unlink)
-                        char rec_path[MAX_RECORDING_PATH_LENGTH];
-                        snprintf(rec_path, sizeof(rec_path), "%s/%s", stream_path, rec_entry->d_name);
-
-                        // Check if file is older than retention days
-                        if (storage_manager.retention_days > 0 && rec_st.st_mtime < cutoff_time) {
-                            // Check if this file is tracked in database
-                            // If not tracked, delete it
-                            recording_metadata_t meta;
-                            if (get_recording_metadata_by_path(rec_path, &meta) != 0) {
-                                // Not in database, safe to delete via unlinkat (no TOCTOU)
-                                if (unlinkat(dir_fd, rec_entry->d_name, 0) == 0) {
-                                    log_debug("Deleted untracked old recording: %s (age: %ld days)",
-                                             rec_path, (now - rec_st.st_mtime) / 86400);
-                                    deleted_count++;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                closedir(stream_dir);
-            }
-        }
-    }
-
-    closedir(dir);
-    return deleted_count;
+int apply_retention_policy(void) {
+    return expire_recordings(NULL);
 }
 
-// Set maximum storage size
 int set_max_storage_size(uint64_t max_size) {
     storage_manager.max_size = max_size;
     return 0;
@@ -1037,9 +665,6 @@ int create_stream_directory(const char *stream_name) {
 #define HEARTBEAT_INTERVAL_SEC    60
 #define STANDARD_INTERVAL_SEC    900   // 15 minutes
 #define DEEP_INTERVAL_SEC      21600   // 6 hours
-
-// Maximum recordings to process per emergency cleanup
-#define MAX_EMERGENCY_RECORDINGS 200
 
 // Unified storage controller thread state
 static struct {
@@ -1285,54 +910,6 @@ bool storage_paths_share_filesystem(const char *first, const char *second) {
     return first_info.st_dev == second_info.st_dev;
 }
 
-/*
- * emergency_cleanup() and capacity_enforce_cycle() both measure free space at
- * storage_manager.storage_path, so they may only evict recordings that live on
- * that filesystem. When record_mp4_directly points MP4 storage at a separate
- * volume, the default target's root is that other volume: deleting from it
- * would never move the number these loops are watching, so they would keep
- * going and retire the entire archive without relieving the pressure that
- * started them. Leave that volume to cleanup_pressured_targets(), which
- * measures and evicts against the same root, and let the filesystem reclaimer
- * -- which scans storage_manager.storage_path -- relieve the measured one.
- */
-static bool default_target_holds_measured_filesystem(
-    const storage_target_t *target) {
-    static time_t last_warning = 0;
-    if (storage_paths_share_filesystem(storage_manager.storage_path,
-                                       target->root_path)) {
-        return true;
-    }
-    time_t now = time(NULL);
-    if (now - last_warning >= 300) {
-        last_warning = now;
-        log_warn("Pressure cleanup: default target \"%s\" (%s) is not on the "
-                 "filesystem being relieved (%s); evicting from it could not "
-                 "free space there, so its recordings are left to per-target "
-                 "cleanup",
-                 target->name, target->root_path,
-                 storage_manager.storage_path);
-    }
-    return false;
-}
-
-static int get_default_pressure_candidates(recording_metadata_t *recordings,
-                                           int max_count) {
-    storage_target_t target;
-    if (db_storage_target_get_default(&target) != DB_STORAGE_TARGET_OK) {
-        log_error("Pressure cleanup: default storage target is unavailable");
-        return -1;
-    }
-    if (!default_target_holds_measured_filesystem(&target)) {
-        return 0;
-    }
-    // Include rows that were never attributed to a target. They would
-    // otherwise be invisible to every disk-pressure path, which on an upgraded
-    // install is most of the footage until the next bootstrap backfill lands.
-    return get_recordings_for_pressure_cleanup_default_target(
-        target.uuid, recordings, max_count);
-}
-
 int storage_cleanup_target_pressure(
     const char *storage_target_uuid, storage_target_cleanup_result_t *result) {
     storage_target_cleanup_result_t local_result;
@@ -1382,57 +959,8 @@ int storage_cleanup_target_pressure(
              (unsigned long long)(local_result.target_free_bytes /
                                   (1024ULL * 1024ULL)));
 
-    recording_metadata_t *batch = calloc(
-        MAX_RECORDINGS_PER_STREAM, sizeof(*batch));
-    if (!batch) {
-        if (result) *result = local_result;
-        return -1;
-    }
-
-    while (local_result.deleted_recordings < MAX_EMERGENCY_RECORDINGS &&
-           available < local_result.target_free_bytes) {
-        int remaining = MAX_EMERGENCY_RECORDINGS -
-            local_result.deleted_recordings;
-        int limit = remaining < MAX_RECORDINGS_PER_STREAM
-            ? remaining : MAX_RECORDINGS_PER_STREAM;
-        int count = get_recordings_for_pressure_cleanup_target(
-            target.uuid, batch, limit);
-        if (count <= 0) break;
-
-        int deleted_this_batch = 0;
-        for (int index = 0; index < count; index++) {
-            uint64_t freed = 0;
-            if (delete_pressure_recording_file_and_metadata(
-                    &batch[index], "Target pressure cleanup", &freed)) {
-                local_result.deleted_recordings++;
-                local_result.freed_bytes += freed;
-                deleted_this_batch++;
-            }
-            if ((local_result.deleted_recordings % 16) == 0 &&
-                current_free_pct_at(target.root_path, &available, NULL) >=
-                    0.0 &&
-                available >= local_result.target_free_bytes) {
-                break;
-            }
-        }
-        if (deleted_this_batch == 0 || count < limit) break;
-        memset(batch, 0,
-               (size_t)MAX_RECORDINGS_PER_STREAM * sizeof(*batch));
-        if (current_free_pct_at(target.root_path, &available, NULL) < 0.0) {
-            break;
-        }
-    }
-    free(batch);
-
-    (void)current_free_pct_at(target.root_path, &available, NULL);
-    local_result.available_bytes_after = available;
-    (void)storage_target_probe_and_publish(target.uuid, false, NULL);
-    log_info("Target pressure cleanup complete: target=%s, deleted=%d, "
-             "freed=%llu MB, remaining=%llu MB",
-             target.name, local_result.deleted_recordings,
-             (unsigned long long)(local_result.freed_bytes /
-                                  (1024ULL * 1024ULL)),
-             (unsigned long long)(available / (1024ULL * 1024ULL)));
+    // Watermarks signal capacity pressure. Only age expiry may retire video.
+    storage_migration_worker_wake();
     if (result) *result = local_result;
     return 0;
 }
@@ -1460,325 +988,36 @@ static void cleanup_pressured_targets(void) {
     free(targets);
 }
 
-/**
- * Emergency cleanup triggered by Critical/Emergency disk pressure
- * Deletes disk_pressure_eligible recordings starting with ephemeral tier
- * Memory budget: <512KB
- */
-static void emergency_cleanup(bool aggressive) {
-    log_warn("Emergency cleanup triggered (aggressive=%s)", aggressive ? "true" : "false");
-
-    int max_to_delete = aggressive ? MAX_EMERGENCY_RECORDINGS : (MAX_EMERGENCY_RECORDINGS / 2);
-    disk_pressure_level_t initial_pressure = get_disk_pressure_level();
-
-    recording_metadata_t *recordings = calloc(max_to_delete, sizeof(recording_metadata_t));
-    if (!recordings) {
-        log_error("Emergency cleanup: failed to allocate recording buffer");
-        return;
-    }
-
-    int count = get_default_pressure_candidates(recordings, max_to_delete);
-    if (count <= 0) {
-        // The database path found nothing to delete (no eligible rows, or the
-        // DB is unavailable/corrupt). Fall back to the filesystem reclaimer so a
-        // full disk can still be relieved — this is the last line of defense.
-        log_warn("Emergency cleanup: no eligible DB recordings (count=%d), using filesystem fallback", count);
-        free(recordings);
-        uint64_t fb_freed = emergency_filesystem_fallback("no eligible DB rows");
-        pthread_mutex_lock(&unified_ctrl.mutex);
-        unified_ctrl.health.last_cleanup_freed = fb_freed;
-        unified_ctrl.health.last_cleanup_time = time(NULL);
-        pthread_mutex_unlock(&unified_ctrl.mutex);
-        heartbeat_check_disk_pressure();
-        return;
-    }
-
-    int deleted = 0;
-    uint64_t freed = 0;
-
-    for (int i = 0; i < count; i++) {
-        if (!unified_ctrl.running) break;  // Respect shutdown
-
-        uint64_t freed_bytes = 0;
-        if (delete_pressure_recording_file_and_metadata(
-                &recordings[i], "Emergency cleanup", &freed_bytes)) {
-            freed += freed_bytes;
-            deleted++;
-
-            if (freed_bytes > 0) {
-                heartbeat_check_disk_pressure();
-
-                disk_pressure_level_t current_pressure = get_disk_pressure_level();
-                if (!should_continue_emergency_cleanup(initial_pressure, current_pressure, aggressive)) {
-                    log_info("Emergency cleanup stopping after pressure recovered to %s",
-                             disk_pressure_level_str(current_pressure));
-                    break;
-                }
-            }
-        }
-    }
-
-    free(recordings);
-
-    // Update health stats
-    pthread_mutex_lock(&unified_ctrl.mutex);
-    unified_ctrl.health.last_cleanup_deleted = deleted;
-    unified_ctrl.health.last_cleanup_freed = freed;
-    unified_ctrl.health.last_cleanup_time = time(NULL);
-    pthread_mutex_unlock(&unified_ctrl.mutex);
-
-    log_warn("Emergency cleanup complete: deleted %d recordings, freed %llu MB",
-             deleted, (unsigned long long)(freed / (1024ULL * 1024ULL)));
-
-    // Re-check pressure after cleanup
-    heartbeat_check_disk_pressure();
-
-    // If DB-driven deletion could not relieve emergency pressure (e.g. the
-    // remaining eligible rows point at files already gone, or writes are
-    // outrunning us), reclaim directly from the filesystem as a last resort.
-    if (get_disk_pressure_level() >= DISK_PRESSURE_EMERGENCY) {
-        uint64_t fb_freed = emergency_filesystem_fallback("pressure persisted after DB cleanup");
-        if (fb_freed > 0) {
-            pthread_mutex_lock(&unified_ctrl.mutex);
-            unified_ctrl.health.last_cleanup_freed = freed + fb_freed;
-            pthread_mutex_unlock(&unified_ctrl.mutex);
-            heartbeat_check_disk_pressure();
-        }
-    }
-}
-
-// ---- Capacity Enforcement: bound usage by disk size, not just by time ----
-
-/**
- * Enforce the configured free-space target (storage_min_free_pct).
- *
- * This is the capacity-based retention policy that makes the disk self-bounding:
- * regardless of how long retention_days is, it keeps at least min_free_pct of the
- * volume free by evicting the oldest eligible recordings (ephemeral/standard tiers
- * first, protected never). It runs every standard cycle, proactively — well before
- * the reactive disk-pressure bands — so a correctly sized retention window is never
- * required for the disk to stay healthy. Falls back to the filesystem reclaimer if
- * the DB cannot relieve the shortfall.
- */
-static void capacity_enforce_cycle(void) {
-    int min_free = g_config.storage_min_free_pct;
-    if (min_free <= 0) {
-        return;  // Capacity cap disabled by operator.
-    }
-
-    uint64_t free_bytes = 0, total_bytes = 0;
-    double free_pct = current_free_pct(&free_bytes, &total_bytes);
-    if (free_pct < 0.0 || total_bytes == 0) {
-        return;
-    }
-    if (free_pct >= (double)min_free) {
-        return;  // Enough headroom already.
-    }
-
-    uint64_t target_free = (uint64_t)((double)total_bytes * (double)min_free / 100.0);
-    log_info("Capacity enforcement: %.1f%% free is below %d%% target, evicting oldest eligible recordings",
-             free_pct, min_free);
-
-    int total_deleted = 0;
-    uint64_t total_freed = 0;
-
-    recording_metadata_t *batch = calloc(MAX_RECORDINGS_PER_STREAM, sizeof(recording_metadata_t));
-    if (batch) {
-        int count;
-        do {
-            if (!unified_ctrl.running) break;
-
-            uint64_t fb = 0;
-            if (current_free_pct(&fb, NULL) >= 0.0 && fb >= target_free) break;
-
-            count = get_default_pressure_candidates(
-                batch, MAX_RECORDINGS_PER_STREAM);
-            int deleted_this_batch = 0;
-            for (int i = 0; i < count && unified_ctrl.running; i++) {
-                uint64_t freed_bytes = 0;
-                if (delete_pressure_recording_file_and_metadata(
-                        &batch[i], "Capacity enforcement", &freed_bytes)) {
-                    total_freed += freed_bytes;
-                    total_deleted++;
-                    deleted_this_batch++;
-                }
-                if ((total_deleted % 32) == 0) {
-                    uint64_t fb2 = 0;
-                    if (current_free_pct(&fb2, NULL) >= 0.0 && fb2 >= target_free) {
-                        count = 0;  // Reached target; stop the outer loop.
-                        break;
-                    }
-                }
-            }
-            if (deleted_this_batch == 0) count = 0;
-        } while (count == MAX_RECORDINGS_PER_STREAM);
-        free(batch);
-    }
-
-    // If DB-driven eviction still left us short (unavailable DB, untracked files),
-    // reclaim directly from the filesystem.
-    uint64_t fb = 0;
-    if (current_free_pct(&fb, NULL) >= 0.0 && fb < target_free) {
-        total_freed += storage_source_trim(target_free - fb);
-    }
-
-    heartbeat_check_disk_pressure();
-    if (total_deleted > 0 || total_freed > 0) {
-        log_info("Capacity enforcement complete: deleted %d recordings, freed %llu MB",
-                 total_deleted, (unsigned long long)(total_freed / (1024ULL * 1024ULL)));
-    }
-}
-
-// ---- Standard Cleanup Cycle (15min) ----
-
-/**
- * Standard cleanup: tiered retention + quota enforcement + cache refresh
- * Working-buffer memory budget: <1MB
- */
-static void standard_cleanup_cycle(void) {
-    log_info("Standard cleanup cycle starting");
+// Both periodic and emergency cleanup use the same expiry check. Re-measure
+// the volume after journal completion before a pressure pause can clear.
+static void run_cleanup_cycle(bool aggressive) {
     time_t cycle_start = time(NULL);
-
-    // 1. Apply existing per-stream retention policy (already DB-driven)
-    int deleted = apply_retention_policy();
+    uint64_t freed = 0;
+    int deleted = expire_recordings(&freed);
     if (deleted > 0) {
         log_info("Standard cleanup: retention policy deleted %d recordings", deleted);
     } else if (deleted < 0) {
         log_error("Standard cleanup: retention policy error");
     }
 
-    // 2. Tiered retention cleanup using new tier-aware queries
-    // Loop per stream until all expired tier recordings are cleared
-    int tier_deleted = 0;
-    uint64_t tier_freed = 0;
-    recording_metadata_t *tier_recs = calloc(MAX_RECORDINGS_PER_STREAM, sizeof(recording_metadata_t));
-    if (tier_recs) {
-        // Get all stream names without placing a 256 KiB buffer on the stack.
-        char (*stream_names)[MAX_STREAM_NAME] = calloc(MAX_STREAMS_BATCH, sizeof(*stream_names));
-        if (!stream_names) {
-            log_error("Tiered cleanup: failed to allocate stream-name buffer");
-            free(tier_recs);
-            tier_recs = NULL;
-        }
+    if (aggressive || get_disk_pressure_level() >= DISK_PRESSURE_CRITICAL)
+        emergency_filesystem_fallback("disk pressure");
+    if (force_refresh_cache() != 0) log_warn("Storage cache refresh failed");
+    heartbeat_check_disk_pressure();
 
-        int configured_count = 0;
-        int stream_count = stream_names
-            ? collect_retention_stream_names(stream_names, MAX_STREAMS_BATCH, &configured_count)
-            : -1;
-
-        if (stream_count == MAX_STREAMS_BATCH) {
-            log_warn("Tiered cleanup: stream count reached batch limit (%d) - some streams may be skipped",
-                     MAX_STREAMS_BATCH);
-        }
-
-        for (int s = 0; s < stream_count && unified_ctrl.running; s++) {
-            // Get stream config for tier multipliers. Entries past
-            // configured_count belong to permanently deleted cameras: no
-            // streams row survives, so their footage follows the global
-            // retention with the default tier multipliers.
-            stream_config_t sconfig;
-            if (s >= configured_count) {
-                memset(&sconfig, 0, sizeof(sconfig));
-                sconfig.retention_days = -1;
-                sconfig.tier_critical_multiplier = 3.0;
-                sconfig.tier_important_multiplier = 2.0;
-                sconfig.tier_ephemeral_multiplier = 0.25;
-            } else if (get_stream_config_by_name(stream_names[s], &sconfig) != 0) {
-                continue;
-            }
-
-            // The stream editor saves 0 for "use the global retention" (same
-            // rule as get_stream_retention_config()), so only a positive
-            // per-stream value overrides the global one.
-            int base_retention = sconfig.retention_days <= 0
-                ? storage_manager.retention_days
-                : sconfig.retention_days;
-            if (base_retention == 0) {
-                // An unlimited global policy must also disable tier expiry.
-                continue;
-            }
-            if (base_retention < 0) {
-                base_retention = DEFAULT_RETENTION_DAYS;
-            }
-
-            // Build tier multipliers array: [critical, important, standard, ephemeral]
-            // Guard against 0.0 values (streams created before migration or via old API)
-            // to prevent immediate deletion of all recordings.
-            const double tier_mults[4] = {
-                sconfig.tier_critical_multiplier  > 0.0 ? sconfig.tier_critical_multiplier  : 3.0,
-                sconfig.tier_important_multiplier > 0.0 ? sconfig.tier_important_multiplier : 2.0,
-                1.0,                                // RETENTION_TIER_STANDARD = 2
-                sconfig.tier_ephemeral_multiplier > 0.0 ? sconfig.tier_ephemeral_multiplier : 0.25
-            };
-            if (sconfig.tier_critical_multiplier  <= 0.0 ||
-                sconfig.tier_important_multiplier <= 0.0 ||
-                sconfig.tier_ephemeral_multiplier <= 0.0) {
-                log_warn("Stream '%s' has zero tier multipliers in database – using defaults (3.0/2.0/0.25). "
-                         "Update the stream via the API to persist correct values.",
-                         stream_names[s]);
-            }
-
-            int count;
-            do {
-                if (!unified_ctrl.running) break;
-
-                count = get_recordings_for_tiered_retention(
-                    stream_names[s], base_retention,
-                    tier_mults,
-                    tier_recs, MAX_RECORDINGS_PER_STREAM);
-
-                for (int i = 0; i < count && unified_ctrl.running; i++) {
-                    uint64_t freed_bytes = 0;
-                    if (delete_recording_file_and_metadata(&tier_recs[i],
-                                                          "Tiered cleanup",
-                                                          &freed_bytes)) {
-                        tier_freed += freed_bytes;
-                        tier_deleted++;
-                    }
-                }
-            } while (count == MAX_RECORDINGS_PER_STREAM);
-        }
-        free(stream_names);
-        free(tier_recs);
-    }
-
-    if (tier_deleted > 0) {
-        log_info("Standard cleanup: tiered retention deleted %d recordings, freed %llu MB",
-                 tier_deleted, (unsigned long long)(tier_freed / (1024ULL * 1024ULL)));
-    }
-
-    // 2b. Capacity enforcement: keep the disk under the configured free-space
-    // target regardless of retention_days. This is what makes the volume
-    // self-bounding for institutional deployments.
-    capacity_enforce_cycle();
-
-    // 3. Refresh storage cache
-    if (force_refresh_cache() == 0) {
-        log_debug("Standard cleanup: cache refresh successful");
-    } else {
-        log_warn("Standard cleanup: cache refresh failed");
-    }
-
-    // 4. Check if pressure requires escalated cleanup
     pthread_mutex_lock(&unified_ctrl.mutex);
     disk_pressure_level_t pressure = unified_ctrl.health.pressure_level;
-    unified_ctrl.health.last_cleanup_deleted = deleted + tier_deleted;
-    unified_ctrl.health.last_cleanup_freed = tier_freed;
+    unified_ctrl.health.last_cleanup_deleted = deleted;
+    unified_ctrl.health.last_cleanup_freed = freed;
     unified_ctrl.health.last_cleanup_time = time(NULL);
     pthread_mutex_unlock(&unified_ctrl.mutex);
 
-    if (pressure >= DISK_PRESSURE_CRITICAL) {
-        log_warn("Standard cleanup: pressure is %s, triggering emergency cleanup",
-                 disk_pressure_level_str(pressure));
-        emergency_cleanup(pressure == DISK_PRESSURE_EMERGENCY);
-    }
-
     time_t elapsed = time(NULL) - cycle_start;
-    log_info("Standard cleanup cycle complete in %ld seconds (deleted=%d, tier_deleted=%d)",
-             (long)elapsed, deleted, tier_deleted);
+    log_info("Standard cleanup cycle complete in %ld seconds (deleted=%d)",
+             (long)elapsed, deleted);
 
     // Publish cleanup results to MQTT: {prefix}/storage/cleanup
-    if (deleted + tier_deleted > 0) {
+    if (deleted > 0) {
         char mqtt_topic[256];
         char mqtt_payload[512];
         snprintf(mqtt_topic, sizeof(mqtt_topic), "%s/storage/cleanup",
@@ -1786,8 +1025,8 @@ static void standard_cleanup_cycle(void) {
         snprintf(mqtt_payload, sizeof(mqtt_payload),
                  "{\"deleted\":%d,\"tier_deleted\":%d,\"freed_bytes\":%llu,"
                  "\"elapsed_sec\":%ld,\"pressure\":\"%s\"}",
-                 deleted, tier_deleted,
-                 (unsigned long long)tier_freed,
+                 deleted, 0,
+                 (unsigned long long)freed,
                  (long)elapsed,
                  disk_pressure_level_str(pressure));
         mqtt_publish_raw(mqtt_topic, mqtt_payload, false);
@@ -1824,7 +1063,7 @@ static void deep_maintenance_cycle(void) {
     }
 
     // 3. Run a standard cleanup as part of deep maintenance
-    standard_cleanup_cycle();
+    run_cleanup_cycle(false);
 
     // 4. Update deep maintenance timestamp
     pthread_mutex_lock(&unified_ctrl.mutex);
@@ -1881,11 +1120,7 @@ static void* unified_storage_controller_func(void *arg) {
         }
     }
 
-    // If we started already under capacity pressure, enforce the target now
-    // rather than waiting for the first standard cycle (up to 15 minutes).
-    if (unified_ctrl.running) {
-        capacity_enforce_cycle();
-    }
+    if (unified_ctrl.running) run_cleanup_cycle(false);
 
     while (unified_ctrl.running) {
         // Sleep until next heartbeat or signal
@@ -1925,11 +1160,7 @@ static void* unified_storage_controller_func(void *arg) {
         // Check if forced cleanup was requested
         if (do_force) {
             log_info("Forced cleanup requested (aggressive=%s)", do_aggressive ? "true" : "false");
-            if (do_aggressive) {
-                emergency_cleanup(true);
-            } else {
-                standard_cleanup_cycle();
-            }
+            run_cleanup_cycle(do_aggressive);
             continue;  // Skip normal cycle checks after forced cleanup
         }
 
@@ -1940,18 +1171,18 @@ static void* unified_storage_controller_func(void *arg) {
 
         if (pressure >= DISK_PRESSURE_EMERGENCY) {
             log_warn("Emergency pressure detected in heartbeat, triggering emergency cleanup");
-            emergency_cleanup(true);
+            run_cleanup_cycle(true);
         } else if (pressure >= DISK_PRESSURE_CRITICAL) {
             // At critical pressure, run standard cleanup more frequently
             if (now - unified_ctrl.last_standard >= (STANDARD_INTERVAL_SEC / 3)) {
-                standard_cleanup_cycle();
+                run_cleanup_cycle(false);
                 unified_ctrl.last_standard = now;
             }
         }
 
         // Check if standard cleanup is due
         if (now - unified_ctrl.last_standard >= STANDARD_INTERVAL_SEC) {
-            standard_cleanup_cycle();
+            run_cleanup_cycle(false);
             unified_ctrl.last_standard = now;
         }
 
@@ -2218,6 +1449,7 @@ static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximu
                 // A stopped writer and playable media are separate facts. Keep
                 // all surviving files visible and governed by normal retention.
                 const char *issue = recording_media_probe_issue(batch[i].file_path);
+                // Keep an estimate for playback only. The catalog flags it as ineligible.
                 time_t end_time = batch[i].end_time > 0 ? batch[i].end_time : st.st_mtime;
                 if (end_time < batch[i].start_time) end_time = batch[i].start_time;
                 if (finalize_recording_reconciliation(batch[i].id, end_time,

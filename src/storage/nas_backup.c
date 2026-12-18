@@ -15,6 +15,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE  /* pthread_timedjoin_np */
 #endif
+#include "database/recording_expiry.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -303,7 +304,7 @@ static bool repoint_locked(sqlite3 *db, long long id, const char *local_path, co
     return ok;
 }
 
-bool nas_backup_take_over(uint64_t id, const char *local_path) {
+int nas_backup_take_over(uint64_t id, const char *local_path) {
     if (!local_path || !local_path[0] || nas_backup_is_backup_path(local_path)) return false;
     nas_config_t *cfg = malloc(sizeof(*cfg));
     if (!cfg) return false;
@@ -327,7 +328,20 @@ bool nas_backup_take_over(uint64_t id, const char *local_path) {
         sqlite3_finalize(stmt);
     }
     if (nas_backup_is_backup_path(backup_path)) {
-        taken = repoint_locked(db, (long long)id, local_path, backup_path);
+        // Roll back the catalog switch if the local file cannot be removed.
+        if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+            pthread_mutex_unlock(get_db_mutex());
+            return -1;
+        }
+        taken = recording_expiry_allowed(db, id, false) &&
+            repoint_locked(db, (long long)id, local_path, backup_path) &&
+            unlink(local_path) == 0 &&
+            sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+        if (!taken) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            pthread_mutex_unlock(get_db_mutex());
+            return -1;
+        }
     }
     pthread_mutex_unlock(get_db_mutex());
     if (taken) log_debug("NAS backup: recording %llu now plays from %s", (unsigned long long)id, backup_path);

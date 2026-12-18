@@ -15,8 +15,8 @@ CREATE TABLE IF NOT EXISTS streams (
     fps INTEGER DEFAULT 30,
     codec TEXT DEFAULT 'h264',
     priority INTEGER DEFAULT 5,
-    record INTEGER DEFAULT 1,
-    segment_duration INTEGER DEFAULT 900
+    record INTEGER DEFAULT 0,
+    segment_duration INTEGER DEFAULT 60
 );
 
 -- Recordings table

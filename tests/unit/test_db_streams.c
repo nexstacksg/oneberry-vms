@@ -12,6 +12,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
 
+#include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,7 +265,7 @@ void test_stream_retention_config_round_trip(void) {
 
     stream_retention_config_t cfg_in = {.retention_days = 14,
                                         .detection_retention_days = 30,
-                                        .max_storage_mb = 1024};
+                                        .max_storage_bytes = UINT64_MAX};
     int rc = set_stream_retention_config("cam_ret", &cfg_in);
     TEST_ASSERT_EQUAL_INT(0, rc);
 
@@ -272,23 +273,24 @@ void test_stream_retention_config_round_trip(void) {
     rc = get_stream_retention_config("cam_ret", &cfg_out);
     TEST_ASSERT_EQUAL_INT(0, rc);
     TEST_ASSERT_EQUAL_INT(14, cfg_out.retention_days);
-    TEST_ASSERT_EQUAL_INT(30, cfg_out.detection_retention_days);
+    TEST_ASSERT_EQUAL_INT(14, cfg_out.detection_retention_days);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, cfg_out.max_storage_bytes);
 }
 
-void test_stream_retention_config_inherits_global_when_zero(void) {
+void test_stream_retention_config_never_expires_when_zero(void) {
     int old_global_retention = g_config.retention_days;
     g_config.retention_days = 14;
 
     stream_config_t s = make_stream("cam_ret_global", true);
     add_stream_config(&s);
 
-    stream_retention_config_t cfg_in = {.retention_days = 0, .detection_retention_days = 0, .max_storage_mb = 0};
+    stream_retention_config_t cfg_in = {.retention_days = 0, .detection_retention_days = 0, .max_storage_bytes = 0};
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("cam_ret_global", &cfg_in));
 
     stream_retention_config_t cfg_out;
     TEST_ASSERT_EQUAL_INT(0, get_stream_retention_config("cam_ret_global", &cfg_out));
-    TEST_ASSERT_EQUAL_INT(14, cfg_out.retention_days);
-    TEST_ASSERT_EQUAL_INT(42, cfg_out.detection_retention_days);
+    TEST_ASSERT_EQUAL_INT(0, cfg_out.retention_days);
+    TEST_ASSERT_EQUAL_INT(0, cfg_out.detection_retention_days);
 
     g_config.retention_days = old_global_retention;
 }
@@ -630,7 +632,7 @@ void test_repair_onvif_embedded_credentials_migration_normalizes_legacy_rows(voi
         "name, url, enabled, streaming_enabled, width, height, fps, codec, priority, record, segment_duration, "
         "detection_based_recording, detection_model, detection_threshold, detection_interval, pre_detection_buffer, post_detection_buffer, "
         "detection_api_url, detection_object_filter, detection_object_filter_list, protocol, is_onvif, record_audio, backchannel_enabled, "
-        "retention_days, detection_retention_days, max_storage_mb, tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
+        "retention_days, detection_retention_days, max_storage_bytes, tier_critical_multiplier, tier_important_multiplier, tier_ephemeral_multiplier, storage_priority, "
         "ptz_enabled, ptz_max_x, ptz_max_y, ptz_max_z, ptz_has_home, onvif_username, onvif_password, onvif_profile, onvif_port, record_on_schedule, recording_schedule, tags, camera_uuid) VALUES ("
         "'legacy_onvif', 'rtsp://legacy_user:legacy_pass@camera.example/live', 1, 1, 1920, 1080, 25, 'h264', 5, 1, 60, "
         "0, '', 0.5, 10, 0, 3, '', 'none', '', 0, 1, 1, 0, 0, 0, 0, 3.0, 2.0, 0.25, 0, 0, 0.0, 0.0, 0.0, 0, '', '', 'profile1', 8899, 0, '', '', "
@@ -849,6 +851,61 @@ void test_observation_evidence_settings_round_trip_update_and_get_all(void) {
  * main
  * ================================================================ */
 
+void test_recording_policy_restart(void) {
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(get_db_handle(),
+        "INSERT INTO streams(name,url,camera_uuid) VALUES('fresh','test','11000000-1111-4111-8111-111111111111')", NULL, NULL, NULL));
+    stream_config_t camera;
+    g_config.recording_segment_seconds = 60;
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("fresh", &camera));
+    TEST_ASSERT_FALSE(camera.record);
+    TEST_ASSERT_FALSE(camera.detection_based_recording);
+    TEST_ASSERT_EQUAL_INT(-1, camera.retention_days);
+    TEST_ASSERT_EQUAL_UINT64(0, camera.max_storage_bytes);
+    camera.record = true;
+    camera.record_on_schedule = true;
+    camera.recording_schedule[25] = 0;
+    camera.recording_schedule[26] = 1;
+    camera.retention_days = 0;
+    camera.max_storage_bytes = UINT64_MAX;
+    TEST_ASSERT_EQUAL_INT(0, update_stream_config("fresh", &camera));
+    shutdown_database();
+    TEST_ASSERT_EQUAL_INT(0, init_database(TEST_DB_PATH));
+    g_config.recording_segment_seconds = 127;
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("fresh", &camera));
+    TEST_ASSERT_TRUE(camera.record);
+    TEST_ASSERT_TRUE(camera.record_on_schedule);
+    TEST_ASSERT_EQUAL_INT(0, camera.recording_schedule[25]);
+    TEST_ASSERT_EQUAL_INT(1, camera.recording_schedule[26]);
+    TEST_ASSERT_EQUAL_INT(0, camera.retention_days);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, camera.max_storage_bytes);
+    TEST_ASSERT_EQUAL_INT(127, camera.segment_duration);
+    g_config.recording_segment_seconds = 60;
+}
+
+void test_recording_policy_json(void) {
+    int days = -1, seconds = 60;
+    uint64_t bytes = 0;
+    const char *bad[] = {"-1", " 1", "+1", "1.5", "1e3", "", "18446744073709551616"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
+        TEST_ASSERT_FALSE(parse_quota_bytes(bad[i], &bytes));
+    cJSON *body = cJSON_CreateObject();
+    add_quota_bytes(body, UINT64_MAX);
+    TEST_ASSERT_TRUE(parse_recording_policy(body, &days, &bytes, NULL));
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, bytes);
+    TEST_ASSERT_EQUAL_INT(-1, days);
+    cJSON_AddNumberToObject(body, "segment_duration", 3600);
+    TEST_ASSERT_FALSE(parse_recording_policy(body, &days, &bytes, NULL));
+    TEST_ASSERT_TRUE(parse_recording_policy(body, &days, &bytes, &seconds));
+    TEST_ASSERT_EQUAL_INT(3600, seconds);
+    cJSON_AddNumberToObject(body, "retention_days", 1.5);
+    TEST_ASSERT_FALSE(parse_recording_policy(body, &days, &bytes, &seconds));
+    cJSON_Delete(body);
+    TEST_ASSERT_EQUAL_INT(0, effective_retention_days(-1, 0));
+    TEST_ASSERT_EQUAL_INT(30, effective_retention_days(-1, 30));
+    TEST_ASSERT_EQUAL_INT(0, effective_retention_days(0, 30));
+    TEST_ASSERT_EQUAL_INT(7, effective_retention_days(7, 30));
+}
+
 int main(void) {
     unlink(TEST_DB_PATH);
     if (init_database(TEST_DB_PATH) != 0) {
@@ -867,8 +924,10 @@ int main(void) {
     RUN_TEST(test_count_stream_configs);
     RUN_TEST(test_get_all_stream_configs_returns_multiple);
     RUN_TEST(test_get_enabled_stream_count);
+    RUN_TEST(test_recording_policy_restart);
+    RUN_TEST(test_recording_policy_json);
     RUN_TEST(test_stream_retention_config_round_trip);
-    RUN_TEST(test_stream_retention_config_inherits_global_when_zero);
+    RUN_TEST(test_stream_retention_config_never_expires_when_zero);
     RUN_TEST(test_detection_recording_schedule_round_trip);
     RUN_TEST(test_get_all_stream_names);
     RUN_TEST(test_get_all_stream_names_including_disabled_lists_enabled_first);

@@ -6,6 +6,7 @@
  */
 
 #define _GNU_SOURCE
+#include "core/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -575,11 +576,6 @@ void load_default_config(config_t *config) {
     config->auto_delete_oldest = true;
     config->mp4_faststart = true; // mp4_faststart_mutex is already held.
 
-    // Capacity-based retention: keep 6% of the volume free by default so the
-    // disk is self-bounding even when retention_days exceeds what fits.
-    // Oneberry sites record many cameras on a disk that holds about a day of
-    // footage, so the disk is meant to run nearly full: upstream's 10% free
-    // (with pressure bands at 20/10/5) costs hours of footage there.
     config->storage_min_free_pct = 6;
     config->storage_pressure_warning_pct = 8.0;
     config->storage_pressure_critical_pct = 4.0;
@@ -594,6 +590,7 @@ void load_default_config(config_t *config) {
     safe_strcpy(config->mp4_storage_path, "/var/lib/lightnvr/data/recordings/mp4", sizeof(config->mp4_storage_path), 0);
     safe_strcpy(config->mp4_directory_format, "year_month_day",
                 sizeof(config->mp4_directory_format), 0);
+    config->recording_segment_seconds = RECORDING_DEFAULT_SECONDS;
     config->mp4_segment_duration = 900; // 15 minutes
     config->mp4_retention_days = 30;
 
@@ -1068,20 +1065,19 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "path_hls") == 0) {
             safe_strcpy(config->storage_path_hls, value, MAX_PATH_LENGTH, 0);
         } else if (strcmp(name, "max_size") == 0) {
-            char *endptr = NULL;
-            errno = 0;
-            if (value[0] == '\0' || strspn(value, "0123456789") != strlen(value)) {
-                log_warn("Ignoring invalid max_size '%s'", value);
-            } else {
-                unsigned long long parsed = strtoull(value, &endptr, 10);
-                if (errno == ERANGE || endptr == value || *endptr != '\0') {
-                    log_warn("Ignoring out-of-range max_size '%s'", value);
-                } else {
-                    config->max_storage_size = parsed;
-                }
-            }
+            if (!parse_quota_bytes(value, &config->max_storage_size))
+                log_warn("Ignoring invalid max_size");
         } else if (strcmp(name, "retention_days") == 0) {
-            config->retention_days = safe_atoi(value, 0);
+            uint64_t days;
+            config->retention_days = parse_quota_bytes(value, &days) && days <= 365
+                ? (int)days : RETENTION_FOREVER;
+        } else if (strcmp(name, "segment_duration") == 0) {
+            uint64_t seconds;
+            if (parse_quota_bytes(value, &seconds) && seconds >= RECORDING_DEFAULT_SECONDS &&
+                seconds <= RECORDING_MAX_SECONDS)
+                config->recording_segment_seconds = (int)seconds;
+            else
+                log_warn("Ignoring invalid recording segment duration");
         } else if (strcmp(name, "auto_delete_oldest") == 0) {
             config->auto_delete_oldest = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         } else if (strcmp(name, "mp4_faststart") == 0) {
@@ -3100,6 +3096,7 @@ static int save_config_snapshot(const config_t *config, const char *path) {
     }
     fprintf(file, "mp4_directory_format = %s  ; flat, year_month, or year_month_day\n",
             config->mp4_directory_format);
+    fprintf(file, "segment_duration = %d\n", config->recording_segment_seconds);
     fprintf(file, "mp4_segment_duration = %d\n", config->mp4_segment_duration);
     fprintf(file, "mp4_retention_days = %d\n\n", config->mp4_retention_days);
 

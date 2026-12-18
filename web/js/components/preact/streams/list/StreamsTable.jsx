@@ -224,17 +224,6 @@ const StreamRow = memo(function StreamRow({
               //   <span>{stream.priority || t('streams.notAvailable')}</span>
               // </div>
               }
-              {/* Segment duration */}
-              {stream.record && (
-                <div className="flex items-center gap-1.5">
-                  <span className="font-medium text-muted-foreground">{t('streams.segment')}:</span>
-                  <span>{stream.segment_duration
-                    ? (stream.segment_duration >= 60
-                      ? `${Math.round(stream.segment_duration / 60)}min`
-                      : `${stream.segment_duration}s`)
-                    : t('streams.notAvailable')}</span>
-                </div>
-              )}
             </div>
           </td>
         </tr>

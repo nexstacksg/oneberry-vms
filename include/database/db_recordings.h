@@ -351,13 +351,12 @@ int set_recording_retention_override(uint64_t id, int days);
 
 /**
  * Get recordings eligible for deletion based on retention policy
- * Priority 1: Regular recordings past retention period
- * Priority 2: Detection recordings past detection retention period
+ * Local video of all types expires from verified end time.
  * Protected recordings are never returned
  *
  * @param stream_name Stream name to filter (NULL for all streams)
  * @param retention_days Regular recordings retention in days
- * @param detection_retention_days Detection recordings retention in days
+ * @param detection_retention_days Reserved for compatibility
  * @param recordings Array to fill with recording metadata
  * @param max_count Maximum number of recordings to return
  * @return Number of recordings found, or -1 on error
@@ -437,13 +436,13 @@ int get_orphaned_db_entries(recording_metadata_t *recordings, int max_count,
                             int *total_checked);
 
 /**
- * Get recordings eligible for deletion based on tiered retention policy
- * Returns recordings ordered by tier (ephemeral first) then by age (oldest first)
+ * Compatibility entry point for tiered retention
+ * All tiers use the same deadline, oldest end time first
  * Protected recordings and recordings with active retention overrides are excluded
  *
  * @param stream_name Stream name to filter (NULL for all streams)
  * @param base_retention_days Base retention period in days
- * @param tier_multipliers Array of 4 multipliers [critical, important, standard, ephemeral]
+ * @param tier_multipliers Ignored for local expiry
  * @param recordings Array to fill with recording metadata
  * @param max_count Maximum number of recordings to return
  * @return Number of recordings found, or -1 on error

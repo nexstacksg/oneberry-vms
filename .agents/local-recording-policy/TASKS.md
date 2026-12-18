@@ -2,7 +2,7 @@
 
 [Executive decisions, scope and defaults](README.md) · 17 December 2026 · [Development and testing](TESTING.md)
 
-Section 0 is complete. See [verification evidence](SECTION-0.md). Implementation is pending. Complete phases in order. Each item has a stable ID for issue tracking. Record test evidence before checking an item. Use isolated databases, disposable recordings and simulated disk conditions. Never exercise cleanup against a live archive.
+See [section 0 findings](SECTION-0.md) and [phase 1 verification](SECTION-1.md). Phase 2 is next. Complete phases in order. Each item has a stable ID for issue tracking. Record test evidence before checking an item. Use isolated databases, disposable recordings and simulated disk conditions. Never exercise cleanup against a live archive.
 
 ## 0 · Verify risks and settle fresh-install rules
 
@@ -14,13 +14,13 @@ Section 0 is complete. See [verification evidence](SECTION-0.md). Implementation
 
 ## 1 · Backend policy and fresh-install defaults
 
-- [ ] B01 — Implement one effective retention resolver for D1. Make reads, expiry queries, storage summaries and previews agree. Use an explicit no-expiry state. Handle invalid values and missing timestamps conservatively.
-- [ ] B02 — Test fresh schema creation, config and API defaults for Q1, Q4 and Q6. Verify restarts and unrelated edits preserve overrides, schedules, protected footage and historical metadata.
-- [ ] B03 — Implement checked 64-bit quota handling and explicit API units. Reject negative, fractional-byte, invalid and overflowing values. Verify camera and system quotas independently.
-- [ ] B04 — Enforce D1 on every local automatic deletion path from A04. Separate disposable cache cleanup from footage deletion. Preserve authorised manual deletion. Simulate pressure at startup and runtime with only unexpired footage and verify zero recordings removed.
-- [ ] B05 — Run age expiry while cameras are paused. Confirm completed deletion and refresh measured usage before resuming. Failed deletion must preserve tracking and must not create fictitious free capacity.
-- [ ] B06 — Persist and expose the system segment duration with a shared 60-second default. Validate on the server. Update shipped config, examples and API defaults. Prevent stale per-camera writes from overriding it. Verify existing and newly added cameras after restart.
-- [ ] B07 — Implement D7 for camera creation. Default omitted recording flags to off in the create API and audit database defaults, discovery, bulk add and import. Honour explicit opt-in. Preserve existing camera settings on restart and updates that omit recording. Check independent automatic recording triggers.
+- [x] B01 — Implement one effective retention resolver for D1. Make reads, expiry queries, storage summaries and previews agree. Use an explicit no-expiry state. Handle invalid values and missing timestamps conservatively.
+- [x] B02 — Test fresh schema creation, config and API defaults for Q1, Q4 and Q6. Verify restarts and unrelated edits preserve overrides, schedules, protected footage and historical metadata.
+- [x] B03 — Implement checked 64-bit quota handling and explicit API units. Reject negative, fractional-byte, invalid and overflowing values. Verify camera and system quotas independently.
+- [x] B04 — Enforce D1 on every local automatic deletion path from A04. Separate disposable cache cleanup from footage deletion. Preserve authorised manual deletion. Simulate pressure at startup and runtime with only unexpired footage and verify zero recordings removed.
+- [x] B05 — Run age expiry while cameras are paused. Confirm completed deletion and refresh measured usage before resuming. Failed deletion must preserve tracking and must not create fictitious free capacity.
+- [x] B06 — Persist and expose the system segment duration with a shared 60-second default. Validate on the server. Update shipped config, examples and API defaults. Prevent stale per-camera writes from overriding it. Verify existing and newly added cameras after restart.
+- [x] B07 — Implement D7 for camera creation. Default omitted recording flags to off in the create API and audit database defaults, discovery, bulk add and import. Honour explicit opt-in. Preserve existing camera settings on restart and updates that omit recording. Check independent automatic recording triggers.
 
 ## 2 · Recording lifecycle and local storage
 

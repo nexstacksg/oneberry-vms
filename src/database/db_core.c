@@ -31,6 +31,7 @@
 #endif
 
 #include "database/db_core.h"
+#include "core/recording_policy.h"
 #include "database/db_schema.h"
 #include "database/db_migrations.h"
 #include "database/db_backup.h"
@@ -1151,6 +1152,32 @@ static int regenerate_observation_epoch_after_restore(void) {
     return rc;
 }
 
+// Expose the same live settings to catalog readers, previews and deletion
+// transactions. Neither function is deterministic across settings changes.
+static void sql_retention_days(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    sqlite3_int64 raw = sqlite3_value_int64(argv[0]);
+    int days = sqlite3_value_type(argv[0]) == SQLITE_INTEGER && raw >= -1 && raw <= 365
+        ? (int)raw : RETENTION_FOREVER;
+    sqlite3_result_int(ctx, effective_retention_days(days, g_config.retention_days));
+}
+
+static void sql_segment_seconds(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void)argc;
+    (void)argv;
+    int seconds = g_config.recording_segment_seconds;
+    sqlite3_result_int(ctx, seconds >= RECORDING_DEFAULT_SECONDS && seconds <= RECORDING_MAX_SECONDS
+        ? seconds : RECORDING_DEFAULT_SECONDS);
+}
+
+static int register_recording_policy(sqlite3 *connection) {
+    int rc = sqlite3_create_function(connection, "camera_retention_days", 1, SQLITE_UTF8,
+                                     NULL, sql_retention_days, NULL, NULL);
+    if (rc != SQLITE_OK) return rc;
+    return sqlite3_create_function(connection, "recording_segment_seconds", 0, SQLITE_UTF8,
+                                   NULL, sql_segment_seconds, NULL, NULL);
+}
+
 int init_database(const char *db_path) {
     return init_database_ex(db_path, DB_INIT_DEFAULT);
 }
@@ -1253,6 +1280,7 @@ int init_database_ex(const char *db_path, unsigned flags) {
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX |
                              SQLITE_OPEN_PRIVATECACHE,
                              NULL);
+        if (rc == SQLITE_OK) rc = register_recording_policy(db);
         if (rc != SQLITE_OK) {
             log_error("Failed to open database read-only: %s",
                       db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
@@ -1519,6 +1547,7 @@ int init_database_ex(const char *db_path, unsigned flags) {
                         SQLITE_OPEN_READWRITE |
                         SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_PRIVATECACHE,
                         NULL);
+    if (rc == SQLITE_OK) rc = register_recording_policy(db);
     if (rc != SQLITE_OK) {
         log_error("Failed to open database: %s", db ? sqlite3_errmsg(db) : "unknown error");
         if (db) {
@@ -2037,6 +2066,7 @@ int db_open_readonly_connection(sqlite3 **connection) {
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX |
                              SQLITE_OPEN_PRIVATECACHE,
                              NULL);
+    if (rc == SQLITE_OK) rc = register_recording_policy(*connection);
     if (rc != SQLITE_OK) {
         log_error("Failed to open read-only database connection: %s",
                   *connection ? sqlite3_errmsg(*connection) : "unknown error");

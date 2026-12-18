@@ -128,9 +128,9 @@ typedef struct {
     bool backchannel_enabled; // Whether two-way audio is enabled for this stream
 
     // Per-stream retention policy settings
-    int retention_days;              // <= 0 = use global (Oneberry; the UI saves 0), >0 = days
-    int detection_retention_days;    // <= 0 = use global (3x retention_days), >0 = days
-    int max_storage_mb;              // Storage quota in MB (0 = unlimited)
+    int retention_days;              // -1 inherits, 0 never expires, positive days override
+    int detection_retention_days;    // Reserved, video uses retention_days
+    uint64_t max_storage_bytes;              // Storage quota in bytes (0 = unlimited)
 
     // Tiered retention multipliers (applied to base retention_days)
     double tier_critical_multiplier;   // Critical tier multiplier (default: 3.0)
@@ -246,10 +246,6 @@ typedef struct {
     // Access through config_get/set_mp4_faststart(), including persistence.
     bool mp4_faststart;
 
-    // Capacity-based retention (bounds usage by disk size, not just by time).
-    // The cleanup thread keeps at least storage_min_free_pct of the volume free
-    // by evicting the oldest eligible recordings, regardless of retention_days.
-    // This makes the disk self-bounding: "keep as many days as physically fit."
     int storage_min_free_pct;          // Target free-space headroom to maintain (default 10). 0 disables.
     // Configurable disk-pressure thresholds (percent of free space remaining).
     // Defaults mirror the historical hardcoded 20/10/5 values.
@@ -265,6 +261,7 @@ typedef struct {
     bool record_mp4_directly;        // Record directly to MP4 alongside HLS
     char mp4_storage_path[MAX_PATH_LENGTH];      // Path for MP4 recordings storage
     char mp4_directory_format[32];   // flat, year_month, or year_month_day
+    int recording_segment_seconds; // Continuous and scheduled recording
     int mp4_segment_duration;        // Duration of each MP4 segment in seconds
     int mp4_retention_days;          // Number of days to keep MP4 recordings
     

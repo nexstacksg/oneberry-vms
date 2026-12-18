@@ -683,11 +683,17 @@ void test_save_config_round_trips_web_cache_and_mp4_faststart(void) {
     cfg.web_cache_max_age_images = 44;
     cfg.web_cache_max_age_fonts = 55;
     cfg.web_cache_max_age_default = 66;
+    cfg.recording_segment_seconds = 121;
+    cfg.retention_days = 0;
+    cfg.max_storage_size = UINT64_MAX;
     TEST_ASSERT_EQUAL_INT(0, save_config(&cfg, config_path));
 
     memset(&reloaded_cfg, 0, sizeof(reloaded_cfg));
     set_custom_config_path(config_path);
     TEST_ASSERT_EQUAL_INT(0, load_config(&reloaded_cfg));
+    TEST_ASSERT_EQUAL_INT(121, reloaded_cfg.recording_segment_seconds);
+    TEST_ASSERT_EQUAL_INT(0, reloaded_cfg.retention_days);
+    TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, reloaded_cfg.max_storage_size);
     TEST_ASSERT_FALSE(config_get_mp4_faststart(&reloaded_cfg));
     TEST_ASSERT_FALSE(reloaded_cfg.web_compression_enabled);
     TEST_ASSERT_FALSE(reloaded_cfg.web_use_minified_assets);
@@ -1433,6 +1439,8 @@ void test_default_config_mqtt_port(void) {
 void test_default_config_mp4_segment_duration(void) {
     load_default_config(&cfg);
     TEST_ASSERT_EQUAL_INT(900, cfg.mp4_segment_duration);
+    TEST_ASSERT_EQUAL_INT(60, cfg.recording_segment_seconds);
+    TEST_ASSERT_EQUAL_UINT64(0, cfg.max_storage_size);
 }
 
 void test_default_config_mp4_directory_format(void) {

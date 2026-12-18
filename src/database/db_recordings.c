@@ -9,6 +9,7 @@
 #define _XOPEN_SOURCE 700
 #define _GNU_SOURCE
 
+#include "database/recording_expiry.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,15 +44,13 @@
  * start_time and drop out of the view once the window passes; the startup
  * reconcile pass in storage_manager.c finalizes them with any playback issue reported separately).
  *
- * When the per-stream config row is missing we fall back to the schema
- * default of 900 s.  The LEFT JOIN on streams is indexed on streams.name
- * (UNIQUE), so it is one cache-warm lookup per candidate row.
+ * Read the system duration even for cameras created before a settings edit.
  */
 #define RECORDINGS_VISIBLE_PREDICATE \
     "((r.is_complete = 1 AND r.end_time IS NOT NULL)" \
     " OR (r.is_complete = 0 AND COALESCE(r.end_time, 0) = 0" \
     " AND r.start_time >= CAST(strftime('%s','now') AS INTEGER)" \
-    " - (2 * COALESCE(NULLIF(s.segment_duration, 0), 900))))"
+    " - (2 * recording_segment_seconds())))"
 
 /*
  * In-process change generation for the recordings table. Every mutation that
@@ -383,6 +382,8 @@ static int update_recording_metadata_with_issue(uint64_t id, time_t end_time,
     pthread_mutex_lock(db_mutex);
 
     const char *sql = "UPDATE recordings SET end_time = ?1, size_bytes = ?2, is_complete = ?3, "
+                      "estimated_end = CASE WHEN ?5 IS NOT NULL AND COALESCE(end_time,0)<=start_time "
+                      "THEN 1 ELSE estimated_end END, "
                       "playback_issue = COALESCE(?5, playback_issue), "
                       "duration_ms = CASE WHEN ?1 > start_time THEN (?1 - start_time) * 1000 ELSE duration_ms END "
                       "WHERE id = ?4;";
@@ -1964,13 +1965,12 @@ static int protected_count_for_scope(
 
 /**
  * Get recordings eligible for deletion based on retention policy
- * Priority 1: Regular recordings past retention period
- * Priority 2: Detection recordings past detection retention period
+ * All local video uses the camera deadline measured from its end.
  * Protected recordings are never returned
  *
  * @param stream_name Stream name to filter (NULL for all streams)
  * @param retention_days Regular recordings retention in days
- * @param detection_retention_days Detection recordings retention in days
+ * @param detection_retention_days Reserved for compatibility
  * @param recordings Array to fill with recording metadata
  * @param max_count Maximum number of recordings to return
  * @return Number of recordings found, or -1 on error
@@ -1991,10 +1991,7 @@ int get_recordings_for_retention(const char *stream_name,
         return -1;
     }
 
-    // Calculate cutoff times
-    time_t now = time(NULL);
-    time_t regular_cutoff = (retention_days > 0) ? now - ((time_t)retention_days * 86400) : 0;
-    time_t detection_cutoff = (detection_retention_days > 0) ? now - ((time_t)detection_retention_days * 86400) : 0;
+    (void)detection_retention_days; // All video uses the camera policy.
 
     // Candidate selection runs on a read-only connection: WAL readers never
     // block the writer, and maintenance must not queue behind (or starve)
@@ -2004,34 +2001,22 @@ int get_recordings_for_retention(const char *stream_name,
         return -1;
     }
 
-    // Query for recordings past retention, ordered by priority (regular first, then detection)
-    // and by start_time (oldest first)
-    // Protected recordings are excluded
-    // Incomplete recordings are included once they are older than the same retention cutoff.
-    // Recordings that now play from their NAS backup copy are excluded (the backup has its own retention).
-    // Also exclude recordings with retention_override_days that haven't expired yet
     const char *sql =
         "SELECT id, stream_name, file_path, start_time, end_time, "
-        "size_bytes, width, height, fps, codec, is_complete, trigger_type, protected, retention_override_days "
-        "FROM recordings "
-        "WHERE (?1 IS NULL OR stream_name = ?) "
-        "AND protected = 0 AND deletion_pending=0 "
-        "AND file_path NOT GLOB '" NAS_BACKUP_DIR "/*' "
-        "AND NOT EXISTS(SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=recordings.id "
-        "AND p.minimum_retention_days>0 AND start_time>=strftime('%s','now')-p.minimum_retention_days*86400) "
-        "AND ("
-        "  ((trigger_type IS NULL OR trigger_type != 'detection') AND ? > 0 AND start_time < ?) "
-        "  OR "
-        "  (trigger_type = 'detection' AND ? > 0 AND start_time < ?)"
-        ") "
-        "AND ("
-        "  retention_override_days IS NULL OR retention_override_days<0 "
-        "  OR (retention_override_days>0 AND start_time < (strftime('%s', 'now') - retention_override_days * 86400))"
-        ") "
-        "ORDER BY "
-        "  CASE WHEN trigger_type = 'detection' THEN 1 ELSE 0 END ASC, "
-        "  start_time ASC "
-        "LIMIT ?;";
+        "size_bytes, width, height, fps, codec, is_complete, trigger_type, protected, retention_override_days, "
+        "storage_target_uuid, object_key "
+        "FROM recordings r WHERE (?1 IS NULL OR stream_name=?1) AND ("
+        LOCAL_CLIP_EXPIRED("?2")
+        "AND NOT EXISTS(SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=r.id AND "
+        LOCAL_POLICY_HOLD ") "
+        // Keep archive-only candidates available to remote callers. They have
+        // no local path and cannot enter the local deletion controller.
+        "OR (r.file_path='' AND r.protected=0 AND r.deletion_pending=0 AND r.is_complete=1 "
+        "AND EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=r.storage_target_uuid AND t.target_type='s3') "
+        "AND ?2>0 AND r.start_time<unixepoch()-86400*?2 AND COALESCE(r.retention_override_days,-1)<>0 "
+        "AND r.start_time<unixepoch()-86400*COALESCE(r.retention_override_days,-1) "
+        "AND NOT EXISTS(SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=r.id "
+        "AND r.start_time>=unixepoch()-86400*p.minimum_retention_days))) ORDER BY end_time,id LIMIT ?3";
 
     rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
@@ -2040,19 +2025,9 @@ int get_recordings_for_retention(const char *stream_name,
         return -1;
     }
 
-    if (stream_name) {
-        sqlite3_bind_text(stmt, 1, stream_name, -1, SQLITE_STATIC);
-        sqlite3_bind_text(stmt, 2, stream_name, -1, SQLITE_STATIC);
-    } else {
-        sqlite3_bind_null(stmt, 1);
-        sqlite3_bind_null(stmt, 2);
-    }
-
-    sqlite3_bind_int(stmt, 3, retention_days);
-    sqlite3_bind_int64(stmt, 4, (sqlite3_int64)regular_cutoff);
-    sqlite3_bind_int(stmt, 5, detection_retention_days);
-    sqlite3_bind_int64(stmt, 6, (sqlite3_int64)detection_cutoff);
-    sqlite3_bind_int(stmt, 7, max_count);
+    sqlite3_bind_text(stmt, 1, stream_name, -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 2, retention_days);
+    sqlite3_bind_int(stmt, 3, max_count);
 
     while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
         recordings[count].id = (uint64_t)sqlite3_column_int64(stmt, 0);
@@ -2108,6 +2083,12 @@ int get_recordings_for_retention(const char *stream_name,
             recordings[count].retention_override_days = -1;
         }
 
+        const char *target = (const char *)sqlite3_column_text(stmt, 14);
+        const char *key = (const char *)sqlite3_column_text(stmt, 15);
+        safe_strcpy(recordings[count].storage_target_uuid, target ? target : "",
+                    sizeof(recordings[count].storage_target_uuid), 0);
+        safe_strcpy(recordings[count].object_key, key ? key : "",
+                    sizeof(recordings[count].object_key), 0);
         count++;
     }
 
@@ -2678,175 +2659,18 @@ int get_orphaned_db_entries(recording_metadata_t *recordings, int max_count,
 }
 
 /**
- * Get recordings eligible for deletion based on tiered retention policy.
- * Returns recordings ordered by tier (ephemeral first) then by age (oldest first).
+ * Compatibility entry point for tiered retention.
+ * All tiers use the same deadline, oldest end time first.
  */
 int get_recordings_for_tiered_retention(const char *stream_name,
                                         int base_retention_days,
                                         const double *tier_multipliers,
                                         recording_metadata_t *recordings,
                                         int max_count) {
-    int rc;
-    sqlite3_stmt *stmt;
-    int count = 0;
-
-    sqlite3 *db = NULL;
-
-    if (!tier_multipliers || !recordings || max_count <= 0) {
-        log_error("Invalid parameters for get_recordings_for_tiered_retention");
-        return -1;
-    }
-
-    time_t now = time(NULL);
-
-    // Calculate cutoff times for each tier
-    time_t cutoff_critical = now - (time_t)(base_retention_days * tier_multipliers[RETENTION_TIER_CRITICAL] * 86400);
-    time_t cutoff_important = now - (time_t)(base_retention_days * tier_multipliers[RETENTION_TIER_IMPORTANT] * 86400);
-    time_t cutoff_standard = now - (time_t)(base_retention_days * tier_multipliers[RETENTION_TIER_STANDARD] * 86400);
-    time_t cutoff_ephemeral = now - (time_t)(base_retention_days * tier_multipliers[RETENTION_TIER_EPHEMERAL] * 86400);
-
-    // Candidate selection runs on a read-only connection: WAL readers never
-    // block the writer, and maintenance must not queue behind (or starve)
-    // the global writer mutex that every API handler shares.
-    if (db_open_readonly_connection(&db) != 0) {
-        log_error("Failed to open a read-only connection for %s", "get_recordings_for_tiered_retention");
-        return -1;
-    }
-
-    // Select recordings past their tier-specific retention cutoff
-    // Order by tier descending (ephemeral=3 first) then oldest first
-    const char *sql;
-    if (stream_name) {
-        sql = "SELECT id, stream_name, file_path, start_time, end_time, "
-              "size_bytes, width, height, fps, codec, is_complete, trigger_type, "
-              "protected, retention_override_days, retention_tier, disk_pressure_eligible, "
-              "schedule_restricted "
-              "FROM recordings "
-              "WHERE stream_name = ? "
-              "AND protected = 0 AND deletion_pending=0 "
-              "AND is_complete = 1 "
-              "AND file_path NOT GLOB '" NAS_BACKUP_DIR "/*' "
-              "AND NOT EXISTS (SELECT 1 FROM storage_migration_jobs j WHERE "
-              "j.recording_id=recordings.id AND j.state NOT IN ('completed','failed','cancelled')) "
-              "AND (("
-              "  (retention_tier = 0 AND start_time < ?) OR "
-              "  (retention_tier = 1 AND start_time < ?) OR "
-              "  (retention_tier = 2 AND start_time < ?) OR "
-              "  (retention_tier = 3 AND start_time < ?)"
-              ") OR EXISTS (SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=recordings.id AND p.enabled=1 "
-              "AND p.uuid=substr(COALESCE(placement_reason,''),instr(COALESCE(placement_reason,''),':')+1) "
-              "AND p.maximum_retention_days>0 AND start_time < "
-              "strftime('%s','now')-p.maximum_retention_days*86400)) "
-              "AND (retention_override_days IS NULL OR retention_override_days<0 "
-              "  OR (retention_override_days>0 AND start_time < (strftime('%s', 'now') - retention_override_days * 86400))) "
-              "AND NOT EXISTS (SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=recordings.id AND p.enabled=1 "
-              "AND p.uuid=substr(COALESCE(placement_reason,''),instr(COALESCE(placement_reason,''),':')+1) "
-              "AND p.minimum_retention_days>0 AND start_time >= "
-              "strftime('%s','now')-p.minimum_retention_days*86400) "
-              "ORDER BY retention_tier DESC, start_time ASC "
-              "LIMIT ?;";
-    } else {
-        sql = "SELECT id, stream_name, file_path, start_time, end_time, "
-              "size_bytes, width, height, fps, codec, is_complete, trigger_type, "
-              "protected, retention_override_days, retention_tier, disk_pressure_eligible, "
-              "schedule_restricted "
-              "FROM recordings "
-              "WHERE protected = 0 AND deletion_pending=0 "
-              "AND is_complete = 1 "
-              "AND file_path NOT GLOB '" NAS_BACKUP_DIR "/*' "
-              "AND NOT EXISTS (SELECT 1 FROM storage_migration_jobs j WHERE "
-              "j.recording_id=recordings.id AND j.state NOT IN ('completed','failed','cancelled')) "
-              "AND (("
-              "  (retention_tier = 0 AND start_time < ?) OR "
-              "  (retention_tier = 1 AND start_time < ?) OR "
-              "  (retention_tier = 2 AND start_time < ?) OR "
-              "  (retention_tier = 3 AND start_time < ?)"
-              ") OR EXISTS (SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=recordings.id AND p.enabled=1 "
-              "AND p.uuid=substr(COALESCE(placement_reason,''),instr(COALESCE(placement_reason,''),':')+1) "
-              "AND p.maximum_retention_days>0 AND start_time < "
-              "strftime('%s','now')-p.maximum_retention_days*86400)) "
-              "AND (retention_override_days IS NULL OR retention_override_days<0 "
-              "  OR (retention_override_days>0 AND start_time < (strftime('%s', 'now') - retention_override_days * 86400))) "
-              "AND NOT EXISTS (SELECT 1 FROM storage_recording_policies p WHERE p.recording_id=recordings.id AND p.enabled=1 "
-              "AND p.uuid=substr(COALESCE(placement_reason,''),instr(COALESCE(placement_reason,''),':')+1) "
-              "AND p.minimum_retention_days>0 AND start_time >= "
-              "strftime('%s','now')-p.minimum_retention_days*86400) "
-              "ORDER BY retention_tier DESC, start_time ASC "
-              "LIMIT ?;";
-    }
-
-    rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
-    if (rc != SQLITE_OK) {
-        log_error("Failed to prepare tiered retention query: %s", sqlite3_errmsg(db));
-        db_close_readonly_connection(db);
-        return -1;
-    }
-
-    int param = 1;
-    if (stream_name) {
-        sqlite3_bind_text(stmt, param++, stream_name, -1, SQLITE_STATIC);
-    }
-    sqlite3_bind_int64(stmt, param++, (sqlite3_int64)cutoff_critical);
-    sqlite3_bind_int64(stmt, param++, (sqlite3_int64)cutoff_important);
-    sqlite3_bind_int64(stmt, param++, (sqlite3_int64)cutoff_standard);
-    sqlite3_bind_int64(stmt, param++, (sqlite3_int64)cutoff_ephemeral);
-    sqlite3_bind_int(stmt, param++, max_count);
-
-    while (sqlite3_step(stmt) == SQLITE_ROW && count < max_count) {
-        recordings[count].id = (uint64_t)sqlite3_column_int64(stmt, 0);
-
-        const char *sname = (const char *)sqlite3_column_text(stmt, 1);
-        if (sname) {
-            safe_strcpy(recordings[count].stream_name, sname, sizeof(recordings[count].stream_name), 0);
-        }
-
-        const char *fpath = (const char *)sqlite3_column_text(stmt, 2);
-        if (fpath) {
-            safe_strcpy(recordings[count].file_path, fpath, sizeof(recordings[count].file_path), 0);
-        }
-
-        recordings[count].start_time = (time_t)sqlite3_column_int64(stmt, 3);
-        recordings[count].end_time = (sqlite3_column_type(stmt, 4) != SQLITE_NULL)
-            ? (time_t)sqlite3_column_int64(stmt, 4) : 0;
-        recordings[count].size_bytes = (uint64_t)sqlite3_column_int64(stmt, 5);
-        recordings[count].width = sqlite3_column_int(stmt, 6);
-        recordings[count].height = sqlite3_column_int(stmt, 7);
-        recordings[count].fps = sqlite3_column_int(stmt, 8);
-
-        const char *codec = (const char *)sqlite3_column_text(stmt, 9);
-        if (codec) {
-            safe_strcpy(recordings[count].codec, codec, sizeof(recordings[count].codec), 0);
-        }
-
-        recordings[count].is_complete = sqlite3_column_int(stmt, 10) != 0;
-
-        const char *ttype = (const char *)sqlite3_column_text(stmt, 11);
-        if (ttype) {
-            safe_strcpy(recordings[count].trigger_type, ttype, sizeof(recordings[count].trigger_type), 0);
-        } else {
-            safe_strcpy(recordings[count].trigger_type, "scheduled", sizeof(recordings[count].trigger_type), 0);
-        }
-
-        recordings[count].protected = sqlite3_column_int(stmt, 12) != 0;
-        recordings[count].retention_override_days = (sqlite3_column_type(stmt, 13) != SQLITE_NULL)
-            ? sqlite3_column_int(stmt, 13) : -1;
-        recordings[count].retention_tier = (sqlite3_column_type(stmt, 14) != SQLITE_NULL)
-            ? sqlite3_column_int(stmt, 14) : RETENTION_TIER_STANDARD;
-        recordings[count].disk_pressure_eligible = (sqlite3_column_type(stmt, 15) != SQLITE_NULL)
-            ? (sqlite3_column_int(stmt, 15) != 0) : true;
-        recordings[count].schedule_restricted = (sqlite3_column_type(stmt, 16) != SQLITE_NULL)
-            ? (sqlite3_column_int(stmt, 16) != 0) : -1;
-
-        count++;
-    }
-
-    sqlite3_finalize(stmt);
-    db_close_readonly_connection(db);
-
-    log_info("Found %d recordings eligible for tiered retention cleanup", count);
-    return count;
+    (void)tier_multipliers;
+    return get_recordings_for_retention(stream_name, base_retention_days,
+                                        base_retention_days, recordings, max_count);
 }
-
 
 /**
  * Get recordings eligible for disk pressure cleanup.

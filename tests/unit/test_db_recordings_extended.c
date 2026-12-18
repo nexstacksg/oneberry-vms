@@ -14,6 +14,7 @@
 #include <sqlite3.h>
 
 #include "unity.h"
+#include "core/config.h"
 #include "database/db_core.h"
 #include "database/db_detections.h"
 #include "database/db_recording_tags.h"
@@ -739,15 +740,18 @@ void test_in_progress_segment_visible_only_with_opt_in(void) {
 }
 
 /* Issue #482: the in-progress view trusts a row only while its start_time is
- * fresh relative to the stream's segment_duration (2x). A zombie row left
+ * fresh relative to the system segment duration (2x). A zombie row left
  * behind by a killed writer thread self-expires from the view, while the
  * user's real use case — a segment that legitimately runs for an hour or
  * more — stays visible for its whole lifetime. */
 void test_in_progress_stale_segments_self_expire(void) {
     time_t now = time(NULL);
 
-    create_stream_row("zmb_short_cam", 30);    /* freshness window: 1 min */
-    create_stream_row("zmb_long_cam", 3600);   /* freshness window: 2 h   */
+    int original = g_config.recording_segment_seconds;
+    g_config.recording_segment_seconds = 60;
+    // Stale camera values cannot change the shared window.
+    create_stream_row("zmb_short_cam", 30);
+    create_stream_row("zmb_long_cam", 3600);
 
     /* Zombie: incomplete and far older than the stream's short segments. */
     recording_metadata_t zombie = make_rec("zmb_short_cam", "/rec/zmb-zombie.mp4",
@@ -773,11 +777,15 @@ void test_in_progress_stale_segments_self_expire(void) {
 
     TEST_ASSERT_EQUAL_INT(1, get_recording_count(0, 0, "zmb_short_cam", 0, NULL,
                                                  -1, NULL, 0, NULL, NULL, true));
+    TEST_ASSERT_EQUAL_INT(0, get_recording_count(0, 0, "zmb_long_cam", 0, NULL,
+                                                 -1, NULL, 0, NULL, NULL, true));
+    g_config.recording_segment_seconds = 3600;
+    TEST_ASSERT_EQUAL_INT(2, get_recording_count(0, 0, "zmb_short_cam", 0, NULL,
+                                                 -1, NULL, 0, NULL, NULL, true));
     TEST_ASSERT_EQUAL_INT(1, get_recording_count(0, 0, "zmb_long_cam", 0, NULL,
                                                  -1, NULL, 0, NULL, NULL, true));
 
-    /* A stream whose config row does not exist falls back to the schema
-     * default 900 s (window 1800 s). */
+    g_config.recording_segment_seconds = original;
     recording_metadata_t ghost = make_rec("zmb_ghost_cam", "/rec/zmb-ghost.mp4",
                                           now - 3000);
     ghost.end_time    = 0;

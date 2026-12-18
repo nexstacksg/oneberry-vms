@@ -3,9 +3,11 @@
 -- migrate:up
 
 -- Per-stream retention settings
-ALTER TABLE streams ADD COLUMN retention_days INTEGER DEFAULT 30;
-ALTER TABLE streams ADD COLUMN detection_retention_days INTEGER DEFAULT 90;
-ALTER TABLE streams ADD COLUMN max_storage_mb INTEGER DEFAULT 0;
+ALTER TABLE streams ADD COLUMN retention_days INTEGER DEFAULT -1;
+ALTER TABLE streams ADD COLUMN detection_retention_days INTEGER DEFAULT -1;
+ALTER TABLE streams ADD COLUMN max_storage_bytes TEXT NOT NULL DEFAULT '0';
+ALTER TABLE recordings ADD COLUMN removed_camera_days INTEGER;
+ALTER TABLE recordings ADD COLUMN estimated_end INTEGER NOT NULL DEFAULT 0;
 
 -- Recording protection
 ALTER TABLE recordings ADD COLUMN protected INTEGER DEFAULT 0;

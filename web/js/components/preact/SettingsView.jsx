@@ -3,6 +3,7 @@
  * Preact component for the settings page
  */
 
+import { formatQuotaGiB, quotaBytes } from '../../utils/recording-quota.js';
 import { useState, useEffect } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
@@ -45,7 +46,7 @@ export function SettingsView() {
     storagePathHls: '', // Optional HLS storage path; when empty, HLS segments use storagePath
     maxStorage: '0',
     retention: '30',
-    autoDelete: true,
+    segmentDuration: '60',
     generateThumbnails: true,
     dbPath: '/var/lib/lightnvr/lightnvr.db',
     dbBackupIntervalMinutes: '60',
@@ -266,9 +267,9 @@ export function SettingsView() {
         syslogFacility: settingsData.syslog_facility || 'LOG_USER',
         storagePath: settingsData.storage_path || '',
         storagePathHls: settingsData.storage_path_hls || '', // Map the HLS storage path
-        maxStorage: settingsData.max_storage_size?.toString() || '',
+        maxStorage: formatQuotaGiB(settingsData.max_storage_bytes),
         retention: settingsData.retention_days?.toString() || '',
-        autoDelete: settingsData.auto_delete_oldest || false,
+        segmentDuration: String(settingsData.segment_duration ?? 60),
         generateThumbnails: settingsData.generate_thumbnails !== false,
         dbPath: settingsData.db_path || '',
         dbBackupIntervalMinutes: settingsData.db_backup_interval_minutes?.toString() || '60',
@@ -355,7 +356,6 @@ export function SettingsView() {
     const parsedMaxStreams = parseInt(settings.maxStreams, 10);
     const parsedDbBackupIntervalMinutes = parseInt(settings.dbBackupIntervalMinutes, 10);
     const parsedDbBackupRetentionCount = parseInt(settings.dbBackupRetentionCount, 10);
-    const parsedRetentionDays = parseInt(settings.retention, 10);
     const mappedSettings = {
       log_level: parseInt(settings.logLevel, 10),
       syslog_enabled: settings.syslogEnabled,
@@ -363,9 +363,9 @@ export function SettingsView() {
       syslog_facility: settings.syslogFacility,
       storage_path: settings.storagePath,
       storage_path_hls: settings.storagePathHls, // Include the HLS storage path
-      max_storage_size: parseInt(settings.maxStorage, 10),
-      ...(Number.isNaN(parsedRetentionDays) ? {} : { retention_days: Math.max(0, parsedRetentionDays) }),
-      auto_delete_oldest: settings.autoDelete,
+      max_storage_bytes: quotaBytes(settings.maxStorage),
+      retention_days: settings.retention === '' ? null : Number(settings.retention),
+      segment_duration: Number(settings.segmentDuration),
       generate_thumbnails: settings.generateThumbnails,
       db_path: settings.dbPath,
       db_backup_interval_minutes: Number.isNaN(parsedDbBackupIntervalMinutes) ? 0 : parsedDbBackupIntervalMinutes,
@@ -713,7 +713,7 @@ export function SettingsView() {
               <input
                 type="number"
                 id="setting-max-storage"
-                name="maxStorage"
+                name="maxStorage" step="any"
                 min="0"
                 class="input"
                 value={settings.maxStorage}
@@ -740,15 +740,16 @@ export function SettingsView() {
             </div>
           </div>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
-            <label for="setting-auto-delete" class="font-medium">{t('settings.autoDeleteOldest')}</label>
+            <label for="setting-segment" class="font-medium">{t('streamsConfig.segmentDurationSeconds')}</label>
             <div class="col-span-2">
               <input
-                type="checkbox"
-                id="setting-auto-delete"
-                name="autoDelete"
-                class="checkbox checkbox-sm disabled:opacity-60 disabled:cursor-not-allowed"
-                style={{accentColor: 'hsl(var(--primary))'}}
-                checked={settings.autoDelete}
+                type="number"
+                id="setting-segment"
+                name="segmentDuration"
+                class="input"
+                min="60"
+                max="3600"
+                value={settings.segmentDuration}
                 onChange={handleInputChange}
                 disabled={!canModifySettings}
               />

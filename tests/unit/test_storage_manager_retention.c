@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,6 +27,21 @@
 #define TEST_DB_PATH "/tmp/lightnvr_unit_storage_manager_retention.db"
 
 static char g_storage_root[PATH_MAX];
+
+static atomic_int simulated_free_percent;
+static atomic_int simulated_probes;
+
+int __real_statvfs(const char *path, struct statvfs *stats);
+int __wrap_statvfs(const char *path, struct statvfs *stats) {
+    int result = __real_statvfs(path, stats);
+    int percent = atomic_load(&simulated_free_percent);
+    if (result == 0 && percent && strcmp(path, g_storage_root) == 0) {
+        stats->f_blocks = 10000;
+        stats->f_bavail = percent * 100;
+        atomic_fetch_add(&simulated_probes, 1);
+    }
+    return result;
+}
 
 static void clear_tables(void) {
     sqlite3 *db = get_db_handle();
@@ -88,24 +105,18 @@ static stream_config_t make_stream(const char *name) {
     return s;
 }
 
-static void add_stream_with_quota(const char *name, int max_storage_mb) {
+static void add_stream_with_quota(const char *name, int max_storage_bytes) {
     stream_config_t s = make_stream(name);
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&s));
-    stream_retention_config_t cfg = {.retention_days = 0, .detection_retention_days = 0, .max_storage_mb = max_storage_mb};
+    stream_retention_config_t cfg = {.retention_days = 0, .detection_retention_days = 0, .max_storage_bytes = max_storage_bytes};
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config(name, &cfg));
 }
 
-/* The global retention lives in two places that production keeps in step
- * (main.c and the settings handler): g_config.retention_days, which
- * get_stream_retention_config() resolves "use global" against, and the storage
- * manager's own copy, which deleted cameras follow. */
 static void set_global_retention(int days) {
     g_config.retention_days = days;
     TEST_ASSERT_EQUAL_INT(0, set_retention_days(days));
 }
 
-/* Configure a stream with a per-stream retention policy (Oneberry: <= 0 uses
- * the global value, >0 days) and no quota. */
 static void add_stream_with_retention(const char *name, bool enabled,
                                       int retention_days, int detection_retention_days) {
     stream_config_t s = make_stream(name);
@@ -113,7 +124,7 @@ static void add_stream_with_retention(const char *name, bool enabled,
     TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&s));
     stream_retention_config_t cfg = {.retention_days = retention_days,
                                      .detection_retention_days = detection_retention_days,
-                                     .max_storage_mb = 0};
+                                     .max_storage_bytes = 0};
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config(name, &cfg));
 }
 
@@ -181,17 +192,19 @@ void setUp(void) {
      * exercising that need the two to agree, same as production. */
     safe_strcpy(g_config.storage_path, g_storage_root, sizeof(g_config.storage_path), 0);
     TEST_ASSERT_EQUAL_INT(0, init_storage_manager(g_storage_root, 0));
+    stop_storage_manager_thread();
     set_global_retention(0);
     TEST_ASSERT_EQUAL_INT(0, set_max_storage_size(0));
 }
 
 void tearDown(void) {
     shutdown_storage_manager();
+    atomic_store(&simulated_free_percent, 0);
     remove_tree(g_storage_root);
     g_storage_root[0] = '\0';
 }
 
-void test_apply_retention_policy_enforces_quota_with_oldest_eligible_first(void) {
+void test_apply_retention_policy_never_evicts_for_camera_quota(void) {
     time_t now = time(NULL);
     char protected_path[PATH_MAX], delete_path[PATH_MAX], keep_path[PATH_MAX];
     recording_metadata_t protected_rec, delete_rec, keep_rec;
@@ -216,12 +229,12 @@ void test_apply_retention_policy_enforces_quota_with_oldest_eligible_first(void)
     TEST_ASSERT_NOT_EQUAL(0, keep_id);
     TEST_ASSERT_EQUAL_INT(0, set_recording_protected(protected_id, true));
 
-    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
-    TEST_ASSERT_EQUAL_INT(-1, access(delete_path, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
+    TEST_ASSERT_EQUAL_INT(0, access(delete_path, F_OK));
     TEST_ASSERT_EQUAL_INT(0, access(protected_path, F_OK));
     TEST_ASSERT_EQUAL_INT(0, access(keep_path, F_OK));
     recording_metadata_t meta;
-    TEST_ASSERT_NOT_EQUAL(0, get_recording_metadata_by_path(delete_path, &meta));
+    TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_path(delete_path, &meta));
     TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_path(protected_path, &meta));
     TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_path(keep_path, &meta));
 }
@@ -233,11 +246,11 @@ void test_apply_retention_policy_preserves_metadata_when_file_delete_fails(void)
     struct stat st;
 
     create_mp4_dir();
-    add_stream_with_quota("blocked_cam", 1);
+    add_stream_with_retention("blocked_cam", true, 1, 1);
     mp4_path(blocked_path, sizeof(blocked_path), "quota-blocked.mp4");
     TEST_ASSERT_EQUAL_INT(0, ensure_dir(blocked_path));
 
-    rec = make_recording("blocked_cam", blocked_path, now - 300, 2 * 1024 * 1024);
+    rec = make_recording("blocked_cam", blocked_path, now - 200000, 2 * 1024 * 1024);
     TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&rec));
 
     TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
@@ -266,7 +279,7 @@ void test_apply_retention_policy_skips_orphan_cleanup_when_ratio_is_too_high(voi
     TEST_ASSERT_EQUAL_INT(10, count_recordings());
 }
 
-void test_apply_retention_policy_cleans_low_ratio_orphans_when_storage_is_healthy(void) {
+void test_apply_retention_policy_preserves_unverified_orphans(void) {
     time_t now = time(NULL);
     char missing_path[PATH_MAX] = "";
     char existing_path[PATH_MAX] = "";
@@ -287,13 +300,13 @@ void test_apply_retention_policy_cleans_low_ratio_orphans_when_storage_is_health
     }
 
     TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
-    TEST_ASSERT_EQUAL_INT(8, count_recordings());
+    TEST_ASSERT_EQUAL_INT(10, count_recordings());
     recording_metadata_t meta;
     TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_path(existing_path, &meta));
-    TEST_ASSERT_NOT_EQUAL(0, get_recording_metadata_by_path(missing_path, &meta));
+    TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_path(missing_path, &meta));
 }
 
-void test_apply_retention_policy_enforces_global_max_size_oldest_first(void) {
+void test_apply_retention_policy_never_evicts_for_global_quota(void) {
     time_t now = time(NULL);
     char cam_a_old[PATH_MAX], cam_a_new[PATH_MAX];
     char cam_b_old[PATH_MAX], cam_b_new[PATH_MAX];
@@ -325,11 +338,11 @@ void test_apply_retention_policy_enforces_global_max_size_oldest_first(void) {
     TEST_ASSERT_NOT_EQUAL(0, add_recording_metadata(&rec_b_new));
 
     set_global_retention(0);
-    TEST_ASSERT_EQUAL_INT(2, apply_retention_policy());
+    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
 
-    TEST_ASSERT_EQUAL_INT(2, count_recordings());
-    TEST_ASSERT_EQUAL_INT(-1, access(cam_a_old, F_OK));
-    TEST_ASSERT_EQUAL_INT(-1, access(cam_b_old, F_OK));
+    TEST_ASSERT_EQUAL_INT(4, count_recordings());
+    TEST_ASSERT_EQUAL_INT(0, access(cam_a_old, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, access(cam_b_old, F_OK));
     TEST_ASSERT_EQUAL_INT(0, access(cam_a_new, F_OK));
     TEST_ASSERT_EQUAL_INT(0, access(cam_b_new, F_OK));
 }
@@ -363,13 +376,13 @@ void test_apply_retention_policy_removes_transcode_cache_alongside_recording(voi
     recording_metadata_t delete_rec, keep_rec;
 
     create_mp4_dir();
-    add_stream_with_quota("cached_cam", 1);
+    add_stream_with_retention("cached_cam", true, 1, 1);
     mp4_path(delete_path, sizeof(delete_path), "delete-oldest.mp4");
     mp4_path(keep_path, sizeof(keep_path), "keep-newest.mp4");
     create_file(delete_path, 1024 * 1024);
     create_file(keep_path, 1024 * 1024);
 
-    delete_rec = make_recording("cached_cam", delete_path, now - 200, 1024 * 1024);
+    delete_rec = make_recording("cached_cam", delete_path, now - 200000, 1024 * 1024);
     keep_rec = make_recording("cached_cam", keep_path, now - 100, 1024 * 1024);
     uint64_t delete_id = add_recording_metadata(&delete_rec);
     uint64_t keep_id = add_recording_metadata(&keep_rec);
@@ -393,13 +406,6 @@ void test_apply_retention_policy_removes_transcode_cache_alongside_recording(voi
 }
 
 void test_apply_retention_policy_expires_disabled_stream_recordings(void) {
-    /* A disabled camera's footage still occupies the volume and must age
-     * out on the same rules as an enabled one. The age-based passes used
-     * to iterate enabled streams only, so a camera "deleted" from the UI
-     * (which merely disables it) kept every recording until disk pressure
-     * reached it. Protected rows stay exempt exactly as before.
-     * Both ways of saying "use global" are covered: 0, which the Oneberry UI
-     * saves, and -1. */
     const time_t expired = 20 * 86400;
     const time_t fresh = 3600;
     char enabled_old[PATH_MAX], enabled_new[PATH_MAX];
@@ -407,7 +413,7 @@ void test_apply_retention_policy_expires_disabled_stream_recordings(void) {
 
     create_mp4_dir();
     set_global_retention(14);
-    add_stream_with_retention("enabled_cam", true, 0, 0);
+    add_stream_with_retention("enabled_cam", true, -1, -1);
     add_stream_with_retention("disabled_cam", false, -1, -1);
 
     add_recording_aged("enabled_cam", "enabled-old.mp4", expired, enabled_old, sizeof(enabled_old));
@@ -429,21 +435,17 @@ void test_apply_retention_policy_expires_disabled_stream_recordings(void) {
 }
 
 void test_apply_retention_policy_honours_disabled_stream_explicit_retention(void) {
-    /* Per-stream retention resolves identically for a disabled stream.
-     * Oneberry semantics (upstream differs: there 0 is "unlimited"): 0 means
-     * "use the global value", so it does NOT exempt a camera from retention;
-     * a positive value overrides the global value in both directions. */
     char inherit_old[PATH_MAX], inherit_new[PATH_MAX];
     char short_old[PATH_MAX], short_new[PATH_MAX];
     char long_old[PATH_MAX], long_expired[PATH_MAX];
 
     create_mp4_dir();
     set_global_retention(14);
-    add_stream_with_retention("disabled_inherit", false, 0, 0);
+    add_stream_with_retention("disabled_inherit", false, -1, -1);
     add_stream_with_retention("disabled_short", false, 3, 3);
     add_stream_with_retention("disabled_long", false, 60, 60);
 
-    /* 0 = global (14 days): past it goes, within it stays. */
+    /* -1 = global (14 days): past it goes, within it stays. */
     add_recording_aged("disabled_inherit", "inherit-old.mp4", 400 * 86400,
                        inherit_old, sizeof(inherit_old));
     add_recording_aged("disabled_inherit", "inherit-new.mp4", 5 * 86400,
@@ -467,12 +469,12 @@ void test_apply_retention_policy_honours_disabled_stream_explicit_retention(void
 }
 
 void test_apply_retention_policy_follows_a_changed_global_value(void) {
-    /* A camera on "use global" (0) follows the global value as it changes;
+    /* A camera on "use global" (-1) follows the global value as it changes;
      * nothing is frozen into the stream row. */
     char old_path[PATH_MAX], new_path[PATH_MAX];
 
     create_mp4_dir();
-    add_stream_with_retention("global_cam", true, 0, 0);
+    add_stream_with_retention("global_cam", true, -1, -1);
     add_recording_aged("global_cam", "global-old.mp4", 20 * 86400, old_path, sizeof(old_path));
     add_recording_aged("global_cam", "global-new.mp4", 2 * 86400, new_path, sizeof(new_path));
 
@@ -498,24 +500,49 @@ void test_cleanup_pace_sleeps_at_least_as_long_as_the_database_work(void) {
 }
 
 void test_apply_retention_policy_expires_recordings_of_deleted_streams(void) {
-    /* A permanently deleted camera leaves its rows behind with no streams
-     * row to carry a policy; they follow the global retention. With global
-     * retention off (0) they are left alone. */
     char ghost_old[PATH_MAX], ghost_new[PATH_MAX];
 
     create_mp4_dir();
+    set_global_retention(14);
+    add_stream_with_retention("ghost_cam", true, -1, -1);
     add_recording_aged("ghost_cam", "ghost-old.mp4", 20 * 86400, ghost_old, sizeof(ghost_old));
     add_recording_aged("ghost_cam", "ghost-new.mp4", 3600, ghost_new, sizeof(ghost_new));
 
+    TEST_ASSERT_EQUAL_INT(0, delete_stream_config_internal("ghost_cam", true));
     set_global_retention(0);
-    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
-    assert_recording_kept(ghost_old);
-    assert_recording_kept(ghost_new);
-
-    set_global_retention(14);
     TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
     assert_recording_deleted(ghost_old);
     assert_recording_kept(ghost_new);
+}
+
+void test_pressure_respects_expiry_and_measures_recovery(void) {
+    char path[PATH_MAX];
+    create_mp4_dir();
+    add_stream_with_retention("paused", false, 30, 30);
+    add_recording_aged("paused", "paused.mp4", 20 * 86400, path, sizeof(path));
+    atomic_store(&simulated_free_percent, 1);
+    TEST_ASSERT_EQUAL_UINT64(0, storage_startup_reclaim_if_full(g_storage_root, &g_config));
+    assert_recording_kept(path);
+    atomic_store(&simulated_probes, 0);
+    TEST_ASSERT_EQUAL_INT(0, start_storage_manager_thread(3600));
+    for (int i = 0; i < 300 && atomic_load(&simulated_probes) < 3; i++) usleep(10000);
+    TEST_ASSERT_TRUE(storage_should_pause_recording());
+    assert_recording_kept(path);
+    int previous = atomic_load(&simulated_probes);
+    trigger_storage_cleanup(true);
+    for (int i = 0; i < 300 && atomic_load(&simulated_probes) < previous + 2; i++) usleep(10000);
+    TEST_ASSERT_TRUE(atomic_load(&simulated_probes) >= previous + 2);
+    assert_recording_kept(path);
+    stream_retention_config_t shorter = {.retention_days = 14};
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("paused", &shorter));
+    trigger_storage_cleanup(true);
+    for (int i = 0; i < 300 && count_recordings() != 0; i++) usleep(10000);
+    assert_recording_deleted(path);
+    TEST_ASSERT_TRUE(storage_should_pause_recording());
+    atomic_store(&simulated_free_percent, 20);
+    trigger_storage_cleanup(false);
+    for (int i = 0; i < 300 && storage_should_pause_recording(); i++) usleep(10000);
+    TEST_ASSERT_FALSE(storage_should_pause_recording());
 }
 
 int main(void) {
@@ -523,11 +550,12 @@ int main(void) {
     if (init_database(TEST_DB_PATH) != 0) return 1;
 
     UNITY_BEGIN();
-    RUN_TEST(test_apply_retention_policy_enforces_quota_with_oldest_eligible_first);
+    RUN_TEST(test_pressure_respects_expiry_and_measures_recovery);
+    RUN_TEST(test_apply_retention_policy_never_evicts_for_camera_quota);
     RUN_TEST(test_apply_retention_policy_preserves_metadata_when_file_delete_fails);
     RUN_TEST(test_apply_retention_policy_skips_orphan_cleanup_when_ratio_is_too_high);
-    RUN_TEST(test_apply_retention_policy_cleans_low_ratio_orphans_when_storage_is_healthy);
-    RUN_TEST(test_apply_retention_policy_enforces_global_max_size_oldest_first);
+    RUN_TEST(test_apply_retention_policy_preserves_unverified_orphans);
+    RUN_TEST(test_apply_retention_policy_never_evicts_for_global_quota);
     RUN_TEST(test_apply_retention_policy_skips_orphans_when_mp4_storage_is_inaccessible);
     RUN_TEST(test_apply_retention_policy_removes_transcode_cache_alongside_recording);
     RUN_TEST(test_apply_retention_policy_expires_disabled_stream_recordings);

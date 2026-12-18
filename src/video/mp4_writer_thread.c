@@ -39,6 +39,7 @@
 
 #include "core/logger.h"
 #include "core/config.h"
+#include "core/recording_policy.h"
 #include "core/shutdown_coordinator.h"
 #include "utils/strings.h"
 #include "video/mp4_writer.h"
@@ -63,9 +64,6 @@
 // A segment that closes this close to its wall-clock boundary (the recorder
 // also ends segments on media time) still counts as ending on the boundary.
 #define ROTATION_EARLY_TOLERANCE_S 2
-
-// Segment length used when none is configured
-#define DEFAULT_SEGMENT_DURATION_S 60
 
 static time_t align_segment_start(time_t timestamp, int segment_duration) {
     if (segment_duration <= 0) {
@@ -184,7 +182,7 @@ static void advance_wallclock_schedule_to_slot(mp4_writer_thread_t *thread_ctx,
     thread_ctx->writer->last_rotation_time = slot_start;
 }
 
-static void discard_current_recording(mp4_writer_thread_t *thread_ctx,
+static void retain_interrupted_recording(mp4_writer_thread_t *thread_ctx,
                                       const char *stream_name,
                                       const char *reason) {
     if (!thread_ctx || !thread_ctx->writer) {
@@ -193,26 +191,10 @@ static void discard_current_recording(mp4_writer_thread_t *thread_ctx,
 
     uint64_t recording_id = thread_ctx->writer->current_recording_id;
     if (recording_id > 0) {
-        log_warn("Discarding incomplete recording metadata (ID: %llu) for stream %s: %s",
-                 (unsigned long long)recording_id,
-                 stream_name ? stream_name : "unknown",
+        log_warn("Retaining incomplete recording %llu for reconciliation (%s): %s",
+                 (unsigned long long)recording_id, stream_name ? stream_name : "unknown",
                  reason ? reason : "recording failed");
-        // The row is still incomplete: the ordinary delete refuses those
-        delete_stale_incomplete_recording_metadata(recording_id);
         thread_ctx->writer->current_recording_id = 0;
-    }
-
-    if (thread_ctx->writer->output_path[0] != '\0') {
-        if (unlink(thread_ctx->writer->output_path) == 0) {
-            log_info("Removed incomplete recording file for stream %s: %s",
-                     stream_name ? stream_name : "unknown",
-                     thread_ctx->writer->output_path);
-        } else if (errno != ENOENT) {
-            log_warn("Failed to remove incomplete recording file for stream %s: %s (%s)",
-                     stream_name ? stream_name : "unknown",
-                     thread_ctx->writer->output_path,
-                     strerror(errno));
-        }
     }
 }
 
@@ -622,7 +604,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
         // Check if it's time to create a new segment based on segment duration
         // Force segment rotation every segment_duration seconds
         if (segment_duration > 0 || segment_attempted) {
-            int slot_duration = segment_duration > 0 ? segment_duration : DEFAULT_SEGMENT_DURATION_S;
+            int slot_duration = segment_duration > 0 ? segment_duration : RECORDING_DEFAULT_SECONDS;
 
             // Segments follow wall-clock slots (with 60 s: every full minute)
             if (thread_ctx->scheduled_segment_start_time == 0 ||
@@ -825,7 +807,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                     segment_duration,
                     (db_config_result == 0 && db_stream_config.segment_duration > 0) ? "database" : "writer context");
         } else {
-            segment_duration = 60;
+            segment_duration = RECORDING_DEFAULT_SECONDS;
             log_info("No segment duration configured, using default: %d seconds", segment_duration);
         }
 
@@ -917,7 +899,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             log_error("Failed to record segment for stream %s (error: %d), implementing retry strategy...",
                      stream_name, ret);
 
-            discard_current_recording(thread_ctx, stream_name, "segment recording failed before completion");
+            retain_interrupted_recording(thread_ctx, stream_name, "segment recording failed before completion");
 
             // A failed segment may discard/replace the current input connection.
             // Clear connection-scoped detection/measurement so the next

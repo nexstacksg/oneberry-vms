@@ -54,8 +54,9 @@ bool nas_backup_is_backup_path(const char *path);
 /*
  * Local retention is about to delete recording @p id stored at @p local_path.
  * When it has a verified backup, point the recording at the backup copy and
- * return true: the caller deletes only the local file and keeps the recording.
+ * unlink only its local file. A failed unlink rolls back the catalog change.
  */
-bool nas_backup_take_over(uint64_t id, const char *local_path);
+/* 1 removed locally, 0 no backup, -1 takeover failed. */
+int nas_backup_take_over(uint64_t id, const char *local_path);
 
 #endif /* NAS_BACKUP_H */
