@@ -169,7 +169,6 @@
   "login.verificationHint": "Saisissez le code à 6 chiffres de votre application d’authentification. Si cet appareil est mémorisé, ce code peut ne pas vous être demandé lors des prochaines connexions.",
   "login.enterAuthenticatorCode": "Saisissez le code à 6 chiffres de votre application d’authentification",
   "login.defaultCredentials": "Identifiants par défaut : {username} / {password}",
-  "login.changePasswordHint": "Vous pouvez modifier ce mot de passe dans Utilisateurs après la connexion",
   "login.error.rateLimited": "Trop de tentatives de connexion. Veuillez réessayer plus tard.",
   "login.error.invalidUsernamePassword": "Nom d’utilisateur ou mot de passe invalide",
   "login.error.loggedOut": "Vous avez été déconnecté avec succès.",

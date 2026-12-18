@@ -169,7 +169,6 @@
   "login.verificationHint": "認証アプリの6桁コードを入力してください。このデバイスが記憶されている場合、今後のログインではこのコードが不要になることがあります。",
   "login.enterAuthenticatorCode": "認証アプリの6桁コードを入力してください",
   "login.defaultCredentials": "初期認証情報: {username} / {password}",
-  "login.changePasswordHint": "このパスワードはログイン後に「ユーザー」で変更できます",
   "login.error.rateLimited": "ログイン試行回数が多すぎます。しばらくしてからもう一度お試しください。",
   "login.error.invalidUsernamePassword": "ユーザー名またはパスワードが無効です",
   "login.error.loggedOut": "正常にログアウトしました。",

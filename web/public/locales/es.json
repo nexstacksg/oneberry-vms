@@ -165,7 +165,6 @@
   "login.verificationHint": "Introduce el código de 6 dígitos de tu aplicación de autenticación. Si este dispositivo está recordado, es posible que no se te pida este código en futuros inicios de sesión.",
   "login.enterAuthenticatorCode": "Introduce el código de 6 dígitos de tu aplicación de autenticación",
   "login.defaultCredentials": "Credenciales predeterminadas: {username} / {password}",
-  "login.changePasswordHint": "Puedes cambiar esta contraseña en Usuarios después de iniciar sesión",
   "login.error.rateLimited": "Demasiados intentos de inicio de sesión. Inténtalo de nuevo más tarde.",
   "login.error.invalidUsernamePassword": "Nombre de usuario o contraseña no válidos",
   "login.error.loggedOut": "Has cerrado sesión correctamente.",
