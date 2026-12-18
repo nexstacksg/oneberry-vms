@@ -11,6 +11,7 @@
  */
 
 // Note: _GNU_SOURCE not needed - we use portable polling instead of pthread_timedjoin_np
+#include "storage/recording_capacity.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -507,7 +508,16 @@ void handle_get_health(const http_request_t *req, http_response_t *res) {
         cJSON_AddBoolToObject(sd, "detector_operating", detector_operating);
         cJSON_AddBoolToObject(sd, "recorder_session_active",
                               snaps[i].recording_active != 0);
-        cJSON_AddBoolToObject(sd, "recording_active", recorder.writing);
+        stream_config_t recording = {
+            .enabled = !snaps[i].disabled,
+            .record = snaps[i].record,
+            .record_on_schedule = snaps[i].scheduled
+        };
+        memcpy(recording.camera_uuid, snaps[i].camera_uuid, sizeof(recording.camera_uuid));
+        memcpy(recording.recording_schedule, snaps[i].schedule, sizeof(recording.recording_schedule));
+        recording_status_json(sd, &recording);
+        if (!cJSON_HasObjectItem(sd, "recording_active"))
+            cJSON_AddBoolToObject(sd, "recording_active", recorder.writing);
         cJSON_AddNumberToObject(sd, "recording_gaps", (double)snaps[i].recording_gaps_total);
 
         add_profiles(sd, &snaps[i], include_sparklines);

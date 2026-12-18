@@ -7,5 +7,10 @@
  * Existing paths (including symlinks) are never opened or removed. Call only
  * recording_file_close on contexts returned by recording_file_open. */
 int recording_file_open(AVIOContext **context, const char *path);
+int recording_file_open_stream(AVIOContext **context, const char *path,
+                               const char *stream, int seconds);
+void recording_file_video_packet(AVIOContext *io);
+int recording_file_check(AVIOContext *io);
+void recording_file_finish(AVIOContext *io);
 int recording_file_close(AVIOContext **context);
 #endif

@@ -332,6 +332,7 @@ static int write_segment_video(AVFormatContext *output, AVPacket *packet,
         end_us = av_rescale_q(end, input_stream->time_base, AV_TIME_BASE_Q);
     }
     mp4_segment_rescale_packet_ts(packet, input_stream, output_stream);
+    recording_file_video_packet(output->pb);
     int result = av_interleaved_write_frame(output, packet);
     if (result >= 0 && end_us > segment->video_duration_us) {
         segment->video_duration_us = end_us;
@@ -943,7 +944,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     log_debug("Attempting to open output file: %s", output_file);
 
     // Open output file
-    ret = recording_file_open(&output_ctx->pb, output_file);
+    ret = recording_file_open_stream(&output_ctx->pb, output_file, segment_info_ptr->stream_name, duration);
     if (ret < 0) {
         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                     RECORDING_IO_OPERATION_OPEN, ret);
@@ -1087,8 +1088,17 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         goto cleanup;
     }
 
-    // Main recording loop
+    // Stop before consuming the trailer reservation.
+    time_t checked_capacity = 0;
     while (1) {
+        time_t now = time(NULL);
+        if (now != checked_capacity) {
+            checked_capacity = now;
+            if (recording_file_check(output_ctx->pb) < 0) {
+                reuse_input_context = false;
+                break;
+            }
+        }
         if (source->subscription && interrupt_callback(shutdown_flag)) {
             shutdown_detected = true;
             reuse_input_context = false;
@@ -1917,6 +1927,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
     // A shared writer can change roles on the next boundary. Drain delayed
     // samples into their own segment before it becomes impossible to flush.
+    if (output_ctx && output_ctx->pb) recording_file_finish(output_ctx->pb);
     int final_audio_error = 0;
     if ((source->subscription || shutdown_detected || !reuse_input_context) && needs_audio_transcoding &&
         out_audio_stream && output_ctx) {
@@ -2323,6 +2334,8 @@ int mp4_segment_recorder_write_packet(mp4_writer_t *writer, const AVPacket *pkt,
     }
 
     // Write the packet to the output
+    if (input_stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+        recording_file_video_packet(writer->output_ctx->pb);
     ret = av_interleaved_write_frame(writer->output_ctx, out_pkt);
     if (ret < 0) {
         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,

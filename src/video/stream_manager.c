@@ -5,6 +5,7 @@
  * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
  */
 
+#include "storage/recording_capacity.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,7 +182,7 @@ bool is_detection_recording_scheduled(const stream_config_t *config) {
 
 /**
  * Background thread that enforces recording schedules.
- * Wakes every 60 seconds, iterates running streams with record_on_schedule=true,
+ * Wakes every 60 seconds, checks recording intent and storage recovery,
  * and starts/stops MP4 recording to match the configured weekly schedule.
  */
 static void *schedule_monitor_func(void *arg) {
@@ -214,6 +215,7 @@ static void *schedule_monitor_func(void *arg) {
         int count = get_all_stream_configs(db_streams, streams_capacity > 0 ? streams_capacity : 32);
 
         for (int i = 0; i < count; i++) {
+            recording_schedule_idle(&db_streams[i]);
             /* Skip streams that cannot need schedule management. */
             if (db_streams[i].name[0] == '\0' ||
                 !db_streams[i].enabled) {
@@ -228,7 +230,7 @@ static void *schedule_monitor_func(void *arg) {
              * attempt the start/stop and let the underlying functions
              * fail gracefully when the stream isn't actually up. */
 
-            if (db_streams[i].record && db_streams[i].record_on_schedule) {
+            if (db_streams[i].record) {
                 bool should_record = is_recording_scheduled(&db_streams[i]);
                 recording_runtime_info_t runtime_info = {0};
                 bool is_recording =

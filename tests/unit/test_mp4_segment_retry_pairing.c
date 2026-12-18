@@ -2,9 +2,7 @@
  * paired with its own file. Swapping the output path while the row was still open
  * left the retried file with no row and gave the old row the wrong size.
  *
- * Oneberry: a segment that fails before completion is discarded, not kept as a
- * short recording: its still-incomplete row is deleted and its file removed
- * (discard_current_recording), and the retry gets a new file with its own row. */
+ * Preserve interrupted footage for reconciliation and give the retry its own row. */
 #include "../../src/video/mp4_writer_thread.c"
 #include "unity.h"
 
@@ -160,12 +158,12 @@ static void assert_each_file_kept_its_own_row(void) {
     TEST_ASSERT_EQUAL_INT(2, row_count);
     TEST_ASSERT_TRUE(strcmp(rows[0].path, rows[1].path) != 0);
 
-    /* The failed segment is discarded as a pair: its row (never completed) and
-     * its own file, not the retry's. */
+    /* Keep uncertain footage paired with its incomplete row for reconciliation. */
     struct stat st;
-    TEST_ASSERT_TRUE(rows[0].deleted);
+    TEST_ASSERT_FALSE(rows[0].deleted);
     TEST_ASSERT_FALSE(rows[0].complete);
-    TEST_ASSERT_EQUAL_INT(-1, stat(rows[0].path, &st));
+    TEST_ASSERT_EQUAL_INT(0, stat(rows[0].path, &st));
+    TEST_ASSERT_EQUAL_INT(10, st.st_size);
 
     /* The retried file keeps its own row, with its own size. */
     TEST_ASSERT_FALSE(rows[1].deleted);

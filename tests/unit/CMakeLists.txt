@@ -684,7 +684,7 @@ set_tests_properties(test_detection_io_recovery PROPERTIES TIMEOUT 30)
 add_layer3_test(test_udt_recording CI_UNIT CI_SANITIZER)
 target_link_options(test_udt_recording PRIVATE
     "-Wl,--wrap=lightnvr_uuid_generate_v4"
-    "-Wl,--wrap=recording_file_open"
+    "-Wl,--wrap=recording_file_open_stream"
     "-Wl,--wrap=go2rtc_stream_get_rtsp_url"
 )
 target_compile_definitions(test_udt_recording PRIVATE
@@ -724,6 +724,8 @@ message(STATUS "Building Unity unit tests (Layer 1 + Layer 2 + Layer 3)")
 add_layer3_test(test_recording_export_io CI_UNIT CI_SANITIZER)
 target_link_options(test_recording_export_io PRIVATE
     "-Wl,--wrap=get_recording_metadata_by_id" "-Wl,--wrap=storage_source_resolve")
+add_layer3_test(test_recording_capacity CI_UNIT CI_SANITIZER)
+target_link_options(test_recording_capacity PRIVATE "-Wl,--wrap=write" "-Wl,--wrap=statvfs" "-Wl,--wrap=time")
 add_layer3_test(test_recording_file CI_UNIT CI_SANITIZER)
 target_link_options(test_recording_file PRIVATE "-Wl,--wrap=write" "-Wl,--wrap=close"
     "-Wl,--wrap=lightnvr_uuid_generate_v4")

@@ -2,7 +2,7 @@
 
 [Executive decisions, scope and defaults](README.md) · 17 December 2026 · [Development and testing](TESTING.md)
 
-See [section 0 findings](SECTION-0.md) and [phase 1 verification](SECTION-1.md). Phase 2 is next. Complete phases in order. Each item has a stable ID for issue tracking. Record test evidence before checking an item. Use isolated databases, disposable recordings and simulated disk conditions. Never exercise cleanup against a live archive.
+See [section 0 findings](SECTION-0.md), [phase 1 verification](SECTION-1.md) and [phase 2 verification](SECTION-2.md). Phase 3 is next. Complete phases in order. Each item has a stable ID for issue tracking. Record test evidence before checking an item. Use isolated databases, disposable recordings and simulated disk conditions. Never exercise cleanup against a live archive.
 
 ## 0 · Verify risks and settle fresh-install rules
 
@@ -24,11 +24,11 @@ See [section 0 findings](SECTION-0.md) and [phase 1 verification](SECTION-1.md).
 
 ## 2 · Recording lifecycle and local storage
 
-- [ ] C01 — Gate writes on verified volume identity, writability, physical reserve, global quota and camera quota. Include concurrent and in-flight writers. Recheck before segment creation and handle disk-full and I/O errors mid-segment.
-- [ ] C02 — Finalise active segments safely where possible. Apply changed duration at a safe boundary. Verify time alignment, playable files and no duplicate or missing coverage during a normal transition.
-- [ ] C03 — Implement scoped pause and automatic recovery for D2–D3. Recheck on expiry, manual deletion, settings changes, mount recovery, startup and periodic health checks. Avoid rapid cycling, unfair allocation and retry storms.
-- [ ] C04 — Keep desired recording state separate from actual activity. Expose pause reason, last successful write and gap timestamps. Emit persistent warning, pause and recovery events. Confirm recovery only after successful capture.
-- [ ] C05 — Validate and switch local recording paths per Q5. Test missing mounts, read-only paths, insufficient permissions and failed validation. Preserve previous configuration on failure and retain access to historical recordings.
+- [x] C01 — Gate writes on verified volume identity, writability, physical reserve, global quota and camera quota. Include concurrent and in-flight writers. Recheck before segment creation and handle disk-full and I/O errors mid-segment.
+- [x] C02 — Finalise active segments safely where possible. Apply changed duration at a safe boundary. Verify time alignment, playable files and no duplicate or missing coverage during a normal transition.
+- [x] C03 — Implement scoped pause and automatic recovery for D2–D3. Recheck on expiry, manual deletion, settings changes, mount recovery, startup and periodic health checks. Avoid rapid cycling, unfair allocation and retry storms.
+- [x] C04 — Keep desired recording state separate from actual activity. Expose pause reason, last successful write and gap timestamps. Emit persistent warning, pause and recovery events. Confirm recovery only after successful capture.
+- [x] C05 — Validate and switch local recording paths per Q5. Test missing mounts, read-only paths, insufficient permissions and failed validation. Preserve previous configuration on failure and retain access to historical recordings.
 
 ## 3 · System Settings and camera workflow
 
@@ -42,7 +42,7 @@ See [section 0 findings](SECTION-0.md) and [phase 1 verification](SECTION-1.md).
 ## 4 · Release gates
 
 - [ ] E01 — Simulate 20 days of capacity and 30-day retention with a controlled clock. Verify no premature deletion, expiry during pause, actual space recovery, automatic restart and correct gaps. Repeat outside schedule, with protected clips and with no expiry.
-- [ ] E02 — Exercise concurrent cameras at camera, server and physical limits. Verify unaffected writers, schedule changes during pause, insufficient recovery, restart while full and loss of the expected mount. Confirm no fallback writes to the OS drive.
+- [ ] E02 — Exercise concurrent cameras at camera, server and physical limits. Verify unaffected writers, schedule changes during pause, insufficient recovery, restart while full and loss of the expected mount. Confirm no fallback writes to the OS drive. Carries the Phase 2 load and real-mount checks listed in [phase 2 verification](SECTION-2.md#remaining-work).
 - [ ] E03 — Verify 60 seconds on a fresh install. Change the system duration, inspect actual output from multiple cameras, restart and repeat. Check unrelated detection recording and remote-storage behaviour for regressions.
 - [ ] E04 — Automate preset counts of 168, 50, 120, 48 and 70. From Continuous, Business hours must select 50 hours, never 118. Verify repeat clicks, midnight boundaries, custom edits and disabled schedule round trips.
 - [ ] E05 — Add C unit and database tests, register CTest targets, run clang-tidy on changed C sources, build the web app and run focused Playwright API/UI tests. Record commands, results and remaining gaps.

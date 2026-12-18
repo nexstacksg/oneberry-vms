@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define _GNU_SOURCE
+#include "storage/recording_capacity.h"
+#include "core/recording_schedule.h"
+#include "core/logger.h"
+#include "database/db_camera_observations.h"
+#include "database/db_core.h"
+#include "database/db_storage_targets.h"
+#include "database/db_streams.h"
+#include "storage/nas_storage.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+#define TRAILER_BYTES (256ULL * 1024)
+#define INITIAL_BYTES_PER_SECOND (128ULL * 1024)
+
+typedef struct {
+    char uuid[CAMERA_UUID_STRING_SIZE];
+    char reason[32];
+    time_t gap_start, gap_end, last_write, retry_at;
+    uint64_t limit, used, rate;
+    bool warning;
+    unsigned active;
+    uint64_t ticket;
+    dev_t waiting_device;
+} camera_t;
+
+struct recording_claim {
+    camera_t *camera;
+    recording_claim_t *next;
+    char stream[MAX_STREAM_NAME];
+    char root[MAX_PATH_LENGTH];
+    char path[MAX_PATH_LENGTH];
+    struct stat identity;
+    uint64_t size, reserved, floor;
+    time_t opened, checked;
+    bool failed, capturing;
+};
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static recording_claim_t *claims;
+static camera_t cameras[MAX_STREAMS];
+static uint64_t server_used, ticket;
+static time_t measured;
+static bool started;
+
+static bool same_directory(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+// The health probe reports whichever device is present now. Keep the expected
+// directory independently so a missing mount cannot become the new default.
+static bool volume_identity(const char *root, const struct stat *st, bool bind) {
+    sqlite3 *db = get_db_handle();
+    if (!db) return false;
+    pthread_mutex_lock(get_db_mutex());
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+    int rc = sqlite3_prepare_v2(db, "SELECT device,inode FROM recording_volumes WHERE root=?",
+                                -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, root, -1, SQLITE_STATIC);
+        rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            ok = (dev_t)sqlite3_column_int64(stmt, 0) == st->st_dev &&
+                 (ino_t)sqlite3_column_int64(stmt, 1) == st->st_ino;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_DONE) {
+        if (!bind) {
+            ok = true;
+        } else {
+            stmt = NULL;
+            if (sqlite3_prepare_v2(db, "INSERT INTO recording_volumes VALUES(?,?,?)",
+                                   -1, &stmt, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(stmt, 1, root, -1, SQLITE_STATIC);
+                sqlite3_bind_int64(stmt, 2, (sqlite3_int64)st->st_dev);
+                sqlite3_bind_int64(stmt, 3, (sqlite3_int64)st->st_ino);
+                ok = sqlite3_step(stmt) == SQLITE_DONE;
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+    pthread_mutex_unlock(get_db_mutex());
+    return ok;
+}
+
+bool recording_volume_valid(const char *root, bool probe) {
+    if (!started && !probe) return true;
+    struct stat st;
+    struct statvfs fs;
+    if (!root || root[0] != '/' || !root[1] || lstat(root, &st) ||
+        !S_ISDIR(st.st_mode) || !(st.st_mode & 0222) || access(root, W_OK | X_OK) ||
+        statvfs(root, &fs) || !fs.f_blocks || !fs.f_frsize || (fs.f_flag & ST_RDONLY) ||
+        !volume_identity(root, &st, !probe)) return false;
+    if (!probe) return true;
+
+    long double remaining = (long double)fs.f_bavail * fs.f_frsize - TRAILER_BYTES -
+                            INITIAL_BYTES_PER_SECOND * g_config.recording_segment_seconds;
+    long double total = (long double)fs.f_blocks * fs.f_frsize;
+    if (100 * remaining < total * (g_config.storage_min_free_pct + 1)) return false;
+    char file[MAX_PATH_LENGTH];
+    if (snprintf(file, sizeof(file), "%s/.recording-XXXXXX", root) >= (int)sizeof(file)) return false;
+    int fd = mkstemp(file);
+    if (fd < 0) return false;
+    bool ok = write(fd, "1", 1) == 1 && fsync(fd) == 0;
+    if (close(fd)) ok = false;
+    if (unlink(file) || !ok) return false;
+    struct stat current;
+    return !lstat(root, &current) && same_directory(&st, &current) &&
+           volume_identity(root, &current, true);
+}
+
+void recording_capacity_start(const char *root) {
+    started = true;
+    recording_volume_valid(root, false);
+}
+
+static camera_t *camera_for(const char *uuid) {
+    if (!uuid || !*uuid) return NULL;
+    for (int i = 0; i < MAX_STREAMS; i++) {
+        camera_t *camera = &cameras[i];
+        if (!strcmp(camera->uuid, uuid)) return camera;
+        if (camera->uuid[0]) continue;
+        snprintf(camera->uuid, sizeof(camera->uuid), "%s", uuid);
+        camera->rate = INITIAL_BYTES_PER_SECOND;
+        measured = 0;
+        camera_observation_t observation;
+        if (!db_camera_observation_get(uuid, &observation))
+            camera->last_write = observation.last_recording_at;
+        pthread_mutex_lock(get_db_mutex());
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(get_db_handle(), "SELECT reason,gap_start,gap_end,last_write"
+                " FROM recording_events WHERE camera_uuid=? ORDER BY id DESC LIMIT 1",
+                -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, uuid, -1, SQLITE_STATIC);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                snprintf(camera->reason, sizeof(camera->reason), "%s", sqlite3_column_text(stmt, 0));
+                camera->gap_start = sqlite3_column_int64(stmt, 1);
+                camera->gap_end = sqlite3_column_int64(stmt, 2);
+                time_t last = sqlite3_column_int64(stmt, 3);
+                if (last > camera->last_write) camera->last_write = last;
+            }
+        }
+        sqlite3_finalize(stmt);
+        pthread_mutex_unlock(get_db_mutex());
+        return camera;
+    }
+    return NULL;
+}
+
+static void event(camera_t *camera, const char *kind) {
+    pthread_mutex_lock(get_db_mutex());
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(get_db_handle(), "INSERT INTO recording_events VALUES"
+            "(NULL,?,unixepoch(),?,?,?,?,?)", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, camera->uuid, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, kind, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, camera->reason, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 4, camera->gap_start);
+        sqlite3_bind_int64(stmt, 5, camera->gap_end);
+        sqlite3_bind_int64(stmt, 6, camera->last_write);
+        if (sqlite3_step(stmt) != SQLITE_DONE)
+            log_error("Failed to persist recording event %s: %s", kind, sqlite3_errmsg(get_db_handle()));
+    }
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(get_db_mutex());
+}
+
+static void pause_camera(camera_t *camera, const char *reason) {
+    if (!camera) return;
+    time_t now = time(NULL);
+    camera->retry_at = now + 5;
+    if (!strcmp(camera->reason, reason)) return;
+    if (!camera->reason[0]) {
+        camera->gap_start = now;
+        camera->gap_end = 0;
+    }
+    snprintf(camera->reason, sizeof(camera->reason), "%s", reason);
+    event(camera, "paused");
+}
+
+void recording_unavailable(const char *stream) {
+    stream_config_t config;
+    if (!started || get_stream_config_by_name(stream, &config)) return;
+    pthread_mutex_lock(&lock);
+    pause_camera(camera_for(config.camera_uuid), "storage_unavailable");
+    pthread_mutex_unlock(&lock);
+}
+
+static bool scheduled(const stream_config_t *config) {
+    return config->enabled && config->record && recording_schedule_allows(
+        config->record_on_schedule, config->recording_schedule, time(NULL));
+}
+
+void recording_schedule_idle(const stream_config_t *config) {
+    if (!started || scheduled(config) ||
+        (config->enabled && config->detection_based_recording &&
+         recording_schedule_allows(config->detection_record_on_schedule,
+                                   config->detection_recording_schedule, time(NULL)))) return;
+    pthread_mutex_lock(&lock);
+    camera_t *camera = camera_for(config->camera_uuid);
+    if (camera && camera->reason[0] && !camera->active) {
+        camera->gap_end = time(NULL);
+        camera->reason[0] = 0;
+        camera->ticket = 0;
+        event(camera, "idle");
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+void recording_status_json(cJSON *item, const stream_config_t *config) {
+    if (!started) return;
+    pthread_mutex_lock(&lock);
+    camera_t *camera = camera_for(config->camera_uuid);
+    if (camera) {
+        const char *state = camera->reason[0] ? "paused" :
+            camera->active ? "recording" :
+            !config->enabled || !config->record ? "disabled" :
+            !scheduled(config) ? "outside_schedule" : "waiting";
+        cJSON_AddBoolToObject(item, "recording_active", !strcmp(state, "recording"));
+        cJSON_AddStringToObject(item, "recording_state", state);
+        cJSON_AddStringToObject(item, "recording_pause_reason", camera->reason);
+        cJSON_AddNumberToObject(item, "last_write_at", (double)camera->last_write);
+        cJSON_AddNumberToObject(item, "gap_started_at", (double)camera->gap_start);
+        cJSON_AddNumberToObject(item, "gap_ended_at", (double)camera->gap_end);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+// Refresh after catalog changes and while paused. Open files are counted
+// from their descriptors until final metadata has been published.
+static bool measure(void) {
+    time_t now = time(NULL);
+    if (measured && now >= measured && now - measured < 5) return true;
+    measured = 0;
+    server_used = 0;
+    for (int i = 0; i < MAX_STREAMS; i++) cameras[i].used = 0;
+    // Aggregate completed media in SQLite. Only uncertain files need a stat.
+    // Use a read snapshot so the archive scan never owns the DB writer mutex.
+    const char *sql =
+        "WITH files AS (SELECT camera_uuid,file_path,max(size_bytes) AS bytes,"
+        " min(is_complete) AS complete FROM recordings WHERE file_path LIKE '/%'"
+        " AND file_path NOT GLOB '" NAS_BACKUP_DIR "/*'"
+        " AND file_path NOT GLOB '" NAS_RECORDINGS_DIR "/*' GROUP BY file_path)"
+        " SELECT camera_uuid,CASE WHEN complete THEN NULL ELSE file_path END AS pending,"
+        " sum(bytes) FROM files GROUP BY camera_uuid,pending";
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db)) return false;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            const char *uuid = (const char *)sqlite3_column_text(stmt, 0);
+            const char *path = (const char *)sqlite3_column_text(stmt, 1);
+            uint64_t bytes = sqlite3_column_int64(stmt, 2);
+            if (path) {
+                bool open = false;
+                for (recording_claim_t *p = claims; p; p = p->next)
+                    if (!strcmp(p->path, path)) open = true;
+                if (open) continue;
+                struct stat st;
+                if (!stat(path, &st)) bytes = st.st_size;
+            }
+            if (UINT64_MAX - server_used < bytes) {
+                rc = SQLITE_TOOBIG;
+                break;
+            }
+            server_used += bytes;
+            for (int i = 0; uuid && i < MAX_STREAMS && cameras[i].uuid[0]; i++) {
+                if (!strcmp(cameras[i].uuid, uuid)) {
+                    cameras[i].used += bytes;
+                    break;
+                }
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    db_close_readonly_connection(db);
+    if (rc != SQLITE_DONE) return false;
+    measured = now;
+    return true;
+}
+
+static bool charge(uint64_t *remaining, uint64_t amount) {
+    if (amount > *remaining) return false;
+    *remaining -= amount;
+    return true;
+}
+
+static const char *capacity(recording_claim_t *claim, uint64_t proposed, bool opening) {
+    camera_t *camera = claim->camera;
+    struct stat current;
+    struct statvfs fs;
+    if (stat(claim->root, &current) || !same_directory(&current, &claim->identity) ||
+        statvfs(claim->root, &fs) || !fs.f_blocks || !fs.f_frsize ||
+        (fs.f_flag & ST_RDONLY) || access(claim->root, W_OK | X_OK))
+        return "storage_unavailable";
+    time_t now = time(NULL);
+    if (now != claim->checked) {
+        stream_retention_config_t policy;
+        if (get_stream_retention_config(claim->stream, &policy)) return "storage_unavailable";
+        camera->limit = policy.max_storage_bytes;
+        claim->checked = now;
+    }
+    uint64_t total = fs.f_blocks * fs.f_frsize;
+    uint64_t free_bytes = fs.f_bavail * fs.f_frsize;
+    uint64_t server = g_config.max_storage_size ? g_config.max_storage_size : UINT64_MAX;
+    uint64_t local = camera->limit ? camera->limit : UINT64_MAX;
+    if ((camera->limit || g_config.max_storage_size) && !measure()) return "storage_unavailable";
+    if (camera->limit && !charge(&local, camera->used)) return "camera_limit";
+    if (!charge(&server, server_used)) return "server_limit";
+    for (recording_claim_t *p = claims; p; p = p->next) {
+        if (p == claim) continue;
+        if (p->camera == camera && !charge(&local, p->reserved)) return "camera_limit";
+        if (!charge(&server, p->reserved)) return "server_limit";
+        if (p->identity.st_dev == current.st_dev &&
+            !charge(&free_bytes, p->reserved - p->size)) return "disk_full";
+    }
+    if (!charge(&local, proposed)) return "camera_limit";
+    if (!charge(&server, proposed)) return "server_limit";
+    if (!charge(&free_bytes, proposed - claim->size)) return "disk_full";
+    double pct = 100.0 * (double)free_bytes / (double)total;
+    if (!camera->warning && pct <= g_config.storage_pressure_warning_pct) {
+        camera->warning = true;
+        event(camera, "low_space");
+    } else if (camera->warning && pct >= g_config.storage_pressure_warning_pct + 1) {
+        camera->warning = false;
+        event(camera, "space_restored");
+    }
+    int resume = opening && !strcmp(camera->reason, "disk_full");
+    if (free_bytes < claim->floor || pct < g_config.storage_min_free_pct + resume)
+        return "disk_full";
+    return NULL;
+}
+
+static void deny(recording_claim_t *claim, const char *reason) {
+    camera_t *camera = claim->camera;
+    if (!strcmp(reason, "disk_full") || !strcmp(reason, "server_limit")) {
+        camera->ticket = ++ticket;
+        camera->waiting_device = claim->identity.st_dev;
+    } else camera->ticket = 0;
+    pause_camera(camera, reason);
+    claim->failed = true;
+}
+
+int recording_claim_open(recording_claim_t **out, const char *stream,
+                         const char *path, int seconds) {
+    *out = NULL;
+    if (!started) return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    stream_config_t config;
+    if (!stream || strlen(path) >= MAX_PATH_LENGTH || get_stream_config_by_name(stream, &config)) {
+        errno = EACCES;
+        return -1;
+    }
+    int fd = -1, error = EAGAIN;
+    pthread_mutex_lock(&lock);
+    camera_t *camera = camera_for(config.camera_uuid);
+    time_t now = time(NULL);
+    if (!camera || now < camera->retry_at) goto done;
+    char uuid[LIGHTNVR_UUID_STRING_SIZE], key[MAX_PATH_LENGTH];
+    storage_target_t target;
+    if (db_storage_target_classify_path(path, uuid, key) ||
+        db_storage_target_get(uuid, &target) != DB_STORAGE_TARGET_OK ||
+        !target.enabled || !db_storage_target_mount_guard_active(&target) ||
+        !recording_volume_valid(target.root_path, false)) {
+        pause_camera(camera, "storage_unavailable");
+        error = ENODEV;
+        goto done;
+    }
+    recording_claim_t *claim = calloc(1, sizeof(*claim));
+    if (!claim) {
+        error = ENOMEM;
+        goto done;
+    }
+    claim->camera = camera;
+    claim->opened = claim->checked = now;
+    claim->floor = target.reserve_bytes;
+    snprintf(claim->stream, sizeof(claim->stream), "%s", stream);
+    snprintf(claim->root, sizeof(claim->root), "%s", target.root_path);
+    snprintf(claim->path, sizeof(claim->path), "%s", path);
+    camera->limit = config.max_storage_bytes;
+    uint64_t duration = seconds > 0 ? (uint64_t)seconds : 60;
+    if (camera->rate > (UINT64_MAX - TRAILER_BYTES) / duration) {
+        deny(claim, "disk_full");
+        goto failed;
+    }
+    claim->reserved = TRAILER_BYTES + camera->rate * duration;
+    if (lstat(claim->root, &claim->identity) || !volume_identity(claim->root, &claim->identity, false)) {
+        deny(claim, "storage_unavailable");
+        goto failed;
+    }
+    // A waiting camera gets first refusal for one retry interval.
+    for (int i = 0; i < MAX_STREAMS && cameras[i].uuid[0]; i++) {
+        camera_t *other = &cameras[i];
+        if (other == camera || !other->ticket || now > other->retry_at + 5 ||
+            (camera->ticket && camera->ticket < other->ticket)) continue;
+        if (other->waiting_device == claim->identity.st_dev || !strcmp(other->reason, "server_limit")) {
+            deny(claim, other->reason);
+            goto failed;
+        }
+    }
+    const char *reason = capacity(claim, claim->reserved, true);
+    if (reason) {
+        deny(claim, reason);
+        error = ENOSPC;
+        goto failed;
+    }
+    // Walk the verified root by descriptor. A concurrent unmount or symlink
+    // replacement must never redirect O_CREAT to a different volume.
+    int parent = open(claim->root, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (parent >= 0 && !fstat(parent, &st) && same_directory(&st, &claim->identity)) {
+        char *base = key;
+        char *slash;
+        while ((slash = strchr(base, '/'))) {
+            *slash = 0;
+            int child = openat(parent, base, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            close(parent);
+            parent = child;
+            if (child < 0) break;
+            base = slash + 1;
+        }
+        if (parent >= 0 && !fstat(parent, &st) && st.st_dev == claim->identity.st_dev)
+            fd = openat(parent, base, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        else errno = ENODEV;
+    } else errno = ENODEV;
+    error = errno;
+    if (parent >= 0) close(parent);
+    if (fd < 0) {
+        if (error != EEXIST) deny(claim, error == ENOSPC ? "disk_full" : "storage_unavailable");
+        goto failed;
+    }
+    camera->ticket = 0;
+    claim->next = claims;
+    claims = claim;
+    *out = claim;
+    goto done;
+failed:
+    free(claim);
+done:
+    pthread_mutex_unlock(&lock);
+    if (fd < 0) errno = error;
+    return fd;
+}
+
+int recording_claim_check(recording_claim_t *claim, uint64_t end, bool finishing) {
+    if (!claim) return 0;
+    pthread_mutex_lock(&lock);
+    uint64_t proposed = end > claim->size ? end : claim->size;
+    if (!finishing) proposed += TRAILER_BYTES;
+    if (proposed < claim->reserved) proposed = claim->reserved;
+    const char *reason = NULL;
+    if (!finishing || proposed > claim->reserved) {
+        reason = capacity(claim, proposed, false);
+        if (reason) deny(claim, reason);
+    }
+    if (!reason) claim->reserved = proposed;
+    pthread_mutex_unlock(&lock);
+    return reason ? -ENOSPC : 0;
+}
+
+void recording_claim_written(recording_claim_t *claim, uint64_t end, bool video) {
+    if (!claim || end <= claim->size) return;
+    pthread_mutex_lock(&lock);
+    camera_t *camera = claim->camera;
+    claim->size = end;
+    if (!claim->failed && video) {
+        if (!claim->capturing) {
+            camera->active++;
+            claim->capturing = true;
+        }
+        camera->last_write = time(NULL);
+        if (camera->reason[0]) {
+            camera->reason[0] = 0;
+            camera->gap_end = camera->last_write;
+            event(camera, "recovered");
+        }
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+void recording_claim_close(recording_claim_t *claim, int error) {
+    if (!claim) return;
+    pthread_mutex_lock(&lock);
+    recording_claim_t **link = &claims;
+    while (*link != claim) link = &(*link)->next;
+    *link = claim->next;
+    camera_t *camera = claim->camera;
+    if (claim->capturing) camera->active--;
+    if (error && !claim->failed) deny(claim, error == -ENOSPC ? "disk_full" : "write_failed");
+    time_t elapsed = time(NULL) - claim->opened;
+    if (!error && !claim->failed && elapsed > 0 && claim->size)
+        camera->rate = claim->size / elapsed + 1;
+    server_used += claim->size;
+    camera->used += claim->size;
+    pthread_mutex_unlock(&lock);
+    free(claim);
+}

@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "storage/recording_capacity.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,9 +64,12 @@ static void add_runtime_json(cJSON *json, const char *stream_name,
     const char *capture_method = detection_id != 0
         ? "detection" : info->trigger_type;
 
+    const char *capture_state = cJSON_GetStringValue(cJSON_GetObjectItem(json, "recording_state"));
+    if (capture_state && !strcmp(capture_state, "paused")) state = "paused";
     cJSON_AddStringToObject(json, "stream", stream_name);
     cJSON_AddStringToObject(json, "state", state);
-    cJSON_AddBoolToObject(json, "recording_active", active);
+    if (!cJSON_HasObjectItem(json, "recording_active"))
+        cJSON_AddBoolToObject(json, "recording_active", active);
     if (active && capture_method[0]) {
         cJSON_AddStringToObject(json, "capture_method", capture_method);
     } else {
@@ -123,6 +127,7 @@ void handle_get_stream_recording(const http_request_t *req,
         http_response_set_json_error(res, 500, "Failed to create response");
         return;
     }
+    recording_status_json(json, &config);
     add_runtime_json(json, stream_name, &info, detection_id,
                      may_write && !continuous_expected,
                      manual_control_reason);

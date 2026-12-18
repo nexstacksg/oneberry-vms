@@ -343,7 +343,7 @@ void test_child_probe_result_preserves_watermarks_and_normalizes_failures(void) 
     memset(&update, 0, sizeof(update));
     update.available = true;
     update.capacity_bytes = 1000U;
-    update.available_bytes = 50U;
+    update.available_bytes = 10U;
     update.filesystem_device = 0x123U;
     update.probed_at = (int64_t)time(NULL);
     safe_strcpy(update.normalized_error, "none",
@@ -353,7 +353,7 @@ void test_child_probe_result_preserves_watermarks_and_normalizes_failures(void) 
                           db_storage_target_record_health(
                               default_uuid, &update, &target));
     TEST_ASSERT_EQUAL_STRING("degraded", target.health_status);
-    TEST_ASSERT_EQUAL_UINT64(50U, target.available_bytes);
+    TEST_ASSERT_EQUAL_UINT64(10U, target.available_bytes);
     TEST_ASSERT_EQUAL_UINT64(0x123U, target.filesystem_device);
 
     update.available_bytes = 500U;

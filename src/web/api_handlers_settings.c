@@ -8,6 +8,8 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "storage/recording_capacity.h"
+#include "storage/storage_target_health.h"
 #include "web/recording_policy.h"
 #include <stdio.h>
 #include <inttypes.h>
@@ -2083,10 +2085,17 @@ void handle_get_settings(const http_request_t *req, http_response_t *res) {
     log_info("Successfully handled GET /api/settings request");
 }
 
-/**
- * @brief Direct handler for POST /api/settings
- */
+// Serialize validation, persistence and activation of settings changes.
+static void apply_settings(const http_request_t *req, http_response_t *res);
+
 void handle_post_settings(const http_request_t *req, http_response_t *res) {
+    static pthread_mutex_t settings_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&settings_lock);
+    apply_settings(req, res);
+    pthread_mutex_unlock(&settings_lock);
+}
+
+static void apply_settings(const http_request_t *req, http_response_t *res) {
     log_info("Handling POST /api/settings request");
 
     // Check if user has admin privileges to modify settings
@@ -2125,8 +2134,24 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         return;
     }
 
-    // Update settings
-    bool settings_changed = false;
+    const cJSON *storage_path = cJSON_GetObjectItem(settings, "storage_path");
+    bool switch_root = storage_path && (!cJSON_IsString(storage_path) ||
+        strcmp(storage_path->valuestring, g_config.storage_path));
+    char prior_root[MAX_PATH_LENGTH], prior_mp4[MAX_PATH_LENGTH];
+    safe_strcpy(prior_root, g_config.storage_path, sizeof(prior_root), 0);
+    safe_strcpy(prior_mp4, g_config.mp4_storage_path, sizeof(prior_mp4), 0);
+    if (switch_root) {
+        char canonical[PATH_MAX];
+        const char *path = storage_path->valuestring;
+        if (!cJSON_IsString(storage_path) || !is_safe_storage_path(path) ||
+            strlen(path) >= MAX_PATH_LENGTH || !realpath(path, canonical) ||
+            strcmp(canonical, path) || !recording_volume_valid(path, true)) {
+            cJSON_Delete(settings);
+            http_response_set_json_error(res, 400, "Recording directory must be an existing writable absolute path on the expected volume with sufficient space");
+            return;
+        }
+    }
+    bool settings_changed = switch_root;
     bool restart_required = false;
     bool web_thread_pool_restart_required = false;
     bool storage_manager_changed = false;
@@ -2387,21 +2412,6 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
         g_config.login_rate_limit_window_seconds = value;
         settings_changed = true;
         log_info("Updated login_rate_limit_window_seconds: %d", g_config.login_rate_limit_window_seconds);
-    }
-
-    // Storage path — validate before accepting to prevent shell injection
-    cJSON *storage_path = cJSON_GetObjectItem(settings, "storage_path");
-    if (storage_path && cJSON_IsString(storage_path)) {
-        if (!is_safe_storage_path(storage_path->valuestring)) {
-            log_warn("Rejected unsafe storage_path: %s", storage_path->valuestring);
-            cJSON_Delete(settings);
-            http_response_set_json_error(res, 400,
-                "Invalid storage_path: must be an absolute path without shell metacharacters");
-            return;
-        }
-        safe_strcpy(g_config.storage_path, storage_path->valuestring, sizeof(g_config.storage_path), 0);
-        settings_changed = true;
-        log_info("Updated storage_path: %s", g_config.storage_path);
     }
 
     // Storage path for HLS segments — optional field, empty string means "use storage_path"
@@ -3699,14 +3709,7 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
             // Print the current database path to verify it's set correctly
             log_info("Current database path before saving: %s", g_config.db_path);
             
-            // Save to the specific config file path if available
-            int save_result;
-            if (config_path) {
-                save_result = save_config(&g_config, config_path);
-            } else {
-                save_result = save_config(&g_config, NULL);
-            }
-            
+            int save_result = save_config(&g_config, config_path);
             if (save_result != 0) {
                 if (health_update == 1) g_config.health = prior_health_settings;
                 free(health_canonical);
@@ -3759,6 +3762,29 @@ void handle_post_settings(const http_request_t *req, http_response_t *res) {
                     return;
                 }
                 free(previous_overrides);
+            }
+
+            if (switch_root) {
+                const char *path = storage_path->valuestring;
+                char uuid[LIGHTNVR_UUID_STRING_SIZE];
+                storage_target_t target;
+                safe_strcpy(g_config.storage_path, path, MAX_PATH_LENGTH, 0);
+                if (g_config.record_mp4_directly)
+                    safe_strcpy(g_config.mp4_storage_path, path, MAX_PATH_LENGTH, 0);
+                if (!recording_volume_valid(path, true) ||
+                    db_storage_target_bootstrap_default(path, uuid) ||
+                    storage_target_probe_and_publish(uuid, true, &target) != DB_STORAGE_TARGET_OK ||
+                    strcmp(target.health_status, "healthy") || save_config(&g_config, config_path)) {
+                    safe_strcpy(g_config.storage_path, prior_root, MAX_PATH_LENGTH, 0);
+                    safe_strcpy(g_config.mp4_storage_path, prior_mp4, MAX_PATH_LENGTH, 0);
+                    const char *old = g_config.record_mp4_directly && prior_mp4[0] ? prior_mp4 : prior_root;
+                    if (db_storage_target_bootstrap_default(old, uuid))
+                        log_error("Failed to restore previous default recording target");
+                    cJSON_Delete(settings);
+                    http_response_set_json_error(res, 500, "Failed to switch recording directory");
+                    return;
+                }
+                storage_set_recording_root(path);
             }
 
             // Do NOT re-read the config from disk here. Every setting above is

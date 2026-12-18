@@ -151,7 +151,7 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
  */
 // The caller must own the writer and prevent new API calls once close begins.
 // A concurrent stop already in progress is joined before resources are freed.
-void mp4_writer_close(mp4_writer_t *writer);
+int mp4_writer_close(mp4_writer_t *writer);
 
 /**
  * Return the actual encoded duration of an MP4 file in seconds by reading

@@ -7,6 +7,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include "storage/recording_capacity.h"
 #include "video/recording_path.h"
 
 #include <stdio.h>
@@ -185,7 +186,11 @@ int prepare_placed_mp4_recording_path(
     safe_strcpy(placement->reason, "invalid-request",
                 sizeof(placement->reason), 0);
     if (!config || storage_placement_select(stream_name, placement) != 0 ||
-        placement->status != STORAGE_PLACEMENT_READY) return -1;
+        placement->status != STORAGE_PLACEMENT_READY ||
+        !recording_volume_valid(placement->target_root, false)) {
+        recording_unavailable(stream_name);
+        return -1;
+    }
     char root[MAX_PATH_LENGTH];
     if (effective_placement_root(config, placement, root) != 0 ||
         prepare_at_root(config, root, stream_name,

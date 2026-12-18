@@ -97,6 +97,7 @@ typedef struct {
  * @return 0 on success, non-zero on failure
  */
 int init_storage_manager(const char *storage_path, uint64_t max_size);
+void storage_set_recording_root(const char *path);
 
 /**
  * Shutdown the storage manager

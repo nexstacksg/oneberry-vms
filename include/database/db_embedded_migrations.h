@@ -2551,6 +2551,28 @@ static const char migration_9008_down[] =
     "DROP TRIGGER IF EXISTS invalidate_profile_metadata;\n"
     "DROP TABLE IF EXISTS camera_profile_metadata;";
 
+static const char migration_9009_up[] =
+    "CREATE TABLE recording_volumes (\n"
+    "    root TEXT PRIMARY KEY,\n"
+    "    device INTEGER NOT NULL,\n"
+    "    inode INTEGER NOT NULL\n"
+    ");\n"
+    "CREATE TABLE recording_events (\n"
+    "    id INTEGER PRIMARY KEY,\n"
+    "    camera_uuid TEXT NOT NULL,\n"
+    "    occurred_at INTEGER NOT NULL,\n"
+    "    event TEXT NOT NULL,\n"
+    "    reason TEXT NOT NULL,\n"
+    "    gap_start INTEGER NOT NULL,\n"
+    "    gap_end INTEGER NOT NULL,\n"
+    "    last_write INTEGER NOT NULL\n"
+    ");\n"
+    "CREATE INDEX recording_events_camera ON recording_events(camera_uuid, id);";
+
+static const char migration_9009_down[] =
+    "DROP TABLE recording_events;\n"
+    "DROP TABLE recording_volumes;";
+
 static const migration_t embedded_migrations_data[] = {
     {
         .version = "0001",
@@ -3322,8 +3344,15 @@ static const migration_t embedded_migrations_data[] = {
         .sql_down = migration_9008_down,
         .is_embedded = true
     },
+    {
+        .version = "9009",
+        .description = "recording_lifecycle",
+        .sql_up = migration_9009_up,
+        .sql_down = migration_9009_down,
+        .is_embedded = true
+    },
 };
 
-#define EMBEDDED_MIGRATIONS_COUNT 110
+#define EMBEDDED_MIGRATIONS_COUNT 111
 
 #endif /* DB_EMBEDDED_MIGRATIONS_H */

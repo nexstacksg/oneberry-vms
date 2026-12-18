@@ -1950,7 +1950,8 @@ skip_audio_stream:
         writer->reserved_output = NULL;
         ret = 0;
     } else {
-        ret = recording_file_open(&writer->output_ctx->pb, writer->output_path);
+        ret = recording_file_open_stream(&writer->output_ctx->pb, writer->output_path,
+                                         writer->stream_name, writer->segment_duration);
     }
     if (ret < 0) {
         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,

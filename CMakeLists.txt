@@ -865,6 +865,7 @@ set(REBUILD_RECORDINGS_SOURCES
     src/storage/storage_deletion.c
     src/ezxml/ezxml.c
     src/video/recording_file.c
+    src/storage/recording_capacity.c
     src/video/recording_path.c
     src/database/db_schema.c
     src/database/db_schema_cache.c

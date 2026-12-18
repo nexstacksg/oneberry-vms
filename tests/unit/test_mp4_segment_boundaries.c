@@ -100,7 +100,7 @@ static void open_fixture(int keyframe_interval_seconds) {
     frame->width = encoder->width;
     frame->height = encoder->height;
     TEST_ASSERT_EQUAL_INT(0, av_frame_get_buffer(frame, 0));
-    for (int i = 0; i < 90 * 24; ++i) {
+    for (int i = 0; i < 160 * 24; ++i) {
         TEST_ASSERT_EQUAL_INT(0, av_frame_make_writable(frame));
         for (int y = 0; y < frame->height; ++y)
             memset(frame->data[0] + y * frame->linesize[0], 80, frame->width);
@@ -127,12 +127,12 @@ static void open_fixture(int keyframe_interval_seconds) {
     TEST_ASSERT_GREATER_OR_EQUAL(0, avformat_find_stream_info(input, NULL));
 }
 
-static void record_and_check_boundary(int expected_camera_seconds,
+static void record_and_check_boundary(int duration, int expected_camera_seconds,
                                       int expected_segment_seconds) {
     /* Each segment owns a fresh path; this fixture reuses its scratch name. */
     unlink(output_path);
     TEST_ASSERT_EQUAL_INT(0, record_segment(
-        source_path, output_path, 30, 0, &input, &segment,
+        source_path, output_path, duration, 0, &input, &segment,
         NULL, NULL, NULL, NULL));
     TEST_ASSERT_NOT_NULL(input);
     TEST_ASSERT_TRUE(segment.last_frame_was_key);
@@ -188,10 +188,10 @@ static void check_faststart_layout(bool enabled) {
 
 void test_segments_snapshot_live_faststart_setting_at_open(void) {
     open_fixture(10);
-    record_and_check_boundary(30, 30);
+    record_and_check_boundary(30, 30, 30);
     check_faststart_layout(true);
     config_set_mp4_faststart(&g_config, false);
-    record_and_check_boundary(60, 30);
+    record_and_check_boundary(30, 60, 30);
     check_faststart_layout(false);
 }
 
@@ -257,14 +257,20 @@ void test_writer_preserves_reordered_timing(void) {
 
 void test_keyframe_at_duration_closes_current_segment_and_starts_next(void) {
     open_fixture(10);
-    record_and_check_boundary(30, 30);
-    record_and_check_boundary(60, 30);
+    record_and_check_boundary(30, 30, 30);
+    record_and_check_boundary(30, 60, 30);
+}
+
+void test_live_duration_change_preserves_boundary_keyframe(void) {
+    open_fixture(10);
+    record_and_check_boundary(60, 60, 60);
+    record_and_check_boundary(90, 150, 90);
 }
 
 void test_non_keyframe_at_duration_waits_for_next_keyframe(void) {
     open_fixture(8);
-    record_and_check_boundary(32, 32);
-    record_and_check_boundary(64, 32);
+    record_and_check_boundary(30, 32, 32);
+    record_and_check_boundary(30, 64, 32);
 }
 
 void test_read_only_storage_write_stops_the_segment(void) {
@@ -315,6 +321,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_both_writers_refuse_existing_footage);
     RUN_TEST(test_keyframe_at_duration_closes_current_segment_and_starts_next);
+    RUN_TEST(test_live_duration_change_preserves_boundary_keyframe);
     RUN_TEST(test_non_keyframe_at_duration_waits_for_next_keyframe);
     RUN_TEST(test_segments_snapshot_live_faststart_setting_at_open);
     RUN_TEST(test_writer_preserves_reordered_timing);

@@ -25,6 +25,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _GNU_SOURCE
 
+#include "storage/recording_capacity.h"
 #include <math.h>
 #include "utils/uuid.h"
 #include "video/recording_file.h"
@@ -2461,6 +2462,12 @@ static int process_packet(unified_detection_ctx_t *ctx, AVPacket *pkt) {
 
                 // Only write if initialized
                 if (ctx->mp4_writer->is_initialized) {
+                    AVIOContext *io = ctx->mp4_writer->output_ctx->pb;
+                    if (io->error < 0 || (is_keyframe && recording_file_check(io) < 0)) {
+                        udt_stop_recording(ctx);
+                        atomic_store(&ctx->state, UDT_STATE_BUFFERING);
+                        return 0;
+                    }
                     mp4_writer_write_packet(ctx->mp4_writer, pkt, input_stream);
                 }
             }
@@ -2601,10 +2608,12 @@ static int udt_start_recording(unified_detection_ctx_t *ctx) {
     memset(&ctx->placement, 0, sizeof(ctx->placement));
     if (storage_placement_select(ctx->stream_name, &ctx->placement) != 0 ||
         ctx->placement.status != STORAGE_PLACEMENT_READY ||
+        !recording_volume_valid(ctx->placement.target_root, false) ||
         build_mp4_recording_directory_for_placement(
             get_streaming_config(), &ctx->placement,
             ctx->stream_name, now, ctx->output_dir,
             sizeof(ctx->output_dir)) != 0) {
+        recording_unavailable(ctx->stream_name);
         log_warn("[%s] Storage placement blocked detection recording (reason: %s)",
                  ctx->stream_name, ctx->placement.reason);
         return -1;
@@ -2652,8 +2661,8 @@ static int udt_start_recording(unified_detection_ctx_t *ctx) {
     }
     // Own the pathname before creating a detection catalog row. Keep this
     // descriptor through lazy codec initialization; never reserve then reopen.
-    int open_result = recording_file_open(&ctx->mp4_writer->reserved_output,
-                                           ctx->current_recording_path);
+    int open_result = recording_file_open_stream(&ctx->mp4_writer->reserved_output,
+        ctx->current_recording_path, ctx->stream_name, ctx->segment_duration);
     if (open_result < 0) {
         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                     RECORDING_IO_OPERATION_OPEN, open_result);
@@ -2810,24 +2819,23 @@ static int udt_stop_recording(unified_detection_ctx_t *ctx) {
     int schedule_restricted = ctx->mp4_writer->schedule_restricted;
     int duration = (int)(end_time - start_time);
 
-    // Get file size before closing
-    struct stat st;
-    int64_t file_size = 0;
-    if (stat(ctx->current_recording_path, &st) == 0) {
-        file_size = st.st_size;
-    }
-
     metrics_set_recording_active(ctx->stream_name, false);
-    metrics_record_segment_complete(ctx->stream_name, start_time, end_time, file_size);
-
-    // Close MP4 writer
-    mp4_writer_close(ctx->mp4_writer);
+    int result = mp4_writer_close(ctx->mp4_writer);
     ctx->mp4_writer = NULL;
+    // Trailer writes change the length. Keep failed output incomplete for reconciliation.
+    struct stat st;
+    if (result < 0 || stat(ctx->current_recording_path, &st)) {
+        ctx->current_recording_id = 0;
+        ctx->current_recording_path[0] = 0;
+        return -1;
+    }
+    int64_t file_size = st.st_size;
+    if (file_size > 0) metrics_record_segment_complete(ctx->stream_name, start_time, end_time, file_size);
 
     // Update the existing database record (was created at recording start)
     if (ctx->current_recording_id > 0) {
         // Update the existing recording with end_time, size, and mark as complete
-        if (update_recording_metadata(ctx->current_recording_id, end_time, file_size, true) == 0) {
+        if (update_recording_metadata(ctx->current_recording_id, end_time, file_size, file_size > 0) == 0) {
             log_info("[%s] Recording updated in database (ID: %lu, duration: %ds, size: %ld bytes)",
                      ctx->stream_name, (unsigned long)ctx->current_recording_id, duration, (long)file_size);
             // Keep stream storage cache current so System page stats are up-to-date.
@@ -2854,7 +2862,7 @@ static int udt_stop_recording(unified_detection_ctx_t *ctx) {
         metadata.start_time = start_time;
         metadata.end_time = end_time;
         metadata.size_bytes = file_size;
-        metadata.is_complete = true;
+        metadata.is_complete = file_size > 0;
         // Same tier as in udt_start_recording(): a zeroed struct would mean
         // CRITICAL and never deletable under disk pressure.
         metadata.retention_tier = RETENTION_TIER_IMPORTANT;

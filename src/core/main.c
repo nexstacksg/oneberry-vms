@@ -6,6 +6,7 @@
  */
 
 #define _GNU_SOURCE
+#include "storage/recording_capacity.h"
 #include "core/sentry.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1059,6 +1060,7 @@ int main(int argc, char *argv[]) {
     if (set_max_storage_size(config.max_storage_size) != 0) {
         log_warn("Failed to apply max storage size to storage manager");
     }
+    recording_capacity_start(default_recording_root);
     (void)storage_target_refresh_health_and_publish();
     log_info("Storage manager initialized");
 

@@ -202,10 +202,11 @@ double get_mp4_file_duration_seconds(const char *path) {
  * was not yet finalized when avformat_open_input was called inside
  * get_recording_end_time(), producing inaccurate durations.
  */
-void mp4_writer_close(mp4_writer_t *writer) {
+int mp4_writer_close(mp4_writer_t *writer) {
+    int error = 0;
     if (!writer) {
         log_warn("NULL writer passed to mp4_writer_close");
-        return;
+        return AVERROR(EINVAL);
     }
 
     log_info("Closing MP4 writer for stream %s at %s",
@@ -226,9 +227,11 @@ void mp4_writer_close(mp4_writer_t *writer) {
      * ------------------------------------------------------------------ */
     if (writer->output_ctx) {
         if (writer->is_initialized && writer->output_ctx->pb) {
+            recording_file_finish(writer->output_ctx->pb);
             flush_writer_audio(writer);
             int ret = av_write_trailer(writer->output_ctx);
             if (ret < 0) {
+                error = ret;
                 recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                             RECORDING_IO_OPERATION_TRAILER, ret);
                 char error_buf[AV_ERROR_MAX_STRING_SIZE] = {0};
@@ -240,6 +243,7 @@ void mp4_writer_close(mp4_writer_t *writer) {
         if (writer->output_ctx->pb) {
             int close_ret = recording_file_close(&writer->output_ctx->pb);
             if (close_ret < 0) {
+                error = close_ret;
                 recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                             RECORDING_IO_OPERATION_CLOSE,
                                             close_ret);
@@ -261,6 +265,7 @@ void mp4_writer_close(mp4_writer_t *writer) {
     // A detection clip may stop before its first keyframe initializes the muxer.
     int reserved_close = recording_file_close(&writer->reserved_output);
     if (reserved_close < 0) {
+        error = reserved_close;
         recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                     RECORDING_IO_OPERATION_CLOSE, reserved_close);
     }
@@ -269,7 +274,7 @@ void mp4_writer_close(mp4_writer_t *writer) {
      * 4-6. Now that the file is closed: stat size, read actual duration, *
      *      then update the database with accurate values.                *
      * ------------------------------------------------------------------ */
-    if (writer->current_recording_id > 0 && writer->output_path[0] != '\0') {
+    if (!error && writer->current_recording_id > 0 && writer->output_path[0] != '\0') {
         struct stat st;
         uint64_t size_bytes = 0;
         bool stat_ok = (stat(writer->output_path, &st) == 0);
@@ -328,4 +333,5 @@ void mp4_writer_close(mp4_writer_t *writer) {
     free(writer);
 
     log_info("MP4 writer closed and resources freed");
+    return error;
 }

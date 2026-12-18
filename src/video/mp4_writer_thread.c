@@ -18,6 +18,9 @@
 // Enable GNU extensions for pthread_timedjoin_np
 #define _GNU_SOURCE
 
+#include "storage/recording_capacity.h"
+#include "video/mp4_recording.h"
+#include "core/recording_schedule.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -178,7 +181,7 @@ static void advance_wallclock_schedule_to_slot(mp4_writer_thread_t *thread_ctx,
     }
 
     thread_ctx->scheduled_segment_start_time = slot_start;
-    thread_ctx->scheduled_segment_end_time = slot_start + segment_duration;
+    thread_ctx->scheduled_segment_end_time = align_segment_start(slot_start, segment_duration) + segment_duration;
     thread_ctx->writer->last_rotation_time = slot_start;
 }
 
@@ -611,7 +614,7 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 thread_ctx->scheduled_segment_end_time == 0) {
                 update_wallclock_schedule(thread_ctx, stream_name, slot_duration,
                                           current_time, "initial_schedule");
-                thread_ctx->pending_segment_start_time = thread_ctx->scheduled_segment_start_time;
+                thread_ctx->pending_segment_start_time = 0;
             }
 
             time_t scheduled_boundary = thread_ctx->scheduled_segment_end_time;
@@ -780,23 +783,16 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             }
         }
 
-        // Disk-pressure backpressure: at EMERGENCY pressure the volume is
-        // effectively full. Rather than open a new segment and spin on ENOSPC
-        // (retrying every 1-60s and leaving truncated partial files behind, which
-        // is how the disk corrupts the database), wake the storage controller to
-        // reclaim space and wait for recovery. Footage during this short window is
-        // unavoidably lost, but the alternative is a wedged, self-corrupting disk.
-        if (storage_should_pause_recording()) {
-            log_warn("Stream %s: disk at EMERGENCY pressure, pausing recording and requesting cleanup",
-                     stream_name);
+        if (recording_trigger_is_automatic(thread_ctx->writer->trigger_type) &&
+            (db_config_result || !db_stream_config.enabled || !db_stream_config.record ||
+             !recording_schedule_allows(db_stream_config.record_on_schedule,
+                                        db_stream_config.recording_schedule, time(NULL)))) {
+            if (!db_config_result) recording_schedule_idle(&db_stream_config);
             if (thread_ctx->writer->shared_input) release_profile(thread_ctx);
-            trigger_storage_cleanup(true);
-            for (int w = 0; w < 30 && thread_ctx->running && !thread_ctx->shutdown_requested; w++) {
-                if (!storage_should_pause_recording()) break;
-                thread_ctx->writer->last_packet_time = time(NULL);
-                av_usleep(1000000);  // 1s between pressure re-checks
-            }
-            continue;  // Re-evaluate connection/rotation state before recording.
+            thread_ctx->writer->last_packet_time = time(NULL);
+            last_segment_ok = false;
+            av_usleep(1000000);
+            continue;
         }
 
         // Record a segment using the record_segment function
@@ -937,6 +933,8 @@ static void *mp4_writer_rtsp_thread(void *arg) {
             // The reader already owns network backoff. Recheck selection soon
             // even if the operator switches away from an offline profile.
             if (thread_ctx->writer->shared_input && ret == AVERROR(EAGAIN)) backoff_seconds = 1;
+            if (ret == AVERROR(ENOSPC) || ret == AVERROR(ENODEV) ||
+                ret == AVERROR(EROFS) || ret == AVERROR(EIO)) backoff_seconds = 5;
             // Record the retry attempt
             thread_ctx->retry_count++;
             thread_ctx->last_retry_time = time(NULL);

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define _POSIX_C_SOURCE 200809L
+#include "storage/recording_capacity.h"
+#include "database/db_core.h"
+#include "database/db_streams.h"
+#include "database/db_storage_targets.h"
+#include "video/recording_file.h"
+#include "unity.h"
+#include <errno.h>
+#include <libavutil/error.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
+static char root[] = "/tmp/lightnvr-capacity-XXXXXX";
+static char first[128], second[128];
+static int free_pct = 50;
+static time_t offset;
+static unsigned char media[32768];
+static int write_error;
+
+ssize_t __real_write(int fd, const void *buf, size_t size);
+ssize_t __wrap_write(int fd, const void *buf, size_t size) {
+    if (write_error && size == sizeof(media)) {
+        errno = write_error;
+        return -1;
+    }
+    return __real_write(fd, buf, size);
+}
+
+time_t __real_time(time_t *);
+time_t __wrap_time(time_t *out) {
+    time_t now = __real_time(NULL) + offset;
+    if (out) *out = now;
+    return now;
+}
+
+int __real_statvfs(const char *, struct statvfs *);
+int __wrap_statvfs(const char *path, struct statvfs *fs) {
+    int result = __real_statvfs(path, fs);
+    if (!result && !strcmp(root, path)) {
+        fs->f_blocks = 1000000;
+        fs->f_bavail = free_pct * 10000;
+        fs->f_frsize = 4096;
+    }
+    return result;
+}
+
+void setUp(void) {
+    offset += 20;
+    free_pct = 50;
+    g_config.max_storage_size = 0;
+}
+
+void tearDown(void) {
+    write_error = 0;
+    unlink(first);
+    unlink(second);
+}
+
+static void expect_status(const char *name, const char *reason) {
+    stream_config_t config;
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name(name, &config));
+    cJSON *json = cJSON_CreateObject();
+    recording_status_json(json, &config);
+    TEST_ASSERT_EQUAL_STRING(reason, cJSON_GetStringValue(cJSON_GetObjectItem(json, "recording_pause_reason")));
+    cJSON_Delete(json);
+}
+
+static void test_independent_limits_and_inflight_bytes(void) {
+    AVIOContext *a = NULL, *b = NULL;
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&a, first, "small", 60));
+    expect_status("small", "camera_limit");
+    g_config.max_storage_size = 10 * 1024 * 1024;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&a, first, "a", 60));
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&b, second, "b", 60));
+    expect_status("b", "server_limit");
+    TEST_ASSERT_EQUAL_INT(-1, access(second, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&a));
+    offset += 6;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&b, second, "b", 60));
+    expect_status("b", "server_limit");
+    avio_write(b, media, 64);
+    avio_flush(b);
+    expect_status("b", "server_limit");
+    recording_file_video_packet(b);
+    avio_write(b, media, sizeof(media));
+    avio_flush(b);
+    expect_status("b", "");
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&b));
+}
+
+static void test_pressure_and_trailer(void) {
+    AVIOContext *io = NULL;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    free_pct = 6;
+    TEST_ASSERT_LESS_THAN(0, recording_file_check(io));
+    expect_status("a", "disk_full");
+    recording_file_finish(io);
+    avio_write(io, media, 128);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    offset += 6;
+    free_pct = 7;
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, second, "a", 60));
+    free_pct = 10;
+    offset += 6;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, second, "a", 60));
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    expect_status("a", "");
+}
+
+static void test_camera_reduction_and_schedule_close(void) {
+    AVIOContext *io = NULL;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    stream_retention_config_t policy = {.retention_days = -1, .max_storage_bytes = 1024};
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
+    offset++;
+    TEST_ASSERT_LESS_THAN(0, recording_file_check(io));
+    expect_status("a", "camera_limit");
+    recording_file_finish(io);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    stream_config_t camera;
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("a", &camera));
+    camera.record_on_schedule = true;
+    memset(camera.recording_schedule, 0, sizeof(camera.recording_schedule));
+    recording_schedule_idle(&camera);
+    expect_status("a", "");
+    policy.max_storage_bytes = 0;
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
+}
+
+static void test_history_is_counted_once(void) {
+    const char *sql = "INSERT INTO recordings(stream_name,camera_uuid,file_path,start_time,"
+        "end_time,size_bytes,is_complete,protected) SELECT name,camera_uuid,"
+        "'/historical/fixture.mp4',1,61,1000000,1,1 FROM streams WHERE name='a'";
+    sqlite3 *db = get_db_handle();
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db, sql, NULL, NULL, NULL));
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db, sql, NULL, NULL, NULL));
+    AVIOContext *io = NULL;
+    g_config.max_storage_size = 9000000;
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, first, "a", 60));
+    expect_status("a", "server_limit");
+    g_config.max_storage_size = 9500000;
+    offset += 6;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db, "DELETE FROM recordings", NULL, NULL, NULL));
+}
+
+typedef struct {
+    const char *name;
+    const char *path;
+    AVIOContext *io;
+    int result;
+} contender_t;
+
+static void *compete(void *arg) {
+    contender_t *writer = arg;
+    writer->result = recording_file_open_stream(&writer->io, writer->path, writer->name, 60);
+    return NULL;
+}
+
+static void test_concurrent_admission(void) {
+    contender_t writers[] = {{.name="a", .path=first}, {.name="b", .path=second}};
+    pthread_t threads[2];
+    g_config.max_storage_size = 10000000;
+    for (int i = 0; i < 2; i++)
+        TEST_ASSERT_EQUAL_INT(0, pthread_create(&threads[i], NULL, compete, &writers[i]));
+    for (int i = 0; i < 2; i++)
+        TEST_ASSERT_EQUAL_INT(0, pthread_join(threads[i], NULL));
+    TEST_ASSERT_EQUAL_INT(1, (writers[0].result == 0) + (writers[1].result == 0));
+    for (int i = 0; i < 2; i++)
+        TEST_ASSERT_EQUAL_INT(0, recording_file_close(&writers[i].io));
+}
+
+static int events(const char *kind) {
+    sqlite3_stmt *stmt = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(get_db_handle(),
+        "SELECT count(*) FROM recording_events WHERE event=?", -1, &stmt, NULL));
+    sqlite3_bind_text(stmt, 1, kind, -1, SQLITE_STATIC);
+    TEST_ASSERT_EQUAL_INT(SQLITE_ROW, sqlite3_step(stmt));
+    int count = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return count;
+}
+
+static void test_write_failure_and_recovery_events(void) {
+    AVIOContext *io = NULL;
+    int pauses = events("paused");
+    int recoveries = events("recovered");
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    write_error = EIO;
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    TEST_ASSERT_EQUAL_INT(AVERROR(EIO), recording_file_close(&io));
+    write_error = 0;
+    expect_status("a", "write_failed");
+    TEST_ASSERT_EQUAL_INT(pauses + 1, events("paused"));
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, second, "a", 60));
+    TEST_ASSERT_EQUAL_INT(pauses + 1, events("paused"));
+    offset += 6;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, second, "a", 60));
+    TEST_ASSERT_EQUAL_INT(recoveries, events("recovered"));
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    TEST_ASSERT_EQUAL_INT(recoveries + 1, events("recovered"));
+}
+
+static void test_missing_and_replaced_directory(void) {
+    char old[128];
+    snprintf(old, sizeof(old), "%s-old", root);
+    TEST_ASSERT_TRUE(recording_volume_valid(root, true));
+    TEST_ASSERT_EQUAL_INT(0, chmod(root, 0555));
+    TEST_ASSERT_FALSE(recording_volume_valid(root, true));
+    TEST_ASSERT_EQUAL_INT(0, chmod(root, 0700));
+    TEST_ASSERT_EQUAL_INT(0, rename(root, old));
+    TEST_ASSERT_FALSE(recording_volume_valid(root, false));
+    TEST_ASSERT_EQUAL_INT(0, mkdir(root, 0700));
+    TEST_ASSERT_FALSE(recording_volume_valid(root, false));
+    TEST_ASSERT_EQUAL_INT(0, rmdir(root));
+    TEST_ASSERT_EQUAL_INT(0, rename(old, root));
+    TEST_ASSERT_TRUE(recording_volume_valid(root, true));
+}
+
+int main(void) {
+    load_default_config(&g_config);
+    if (!mkdtemp(root)) return 2;
+    char db[128], uuid[LIGHTNVR_UUID_STRING_SIZE];
+    snprintf(db, sizeof(db), "%s/db", root);
+    snprintf(first, sizeof(first), "%s/first.mp4", root);
+    snprintf(second, sizeof(second), "%s/second.mp4", root);
+    if (init_database_ex(db, DB_INIT_NO_BACKUP | DB_INIT_NO_CHECK) ||
+        db_storage_target_bootstrap_default(root, uuid)) return 2;
+    const char *names[] = {"a", "b", "small"};
+    for (int i = 0; i < 3; i++) {
+        stream_config_t config = {.enabled = true, .record = true};
+        strcpy(config.name, names[i]);
+        strcpy(config.url, "rtsp://fixture/live");
+        if (i == 2) config.max_storage_bytes = 100;
+        if (!add_stream_config(&config)) return 2;
+    }
+    recording_capacity_start(root);
+    UNITY_BEGIN();
+    RUN_TEST(test_independent_limits_and_inflight_bytes);
+    RUN_TEST(test_pressure_and_trailer);
+    RUN_TEST(test_camera_reduction_and_schedule_close);
+    RUN_TEST(test_history_is_counted_once);
+    RUN_TEST(test_write_failure_and_recovery_events);
+    RUN_TEST(test_concurrent_admission);
+    RUN_TEST(test_missing_and_replaced_directory);
+    int result = UNITY_END();
+    shutdown_database();
+    unlink(db);
+    rmdir(root);
+    free(g_config.streams);
+    return result;
+}

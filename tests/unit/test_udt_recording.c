@@ -54,8 +54,8 @@ int __wrap_lightnvr_uuid_generate_v4(char output[LIGHTNVR_UUID_STRING_SIZE]) {
 
 static bool force_path_collision;
 static char collision_path[PATH_MAX];
-int __real_recording_file_open(AVIOContext **context, const char *path);
-int __wrap_recording_file_open(AVIOContext **context, const char *path) {
+int __real_recording_file_open_stream(AVIOContext **context, const char *path, const char *stream, int seconds);
+int __wrap_recording_file_open_stream(AVIOContext **context, const char *path, const char *stream, int seconds) {
     if (force_path_collision) {
         force_path_collision = false;
         safe_strcpy(collision_path, path, sizeof(collision_path), 0);
@@ -64,7 +64,7 @@ int __wrap_recording_file_open(AVIOContext **context, const char *path) {
         TEST_ASSERT_EQUAL_UINT(9, fwrite("protected", 1, 9, existing));
         fclose(existing);
     }
-    return __real_recording_file_open(context, path);
+    return __real_recording_file_open_stream(context, path, stream, seconds);
 }
 
 /* ---- helpers ------------------------------------------------------------ */

@@ -64,6 +64,8 @@
 
 static bool stale_media_target_is_available(const recording_metadata_t *recording);
 
+static pthread_mutex_t root_lock = PTHREAD_MUTEX_INITIALIZER;
+
 // Storage manager state
 static struct {
     char storage_path[MAX_PATH_LENGTH];
@@ -173,7 +175,20 @@ static bool delete_recording_file_and_metadata(const recording_metadata_t *recor
     return deleted;
 }
 
-// Initialize the storage manager
+void storage_set_recording_root(const char *path) {
+    pthread_mutex_lock(&root_lock);
+    safe_strcpy(storage_manager.storage_path, path, sizeof(storage_manager.storage_path), 0);
+    pthread_mutex_unlock(&root_lock);
+}
+
+static const char *recording_root(void) {
+    static _Thread_local char root[MAX_PATH_LENGTH];
+    pthread_mutex_lock(&root_lock);
+    safe_strcpy(root, storage_manager.storage_path, sizeof(root), 0);
+    pthread_mutex_unlock(&root_lock);
+    return root;
+}
+
 int init_storage_manager(const char *storage_path, uint64_t max_size) {
     if (!storage_path) {
         log_error("Storage path is required");
@@ -267,7 +282,7 @@ int get_storage_stats(storage_stats_t *stats) {
 
     // Get filesystem statistics for where new recordings go (the NAS when connected)
     char stats_path[MAX_PATH_LENGTH];
-    nas_recording_root(storage_manager.storage_path, stats_path, sizeof(stats_path));
+    nas_recording_root(recording_root(), stats_path, sizeof(stats_path));
     struct statvfs fs_stats;
     if (statvfs(stats_path, &fs_stats) != 0) {
         log_error("Failed to get filesystem statistics: %s", strerror(errno));
@@ -282,7 +297,7 @@ int get_storage_stats(storage_stats_t *stats) {
     stats->reserved_space = storage_manager.reserved_space;
 
     // Scan the storage directory to get recording statistics
-    DIR *dir = opendir(storage_manager.storage_path);
+    DIR *dir = opendir(recording_root());
     if (dir) {
         const struct dirent *entry;
         stats->total_recordings = 0;
@@ -298,7 +313,7 @@ int get_storage_stats(storage_stats_t *stats) {
 
             // Check if it's a directory (stream directory)
             char path[MAX_RECORDING_PATH_LENGTH];
-            snprintf(path, sizeof(path), "%s/%s", storage_manager.storage_path, entry->d_name);
+            snprintf(path, sizeof(path), "%s/%s", recording_root(), entry->d_name);
 
             struct stat st;
             if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -619,7 +634,7 @@ int set_retention_days(int days) {
 // Check if storage is available
 bool is_storage_available(void) {
     struct stat st;
-    return (stat(storage_manager.storage_path, &st) == 0 && S_ISDIR(st.st_mode));
+    return (stat(recording_root(), &st) == 0 && S_ISDIR(st.st_mode));
 }
 
 // Get path to a recording file
@@ -639,7 +654,7 @@ int create_stream_directory(const char *stream_name) {
     sanitize_stream_name(stream_name, encoded_name, MAX_STREAM_NAME);
 
     char dir_path[MAX_PATH_LENGTH];
-    snprintf(dir_path, sizeof(dir_path), "%s/%s", storage_manager.storage_path, encoded_name);
+    snprintf(dir_path, sizeof(dir_path), "%s/%s", recording_root(), encoded_name);
 
     if (ensure_dir(dir_path)) {
         log_error("Failed to create stream directory");
@@ -762,7 +777,7 @@ static double current_free_pct_at(const char *root_path,
 
 static double current_free_pct(uint64_t *free_bytes_out,
                                uint64_t *total_bytes_out) {
-    return current_free_pct_at(storage_manager.storage_path, free_bytes_out,
+    return current_free_pct_at(recording_root(), free_bytes_out,
                                total_bytes_out);
 }
 
@@ -820,9 +835,9 @@ static uint64_t emergency_filesystem_fallback(const char *reason) {
  */
 static void heartbeat_check_disk_pressure(void) {
     struct statvfs fs;
-    if (statvfs(storage_manager.storage_path, &fs) != 0) {
+    if (statvfs(recording_root(), &fs) != 0) {
         log_error("Heartbeat: failed to statvfs(%s): %s",
-                  storage_manager.storage_path, strerror(errno));
+                  recording_root(), strerror(errno));
         return;
     }
 
@@ -1203,7 +1218,7 @@ static void* unified_storage_controller_func(void *arg) {
 // Check disk space and ensure minimum free space is available
 bool ensure_disk_space(uint64_t min_free_bytes) {
     struct statvfs fs;
-    if (statvfs(storage_manager.storage_path, &fs) != 0) {
+    if (statvfs(recording_root(), &fs) != 0) {
         log_error("ensure_disk_space: statvfs failed: %s", strerror(errno));
         return false;
     }

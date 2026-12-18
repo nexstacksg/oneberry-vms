@@ -8,6 +8,7 @@
 #define _XOPEN_SOURCE
 #define _GNU_SOURCE
 
+#include "storage/recording_capacity.h"
 #include "web/recording_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -430,6 +431,7 @@ static int handle_get_stream_summaries(
         cJSON_AddBoolToObject(item, "enabled", config->enabled);
         add_video_metadata(item, config);
         cJSON_AddNumberToObject(item, "protocol", (int)config->protocol);
+        recording_status_json(item, config);
         cJSON_AddBoolToObject(item, "record", config->record);
         cJSON_AddBoolToObject(item, "record_on_schedule",
                               config->record_on_schedule);
@@ -446,8 +448,8 @@ static int handle_get_stream_summaries(
         cJSON_AddNumberToObject(item, "last_frame_ts",
                                 (double)camera->last_frame_ts);
         cJSON_AddNumberToObject(item, "current_fps", camera->current_fps);
-        cJSON_AddBoolToObject(item, "recording_active",
-                              camera->recording_active);
+        if (!cJSON_HasObjectItem(item, "recording_active"))
+            cJSON_AddBoolToObject(item, "recording_active", camera->recording_active);
         cJSON_AddNumberToObject(item, "last_recording_at",
                                 (double)camera->last_recording_at);
         cJSON_AddBoolToObject(item, "can_configure", rows[i].can_configure);
@@ -719,7 +721,7 @@ void handle_get_streams(const http_request_t *req, http_response_t *res) {
                                    api_onvif_password, sizeof(api_onvif_password),
                                    expose_sensitive_config);
 
-        // Add stream properties
+        recording_status_json(stream_obj, &db_streams[i]);
         cJSON_AddStringToObject(stream_obj, "camera_uuid", db_streams[i].camera_uuid);
         cJSON_AddStringToObject(stream_obj, "location_uuid", db_streams[i].location_uuid);
         cJSON_AddStringToObject(stream_obj, "name", db_streams[i].name);
@@ -942,6 +944,7 @@ void handle_get_stream(const http_request_t *req, http_response_t *res) {
     // Add stream properties
     cJSON_AddStringToObject(stream_obj, "camera_uuid", config.camera_uuid);
     cJSON_AddStringToObject(stream_obj, "location_uuid", config.location_uuid);
+    recording_status_json(stream_obj, &config);
     cJSON_AddStringToObject(stream_obj, "name", config.name);
     cJSON_AddStringToObject(stream_obj, "url", safe_url);
     cJSON_AddStringToObject(stream_obj, "secondary_url", safe_secondary_url);
@@ -1151,6 +1154,7 @@ void handle_get_stream_full(const http_request_t *req, http_response_t *res) {
 
     cJSON_AddStringToObject(stream_obj, "camera_uuid", config.camera_uuid);
     cJSON_AddStringToObject(stream_obj, "location_uuid", config.location_uuid);
+    recording_status_json(stream_obj, &config);
     cJSON_AddStringToObject(stream_obj, "name", config.name);
     cJSON_AddStringToObject(stream_obj, "url", safe_url_full);
     cJSON_AddStringToObject(stream_obj, "secondary_url", safe_secondary_url_full);
