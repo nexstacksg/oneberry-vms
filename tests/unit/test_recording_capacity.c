@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _POSIX_C_SOURCE 200809L
 #include "storage/recording_capacity.h"
+#include "storage/storage_manager.h"
 #include "database/db_core.h"
 #include "database/db_streams.h"
 #include "database/db_storage_targets.h"
@@ -103,7 +104,7 @@ static void test_pressure_and_trailer(void) {
     recording_file_video_packet(io);
     avio_write(io, media, sizeof(media));
     free_pct = 6;
-    TEST_ASSERT_LESS_THAN(0, recording_file_check(io));
+    TEST_ASSERT_LESS_THAN(0, recording_file_admit_packet(io, sizeof(media)));
     expect_status("a", "disk_full");
     recording_file_finish(io);
     avio_write(io, media, 128);
@@ -120,6 +121,28 @@ static void test_pressure_and_trailer(void) {
     expect_status("a", "");
 }
 
+static void test_quota_change_does_not_poison_buffered_output(void) {
+    AVIOContext *io = NULL;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_admit_packet(io, 1024));
+    recording_file_video_packet(io);
+    avio_write(io, media, 1024);
+
+    // The muxer accepted the packet before the limit changed. AVIO may
+    // flush it later, even during a seek to rewrite the MP4 header.
+    g_config.max_storage_size = 1;
+    avio_flush(io);
+    TEST_ASSERT_EQUAL_INT(0, io->error);
+    TEST_ASSERT_EQUAL_INT(AVERROR(ENOSPC), recording_file_admit_packet(io, 128));
+    expect_status("a", "server_limit");
+    recording_file_finish(io);
+    avio_write(io, media, 128);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    struct stat st;
+    TEST_ASSERT_EQUAL_INT(0, stat(first, &st));
+    TEST_ASSERT_EQUAL_INT(1152, st.st_size);
+}
+
 static void test_camera_reduction_and_schedule_close(void) {
     AVIOContext *io = NULL;
     TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
@@ -128,7 +151,7 @@ static void test_camera_reduction_and_schedule_close(void) {
     stream_retention_config_t policy = {.retention_days = -1, .max_storage_bytes = 1024};
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
     offset++;
-    TEST_ASSERT_LESS_THAN(0, recording_file_check(io));
+    TEST_ASSERT_LESS_THAN(0, recording_file_admit_packet(io, sizeof(media)));
     expect_status("a", "camera_limit");
     recording_file_finish(io);
     TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
@@ -285,6 +308,75 @@ static void test_missing_and_replaced_directory(void) {
     TEST_ASSERT_TRUE(recording_volume_valid(root, true));
 }
 
+// SQLite unixepoch() uses its own clock. Age the rows alongside the wrapped writer clock.
+static void advance_archive(int seconds) {
+    offset += seconds;
+    char *sql = sqlite3_mprintf("UPDATE recordings SET start_time=start_time-%d,"
+        "end_time=end_time-%d WHERE stream_name='a'", seconds, seconds);
+    int rc = sqlite3_exec(get_db_handle(), sql, NULL, NULL, NULL);
+    sqlite3_free(sql);
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
+}
+
+static void test_full_archive_waits_for_expiry(void) {
+    const int day = 86400;
+    const int bytes = 1024 * 1024;
+    stream_retention_config_t policy = {.retention_days = 30, .max_storage_bytes = 20ULL * bytes};
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
+    int pauses = events("paused");
+    int recoveries = events("recovered");
+    char paths[20][128];
+    time_t now = __real_time(NULL);
+    for (int i = 0; i < 20; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/day%d.mp4", root, i);
+        FILE *file = fopen(paths[i], "wb");
+        TEST_ASSERT_NOT_NULL(file);
+        for (int j = 0; j < bytes / sizeof(media); j++) {
+            TEST_ASSERT_EQUAL_INT(1, fwrite(media, sizeof(media), 1, file));
+        }
+        TEST_ASSERT_EQUAL_INT(0, fclose(file));
+        time_t start = now - (time_t)(20 - i) * day;
+        char *sql = sqlite3_mprintf("INSERT INTO recordings(stream_name,camera_uuid,file_path,"
+            "start_time,end_time,size_bytes,is_complete,protected) SELECT name,camera_uuid,"
+            "%Q,%lld,%lld,%d,1,%d FROM streams WHERE name='a'", paths[i],
+            (long long)start, (long long)start + 60, bytes, i == 0);
+        int rc = sqlite3_exec(get_db_handle(), sql, NULL, NULL, NULL);
+        sqlite3_free(sql);
+        TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
+    }
+
+    AVIOContext *io = NULL;
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, first, "a", 60));
+    expect_status("a", "camera_limit");
+    advance_archive(10 * day - 600);
+    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
+    advance_archive(2 * day);
+    TEST_ASSERT_EQUAL_INT(1, apply_retention_policy());
+    TEST_ASSERT_EQUAL_INT(-1, access(paths[1], F_OK));
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, first, "a", 60));
+
+    policy.retention_days = 0;
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
+    advance_archive(20 * day);
+    TEST_ASSERT_EQUAL_INT(0, apply_retention_policy());
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, first, "a", 60));
+    policy.retention_days = 30;
+    TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
+    TEST_ASSERT_EQUAL_INT(18, apply_retention_policy());
+    TEST_ASSERT_EQUAL_INT(0, access(paths[0], F_OK));
+    for (int i = 1; i < 20; i++) TEST_ASSERT_EQUAL_INT(-1, access(paths[i], F_OK));
+    TEST_ASSERT_EQUAL_INT(pauses + 1, events("paused"));
+    TEST_ASSERT_EQUAL_INT(recoveries, events("recovered"));
+    offset += 6;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    expect_status("a", "");
+    TEST_ASSERT_EQUAL_INT(recoveries + 1, events("recovered"));
+    unlink(paths[0]);
+}
+
 int main(void) {
     load_default_config(&g_config);
     if (!mkdtemp(root)) return 2;
@@ -306,6 +398,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_independent_limits_and_inflight_bytes);
     RUN_TEST(test_pressure_and_trailer);
+    RUN_TEST(test_quota_change_does_not_poison_buffered_output);
     RUN_TEST(test_camera_reduction_and_schedule_close);
     RUN_TEST(test_history_is_counted_once);
     RUN_TEST(test_write_failure_and_recovery_events);
@@ -314,6 +407,7 @@ int main(void) {
     RUN_TEST(test_path_check_does_not_claim_the_volume);
     RUN_TEST(test_path_check_uses_draft_policy);
     RUN_TEST(test_gap_history);
+    RUN_TEST(test_full_archive_waits_for_expiry);
     int result = UNITY_END();
     shutdown_database();
     unlink(db);

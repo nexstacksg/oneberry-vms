@@ -47,13 +47,16 @@ export function ManualPanel({ existingNames, folders, initialHost, initialFolder
   };
 
   const createCamera = async (payload) => {
-    await fetchJSON('/api/streams', {
+    const result = await fetchJSON('/api/streams', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       timeout: 45000,
       retries: 0,
     });
+    if (result?.success !== true || !result.camera_uuid || !result.location_uuid) {
+      throw new Error('The server did not confirm camera creation. Check the camera list before retrying.');
+    }
     await onCamerasAdded?.([payload.name], folderId);
     setAdded(payload.name);
     setForm((current) => ({ ...EMPTY_MANUAL, username: current.username, useUrl: current.useUrl }));

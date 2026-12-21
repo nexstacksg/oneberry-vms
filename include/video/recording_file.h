@@ -10,7 +10,7 @@ int recording_file_open(AVIOContext **context, const char *path);
 int recording_file_open_stream(AVIOContext **context, const char *path,
                                const char *stream, int seconds);
 void recording_file_video_packet(AVIOContext *io);
-int recording_file_check(AVIOContext *io);
+int recording_file_admit_packet(AVIOContext *io, int size);
 void recording_file_finish(AVIOContext *io);
 int recording_file_close(AVIOContext **context);
 #endif

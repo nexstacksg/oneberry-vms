@@ -13,11 +13,11 @@ async function assertError(result:Awaited<ReturnType<typeof wire>>,status:number
 
 test('stream configuration rejects malformed values before durable effects @api',async({server})=>{
  const retained=await ok(server,'/api/streams/A/retention');valid('StreamRetention',retained);
- for(const body of [{max_storage_mb:-1},{max_storage_mb:1e30},{max_storage_mb:1.5},{max_storage_mb:'5'},{retention_days:1.5},{detection_retention_days:'3'},[]]){
+ for(const body of [{max_storage_mb:0},{max_storage_bytes:1},{max_storage_bytes:'18446744073709551616'},{max_storage_bytes:'1.5'},{retention_days:1.5},{detection_retention_days:'3'},[]]){
   await assertError(await wire(server,'/api/streams/A/retention',admin,'PUT',body),400);
   expect(await ok(server,'/api/streams/A/retention')).toEqual(retained);
  }
- const saved=await ok(server,'/api/streams/A/retention',admin,'PUT',{retention_days:0,detection_retention_days:-1,max_storage_mb:0});valid('StreamRetention',saved);expect(saved).toMatchObject({retention_days:0,detection_retention_days:-1,max_storage_mb:0});
+ const saved=await ok(server,'/api/streams/A/retention',admin,'PUT',{retention_days:0,max_storage_bytes:'0'});valid('StreamRetention',saved);expect(saved).toMatchObject({retention_days:0,max_storage_bytes:'0'});
 });
 
 test('zone replacement is atomic for invalid shapes and typed options @api',async({server})=>{
@@ -44,7 +44,9 @@ test('principal matrix preserves Basic, session, legacy key and scoped camera in
  const configure=await token(server,admin,cameraScope(server.cameras.A.camera_uuid),['camera.configure']);
  const live=await token(server);
  const empty=await createUser(server,'no_media');await policy(server,empty,[]);
- const legacy=await createUser(server,'legacy_media');database(server,'UPDATE users SET api_key=? WHERE id=?',['owned-legacy-media-key',legacy.id!]);
+ const legacy=await createUser(server,'legacy_media');
+ await policy(server,legacy,[{role_uuid:'00000000-0000-4000-8000-000000000003',scope:cameraScope(server.cameras.A.camera_uuid)}]);
+ database(server,'UPDATE users SET api_key=? WHERE id=?',['owned-legacy-media-key',legacy.id!]);
  const key:Identity={id:legacy.id,headers:{'X-API-Key':'owned-legacy-media-key'}};
  const login=await server.request('/api/auth/login',{method:'POST',principal:'anonymous',body:server.credentials.admin});expect(login.status).toBe(200);
  const session:Identity={id:1,headers:{Cookie:login.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ')}};
@@ -101,7 +103,7 @@ test('manual recording accepts, records owned media, stops, and exposes finalize
  await new Promise<void>(resolve=>source.listen(0,'127.0.0.1',resolve));
  try{
   const address=source.address();if(!address||typeof address==='string')throw new Error('Owned fixture did not bind');
-  await ok(server,'/api/streams',admin,'POST',{name:'Recorder',url:`http://127.0.0.1:${address.port}/owned.ts`,enabled:false,streaming_enabled:false,record:false,segment_duration:60});
+  await ok(server,'/api/streams',admin,'POST',{name:'Recorder',url:`http://127.0.0.1:${address.port}/owned.ts`,enabled:false,streaming_enabled:false,record:false});
   await assertError(await wire(server,'/api/streams/Recorder/recording',viewer,'POST',{action:'start'}),403);expect(reads).toBe(0);
   const accepted=await wire(server,'/api/streams/Recorder/recording',admin,'POST',{action:'start'});expect(accepted.response.status).toBe(202);valid('StreamRecordingChanged',accepted.body);expect(accepted.body.state).toBe('starting');
   await expect.poll(async()=>{const state=await ok(server,'/api/streams/Recorder/recording');valid('StreamRecordingState',state);return state.recording_id;},{timeout:15000}).toBeGreaterThan(0);

@@ -104,9 +104,19 @@ if(ENABLE_SOD)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
 
-    # Add tests to CTest
-    add_test(NAME test_sod_unified COMMAND test_sod_unified)
-    add_test(NAME test_sod_voc COMMAND test_sod_voc)
+    # Both executables need the optional VOC model, which is not bundled.
+    find_file(SOD_TEST_MODEL tiny20.sod HINTS "${CMAKE_SOURCE_DIR}/models" /var/lib/lightnvr/models)
+    set(SOD_TEST_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/integrations/observations/media/two-birds-160x80.jpg")
+    foreach(detector IN ITEMS test_sod_unified test_sod_voc)
+        if(SOD_TEST_MODEL)
+            add_test(NAME ${detector} COMMAND ${detector} "${SOD_TEST_IMAGE}"
+                "${SOD_TEST_MODEL}" "${CMAKE_CURRENT_BINARY_DIR}/${detector}.png")
+        else()
+            add_test(NAME ${detector} COMMAND ${CMAKE_COMMAND} -E echo
+                "Missing tiny20.sod. Configure with -DSOD_TEST_MODEL=/path/to/tiny20.sod")
+            set_tests_properties(${detector} PROPERTIES SKIP_REGULAR_EXPRESSION "Missing tiny20.sod")
+        endif()
+    endforeach()
 
     message(STATUS "Building SOD tests")
 else()

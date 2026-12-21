@@ -2275,6 +2275,8 @@ static int flush_packet_callback(const AVPacket *packet, void *user_data) {
                 }
             }
 
+            if (recording_file_admit_packet(ctx->mp4_writer->output_ctx->pb, packet->size) < 0)
+                return -1;
             int ret = mp4_writer_write_packet(ctx->mp4_writer, packet, input_stream);
             if (ret == 0) {
                 flush_ctx->packets_written++;
@@ -2463,7 +2465,7 @@ static int process_packet(unified_detection_ctx_t *ctx, AVPacket *pkt) {
                 // Only write if initialized
                 if (ctx->mp4_writer->is_initialized) {
                     AVIOContext *io = ctx->mp4_writer->output_ctx->pb;
-                    if (io->error < 0 || (is_keyframe && recording_file_check(io) < 0)) {
+                    if (recording_file_admit_packet(io, pkt->size) < 0) {
                         udt_stop_recording(ctx);
                         atomic_store(&ctx->state, UDT_STATE_BUFFERING);
                         return 0;

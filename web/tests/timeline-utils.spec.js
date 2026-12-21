@@ -371,11 +371,10 @@ describe('timelineUtils', () => {
 
     try {
       const selectedDate = FALL_BACK_DATE;
-      const firstRepeatedHourTimestamp = dayjs.tz(`${selectedDate}T01:10:00`, 'America/New_York').unix();
-      const secondRepeatedHourTimestamp = dayjs
-        .tz(`${selectedDate}T01:10:00`, 'America/New_York')
-        .add(1, 'hour')
-        .unix();
+      // Name both offsets explicitly. Day.js resolves an ambiguous local
+      // hour differently depending on the offset in force when Jest runs.
+      const firstRepeatedHourTimestamp = dayjs(`${selectedDate}T01:10:00-04:00`).unix();
+      const secondRepeatedHourTimestamp = dayjs(`${selectedDate}T01:10:00-05:00`).unix();
 
       expect(timestampToTimelineOffset(firstRepeatedHourTimestamp, selectedDate)).toBeCloseTo(1 + (10 / 60), 6);
       expect(timestampToTimelineOffset(secondRepeatedHourTimestamp, selectedDate)).toBeCloseTo(2 + (10 / 60), 6);

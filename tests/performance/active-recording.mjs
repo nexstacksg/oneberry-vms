@@ -52,7 +52,7 @@ try {
  await server.json('/api/setup/status',{method:'POST',body:{complete:true}});
  for(let i=0;i<count;i++){
   const name=`Load${i}`;
-  await server.json('/api/streams',{method:'POST',body:{name,url:`http://127.0.0.1:${http.address().port}/${i}.ts`,enabled:false,streaming_enabled:false,record:false,segment_duration:60}});
+  await server.json('/api/streams',{method:'POST',body:{name,url:`http://127.0.0.1:${http.address().port}/${i}.ts`,enabled:false,streaming_enabled:false,record:false}});
   await server.json(`/api/streams/${name}/recording`,{method:'POST',body:{action:'start'}});
  }
  const started=performance.now();

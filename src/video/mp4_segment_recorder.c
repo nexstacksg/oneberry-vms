@@ -1088,17 +1088,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
         goto cleanup;
     }
 
-    // Stop before consuming the trailer reservation.
-    time_t checked_capacity = 0;
     while (1) {
-        time_t now = time(NULL);
-        if (now != checked_capacity) {
-            checked_capacity = now;
-            if (recording_file_check(output_ctx->pb) < 0) {
-                reuse_input_context = false;
-                break;
-            }
-        }
         if (source->subscription && interrupt_callback(shutdown_flag)) {
             shutdown_detected = true;
             reuse_input_context = false;
@@ -1179,6 +1169,14 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             break;
         }
         notify_recording_activity(activity_cb, cb_ctx);
+
+        if ((pkt->stream_index == video_stream_idx ||
+             (out_audio_stream && pkt->stream_index == audio_stream_idx)) &&
+            recording_file_admit_packet(output_ctx->pb, pkt->size) < 0) {
+            av_packet_unref(pkt);
+            reuse_input_context = false;
+            break;
+        }
 
         // Process video packets
         if (pkt->stream_index == video_stream_idx) {

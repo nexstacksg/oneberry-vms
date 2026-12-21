@@ -13,6 +13,7 @@
 typedef struct {
     int fd;
     recording_claim_t *claim;
+    uint64_t admitted;
     bool finishing, video;
 } recording_file_t;
 
@@ -21,9 +22,17 @@ void recording_file_video_packet(AVIOContext *io) {
     file->video = true;
 }
 
-int recording_file_check(AVIOContext *io) {
+int recording_file_admit_packet(AVIOContext *io, int size) {
+    if (io->error < 0) return io->error;
+    if (size < 0) return AVERROR(EINVAL);
     recording_file_t *file = io->opaque;
-    return io->error < 0 ? io->error : recording_claim_check(file->claim, avio_tell(io), false);
+    int64_t position = avio_tell(io);
+    if (position < 0) return (int)position;
+    // Interleaving can hold packets that aren't reflected in avio_tell yet.
+    uint64_t end = FFMAX(file->admitted, (uint64_t)position) + (uint64_t)size;
+    int result = recording_claim_check(file->claim, end, false);
+    if (result == 0) file->admitted = end;
+    return result;
 }
 
 void recording_file_finish(AVIOContext *io) {
@@ -40,7 +49,11 @@ static int write_file(void *opaque, uint8_t *buffer, int size) {
     int fd = file->fd;
     off_t offset = lseek(fd, 0, SEEK_CUR);
     if (offset < 0) return AVERROR(errno);
-    int result = recording_claim_check(file->claim, offset + size, file->finishing);
+    // A policy change must stop the next packet, not fail a buffered flush.
+    // FFmpeg latches AVIO errors and cannot write the MP4 trailer afterward.
+    uint64_t end = (uint64_t)offset + (uint64_t)size;
+    bool draining = file->finishing || end <= file->admitted;
+    int result = recording_claim_check(file->claim, end, draining);
     if (result < 0) return result;
     int done = 0;
     while (done < size) {
