@@ -13,6 +13,8 @@ import { HLSVideoCell } from './HLSVideoCell.jsx';
 import { MSEVideoCell } from './MSEVideoCell.jsx';
 import { WebRTCVideoCell } from './WebRTCVideoCell.jsx';
 import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
+import { LiveTileVideo } from './LiveTileVideo.jsx';
+import { LiveTimeline } from './LiveTimeline.jsx';
 import { isGo2rtcEnabled } from '../../utils/settings-utils.js';
 import { useCameraOrder } from './useCameraOrder.js';
 import { GridPicker, computeOptimalGrid, MAX_GRID_CELLS } from './GridPicker.jsx';
@@ -38,6 +40,8 @@ import {
 } from '../../utils/live-layout-tabs.js';
 import { pickLiveLayoutExtras } from '../../utils/live-layout-extras.js';
 import { validateSession } from '../../utils/auth-utils.js';
+import { returnAllTilesToLive } from '../../utils/tile-playback.js';
+import { clearFootage } from '../../utils/recorded-footage.js';
 import {
   SCENE_MAX_SIDE,
   convertLegacyAreasToCells,
@@ -62,6 +66,7 @@ import {
   swapTilePlaces,
 } from '../../utils/aspect-ratio-utils.js';
 
+const LIVE_TIMELINE_OPEN_STORAGE_KEY = 'lightnvr-live-timeline-open';
 // Cell shape of the unsaved workspace (saved layouts keep their own)
 const LIVE_CELL_ASPECT_STORAGE_KEY = 'lightnvr-live-cell-aspect';
 // Tabs left recently keep their cameras connected (hidden), so going back is
@@ -780,6 +785,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const [keptAliveTabs, setKeptAliveTabs] = useState([]);
   const [removingTileIds, setRemovingTileIds] = useState(new Set());
   const [isMobileViewport, setIsMobileViewport] = useState(false);
+  const [timelineOpen, setTimelineOpen] = useState(() => {
+    try { return localStorage.getItem(LIVE_TIMELINE_OPEN_STORAGE_KEY) !== 'false'; } catch { return true; }
+  });
   const removeTimeoutsRef = useRef(new Map());
 
   useEffect(() => {
@@ -2997,6 +3005,18 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     : 0;
   const workspacePresetLabel = getWorkspacePresetLabel(workspaceTiles);
 
+  // The timeline shows one camera: the selected one, or the only one on the layout
+  const cameraTiles = workspaceTiles.filter((tile) => tile.type !== 'slot' && streamByName.has(tile.cameraId));
+  const timelineTile = cameraTiles.length === 1
+    ? cameraTiles[0]
+    : (selectedTileIds.length === 1 && cameraTiles.find((tile) => tile.instanceId === selectedTileIds[0])) || null;
+
+  // Coming back to Live View always starts live
+  useEffect(() => () => {
+    returnAllTilesToLive();
+    clearFootage();
+  }, []);
+
   const gridHasEmptySlots = !isWorkspaceMode
     && !isLoadingStreams
     && !isLoading
@@ -3008,7 +3028,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   return (
     <section
       id="live-page"
-      className={`page ${isFullscreen ? 'fullscreen-mode' : ''}`}
+      className={`page ${isFullscreen ? 'fullscreen-mode' : ''} ${isWorkspaceMode ? `has-timeline ${timelineOpen ? '' : 'is-timeline-closed'}` : ''}`}
     >
       {/* Include the SnapshotManager component */}
       <SnapshotManager />
@@ -4047,7 +4067,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                         />
                       ))
                     )}
-                    <VideoCell
+                    <LiveTileVideo
+                      tileKey={isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : ''}
+                      visible={!isKeptAlive}
+                      VideoCell={VideoCell}
                       stream={stream}
                       onToggleFullscreen={toggleStreamFullscreen}
                       streamId={stream.name}
@@ -4075,6 +4098,20 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           </div>
         )}
         </div>
+        {isWorkspaceMode && !isFullscreen && (
+          <LiveTimeline
+            tileKey={timelineTile ? `${activeTabKey}|${timelineTile.instanceId}` : ''}
+            cameraName={timelineTile?.cameraId || ''}
+            message={cameraTiles.length === 0
+              ? 'Open a camera to see its recordings'
+              : selectedTileIds.length > 1 ? 'Select one camera to see its recordings' : 'Click a camera to see its recordings'}
+            isOpen={timelineOpen}
+            onToggleOpen={() => setTimelineOpen((open) => {
+              try { localStorage.setItem(LIVE_TIMELINE_OPEN_STORAGE_KEY, String(!open)); } catch { /* not remembered */ }
+              return !open;
+            })}
+          />
+        )}
 
         {!isWebRTC && isFullscreen && isSingleStream && selectedStream && (
           <FullscreenTimelineOverlay

@@ -128,7 +128,7 @@
        spaced by margins instead. Keep --tile-gap-px in px: Live View reads it. */
     gap: 0;
     --tile-gap-px: 8px;
-    height: calc(100dvh - 2.25rem - 8px);
+    height: calc(100dvh - 2.15rem - 17px - var(--live-timeline-height, 0px));
     padding:
         calc(clamp(0.55rem, 0.9vw, 0.9rem) + var(--cell-pad-y, 0px))
         calc(clamp(0.55rem, 0.9vw, 0.9rem) + var(--cell-pad-x, 0px));
@@ -136,7 +136,7 @@
     background:
         linear-gradient(180deg, hsl(var(--muted) / 0.46), hsl(var(--background) / 0.92)),
         hsl(var(--background));
-    min-height: calc(100dvh - 2.25rem - 8px);
+    min-height: calc(100dvh - 2.15rem - 17px - var(--live-timeline-height, 0px));
 }
 
 .live-workspace-shell {
@@ -352,7 +352,7 @@
 
 .live-workspace-main .video-container {
     flex: 1 1 auto;
-    min-height: calc(100dvh - 2.25rem - 8px);
+    min-height: calc(100dvh - 2.15rem - 17px - var(--live-timeline-height, 0px));
 }
 
 .live-workspace-main .video-container:not(.is-workspace-grid) {
@@ -2284,4 +2284,362 @@ body.is-scene-resizing-nesw * {
     padding: 3px 12px !important;
     font-size: var(--text-caption) !important;
   }
+}
+
+/* Timeline under the tiles ------------------------------------------------ */
+#live-page {
+    --timeline-footage: hsl(158 47% 32%);
+    --timeline-playback: hsl(214 91% 53%);
+}
+
+#live-page.has-timeline:not(.fullscreen-mode) { --live-timeline-height: 128px; }
+#live-page.has-timeline.is-timeline-closed:not(.fullscreen-mode) { --live-timeline-height: 41px; }
+
+/* The tiles above already reach down to the timeline */
+#live-page.has-timeline .video-container.is-workspace-grid { border-radius: 0; }
+
+.live-timeline {
+    position: relative;
+    z-index: 20;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    height: var(--live-timeline-height);
+    padding: 0 12px;
+    border: 1px solid hsl(var(--border-color) / 0.66);
+    border-radius: 0 0 0.5rem 0.5rem;
+    background: hsl(var(--card));
+    color: hsl(var(--foreground));
+    font-size: var(--text-caption);
+    user-select: none;
+}
+
+.live-timeline.is-playback {
+    --timeline-footage: hsl(214 54% 40%);
+    border-top-color: var(--timeline-playback);
+}
+
+.live-timeline-controls {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
+    align-items: center;
+    gap: 12px;
+    height: 39px;
+}
+
+.live-timeline-source {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+}
+
+.live-timeline-source strong {
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.live-timeline-source span { color: hsl(var(--muted-foreground)); white-space: nowrap; }
+
+.live-timeline-transport,
+.live-timeline-view {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.live-timeline-view { justify-content: flex-end; gap: 8px; }
+
+.live-timeline-divider {
+    width: 1px;
+    height: 16px;
+    margin: 0 6px;
+    background: hsl(var(--border-color));
+}
+
+.live-timeline-transport button,
+.live-timeline-transport select,
+.live-timeline-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 28px;
+    min-height: 0;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    box-shadow: none;
+    color: hsl(var(--foreground) / 0.86);
+    font-size: var(--text-caption);
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.live-timeline-transport select { padding: 0 4px; cursor: pointer; }
+.live-timeline-transport select option { background: hsl(var(--card)); color: hsl(var(--foreground)); }
+.live-timeline-toggle { padding: 0 4px; }
+
+.live-timeline button:hover:not(:disabled),
+.live-timeline-transport select:hover:not(:disabled) { background: hsl(var(--muted)); }
+
+.live-timeline button:disabled,
+.live-timeline select:disabled { cursor: default; opacity: 0.4; }
+
+.live-timeline button:focus-visible,
+.live-timeline select:focus-visible { outline: 2px solid hsl(var(--ring, var(--primary))); outline-offset: -2px; }
+
+.live-timeline svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 2;
+}
+
+.live-timeline svg.is-solid { width: 16px; height: 16px; fill: currentColor; stroke: none; }
+
+.live-timeline-date { min-width: 0; margin: 0; padding: 0; border: 0; }
+.live-timeline-date [data-testid="date-picker"] > div:first-child { gap: 0; }
+.live-timeline-date [data-testid="date-display"] { gap: 6px; }
+/* The calendar opens upwards: the timeline is at the bottom of the page */
+.live-timeline-date .ui-dialog { top: auto; bottom: calc(100% + 8px); margin: 0; }
+.live-timeline-date .ui-dialog button { height: auto; padding: 5px; }
+.live-timeline-date .ui-dialog .bg-danger { background: hsl(var(--foreground)); color: hsl(var(--background)); }
+
+.live-timeline-zoom { display: flex; border: 1px solid hsl(var(--border-color)); border-radius: 4px; overflow: hidden; }
+.live-timeline-zoom button {
+    height: 26px;
+    padding: 0 9px;
+    color: hsl(var(--muted-foreground));
+    font-weight: 500;
+    white-space: nowrap;
+}
+.live-timeline-zoom button[aria-pressed="true"] { background: hsl(var(--muted)); color: hsl(var(--foreground)); }
+
+.live-timeline-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid hsl(var(--foreground) / 0.4);
+    border-radius: 4px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.live-timeline-live.is-live { border-color: hsl(var(--border-color)); }
+.live-timeline-live span { width: 6px; height: 6px; border-radius: 50%; background: hsl(var(--muted-foreground)); }
+.live-timeline-live.is-live span { background: hsl(var(--success)); }
+
+.live-timeline-track {
+    position: relative;
+    height: 78px;
+    cursor: pointer;
+    touch-action: none;
+}
+.live-timeline-track.is-disabled { cursor: default; }
+.live-timeline-track.is-dragging { cursor: grabbing; }
+
+.live-timeline-ruler { position: relative; height: 22px; overflow: hidden; }
+.live-timeline-ruler span {
+    position: absolute;
+    bottom: 0;
+    height: 5px;
+    padding-left: 4px;
+    border-left: 1px solid hsl(var(--muted-foreground) / 0.5);
+    color: hsl(var(--muted-foreground));
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    line-height: 13px;
+    white-space: nowrap;
+}
+.live-timeline-ruler span.is-major { height: 18px; }
+
+.live-timeline-bar {
+    position: relative;
+    height: 44px;
+    overflow: hidden;
+    background: hsl(var(--background));
+    box-shadow: inset 0 0 0 1px hsl(var(--border-color) / 0.6);
+}
+.live-timeline-bar > span { position: absolute; top: 0; bottom: 0; }
+.live-timeline-bar > .is-footage { background: var(--timeline-footage); }
+.live-timeline-bar > .is-recording { background: var(--timeline-footage); opacity: 0.4; }
+.live-timeline-bar > em,
+.live-timeline-bar > p {
+    position: absolute;
+    top: 0;
+    margin: 0;
+    color: hsl(var(--muted-foreground));
+    font-size: 11px;
+    font-style: normal;
+    line-height: 44px;
+    text-align: center;
+    pointer-events: none;
+}
+.live-timeline-bar > p { inset: 0; font-size: var(--text-caption); }
+
+.live-timeline-marker {
+    position: absolute;
+    top: 3px;
+    bottom: 8px;
+    width: 0;
+    border-left: 1px solid hsl(var(--foreground));
+    pointer-events: none;
+}
+.live-timeline-marker b {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 64px;
+    border-radius: 2px;
+    background: hsl(var(--foreground));
+    color: hsl(var(--background));
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    line-height: 17px;
+    text-align: center;
+}
+.live-timeline.is-playback .live-timeline-marker { border-left-width: 2px; margin-left: -1px; }
+.live-timeline.is-playback .live-timeline-marker b { background: var(--timeline-playback); color: #fff; }
+
+.live-timeline-hover-line {
+    position: absolute;
+    top: 22px;
+    height: 44px;
+    border-left: 1px solid hsl(var(--foreground) / 0.7);
+    pointer-events: none;
+}
+.live-timeline-preview {
+    position: absolute;
+    bottom: calc(100% - 18px);
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    min-width: 80px;
+    max-width: 168px;
+    border: 1px solid hsl(var(--border-color));
+    border-radius: 4px;
+    background: hsl(var(--card));
+    box-shadow: 0 10px 24px -14px hsl(var(--shadow-color) / 0.8);
+    overflow: hidden;
+    text-align: center;
+    transform: translateX(-50%);
+    pointer-events: none;
+}
+.live-timeline-preview img { display: block; width: 166px; aspect-ratio: 16 / 9; object-fit: contain; background: #000; }
+.live-timeline-preview span { padding: 5px 8px 0; color: hsl(var(--muted-foreground)); }
+.live-timeline-preview b { padding: 4px 8px; font-variant-numeric: tabular-nums; font-weight: 600; }
+
+/* A tile that plays a recording: never to be mistaken for live */
+.live-recording {
+    position: absolute;
+    inset: 0;
+    container-type: size;
+    overflow: hidden;
+    border-radius: inherit;
+    background: #000;
+    color: #fff;
+}
+.live-recording video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.live-recording::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border: 2px solid hsl(214 91% 53%);
+    border-radius: inherit;
+    pointer-events: none;
+}
+/* The selection border is on top of it: keep the blue one visible inside */
+.live-workspace-tile.is-selected .live-recording::after { inset: 2px; }
+
+.live-recording-label {
+    position: absolute;
+    top: clamp(4px, 2cqh, 10px);
+    left: clamp(4px, 2cqw, 10px);
+    display: flex;
+    max-width: calc(100% - 44px);
+    border-radius: 3px;
+    overflow: hidden;
+    font-size: clamp(9px, 3.4cqw, 13px);
+    line-height: 1.75;
+    white-space: nowrap;
+}
+.live-recording-name { overflow: hidden; padding: 0 8px; background: hsl(0 0% 0% / 0.62); text-overflow: ellipsis; }
+.live-recording-badge { flex: 0 0 auto; padding: 0 8px; background: hsl(221 83% 53%); font-variant-numeric: tabular-nums; font-weight: 600; }
+.live-recording-word { letter-spacing: 0.03em; }
+@container (max-width: 260px) {
+    .live-recording-word, .live-recording-name, .live-recording-message span { display: none; }
+}
+
+.live-recording-message {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px;
+    font-size: clamp(10px, 3cqw, 13px);
+    text-align: center;
+}
+.live-recording-message strong { font-size: 1.15em; font-weight: 600; }
+.live-recording-message span { color: hsl(0 0% 100% / 0.66); }
+.live-recording-message button {
+    margin-top: 4px;
+    padding: 5px 12px;
+    border: 1px solid hsl(0 0% 100% / 0.3);
+    border-radius: 4px;
+    background: hsl(0 0% 100% / 0.08);
+}
+.live-recording-message button:hover { background: hsl(0 0% 100% / 0.16); }
+
+.live-recording-tools {
+    position: absolute;
+    right: clamp(4px, 2cqw, 10px);
+    bottom: clamp(4px, 2cqh, 10px);
+    display: flex;
+    border-radius: 4px;
+    background: hsl(0 0% 0% / 0.62);
+    opacity: 0;
+    transition: opacity 140ms ease;
+}
+.live-workspace-tile:hover .live-recording-tools,
+.live-workspace-tile:focus-within .live-recording-tools { opacity: 1; }
+.live-recording-tools button { display: grid; width: 30px; height: 30px; place-items: center; border-radius: 4px; }
+.live-recording-tools button:hover { background: hsl(0 0% 100% / 0.16); }
+.live-recording-tools svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+@media (hover: none) { .live-recording-tools { opacity: 1; } }
+
+@media (max-width: 1180px) {
+    .live-timeline-date [data-testid="date-display"] svg,
+    .live-timeline-divider { display: none; }
+}
+
+/* Phones: the tiles scroll, the timeline stays at the bottom */
+@media (max-width: 1023px) {
+    .live-timeline { position: sticky; bottom: 0; height: auto; }
+    .live-timeline-controls {
+        display: flex;
+        flex-wrap: wrap;
+        height: auto;
+        min-height: 39px;
+        gap: 2px 8px;
+        padding: 4px 0;
+    }
+    .live-timeline-source { flex: 1 1 auto; }
+    .live-timeline-view { margin-left: auto; }
+    .live-timeline-transport { flex-wrap: wrap; }
+}
+@media (max-width: 768px) {
+    .live-timeline-zoom button { padding: 0 6px; }
+    .live-timeline-transport button { padding: 0 6px; }
+    .live-timeline-divider { margin: 0 2px; }
 }

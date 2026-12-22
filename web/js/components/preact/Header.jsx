@@ -644,7 +644,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       // Live View handles presses on its cameras and buttons (e.g. "Remove
       // selected") itself: there, only cameras that are not on screen go
       const { selected } = cameraSelectionRef.current;
-      const kept = target.closest('.live-workspace-tile, #live-page button, #live-page [role="menu"]')
+      const kept = target.closest('.live-workspace-tile, .live-timeline, #live-page button, #live-page [role="menu"]')
         ? [...selected].filter((name) => liveCameraNamesRef.current.has(name))
         : [];
       if (kept.length < selected.size) selectCameras({ ...EMPTY_SELECTION, selected: new Set(kept) });
