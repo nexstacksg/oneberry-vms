@@ -16,11 +16,12 @@ export const THEMES = ['dark', 'light'];
 export const DEFAULT_THEME = 'dark';
 export const THEME_CHANGE_EVENT = 'oneberry:themechange';
 
-const SIDEBAR_STORAGE_KEY = 'oneberry.dashboardSidebar';
-const SIDEBAR_EXPANDED_WIDTH_REM = 17;
-const SIDEBAR_COLLAPSED_WIDTH_REM = 5.25;
-const SIDEBAR_MIN_WIDTH_REM = 14;
-const SIDEBAR_MAX_WIDTH_REM = 22;
+// Sidebar: the menu (collapsed width) plus the camera and layout list beside it
+export const SIDEBAR_STORAGE_KEY = 'oneberry.sidebar';
+export const SIDEBAR_EXPANDED_WIDTH_REM = 20;
+export const SIDEBAR_COLLAPSED_WIDTH_REM = 4.5;
+export const SIDEBAR_MIN_WIDTH_REM = 16;
+export const SIDEBAR_MAX_WIDTH_REM = 26;
 
 function normalizeTheme(value) {
   return THEMES.includes(value) ? value : DEFAULT_THEME;
@@ -73,7 +74,9 @@ export function getThemeInitScript() {
   var width = ${SIDEBAR_EXPANDED_WIDTH_REM};
   try {
     var stored = JSON.parse(localStorage.getItem(${JSON.stringify(SIDEBAR_STORAGE_KEY)}) || 'null');
-    if (stored && stored.collapsed === true) {
+    // The camera list is part of Live View; other pages have the menu only
+    var isLivePage = /^(index|hls)?(\\.html)?$/.test(location.pathname.split('/').pop());
+    if (!isLivePage || (stored && stored.collapsed === true)) {
       width = ${SIDEBAR_COLLAPSED_WIDTH_REM};
     } else if (stored && isFinite(Number(stored.width))) {
       width = Math.min(${SIDEBAR_MAX_WIDTH_REM}, Math.max(${SIDEBAR_MIN_WIDTH_REM}, Number(stored.width)));

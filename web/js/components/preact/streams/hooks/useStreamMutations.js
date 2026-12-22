@@ -79,6 +79,10 @@ export function useStreamMutations({ canCreateStreams, cameraFolders, closeDelet
             timeout: 30000,
             retries: 0
           });
+          // Live View keeps showing the camera under its new name
+          window.dispatchEvent(new CustomEvent('oneberry:camera-renamed', {
+            detail: { from: originalName, to: payload.name }
+          }));
         }
         // Update existing stream via PUT
         const url = `/api/streams/${encodeURIComponent(payload.name)}`;

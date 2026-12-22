@@ -1,29 +1,34 @@
 /**
- * Live View layout tabs (Nx Witness style): every open layout is a tab, a new
- * tab starts as an empty "New Layout", and changes stay a draft (shown on the
- * tab) until the user saves. Tabs and drafts are kept in this browser so they
- * survive leaving the Live page or reloading it.
+ * Live View tabs. The first tab is always the main view: whatever cameras the
+ * user puts on it, kept in this browser and never a layout until they choose
+ * to save it as one. Every open layout has a tab beside it; changes to a
+ * layout stay a draft (shown on the tab) until the user saves.
  *
- * Tab: { key, layoutId, title, draft }
- *   layoutId  saved layout shown in the tab ('' for a new, unsaved layout)
- *   title     name of an unsaved layout ("New Layout", "New Layout 2", ...)
- *   draft     unsaved changes: { tiles, cellAspect, cellSpacing, autoGrid, baseline },
- *             or null when the tab shows the saved layout as it is
+ * Tab: { key, layoutId, title, draft, temporary }
+ *   layoutId  saved layout shown in the tab ('' for the main view)
+ *   title     name of a tab without a saved layout
+ *   draft     what is on the tab but not saved: { tiles, cellAspect, cellSpacing,
+ *             autoGrid, baseline }, or null for a layout shown as it was saved
+ *   temporary opened with a single click: the next layout opened takes its place,
+ *             unless the user keeps it (double-click) or changes it
  */
 
 export const LIVE_TABS_STORAGE_KEY = 'lightnvr-live-tabs-v1';
-export const NEW_LAYOUT_TITLE = 'New Layout';
+export const MAIN_TAB_KEY = 'main';
+export const MAIN_TAB_TITLE = 'Main view';
+// Changes to a layout that was deleted meanwhile
+export const UNSAVED_LAYOUT_TITLE = 'Unsaved layout';
 
 export function createTabKey() {
   return `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-/** "New Layout", then "New Layout 2", "New Layout 3"... (first free number). */
-export function nextNewLayoutTitle(tabs) {
+/** "Unsaved layout", then "Unsaved layout 2"... (first free number). */
+export function nextUnsavedTitle(tabs) {
   const used = new Set((tabs || []).filter((tab) => !tab.layoutId).map((tab) => tab.title));
-  if (!used.has(NEW_LAYOUT_TITLE)) return NEW_LAYOUT_TITLE;
+  if (!used.has(UNSAVED_LAYOUT_TITLE)) return UNSAVED_LAYOUT_TITLE;
   for (let number = 2; ; number++) {
-    const title = `${NEW_LAYOUT_TITLE} ${number}`;
+    const title = `${UNSAVED_LAYOUT_TITLE} ${number}`;
     if (!used.has(title)) return title;
   }
 }
@@ -32,8 +37,61 @@ export function createLayoutTab(layoutId = '', tabs = []) {
   return {
     key: createTabKey(),
     layoutId: layoutId || '',
-    title: layoutId ? '' : nextNewLayoutTitle(tabs),
+    title: layoutId ? '' : nextUnsavedTitle(tabs),
     draft: null,
+  };
+}
+
+export function createMainTab(draft = null) {
+  return { key: MAIN_TAB_KEY, layoutId: '', title: MAIN_TAB_TITLE, draft };
+}
+
+const cameraCount = (tab) => (tab.draft?.tiles || []).filter((tile) => tile.type !== 'slot').length;
+
+/**
+ * The main view, first. Before there was one, every camera opened made its own
+ * "New Layout" tab: the one in use (or the fullest) becomes the main view,
+ * others with several cameras are kept, and the rest are dropped.
+ * @returns {{ tabs: Object[], activeKey: string }}
+ */
+export function withMainTab(tabs, activeKey = '') {
+  const list = tabs || [];
+  const main = list.find((tab) => tab.key === MAIN_TAB_KEY);
+  if (main) {
+    return { tabs: [main, ...list.filter((tab) => tab !== main)], activeKey: activeKey || MAIN_TAB_KEY };
+  }
+  const unsaved = list.filter((tab) => !tab.layoutId && cameraCount(tab) > 0);
+  const source = unsaved.find((tab) => tab.key === activeKey) ||
+    unsaved.reduce((best, tab) => (!best || cameraCount(tab) > cameraCount(best) ? tab : best), null);
+  const others = list.filter((tab) => tab.layoutId || (tab !== source && cameraCount(tab) > 1));
+  return {
+    tabs: [createMainTab(source?.draft || null), ...others],
+    activeKey: others.some((tab) => tab.key === activeKey) ? activeKey : MAIN_TAB_KEY,
+  };
+}
+
+/** The tab stays open when other layouts are opened. */
+export function keepTab(tabs, key) {
+  return tabs.map((tab) => (tab.key === key && tab.temporary ? { ...tab, temporary: false } : tab));
+}
+
+/**
+ * Open a layout: in the tab it has already, else in place of the temporary
+ * tab, else in a new one. There is one temporary tab at most.
+ * @param {boolean} keep  the tab must stay when another layout is opened
+ * @returns {{ tabs: Object[], key: string }}
+ */
+export function openLayoutTab(tabs, layoutId, { keep = false } = {}) {
+  const existing = tabs.find((tab) => tab.layoutId === layoutId);
+  if (existing) return { tabs: keep ? keepTab(tabs, existing.key) : tabs, key: existing.key };
+
+  const tab = { ...createLayoutTab(layoutId, tabs), temporary: !keep };
+  // One with unsaved changes is not thrown away
+  const replaced = tabs.find((candidate) => candidate.temporary && !candidate.draft);
+  const others = tabs.map((candidate) => (candidate.temporary && candidate.draft ? { ...candidate, temporary: false } : candidate));
+  return {
+    tabs: replaced ? others.map((candidate) => (candidate.key === replaced.key ? tab : candidate)) : [...others, tab],
+    key: tab.key,
   };
 }
 
@@ -65,8 +123,9 @@ export function loadLayoutTabs(username, storage = globalThis.localStorage) {
     const tabs = (Array.isArray(data.tabs) ? data.tabs : []).filter(isValidTab).map((tab) => ({
       key: tab.key,
       layoutId: tab.layoutId || '',
-      title: tab.layoutId ? '' : (tab.title || NEW_LAYOUT_TITLE),
+      title: tab.layoutId ? '' : (tab.title || UNSAVED_LAYOUT_TITLE),
       draft: tab.draft || null,
+      temporary: Boolean(tab.temporary && tab.layoutId),
     }));
     if (tabs.length === 0) return null;
     const activeKey = tabs.some((tab) => tab.key === data.activeKey) ? data.activeKey : tabs[0].key;
@@ -95,7 +154,7 @@ export function reconcileTabsWithLayouts(tabs, layoutIds) {
     if (!tab.layoutId || known.has(tab.layoutId)) {
       next.push(tab);
     } else if (tab.draft && tab.draft.tiles.length > 0) {
-      next.push({ ...tab, layoutId: '', title: nextNewLayoutTitle(next), draft: { ...tab.draft, baseline: '' } });
+      next.push({ ...tab, layoutId: '', title: nextUnsavedTitle(next), temporary: false, draft: { ...tab.draft, baseline: '' } });
     }
   });
   return next;

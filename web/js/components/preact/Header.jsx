@@ -13,24 +13,34 @@ import { getSettings } from '../../utils/settings-utils.js';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ConfirmDialog } from './UI.jsx';
 import { EditUserModal } from './users/EditUserModal.jsx';
+import { SidebarMenu, getMenuPlace } from './SidebarMenu.jsx';
+import { CameraDialogs } from './streams/CameraDialogs.jsx';
 import { getAuthHeaders, isDemoMode, validateSession } from '../../utils/auth-utils.js';
 import { navigateToAppPage } from '../../utils/navigation-utils.js';
 import { getStreamStatusKind } from '../../utils/building-hierarchy.js';
 import { matchCameraSearch, parseCameraSearch } from '../../utils/camera-search-utils.js';
 import { preloadLiveSnapshots, startLiveWarmup } from '../../utils/live-warmup.js';
 import { useI18n } from '../../i18n.js';
+import { EMPTY_SELECTION, clickSelection } from '../../utils/range-selection.js';
+import {
+  SIDEBAR_COLLAPSED_WIDTH_REM,
+  SIDEBAR_EXPANDED_WIDTH_REM,
+  SIDEBAR_MAX_WIDTH_REM,
+  SIDEBAR_MIN_WIDTH_REM,
+  SIDEBAR_STORAGE_KEY,
+} from '../../utils/theme-init.js';
 import LanguageSelector from './common/LanguageSelector.jsx';
 import { Button, Checkbox, Dialog, DialogBody, DialogFooter, Input, ThemeToggle } from '../ui/index.js';
 
 const navIcons = {
   'nav-live': (
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M4.75 6.75A2 2 0 0 1 6.75 4.75h10.5a2 2 0 0 1 2 2v10.5a2 2 0 0 1-2 2H6.75a2 2 0 0 1-2-2V6.75Zm3 3.25 3.25 2-3.25 2v-4Zm7.25-1.25h2.25m-2.25 3.25h2.25m-2.25 3.25h2.25" />
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M3.75 5.25h16.5v10.5H3.75V5.25ZM8.5 19.25h7M12 15.75v3.5" />
   ),
   'nav-recordings': (
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M6.75 5.25h10.5a2 2 0 0 1 2 2v9.5a2 2 0 0 1-2 2H6.75a2 2 0 0 1-2-2v-9.5a2 2 0 0 1 2-2Zm.75 3.5h9m-9 3.25h5.25m-5.25 3.25h7.25" />
   ),
   'nav-streams': (
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M5 8.25h14M5 15.75h14M8.25 5v6.5m7.5 1V19M8.25 15.75a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5Zm7.5-4.5a1.75 1.75 0 1 0 0-3.5 1.75 1.75 0 0 0 0 3.5Z" />
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M4.75 8.25a2 2 0 0 1 2-2h7.25a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H6.75a2 2 0 0 1-2-2v-7.5Zm11.25 2.25 3.25-2v7l-3.25-2v-3Z" />
   ),
   'nav-settings': (
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M12 8.25a3.75 3.75 0 1 1 0 7.5 3.75 3.75 0 0 1 0-7.5Zm7.25 3.75a7.7 7.7 0 0 0-.08-1.1l1.45-1.13-1.75-3.03-1.72.7a7.23 7.23 0 0 0-1.9-1.1L15 4.5h-3.5l-.25 1.84c-.68.26-1.32.63-1.9 1.1l-1.72-.7-1.75 3.03 1.45 1.13a7.7 7.7 0 0 0 0 2.2l-1.45 1.13 1.75 3.03 1.72-.7c.58.47 1.22.84 1.9 1.1l.25 1.84H15l.25-1.84c.68-.26 1.32-.63 1.9-1.1l1.72.7 1.75-3.03-1.45-1.13c.05-.36.08-.73.08-1.1Z" />
@@ -50,6 +60,9 @@ const navIcons = {
   'nav-editProfile': (
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M12 12.25a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm-6.25 6.5a6.25 6.25 0 0 1 12.5 0" />
   ),
+  'nav-toggle-list': (
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M4.75 5.25h14.5v13.5H4.75V5.25Zm5 0v13.5" />
+  ),
   'nav-login': (
     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M14.25 5.75h2a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-2m-3.5-3 3.25-3.25-3.25-3.25M14 12H5.75" />
   ),
@@ -66,27 +79,75 @@ const NavIcon = ({ id }) => (
   </span>
 );
 
-const treeIcons = {
-  building: (
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M5.75 19.25V5.75a1.5 1.5 0 0 1 1.5-1.5h6.5a1.5 1.5 0 0 1 1.5 1.5v13.5m-7-10h.01m3.49 0h.01m-3.51 3.5h.01m3.49 0h.01m-3.51 3.5h.01m8.99 3V10.75h1.5a1.5 1.5 0 0 1 1.5 1.5v7m-10 0v-3h2.5v3m-8.5 0h16" />
-  ),
-  area: (
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M5.25 6.75h13.5v10.5H5.25V6.75Zm3 3h2.5v2.5h-2.5v-2.5Zm5 0h2.5v2.5h-2.5v-2.5Zm-5 5h7.5" />
-  ),
-  camera: (
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M4.75 8.25a2 2 0 0 1 2-2h7.25a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H6.75a2 2 0 0 1-2-2v-7.5Zm11.25 2.25 3.25-2v7l-3.25-2v-3Z" />
-  ),
-  folder: (
-    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M4.25 7.25a1.5 1.5 0 0 1 1.5-1.5h3.6l1.8 2h7.1a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5H5.75a1.5 1.5 0 0 1-1.5-1.5v-9.5Z" />
-  ),
+const selectOnly = (name) => ({ ...EMPTY_SELECTION, selected: new Set([name]), anchor: name });
+
+// autoFocus only works for fields that are there when the page loads
+const focusOnMount = (element) => element?.focus();
+
+// Name of a folder or layout: Enter saves, Esc or a click elsewhere cancels
+const NameForm = ({ label, value, onChange, onSubmit, onCancel, inRow = false }) => {
+  const formRef = useRef(null);
+  const onCancelRef = useRef(null);
+  onCancelRef.current = onCancel;
+  useEffect(() => {
+    const cancelOnPressOutside = (event) => {
+      if (formRef.current?.contains(event.target) || event.target?.closest?.('.sidebar-add-button')) return;
+      onCancelRef.current();
+    };
+    window.addEventListener('pointerdown', cancelOnPressOutside, true);
+    return () => window.removeEventListener('pointerdown', cancelOnPressOutside, true);
+  }, []);
+  return (
+    <form
+      ref={formRef}
+      className={inRow ? 'sidebar-layout-rename-form' : 'sidebar-layout-inline-form'}
+      onSubmit={onSubmit}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onCancel();
+      }}
+    >
+      <input
+        type="text"
+        value={value}
+        ref={focusOnMount}
+        maxLength="96"
+        placeholder={label}
+        aria-label={label}
+        onInput={(event) => onChange(event.currentTarget.value)}
+      />
+      {!inRow && <p className="sidebar-form-hint">Enter to save, Esc to cancel</p>}
+    </form>
+  );
 };
 
-const TreeIcon = ({ type }) => (
-  <span className={`sidebar-tree-icon sidebar-tree-icon-${type}`} aria-hidden="true">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-      {treeIcons[type] || treeIcons.camera}
-    </svg>
-  </span>
+const PlusIcon = () => (
+  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+    <path d="M8 3v10M3 8h10" />
+  </svg>
+);
+
+const KebabIcon = () => (
+  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <circle cx="8" cy="3.25" r="1.2" />
+    <circle cx="8" cy="8" r="1.2" />
+    <circle cx="8" cy="12.75" r="1.2" />
+  </svg>
+);
+
+// Opens the same menu as a right-click on the row
+const RowMenuButton = ({ label, isOpen, onOpen }) => (
+  <div className="sidebar-layout-menu-wrap sidebar-camera-menu-wrap">
+    <button
+      type="button"
+      className="sidebar-kebab-button"
+      aria-label={label}
+      aria-haspopup="menu"
+      aria-expanded={isOpen}
+      onClick={onOpen}
+    >
+      <KebabIcon />
+    </button>
+  </div>
 );
 
 const SidebarCameraRow = memo(({
@@ -94,29 +155,24 @@ const SidebarCameraRow = memo(({
   cameraName,
   statusKind,
   statusLabel,
-  isActive,
   isSelected,
+  isOnScreen,
   onCameraClick,
   onCameraDoubleClick,
   onCameraDragStart,
   onCameraDragEnd,
-  onCameraContextMenu,
-  canManage = false,
   menuOpen = false,
-  onMenuToggle,
-  onEdit,
-  onDelete,
+  onOpenMenu,
   inFolder = false,
-  onRemoveFromFolder,
   matchHint = '',
 }) => (
-  <li className={`sidebar-camera-node ${isActive ? 'is-active' : ''} ${isSelected ? 'is-selected' : ''} ${menuOpen ? 'is-menu-open' : ''} ${inFolder ? 'is-in-folder' : ''}`} role="presentation">
+  <li className={`sidebar-camera-node ${isSelected ? 'is-active' : ''} ${menuOpen ? 'is-menu-open' : ''} ${inFolder ? 'is-in-folder' : ''}`} role="presentation" onContextMenu={(event) => onOpenMenu(event, cameraName)}>
     <a
       href={cameraHref}
       role="option"
-      className={`sidebar-camera-link ${isActive ? 'is-active' : ''} ${isSelected ? 'is-selected' : ''}`}
-      title={`${cameraName} - ${statusLabel}. Double-click to open.`}
-      aria-current={isActive ? 'page' : undefined}
+      tabIndex={-1}
+      className={`sidebar-camera-link ${isSelected ? 'is-active' : ''}`}
+      title={`${cameraName} (${statusLabel}). Double-click to show it. Shift or Ctrl-click selects several.`}
       aria-selected={isSelected ? 'true' : 'false'}
       draggable={true}
       data-camera-id={cameraName}
@@ -124,51 +180,23 @@ const SidebarCameraRow = memo(({
       onDragEnd={onCameraDragEnd}
       onClick={onCameraClick}
       onDblClick={onCameraDoubleClick}
-      onContextMenu={onCameraContextMenu}
     >
-      <span className="sidebar-camera-select-indicator" aria-hidden="true"></span>
       <span className={`sidebar-camera-status is-${statusKind}`} aria-hidden="true"></span>
-      <TreeIcon type="camera" />
-      {matchHint ? (
-        // Found by IP address or RTSP link: show what matched under the name
-        <span className="sidebar-camera-text">
-          <span className="sidebar-camera-name">{cameraName}</span>
-          <span className="sidebar-camera-match" title={matchHint}>{matchHint}</span>
-        </span>
-      ) : (
+      <span className="sidebar-camera-text">
         <span className="sidebar-camera-name">{cameraName}</span>
+        {/* Found by IP address or RTSP link: show what matched under the name */}
+        {matchHint && <span className="sidebar-camera-match" title={matchHint}>{matchHint}</span>}
+      </span>
+      {(statusKind === 'offline' || statusKind === 'disabled') && (
+        <span className={`sidebar-camera-note is-${statusKind}`}>{statusLabel}</span>
+      )}
+      {isOnScreen && (
+        <svg className="sidebar-camera-on-screen" role="img" aria-label="On screen" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M3 5h18v11H3zM8 20h8M12 16v4" />
+        </svg>
       )}
     </a>
-    {canManage && (
-      <div className="sidebar-layout-menu-wrap sidebar-camera-menu-wrap" onClick={(event) => event.stopPropagation()}>
-        <button
-          type="button"
-          className="sidebar-kebab-button"
-          aria-label={`Open ${cameraName} camera menu`}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          onClick={(event) => {
-            event.stopPropagation();
-            onMenuToggle(cameraName);
-          }}
-        >
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <circle cx="8" cy="3.25" r="1.2" />
-            <circle cx="8" cy="8" r="1.2" />
-            <circle cx="8" cy="12.75" r="1.2" />
-          </svg>
-        </button>
-        {menuOpen && (
-          <div className="sidebar-layout-menu" role="menu">
-            <button type="button" role="menuitem" onClick={(event) => onEdit(cameraName, event)}>Edit</button>
-            {inFolder && (
-              <button type="button" role="menuitem" onClick={() => onRemoveFromFolder(cameraName)}>Remove from folder</button>
-            )}
-            <button type="button" role="menuitem" className="is-danger" onClick={(event) => onDelete(cameraName, event)}>Delete</button>
-          </div>
-        )}
-      </div>
-    )}
+    <RowMenuButton label={`Open ${cameraName} camera menu`} isOpen={menuOpen} onOpen={(event) => onOpenMenu(event, cameraName)} />
   </li>
 ));
 
@@ -196,16 +224,9 @@ const mergeDiscoveredDevices = (previousDevices, nextDevices) => {
     .sort((a, b) => String(a.ip_address || '').localeCompare(String(b.ip_address || '')));
 };
 
-const SIDEBAR_STORAGE_KEY = 'oneberry.dashboardSidebar';
-const SIDEBAR_EXPANDED_WIDTH_REM = 17;
-const SIDEBAR_COLLAPSED_WIDTH_REM = 5.25;
-const SIDEBAR_MIN_WIDTH_REM = 14;
-const SIDEBAR_MAX_WIDTH_REM = 22;
-const SIDEBAR_COLLAPSE_THRESHOLD_REM = 9;
-// "2": the list now starts collapsed; the old key held "open" for every browser that had ever loaded the page
-const CAMERA_LIST_COLLAPSED_STORAGE_KEY = 'oneberry.sidebarCameraListCollapsed2';
-const DISCOVERY_CAMERA_HANDOFF_KEY = 'oneberry.discoveryCameraHandoff';
-const PENDING_BLANK_WORKSPACE_CAMERAS_KEY = 'oneberry.pendingBlankWorkspaceCameras';
+// Dragging the edge further left than this hides the list, leaving the menu
+const SIDEBAR_COLLAPSE_THRESHOLD_REM = 10;
+const SIDEBAR_VIEW_STORAGE_KEY = 'oneberry.sidebarView';
 
 const getStoredSidebarState = () => {
   try {
@@ -229,11 +250,10 @@ const getStoredSidebarState = () => {
   }
 };
 
-const LAYOUT_TREE_STORAGE_KEY = 'oneberry.dashboardLayouts';
+// "2": layouts now start closed; the old key held them open
+const LAYOUT_TREE_STORAGE_KEY = 'oneberry.dashboardLayouts2';
 const WORKSPACE_GRID_COLS = 48;
 const WORKSPACE_GRID_ROWS = 27;
-const DEFAULT_WORKSPACE_TILE_W = 24;
-const DEFAULT_WORKSPACE_TILE_H = 13;
 
 const getCameraNameList = (cameraNames) => (
   Array.isArray(cameraNames)
@@ -252,12 +272,11 @@ const getStoredExpandedTree = (storageKey) => {
   }
 };
 
-const getStoredCameraListCollapsed = () => {
+const getStoredSidebarView = () => {
   try {
-    // Collapsed until the user opens it
-    return localStorage.getItem(CAMERA_LIST_COLLAPSED_STORAGE_KEY) !== 'false';
+    return localStorage.getItem(SIDEBAR_VIEW_STORAGE_KEY) === 'layouts' ? 'layouts' : 'cameras';
   } catch (error) {
-    return true;
+    return 'cameras';
   }
 };
 
@@ -320,38 +339,6 @@ const getStoredCollapsedFolderIds = () => {
     return new Set();
   }
 };
-const createLayoutTile = (camera, index = 0) => ({
-  id: `tile-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-  camera,
-  x: (index * DEFAULT_WORKSPACE_TILE_W) % WORKSPACE_GRID_COLS,
-  y: Math.floor((index * DEFAULT_WORKSPACE_TILE_W) / WORKSPACE_GRID_COLS) * DEFAULT_WORKSPACE_TILE_H,
-  w: DEFAULT_WORKSPACE_TILE_W,
-  h: DEFAULT_WORKSPACE_TILE_H,
-});
-
-const buildResponsiveLayoutTiles = (tiles) => {
-  const count = tiles.length;
-  if (count === 0) return [];
-
-  const layoutCols = Math.ceil(Math.sqrt(count));
-  const layoutRows = Math.ceil(count / layoutCols);
-  return tiles.map((tile, index) => {
-    const col = index % layoutCols;
-    const row = Math.floor(index / layoutCols);
-    const x = Math.floor((col * WORKSPACE_GRID_COLS) / layoutCols);
-    const y = Math.floor((row * WORKSPACE_GRID_ROWS) / layoutRows);
-    const nextX = Math.floor(((col + 1) * WORKSPACE_GRID_COLS) / layoutCols);
-    const nextY = Math.floor(((row + 1) * WORKSPACE_GRID_ROWS) / layoutRows);
-    return {
-      ...tile,
-      x,
-      y,
-      w: Math.max(1, nextX - x),
-      h: Math.max(1, nextY - y),
-    };
-  });
-};
-
 const makeLiveHref = (params = {}) => {
   const search = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
@@ -384,6 +371,8 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   // Get active navigation from data attribute on header container
   const headerContainer = document.getElementById('header-container');
   const activeNav = activeNavProp || headerContainer?.dataset?.activeNav || '';
+  // Cameras and layouts belong to Live View; other pages only have the menu
+  const hasPanel = activeNav === 'nav-live';
   const [username, _setUsername] = useState(localStorage.getItem('username') || '');
   const [currentUser, setCurrentUser] = useState(null);
   const [profileFormData, setProfileFormData] = useState(() => buildProfileFormData());
@@ -395,10 +384,21 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   const [userRole, _setUserRole] = useState(localStorage.getItem('userrole') || null); // null = still loading
   const [sidebarState, setSidebarState] = useState(getStoredSidebarState);
   const [isDraggingSidebar, setIsDraggingSidebar] = useState(false);
-  const [cameraListCollapsed, setCameraListCollapsed] = useState(getStoredCameraListCollapsed);
+  const [sidebarView, setSidebarView] = useState(getStoredSidebarView); // 'cameras' or 'layouts'
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [expandedLayouts, setExpandedLayouts] = useState(() => getStoredExpandedTree(LAYOUT_TREE_STORAGE_KEY));
   const [liveLayouts, setLiveLayouts] = useState({ layouts: [] });
-  const [openMenu, setOpenMenu] = useState(null);
+  // The open menu: { type, id, key, place }. One at a time.
+  const [sidebarMenu, setSidebarMenu] = useState(null);
+  const openSidebarMenu = useCallback((event, type, id = '') => {
+    // Fields keep the browser's own menu, to paste
+    if (event.type === 'contextmenu' && event.target.closest('input')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const key = `${type}:${id}`;
+    const place = getMenuPlace(event);
+    setSidebarMenu((current) => (place.button && current?.key === key ? null : { type, id, key, place }));
+  }, []);
   const [creatingLayout, setCreatingLayout] = useState(false);
   const [newLayoutName, setNewLayoutName] = useState('');
   const [renamingLayoutId, setRenamingLayoutId] = useState('');
@@ -407,9 +407,26 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   // Camera drag onto folders: target folder id ('__unfiled__' = out of folders)
   const [dragOverFolderId, setDragOverFolderId] = useState('');
   const [draggingCameraNames, setDraggingCameraNames] = useState([]);
-  const [selectedCameraNames, setSelectedCameraNames] = useState(() => new Set());
-  const [cameraContextMenu, setCameraContextMenu] = useState(null);
-  const [liveLayoutEditState, setLiveLayoutEditState] = useState({ layoutId: '', editing: false });
+  // While cameras are dragged over the Layouts button, the layouts are shown to drop on
+  const [dragShowsLayouts, setDragShowsLayouts] = useState(false);
+  // Cameras selected in the list, to open, drag or file together. The ones on
+  // screen are selected in Live View as well.
+  const [cameraSelection, setCameraSelection] = useState(EMPTY_SELECTION);
+  const cameraSelectionRef = useRef(cameraSelection);
+  cameraSelectionRef.current = cameraSelection;
+  const selectedCameraNames = cameraSelection.selected;
+  const selectCameras = useCallback((next) => {
+    const selection = typeof next === 'function' ? next(cameraSelectionRef.current) : next;
+    cameraSelectionRef.current = selection;
+    setCameraSelection(selection);
+    window.dispatchEvent(new CustomEvent('oneberry:select-live-cameras', {
+      detail: { cameraNames: [...selection.selected] },
+    }));
+  }, []);
+  // What Live View shows, and the layouts with changes that are not saved
+  const [liveCameras, setLiveCameras] = useState({ cameraNames: new Set(), unsavedLayoutIds: new Set() });
+  // Add, edit or delete a camera in a dialog over Live View
+  const [cameraDialogRequest, setCameraDialogRequest] = useState(null);
   const [locationSearch, setLocationSearch] = useState(() => (typeof window !== 'undefined' ? window.location.search : ''));
   const [discoveredDevices, setDiscoveredDevices] = useState([]);
   // Discovered addresses the admin removed from the list (saved server-side
@@ -425,15 +442,23 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   const [cameraSearch, setCameraSearch] = useState('');
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFolderId, setRenamingFolderId] = useState('');
+  const [renameFolderName, setRenameFolderName] = useState('');
   const [folderToDelete, setFolderToDelete] = useState(null);
+  const [layoutToDelete, setLayoutToDelete] = useState(null);
   const [folderPicker, setFolderPicker] = useState(null); // { folderId, selected: Set }
   const [layoutCameraPicker, setLayoutCameraPicker] = useState(null); // { layoutId ('' = the layout open in Live View), title, existing: Set, selected: Set, search }
   const [isDiscoveringCameras, setIsDiscoveringCameras] = useState(false);
+  const closeNameForms = useCallback(() => {
+    setCreatingFolder(false);
+    setNewFolderName('');
+    setCreatingLayout(false);
+    setNewLayoutName('');
+  }, []);
   const { t } = useI18n();
   const suppressNextCameraClickRef = useRef(false);
-  const cameraSelectionBeforeClickRef = useRef(new Set());
   const sidebarAutoDiscoveryStartedRef = useRef(false);
-  const sidebarCollapsed = sidebarState.collapsed;
+  const sidebarCollapsed = !hasPanel || sidebarState.collapsed;
   const { data: sidebarStreams = [] } = useQuery(
     'streams',
     '/api/streams',
@@ -496,20 +521,6 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   useEffect(() => {
     preloadLiveSnapshots(sidebarStreams);
   }, [sidebarStreams]);
-
-  useEffect(() => {
-    if (!cameraContextMenu) return undefined;
-
-    const closeCameraContextMenu = () => setCameraContextMenu(null);
-    window.addEventListener('click', closeCameraContextMenu);
-    window.addEventListener('scroll', closeCameraContextMenu, true);
-    window.addEventListener('resize', closeCameraContextMenu);
-    return () => {
-      window.removeEventListener('click', closeCameraContextMenu);
-      window.removeEventListener('scroll', closeCameraContextMenu, true);
-      window.removeEventListener('resize', closeCameraContextMenu);
-    };
-  }, [cameraContextMenu]);
 
   const sidebarCameraList = useMemo(() => (
     Array.isArray(sidebarStreams)
@@ -584,12 +595,13 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     ...cameraFolderView.flatMap((folder) => (isCameraFolderCollapsed(folder.id) ? [] : folder.streams)),
     ...ungroupedSidebarCameras,
   ], [cameraFolderView, isCameraFolderCollapsed, ungroupedSidebarCameras]);
-  const visibleCameraCount = useMemo(() => new Set(navigableSidebarCameras.map((stream) => stream.name)).size, [navigableSidebarCameras]);
+  const navigableCameraNames = useMemo(() => [...new Set(navigableSidebarCameras.map((stream) => stream.name))], [navigableSidebarCameras]);
+  const visibleCameraCount = navigableCameraNames.length;
   const selectedCameraNameList = useMemo(() => (
     sidebarCameraList
       .map((stream) => stream.name)
       .filter((name) => selectedCameraNames.has(name))
-  ), [sidebarCameraList, selectedCameraNames]);
+  ), [selectedCameraNames, sidebarCameraList]);
   const liveSelection = useMemo(() => {
     if (activeNav !== 'nav-live' || typeof window === 'undefined') {
       return { tag: '', stream: '' };
@@ -599,7 +611,6 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     return {
       tag: params.get('tag') || '',
       stream: params.get('stream') || '',
-      camera: params.get('camera') || '',
       layout: layout === 'none' || layout === 'workspace' ? '' : layout,
     };
   }, [activeNav, locationSearch]);
@@ -608,19 +619,77 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     if (sidebarCameraList.length === 0) return;
 
     const availableNames = new Set(sidebarCameraList.map((stream) => stream.name));
-    setSelectedCameraNames((previousSelected) => {
-      const nextSelected = new Set(
-        [...previousSelected].filter((cameraName) => availableNames.has(cameraName))
-      );
-      if (
-        nextSelected.size === previousSelected.size &&
-        [...nextSelected].every((cameraName) => previousSelected.has(cameraName))
-      ) {
-        return previousSelected;
-      }
-      return nextSelected;
+    setCameraSelection((selection) => {
+      const selected = new Set([...selection.selected].filter((cameraName) => availableNames.has(cameraName)));
+      return selected.size === selection.selected.size ? selection : { ...EMPTY_SELECTION, selected };
     });
   }, [sidebarCameraList]);
+
+  // Esc, or pressing anywhere outside the list, clears the selection
+  const hasSelection = selectedCameraNames.size > 0;
+  const liveCameraNamesRef = useRef(null);
+  liveCameraNamesRef.current = liveCameras.cameraNames;
+  useEffect(() => {
+    if (!hasSelection) return undefined;
+    const clearOnEscape = (event) => {
+      if (event.key === 'Escape' && !event.target?.closest?.('input, textarea, [role="dialog"]')) selectCameras(EMPTY_SELECTION);
+    };
+    const clearOnPressOutside = (event) => {
+      const { target } = event;
+      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || !target?.closest) return;
+      // The cameras, and what acts on them or helps to select more
+      if (target.closest('#sidebar-camera-list-panel li, .sidebar-search-row, .sidebar-selection-bar, .sidebar-camera-context-menu, .sidebar-resize-handle, [role="dialog"]')) return;
+      // The list's scroll bar
+      if (target.matches('.sidebar-panel-list') && event.clientX >= target.getBoundingClientRect().left + target.clientWidth) return;
+      // Live View handles presses on its cameras and buttons (e.g. "Remove
+      // selected") itself: there, only cameras that are not on screen go
+      const { selected } = cameraSelectionRef.current;
+      const kept = target.closest('.live-workspace-tile, #live-page button, #live-page [role="menu"]')
+        ? [...selected].filter((name) => liveCameraNamesRef.current.has(name))
+        : [];
+      if (kept.length < selected.size) selectCameras({ ...EMPTY_SELECTION, selected: new Set(kept) });
+    };
+    window.addEventListener('keydown', clearOnEscape);
+    window.addEventListener('pointerdown', clearOnPressOutside, true);
+    return () => {
+      window.removeEventListener('keydown', clearOnEscape);
+      window.removeEventListener('pointerdown', clearOnPressOutside, true);
+    };
+  }, [hasSelection, selectCameras]);
+
+  useEffect(() => {
+    const handleLiveCameras = (event) => {
+      const cameraNames = new Set(event.detail?.cameraNames || []);
+      setLiveCameras({ cameraNames, unsavedLayoutIds: new Set(event.detail?.unsavedLayoutIds || []) });
+      // Selected in Live View: selected here too. Cameras that are not on
+      // screen stay selected until something else is.
+      const selectedOnScreen = new Set(event.detail?.selected || []);
+      setCameraSelection((selection) => {
+        const known = [...selection.selected].filter((name) => cameraNames.has(name));
+        if (known.length === selectedOnScreen.size && known.every((name) => selectedOnScreen.has(name))) return selection;
+        return {
+          ...EMPTY_SELECTION,
+          selected: selectedOnScreen,
+          anchor: selectedOnScreen.size === 1 ? [...selectedOnScreen][0] : null,
+        };
+      });
+    };
+    const handleCameraDialog = (event) => setCameraDialogRequest({ ...event.detail });
+    window.addEventListener('oneberry:live-cameras', handleLiveCameras);
+    window.addEventListener('oneberry:camera-dialog', handleCameraDialog);
+    return () => {
+      window.removeEventListener('oneberry:live-cameras', handleLiveCameras);
+      window.removeEventListener('oneberry:camera-dialog', handleCameraDialog);
+    };
+  }, []);
+
+  // Leaving Live View
+  useEffect(() => {
+    if (hasPanel) return;
+    closeNameForms();
+    setCameraSelection(EMPTY_SELECTION);
+    setSidebarMenu(null);
+  }, [closeNameForms, hasPanel]);
 
   const setUsername = (username) => {
     _setUsername(username);
@@ -750,7 +819,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
     try {
       localStorage.setItem(SIDEBAR_STORAGE_KEY, JSON.stringify({
-        collapsed: sidebarCollapsed,
+        collapsed: sidebarState.collapsed,
         width: sidebarState.width,
       }));
     } catch (error) {
@@ -760,7 +829,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     return () => {
       document.body.classList.remove('dashboard-sidebar-dragging');
     };
-  }, [isDraggingSidebar, sidebarCollapsed, sidebarState.width]);
+  }, [isDraggingSidebar, sidebarCollapsed, sidebarState.collapsed, sidebarState.width]);
 
   useEffect(() => {
     setLiveLayouts(normalizeLiveLayouts(liveLayoutsData));
@@ -776,43 +845,32 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(CAMERA_LIST_COLLAPSED_STORAGE_KEY, cameraListCollapsed ? 'true' : 'false');
+      localStorage.setItem(SIDEBAR_VIEW_STORAGE_KEY, sidebarView);
     } catch (error) {
       // Ignore storage failures.
     }
-  }, [cameraListCollapsed]);
+  }, [sidebarView]);
 
   useEffect(() => {
-    const closeMenus = () => setOpenMenu(null);
-    window.addEventListener('click', closeMenus);
-    return () => window.removeEventListener('click', closeMenus);
-  }, []);
-
-  useEffect(() => {
-    const handleLiveLayoutEditMode = (event) => {
-      const detail = event.detail || {};
-      setLiveLayoutEditState({
-        layoutId: String(detail.layoutId || ''),
-        editing: detail.editing === true,
-      });
+    const closeMenus = (event) => {
+      if (!event.target?.closest?.('.sidebar-account')) setAccountMenuOpen(false);
     };
-
-    window.addEventListener('oneberry:live-layout-edit-mode', handleLiveLayoutEditMode);
-    return () => window.removeEventListener('oneberry:live-layout-edit-mode', handleLiveLayoutEditMode);
+    const closeOnEscape = (event) => {
+      if (event.key !== 'Escape') return;
+      setAccountMenuOpen(false);
+    };
+    window.addEventListener('click', closeMenus);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      window.removeEventListener('click', closeMenus);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
   }, []);
-
-  useEffect(() => {
-    if (!liveLayoutEditState.editing) return;
-    if (activeNav !== 'nav-live' || liveSelection.layout !== liveLayoutEditState.layoutId) {
-      setLiveLayoutEditState({ layoutId: '', editing: false });
-      setDragOverLayoutId('');
-    }
-  }, [activeNav, liveLayoutEditState.editing, liveLayoutEditState.layoutId, liveSelection.layout]);
 
   const toggleLayoutNode = useCallback((nodeKey) => {
     setExpandedLayouts((prevState) => ({
       ...prevState,
-      [nodeKey]: prevState[nodeKey] === false,
+      [nodeKey]: prevState[nodeKey] !== true,
     }));
   }, []);
 
@@ -831,6 +889,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
     setProfileFormData(buildProfileFormData(currentUser));
     setIsProfileModalOpen(true);
+    setAccountMenuOpen(false);
     setMobileMenuOpen(false);
   }, [currentUser]);
 
@@ -946,7 +1005,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   // While the role is still loading (null) we conservatively show all items
   // so the nav doesn't flash/reorder after load.
   const isAdmin = userRole === null || userRole === 'admin';
-  const canDiscoverSidebarCameras = userRole === 'admin' && !demoMode;
+  const canDiscoverSidebarCameras = hasPanel && userRole === 'admin' && !demoMode;
   // Same rule as the Streams page: admins and users may edit/delete, viewers may not
   const canManageSidebarCameras = (userRole === null || userRole === 'admin' || userRole === 'user') && !demoMode;
   const canEditCurrentUser = authEnabled && !demoMode && Boolean(currentUser?.id);
@@ -955,11 +1014,12 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   // Navigation items - don't preserve query parameters when navigating via header
   // Admin-only tabs (System, Users) are hidden from non-admin roles.
   const navItems = [
+    { id: 'nav-live', href: 'index.html', label: t('nav.live') },
     { id: 'nav-recordings', href: 'recordings.html', label: t('nav.recordings') },
-    { id: 'nav-streams', href: 'streams.html', label: t('live.manageCameras') },
-    { id: 'nav-settings', href: 'settings.html', label: t('nav.settings') },
+    { id: 'nav-streams', href: 'streams.html', label: t('nav.streams'), title: t('live.manageCameras') },
     ...(isAdmin ? [{ id: 'nav-camera-access', href: 'camera-access.html', label: t('nav.cameraAccess') }] : []),
     ...(isAdmin ? [{ id: 'nav-users', href: 'users.html', label: t('nav.users') }] : []),
+    { id: 'nav-settings', href: 'settings.html', label: t('nav.settings') },
     ...(isAdmin ? [{ id: 'nav-system', href: 'system.html', label: t('nav.system') }] : []),
   ];
 
@@ -1112,9 +1172,18 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
               id={item.id}
               title={item.title || item.label}
               aria-disabled={isDisabled || undefined}
+              aria-current={isActive ? 'page' : undefined}
               className={`${baseClasses} ${mobile ? 'is-mobile' : ''} ${activeClass}${isDisabled ? ' is-disabled' : ''}`}
               onClick={(e) => {
                 if (isDisabled) return;
+                setAccountMenuOpen(false);
+
+                // Live View is open already: keep its layout
+                if (item.id === 'nav-live' && isActive) {
+                  e.preventDefault();
+                  setMobileMenuOpen(false);
+                  return;
+                }
 
                 // Force navigation and prevent default behavior
                 if (item.href) {
@@ -1139,13 +1208,11 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     );
   };
 
-  const renderUsername = (mobile = false) => {
+  const renderEditProfile = (mobile = false) => {
     return renderNavItem({
       id: 'nav-editProfile',
-      title: t('auth.editProfile'),
-      disabled: !canEditCurrentUser,
       onClick: openProfileModal,
-      label: displayUsername,
+      label: t('auth.editProfile'),
     }, mobile);
   };
 
@@ -1221,16 +1288,16 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     await saveLiveLayouts(next, previous);
   }, [liveLayouts, newLayoutName, saveLiveLayouts]);
 
+  // The + button opens the name field, and closes it again
   const startCreateLayout = useCallback(() => {
-    setCreatingLayout(true);
-    setOpenMenu(null);
-    setCameraContextMenu(null);
+    setCameraSearch('');
+    setNewLayoutName('');
+    setCreatingLayout((open) => !open);
   }, []);
 
   const startRenameLayout = useCallback((layout) => {
     setRenamingLayoutId(layout.id);
     setRenameLayoutName(layout.name);
-    setOpenMenu(null);
   }, []);
 
   const handleRenameLayout = useCallback(async (event) => {
@@ -1254,57 +1321,25 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     const next = {
       layouts: liveLayouts.layouts.filter((layout) => layout.id !== layoutId),
     };
-    setOpenMenu(null);
     await saveLiveLayouts(next, previous);
   }, [liveLayouts, saveLiveLayouts]);
 
-  const canEditSidebarLayout = useCallback((layoutId) => (
-    activeNav === 'nav-live' &&
-    liveSelection.layout === layoutId &&
-    liveLayoutEditState.editing &&
-    liveLayoutEditState.layoutId === layoutId
-  ), [activeNav, liveLayoutEditState.editing, liveLayoutEditState.layoutId, liveSelection.layout]);
+  // Layouts shared by someone else, or locked, cannot be changed
+  const canChangeLayout = (layout) => !layout.sharedWithMe && !layout.locked;
 
-  const addCamerasToLayout = useCallback(async (layoutId, cameraNames) => {
-    const cameras = getCameraNameList(cameraNames);
-    if (cameras.length === 0) return;
-
-    if (canEditSidebarLayout(layoutId)) {
-      window.dispatchEvent(new CustomEvent('oneberry:add-live-camera', {
-        detail: { cameraNames: cameras, cameraName: cameras[0], autoFit: false },
-      }));
-      return;
-    }
-
-    const previous = liveLayouts;
-    const next = {
-      layouts: liveLayouts.layouts.map((layout) => {
-        if (layout.id !== layoutId) {
-          return layout;
-        }
-        const tiles = Array.isArray(layout.tiles) ? layout.tiles : [];
-        const nextTiles = buildResponsiveLayoutTiles([
-          ...tiles,
-          ...cameras.map((camera, index) => createLayoutTile(camera, tiles.length + index)),
-        ]);
-        return {
-          ...layout,
-          cols: WORKSPACE_GRID_COLS,
-          rows: WORKSPACE_GRID_ROWS,
-          tiles: nextTiles,
-          cameras: nextTiles.map((tile) => tile.camera),
-        };
-      }),
-    };
-
-    await saveLiveLayouts(next, previous);
-  }, [canEditSidebarLayout, liveLayouts, saveLiveLayouts]);
+  // Show cameras in Live View: on the view that is open, or added to a layout.
+  // Live View opens that layout with the change unsaved, for the user to keep
+  // or discard.
+  const openCameras = useCallback((cameraNames, layoutId = '') => {
+    const names = getCameraNameList(cameraNames);
+    if (names.length === 0) return;
+    setMobileMenuOpen(false);
+    window.dispatchEvent(new CustomEvent('oneberry:open-cameras', { detail: { cameraNames: names, layoutId } }));
+  }, []);
 
   // "Add Camera" in the Live View layout menu: pick cameras for the open layout
   useEffect(() => {
     const handleOpenPicker = (event) => {
-      setOpenMenu(null);
-      setCameraContextMenu(null);
       setLayoutCameraPicker({
         layoutId: '',
         title: String(event.detail?.title || ''),
@@ -1319,7 +1354,6 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
   // "Add camera" in a sidebar layout's menu: pick cameras for that saved layout
   const openLayoutCameraPicker = useCallback((layout) => {
-    setOpenMenu(null);
     setLayoutCameraPicker({
       layoutId: layout.id,
       title: layout.name,
@@ -1335,247 +1369,126 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     const cameraNames = sidebarCameraList.map((stream) => stream.name).filter((name) => layoutCameraPicker.selected.has(name));
     setLayoutCameraPicker(null);
     if (cameraNames.length === 0) return;
-    if (layoutCameraPicker.layoutId) {
-      setExpandedLayouts((current) => ({ ...current, [layoutCameraPicker.layoutId]: true }));
-      addCamerasToLayout(layoutCameraPicker.layoutId, cameraNames);
-      return;
-    }
-    window.dispatchEvent(new CustomEvent('oneberry:add-live-camera', {
-      detail: { cameraNames, cameraName: cameraNames[0] },
-    }));
-  }, [addCamerasToLayout, layoutCameraPicker, sidebarCameraList]);
+    openCameras(cameraNames, layoutCameraPicker.layoutId);
+  }, [layoutCameraPicker, openCameras, sidebarCameraList]);
 
-  const removeCameraFromLayout = useCallback((layoutId, tile) => {
-    if (!canEditSidebarLayout(layoutId) || !tile) return;
-    window.dispatchEvent(new CustomEvent('oneberry:remove-live-layout-camera', {
-      detail: {
-        layoutId,
-        tileId: tile.id,
-        cameraName: tile.camera,
-      },
-    }));
-  }, [canEditSidebarLayout]);
-
-  const handleOpenLayout = useCallback((layoutId, event) => {
+  // A click shows the layout in a temporary tab, which the next one replaces.
+  // keep: the tab stays (double-click).
+  const handleOpenLayout = useCallback((layoutId, event, keep = false) => {
     const href = makeLiveHref({ layout: layoutId });
     if (activeNav !== 'nav-live' || typeof window === 'undefined') {
+      setMobileMenuOpen(false);
       navigateToAppPage(href, event);
       return;
     }
 
     event.preventDefault();
-    event.stopPropagation();
+    setMobileMenuOpen(false);
     window.dispatchEvent(new CustomEvent('oneberry:show-live-layout', {
-      detail: { layoutId },
+      detail: { layoutId, keep },
     }));
   }, [activeNav]);
 
-  const handleOpenLayoutCamera = useCallback((layoutId, cameraId, event) => {
-    const href = makeLiveHref({ layout: layoutId, camera: cameraId });
-    if (activeNav !== 'nav-live' || typeof window === 'undefined') {
-      navigateToAppPage(href, event);
-      return;
-    }
+  // Drag a layout onto the view to open it
+  const handleLayoutDragStart = (layout, event) => {
+    event.dataTransfer.clearData();
+    event.dataTransfer.effectAllowed = 'copy';
+    event.dataTransfer.setData('application/x-oneberry-layout', layout.id);
+    window.dispatchEvent(new CustomEvent('oneberry:layout-drag', { detail: { name: layout.name } }));
+  };
 
-    event.preventDefault();
-    event.stopPropagation();
-    window.dispatchEvent(new CustomEvent('oneberry:show-live-layout-camera', {
-      detail: { layoutId, cameraId },
-    }));
-  }, [activeNav]);
+  const handleLayoutDragEnd = () => {
+    window.dispatchEvent(new CustomEvent('oneberry:layout-drag', { detail: { name: '' } }));
+  };
 
   const handleCameraDragStart = useCallback((event) => {
     const cameraName = event.currentTarget?.dataset?.cameraId || '';
     if (!cameraName) return;
 
     suppressNextCameraClickRef.current = true;
-    const cameraNames = selectedCameraNames.has(cameraName) && selectedCameraNameList.length > 0
-      ? selectedCameraNameList
-      : [cameraName];
+    const cameraNames = selectedCameraNames.has(cameraName) ? selectedCameraNameList : [cameraName];
+    if (!selectedCameraNames.has(cameraName)) selectCameras(selectOnly(cameraName));
     // copy onto layouts, move into folders
     event.dataTransfer.effectAllowed = 'copyMove';
     event.dataTransfer.setData('text/plain', cameraNames[0]);
     event.dataTransfer.setData('application/x-oneberry-camera', cameraNames[0]);
     event.dataTransfer.setData('application/x-oneberry-cameras', JSON.stringify(cameraNames));
-    setSelectedCameraNames(new Set());
-    cameraSelectionBeforeClickRef.current = new Set();
-    setCameraContextMenu(null);
     setDraggingCameraNames(cameraNames);
-  }, [selectedCameraNameList, selectedCameraNames]);
+    // Live View shows where they can be dropped
+    window.dispatchEvent(new CustomEvent('oneberry:camera-drag', { detail: { cameraNames } }));
+  }, [selectCameras, selectedCameraNameList, selectedCameraNames]);
 
   const handleCameraDragEnd = useCallback(() => {
+    window.dispatchEvent(new CustomEvent('oneberry:camera-drag', { detail: { cameraNames: [] } }));
     setDraggingCameraNames([]);
     setDragOverFolderId('');
+    setDragOverLayoutId('');
+    setDragShowsLayouts(false);
     window.setTimeout(() => {
       suppressNextCameraClickRef.current = false;
     }, 50);
   }, []);
 
+  // Click selects, Ctrl-click adds or removes, Shift-click selects a range,
+  // double-click opens. A finger has no double-click, so a tap opens.
   const handleSourceCameraClick = useCallback((event) => {
     const cameraName = event.currentTarget?.dataset?.cameraId || '';
     if (!cameraName) return;
 
     event.preventDefault();
-    if (event.detail > 1) return;
     if (suppressNextCameraClickRef.current) return;
 
-    setCameraContextMenu(null);
-    setSelectedCameraNames((previousSelected) => {
-      cameraSelectionBeforeClickRef.current = new Set(previousSelected);
-      const nextSelected = new Set(previousSelected);
-      if (nextSelected.has(cameraName)) {
-        nextSelected.delete(cameraName);
-      } else {
-        nextSelected.add(cameraName);
-      }
-      return nextSelected;
-    });
-  }, []);
+    const { shiftKey } = event;
+    if (shiftKey || event.ctrlKey || event.metaKey) {
+      selectCameras((selection) => clickSelection(selection, cameraName, { shiftKey, order: navigableCameraNames }));
+      return;
+    }
+    // Enter on a camera arrives as a click without a mouse button (detail 0)
+    if (event.detail === 0) {
+      openCameras(selectedCameraNames.has(cameraName) ? selectedCameraNameList : [cameraName]);
+      return;
+    }
+    if (event.detail === 1) selectCameras(selectOnly(cameraName));
+    if (event.pointerType === 'touch') openCameras([cameraName]);
+  }, [navigableCameraNames, openCameras, selectCameras, selectedCameraNameList, selectedCameraNames]);
 
   const handleSourceCameraDoubleClick = useCallback((event) => {
     const cameraName = event.currentTarget?.dataset?.cameraId || '';
-    if (!cameraName) return;
+    event.preventDefault();
+    if (!cameraName || event.shiftKey || event.ctrlKey || event.metaKey || event.pointerType === 'touch') return;
+    openCameras([cameraName]);
+  }, [openCameras]);
 
-    if (activeNav !== 'nav-live' || typeof window === 'undefined') {
-      const cameraNames = [cameraName];
-      try {
-        sessionStorage.setItem(PENDING_BLANK_WORKSPACE_CAMERAS_KEY, JSON.stringify(cameraNames));
-      } catch {
-        // Storage can fail in locked-down browser contexts; the blank workspace still opens.
-      }
-      setSelectedCameraNames(new Set());
-      cameraSelectionBeforeClickRef.current = new Set();
-      setCameraContextMenu(null);
-      navigateToAppPage(makeLiveHref({ layout: 'workspace' }), event);
-      return;
-    }
-
-    const selectedBeforeClick = cameraSelectionBeforeClickRef.current;
-    const cameraNames = selectedBeforeClick.has(cameraName)
-      ? sidebarCameraList
-        .map((stream) => stream.name)
-        .filter((name) => selectedBeforeClick.has(name))
-      : selectedCameraNames.has(cameraName) && selectedCameraNameList.length > 0
-        ? selectedCameraNameList
-        : [cameraName];
-    const activationCameraNames = cameraNames.length > 0
-      ? cameraNames
-      : [cameraName];
-    if (!liveSelection.layout) {
-      event.preventDefault();
-      window.dispatchEvent(new CustomEvent('oneberry:add-live-camera', {
-        detail: { cameraNames: activationCameraNames, cameraName: activationCameraNames[0], autoFit: true },
-      }));
-      setSelectedCameraNames(new Set());
-      cameraSelectionBeforeClickRef.current = new Set();
-      setCameraContextMenu(null);
-      return;
-    }
-
-    if (canEditSidebarLayout(liveSelection.layout)) {
-      event.preventDefault();
-      window.dispatchEvent(new CustomEvent('oneberry:add-live-camera', {
-        detail: { cameraNames: activationCameraNames, cameraName: activationCameraNames[0], autoFit: false },
-      }));
-      setSelectedCameraNames(new Set());
-      cameraSelectionBeforeClickRef.current = new Set();
-      setCameraContextMenu(null);
-      return;
-    }
-
-    setSelectedCameraNames(new Set());
-    cameraSelectionBeforeClickRef.current = new Set();
-    setCameraContextMenu(null);
-    navigateToAppPage(makeLiveHref({ layout: 'none', stream: cameraName }), event);
-  }, [activeNav, canEditSidebarLayout, liveSelection.layout, selectedCameraNameList, selectedCameraNames, sidebarCameraList]);
-
+  // Arrows select the next camera (with Shift, a range), Space adds or removes
+  // one, Enter opens (as a click)
   const handleSourceCameraKeyDown = useCallback((event) => {
+    const cameraName = event.target?.dataset?.cameraId || '';
+    if (event.key === ' ' && cameraName) {
+      event.preventDefault();
+      selectCameras((selection) => clickSelection(selection, cameraName, { order: navigableCameraNames }));
+      return;
+    }
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
 
-    const cameraCount = navigableSidebarCameras.length;
-    if (cameraCount === 0) return;
-
+    const links = [...event.currentTarget.querySelectorAll('a[data-camera-id]')];
+    if (links.length === 0) return;
     event.preventDefault();
-    setCameraContextMenu(null);
-    const anchorCameraName = selectedCameraNameList[selectedCameraNameList.length - 1] || '';
-    const selectedIndex = navigableSidebarCameras.findIndex((stream) => stream.name === anchorCameraName);
+    const index = links.indexOf(event.target);
     const nextIndex = event.key === 'ArrowDown'
-      ? (selectedIndex < 0 ? 0 : Math.min(cameraCount - 1, selectedIndex + 1))
-      : (selectedIndex < 0 ? cameraCount - 1 : Math.max(0, selectedIndex - 1));
-    const nextCameraId = navigableSidebarCameras[nextIndex]?.name || '';
-    if (nextCameraId) {
-      setSelectedCameraNames(new Set([nextCameraId]));
-    }
-  }, [selectedCameraNameList, navigableSidebarCameras]);
+      ? Math.min(links.length - 1, index + 1)
+      : (index < 0 ? links.length - 1 : Math.max(0, index - 1));
+    links[nextIndex].focus();
+    const nextName = links[nextIndex].dataset.cameraId;
+    selectCameras((selection) => (event.shiftKey
+      ? clickSelection(selection, nextName, { shiftKey: true, order: navigableCameraNames })
+      : selectOnly(nextName)));
+  }, [navigableCameraNames, selectCameras]);
 
-  const handleSourceCameraContextMenu = useCallback((event) => {
-    const cameraName = event.currentTarget?.dataset?.cameraId || '';
-    if (!cameraName) return;
-
-    event.preventDefault();
-    setOpenMenu(null);
-    setSelectedCameraNames((previousSelected) => {
-      if (previousSelected.has(cameraName)) return previousSelected;
-      return new Set([cameraName]);
-    });
-    setCameraContextMenu({
-      cameraName,
-      x: event.clientX,
-      y: event.clientY,
-    });
-  }, []);
-
-  const handleAddContextCamerasToWorkspace = useCallback(() => {
-    if (!cameraContextMenu) return;
-    const cameraNames = selectedCameraNames.has(cameraContextMenu.cameraName) && selectedCameraNameList.length > 0
-      ? selectedCameraNameList
-      : [cameraContextMenu.cameraName];
-
-    window.dispatchEvent(new CustomEvent('oneberry:add-live-camera', {
-      detail: { cameraNames, cameraName: cameraNames[0], autoFit: false },
-    }));
-    setSelectedCameraNames(new Set());
-    cameraSelectionBeforeClickRef.current = new Set();
-    setCameraContextMenu(null);
-  }, [cameraContextMenu, selectedCameraNameList, selectedCameraNames]);
-
-  const handleAddContextCamerasToLayout = useCallback(async (layoutId) => {
-    if (!cameraContextMenu) return;
-    const cameraNames = selectedCameraNames.has(cameraContextMenu.cameraName) && selectedCameraNameList.length > 0
-      ? selectedCameraNameList
-      : [cameraContextMenu.cameraName];
-
-    await addCamerasToLayout(layoutId, cameraNames);
-    setSelectedCameraNames(new Set());
-    cameraSelectionBeforeClickRef.current = new Set();
-    setCameraContextMenu(null);
-  }, [addCamerasToLayout, cameraContextMenu, selectedCameraNameList, selectedCameraNames]);
-
-  const handleCreateContextLayout = useCallback(() => {
-    if (!cameraContextMenu) return;
-    const cameraNames = selectedCameraNames.has(cameraContextMenu.cameraName) && selectedCameraNameList.length > 0
-      ? selectedCameraNameList
-      : [cameraContextMenu.cameraName];
-
-    setSelectedCameraNames(new Set());
-    cameraSelectionBeforeClickRef.current = new Set();
-    setCameraContextMenu(null);
-
-    if (activeNav === 'nav-live' && typeof window !== 'undefined') {
-      navigateToAppPage(makeLiveHref({ layout: 'workspace' }));
-      window.dispatchEvent(new CustomEvent('oneberry:open-blank-live-layout', {
-        detail: { cameraNames, cameraName: cameraNames[0] },
-      }));
-      return;
-    }
-
-    try {
-      sessionStorage.setItem(PENDING_BLANK_WORKSPACE_CAMERAS_KEY, JSON.stringify(cameraNames));
-    } catch {
-      // Storage can fail in locked-down browser contexts; the blank workspace still opens.
-    }
-    navigateToAppPage(makeLiveHref({ layout: 'workspace' }));
-  }, [activeNav, cameraContextMenu, selectedCameraNameList, selectedCameraNames]);
+  // The menu acts on all selected cameras; one that is not selected becomes the selection
+  const openCameraMenu = useCallback((event, cameraName) => {
+    if (!cameraSelectionRef.current.selected.has(cameraName)) selectCameras(selectOnly(cameraName));
+    openSidebarMenu(event, 'camera', cameraName);
+  }, [openSidebarMenu, selectCameras]);
 
   const saveCameraFolders = useCallback(async (nextFolders) => {
     const previous = cameraFolders;
@@ -1602,9 +1515,8 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   }, [cameraFolders]);
 
   const startCreateFolder = useCallback(() => {
-    setOpenMenu(null);
-    setCameraContextMenu(null);
-    setCameraListCollapsed(false);
+    setCameraSearch('');
+    setSidebarView('cameras');
     setCreatingFolder(true);
   }, []);
 
@@ -1629,20 +1541,17 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     });
   }, []);
 
-  // Open the Add Camera form with this folder selected; the Streams page
-  // files the new camera into it after it is saved
-  const addNewCameraToFolder = useCallback((folder, event) => {
-    setOpenMenu(null);
+  // Open the Add Camera form with this folder selected
+  const addNewCameraToFolder = useCallback((folder) => {
     setCollapsedFolderIds((previous) => {
       const next = new Set(previous);
       next.delete(folder.id);
       return next;
     });
-    navigateToAppPage(`streams.html?add=1&folder=${encodeURIComponent(folder.id)}`, event);
+    setCameraDialogRequest({ action: 'add', folderId: folder.id });
   }, []);
 
   const openFolderCameraPicker = useCallback((folder) => {
-    setOpenMenu(null);
     setFolderPicker({ folderId: folder.id, selected: new Set(folder.cameras || []) });
   }, []);
 
@@ -1731,16 +1640,31 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     },
   } : {});
 
-  const removeCameraFromFolder = useCallback((cameraName) => {
-    setOpenMenu(null);
-    saveCameraFolders(cameraFolders.map((folder) => ({
-      ...folder,
-      cameras: (folder.cameras || []).filter((name) => name !== cameraName),
-    })));
-  }, [cameraFolders, saveCameraFolders]);
+  const startRenameFolder = (folder) => {
+    setRenamingFolderId(folder.id);
+    setRenameFolderName(folder.name);
+  };
+
+  const cancelRenameFolder = () => {
+    setRenamingFolderId('');
+    setRenameFolderName('');
+  };
+
+  const handleRenameFolder = async (event) => {
+    event.preventDefault();
+    const name = renameFolderName.trim();
+    const folder = cameraFolders.find((item) => item.id === renamingFolderId);
+    if (!name || !folder) return;
+    if (cameraFolders.some((item) => item.id !== folder.id && item.name.toLowerCase() === name.toLowerCase())) {
+      showStatusMessage(`A folder named "${name}" already exists`, 'error', 5000);
+      return;
+    }
+    cancelRenameFolder();
+    if (name === folder.name) return;
+    await saveCameraFolders(cameraFolders.map((item) => (item.id === folder.id ? { ...item, name } : item)));
+  };
 
   const requestDeleteFolder = useCallback((folder) => {
-    setOpenMenu(null);
     if (folder.streams.length > 0) {
       showStatusMessage(`"${folder.name}" still has cameras. Remove them from the folder first.`, 'error', 5000);
       return;
@@ -1753,37 +1677,15 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     saveCameraFolders(cameraFolders.filter((item) => item.id !== folder.id));
   }, [cameraFolders, saveCameraFolders]);
 
-  // Sidebar camera ⋮ menu: Edit and Delete hand off to the Streams page,
-  // which opens its existing edit form or delete confirmation.
-  const toggleCameraMenu = useCallback((cameraName) => {
-    setCameraContextMenu(null);
-    setOpenMenu((current) => (current === `camera:${cameraName}` ? null : `camera:${cameraName}`));
+  // The dialogs open over Live View, which keeps playing
+  const editCameraFromSidebar = useCallback((cameraName) => {
+    setMobileMenuOpen(false);
+    setCameraDialogRequest({ action: 'edit', cameraName });
   }, []);
 
-  const editCameraFromSidebar = useCallback((cameraName, event) => {
-    setOpenMenu(null);
-    navigateToAppPage(`streams.html?edit=${encodeURIComponent(cameraName)}`, event);
-  }, []);
-
-  const deleteCameraFromSidebar = useCallback((cameraName, event) => {
-    setOpenMenu(null);
-    navigateToAppPage(`streams.html?delete=${encodeURIComponent(cameraName)}`, event);
-  }, []);
-
-  const openDiscoveredCameraInStreams = useCallback((event, device) => {
-    if (!device?.ip_address) return;
-
-    try {
-      sessionStorage.setItem(DISCOVERY_CAMERA_HANDOFF_KEY, JSON.stringify({
-        ip_address: device.ip_address,
-        device,
-        requested_at: Date.now(),
-      }));
-    } catch (error) {
-      // Storage can fail in locked-down browser contexts; the query string still carries the IP.
-    }
-
-    navigateToAppPage(`streams.html?discover=1&camera=${encodeURIComponent(device.ip_address)}`, event);
+  const deleteCameraFromSidebar = useCallback((cameraName) => {
+    setMobileMenuOpen(false);
+    setCameraDialogRequest({ action: 'delete', cameraName });
   }, []);
 
   const renderSidebarCameraRow = (stream, inFolder) => {
@@ -1796,20 +1698,15 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         cameraName={stream.name}
         statusKind={statusKind}
         statusLabel={t(`sidebar.status.${statusKind}`)}
-        isActive={activeNav === 'nav-live' && liveSelection.stream === stream.name}
         isSelected={selectedCameraNames.has(stream.name)}
+        isOnScreen={liveCameras.cameraNames.has(stream.name)}
         onCameraClick={handleSourceCameraClick}
         onCameraDoubleClick={handleSourceCameraDoubleClick}
         onCameraDragStart={handleCameraDragStart}
         onCameraDragEnd={handleCameraDragEnd}
-        onCameraContextMenu={handleSourceCameraContextMenu}
-        canManage={canManageSidebarCameras}
-        menuOpen={openMenu === `camera:${stream.name}`}
-        onMenuToggle={toggleCameraMenu}
-        onEdit={editCameraFromSidebar}
-        onDelete={deleteCameraFromSidebar}
+        menuOpen={sidebarMenu?.key === `camera:${stream.name}`}
+        onOpenMenu={openCameraMenu}
         inFolder={inFolder}
-        onRemoveFromFolder={removeCameraFromFolder}
         matchHint={isSearchingCameras ? (cameraSearchMatches.get(stream.name)?.hint || '') : ''}
       />
     );
@@ -1817,72 +1714,45 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
   const renderCameraFolder = (folder) => {
     const expanded = !isCameraFolderCollapsed(folder.id);
-    const menuKey = `folder:${folder.id}`;
+    const menuOpen = sidebarMenu?.key === `folder:${folder.id}`;
     const isEmpty = folder.streams.length === 0;
     return (
       <Fragment key={`folder-${folder.id}`}>
         <li
-          className={`sidebar-camera-folder ${openMenu === menuKey ? 'is-menu-open' : ''} ${dragOverFolderId === folder.id ? 'is-drop-target' : ''}`}
+          className={`sidebar-camera-folder ${menuOpen ? 'is-menu-open' : ''} ${dragOverFolderId === folder.id ? 'is-drop-target' : ''}`}
           role="presentation"
           data-folder-id={folder.id}
           {...folderDropProps(folder.id)}
+          onContextMenu={canManageSidebarCameras ? (event) => openSidebarMenu(event, 'folder', folder.id) : undefined}
         >
-          <button
-            type="button"
-            className="sidebar-camera-folder-toggle"
-            aria-expanded={expanded}
-            onClick={() => toggleFolderCollapsed(folder.id)}
-            title={folder.name}
-          >
-            <span className="sidebar-camera-folder-chevron" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 6l6 6-6 6" />
-              </svg>
-            </span>
-            <TreeIcon type="folder" />
-            <span className="sidebar-camera-name">{folder.name}</span>
-            <span className="sidebar-tree-count">{folder.streams.length}</span>
-          </button>
-          {canManageSidebarCameras && (
-            <div className="sidebar-layout-menu-wrap sidebar-camera-menu-wrap" onClick={(event) => event.stopPropagation()}>
-              <button
-                type="button"
-                className="sidebar-kebab-button"
-                aria-label={`Open ${folder.name} folder menu`}
-                aria-haspopup="menu"
-                aria-expanded={openMenu === menuKey}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setCameraContextMenu(null);
-                  setOpenMenu((current) => (current === menuKey ? null : menuKey));
-                }}
-              >
-                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <circle cx="8" cy="3.25" r="1.2" />
-                  <circle cx="8" cy="8" r="1.2" />
-                  <circle cx="8" cy="12.75" r="1.2" />
+          {renamingFolderId === folder.id ? (
+            <NameForm
+              inRow
+              label="Folder name"
+              value={renameFolderName}
+              onChange={setRenameFolderName}
+              onSubmit={handleRenameFolder}
+              onCancel={cancelRenameFolder}
+            />
+          ) : (
+            <button
+              type="button"
+              className="sidebar-camera-folder-toggle"
+              aria-expanded={expanded}
+              onClick={() => toggleFolderCollapsed(folder.id)}
+              title={folder.name}
+            >
+              <span className="sidebar-camera-folder-chevron" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 6l6 6-6 6" />
                 </svg>
-              </button>
-              {openMenu === menuKey && (
-                <div className="sidebar-layout-menu" role="menu">
-                  {isAdmin && !demoMode && (
-                    <button type="button" role="menuitem" onClick={(event) => addNewCameraToFolder(folder, event)}>Add new camera</button>
-                  )}
-                  <button type="button" role="menuitem" onClick={() => openFolderCameraPicker(folder)}>Move cameras here</button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="is-danger"
-                    disabled={!isEmpty}
-                    title={isEmpty ? '' : 'Remove the cameras from this folder before deleting it'}
-                    onClick={() => requestDeleteFolder(folder)}
-                  >
-                    Delete folder
-                  </button>
-                  {!isEmpty && <div className="sidebar-layout-menu-hint">Only empty folders can be deleted</div>}
-                </div>
-              )}
-            </div>
+              </span>
+              <span className="sidebar-camera-name">{folder.name}</span>
+              <span className="sidebar-tree-count">{folder.streams.length}</span>
+            </button>
+          )}
+          {canManageSidebarCameras && renamingFolderId !== folder.id && (
+            <RowMenuButton label={`Open ${folder.name} folder menu`} isOpen={menuOpen} onOpen={(event) => openSidebarMenu(event, 'folder', folder.id)} />
           )}
         </li>
         {expanded && folder.streams.map((stream) => renderSidebarCameraRow(stream, true))}
@@ -1895,23 +1765,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
   const renderCameraList = () => {
     const createFolderForm = creatingFolder && (
-      <form className="sidebar-layout-inline-form" onSubmit={handleCreateFolder}>
-        <input
-          type="text"
-          value={newFolderName}
-          autoFocus
-          maxLength="96"
-          placeholder="Folder name"
-          onInput={(event) => setNewFolderName(event.currentTarget.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              setCreatingFolder(false);
-              setNewFolderName('');
-            }
-          }}
-        />
-        <button type="submit" disabled={!newFolderName.trim()}>Save</button>
-      </form>
+      <NameForm label="Folder name" value={newFolderName} onChange={setNewFolderName} onSubmit={handleCreateFolder} onCancel={closeNameForms} />
     );
 
     if (sidebarCameraList.length === 0 && allCameraFolders.length === 0) {
@@ -1923,68 +1777,14 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       );
     }
 
-    const searchBox = (
-      <div className="sidebar-camera-search" role="search">
-        <svg className="sidebar-camera-search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
-          <circle cx="7" cy="7" r="4.5" strokeWidth="1.5" />
-          <path d="M10.5 10.5L14 14" strokeWidth="1.5" strokeLinecap="round" />
-        </svg>
-        <input
-          type="search"
-          value={cameraSearch}
-          placeholder="Search name, IP or RTSP"
-          aria-label="Search cameras by name, IP address or RTSP link"
-          data-testid="sidebar-camera-search"
-          autoComplete="off"
-          spellCheck={false}
-          onInput={(event) => setCameraSearch(event.currentTarget.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.preventDefault();
-              setCameraSearch('');
-              event.currentTarget.blur();
-            } else if (event.key === 'ArrowDown') {
-              // Down arrow moves into the list of results
-              event.preventDefault();
-              event.currentTarget.closest('#sidebar-camera-list-panel')?.querySelector('.sidebar-live-camera-list')?.focus();
-            }
-          }}
-        />
-        {cameraSearch && (
-          <button
-            type="button"
-            className="sidebar-camera-search-clear"
-            aria-label="Clear search"
-            title="Clear search"
-            onClick={() => setCameraSearch('')}
-          >
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
-              <path strokeLinecap="round" strokeWidth="1.6" d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-            </svg>
-          </button>
-        )}
-      </div>
-    );
-
-    if (isSearchingCameras && visibleCameraCount === 0) {
-      return (
-        <>
-          {searchBox}
-          <div className="sidebar-building-empty" data-testid="sidebar-camera-search-empty">
-            No cameras match "{cameraSearch.trim()}"
-          </div>
-        </>
-      );
-    }
-
     return (
       <>
-        {searchBox}
         {createFolderForm}
         <ul
           className="sidebar-camera-tree sidebar-live-camera-list"
           role="listbox"
           aria-label="Camera list"
+          aria-multiselectable="true"
           tabIndex={0}
           onKeyDown={handleSourceCameraKeyDown}
         >
@@ -2005,6 +1805,11 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     );
   };
 
+  const addFoundCamera = (device) => {
+    setMobileMenuOpen(false);
+    setCameraDialogRequest({ action: 'add', view: 'manual', host: device.ip_address });
+  };
+
   const renderFoundCameras = () => {
     const foundCount = sidebarDiscoveredCameraList.length;
     if (foundCount === 0 && !isDiscoveringCameras) {
@@ -2015,22 +1820,21 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       <div className="sidebar-found-cameras">
         <button
           type="button"
-          className="sidebar-section-toggle sidebar-found-cameras-toggle"
+          className="sidebar-found-cameras-toggle"
           aria-expanded={foundCamerasExpanded}
           aria-controls="sidebar-found-cameras-panel"
           onClick={() => setFoundCamerasExpanded((expanded) => !expanded)}
           title="Cameras found on the network that are not added yet. Click one to add it."
         >
-          <span className="sidebar-camera-status is-warning" aria-hidden="true"></span>
-          <span className="sidebar-section-label">
-            {isDiscoveringCameras && foundCount === 0 ? 'Scanning for cameras…' : 'Found cameras'}
-          </span>
-          {foundCount > 0 && <span className="sidebar-tree-count">{foundCount}</span>}
-          <span className="sidebar-tree-toggle" aria-hidden="true">
+          <span className="sidebar-camera-folder-chevron" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 6l6 6-6 6" />
             </svg>
           </span>
+          <span className="sidebar-camera-name">
+            {isDiscoveringCameras && foundCount === 0 ? 'Scanning for cameras…' : 'Found cameras'}
+          </span>
+          {foundCount > 0 && <span className="sidebar-tree-count">{foundCount}</span>}
         </button>
         {foundCamerasExpanded && foundCount > 0 && (
           <ul
@@ -2041,54 +1845,24 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           {sidebarDiscoveredCameraList.map((device) => (
             <li
               key={`discovered-${device.ip_address}`}
-              className={`sidebar-camera-node ${openMenu === `discovered:${device.ip_address}` ? 'is-menu-open' : ''}`}
+              className={`sidebar-camera-node ${sidebarMenu?.key === `found:${device.ip_address}` ? 'is-menu-open' : ''}`}
+              onContextMenu={(event) => openSidebarMenu(event, 'found', device.ip_address)}
             >
-              <a
-                href={`streams.html?discover=1&camera=${encodeURIComponent(device.ip_address)}`}
+              <button
+                type="button"
                 className="sidebar-camera-link sidebar-network-camera-link"
                 title={`${device.ip_address}${hasKnownModel(device) ? ` - ${[device.manufacturer, device.model].filter(isKnownValue).join(' ')}` : ''} - Found on the network. Click to add.`}
-                onClick={(event) => openDiscoveredCameraInStreams(event, device)}
+                onClick={() => addFoundCamera(device)}
               >
                 <span className="sidebar-camera-status is-warning" aria-hidden="true"></span>
-                <TreeIcon type="camera" />
                 <span className="sidebar-camera-name">{device.name || device.ip_address}</span>
                 {hasKnownModel(device) && <span className="sidebar-camera-auth-badge">{device.model}</span>}
-              </a>
-              <div className="sidebar-layout-menu-wrap sidebar-camera-menu-wrap" onClick={(event) => event.stopPropagation()}>
-                <button
-                  type="button"
-                  className="sidebar-kebab-button"
-                  aria-label={`Open ${device.name || device.ip_address} menu`}
-                  aria-haspopup="menu"
-                  aria-expanded={openMenu === `discovered:${device.ip_address}`}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    setCameraContextMenu(null);
-                    setOpenMenu((current) => (current === `discovered:${device.ip_address}` ? null : `discovered:${device.ip_address}`));
-                  }}
-                >
-                  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                    <circle cx="8" cy="3.25" r="1.2" />
-                    <circle cx="8" cy="8" r="1.2" />
-                    <circle cx="8" cy="12.75" r="1.2" />
-                  </svg>
-                </button>
-                {openMenu === `discovered:${device.ip_address}` && (
-                  <div className="sidebar-layout-menu" role="menu">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="is-danger"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        setDiscoveredDeviceToRemove(device);
-                      }}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                )}
-              </div>
+              </button>
+              <RowMenuButton
+                label={`Open ${device.name || device.ip_address} menu`}
+                isOpen={sidebarMenu?.key === `found:${device.ip_address}`}
+                onOpen={(event) => openSidebarMenu(event, 'found', device.ip_address)}
+              />
             </li>
           ))}
           </ul>
@@ -2097,363 +1871,406 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     );
   };
 
-  const renderCameraListSection = () => (
-    <div className={`sidebar-camera-list-section ${cameraListCollapsed ? 'is-collapsed' : ''}`}>
-      <div className="sidebar-camera-list-heading">
-        <button
-          type="button"
-          className="sidebar-section-heading sidebar-section-toggle"
-          aria-expanded={!cameraListCollapsed}
-          aria-controls="sidebar-camera-list-panel"
-          onClick={() => setCameraListCollapsed((collapsed) => !collapsed)}
-        >
-          <span className="sidebar-section-label">Camera List</span>
-          <span className="sidebar-tree-count" data-testid="sidebar-camera-count">
-            {isSearchingCameras ? `${visibleCameraCount}/${sidebarCameraList.length}` : sidebarCameraList.length}
-          </span>
-          <span className="sidebar-tree-toggle" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 6l6 6-6 6" />
-            </svg>
-          </span>
-        </button>
-        {canManageSidebarCameras && (
-          <div className="sidebar-layout-menu-wrap" onClick={(event) => event.stopPropagation()}>
-            <button
-              type="button"
-              className="sidebar-kebab-button"
-              aria-label="Open camera list menu"
-              aria-haspopup="menu"
-              aria-expanded={openMenu === 'camera-list'}
-              onClick={(event) => {
-                event.stopPropagation();
-                setCameraContextMenu(null);
-                setOpenMenu((current) => (current === 'camera-list' ? null : 'camera-list'));
-              }}
-            >
-              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                <circle cx="8" cy="3.25" r="1.2" />
-                <circle cx="8" cy="8" r="1.2" />
-                <circle cx="8" cy="12.75" r="1.2" />
-              </svg>
-            </button>
-            {openMenu === 'camera-list' && (
-              <div className="sidebar-layout-menu" role="menu">
-                <button type="button" role="menuitem" onClick={startCreateFolder}>Create folder</button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-      {!cameraListCollapsed && (
-        <div id="sidebar-camera-list-panel">
-          {renderCameraList()}
-          {renderFoundCameras()}
-        </div>
-      )}
-    </div>
+  // Layouts whose name has every word of the search
+  const layoutMatches = isSearchingCameras
+    ? liveLayouts.layouts.filter((layout) => cameraSearchTerms.every((term) => layout.name.toLowerCase().includes(term)))
+    : liveLayouts.layouts;
+
+  const shownView = dragShowsLayouts ? 'layouts' : sidebarView;
+
+  const renderViewButton = (view, label, count) => (
+    <button
+      type="button"
+      className="sidebar-view-button"
+      aria-pressed={shownView === view}
+      aria-controls={view === 'cameras' ? 'sidebar-camera-list-panel' : 'sidebar-layouts-panel'}
+      onClick={() => {
+        setSidebarView(view);
+        setCameraSearch('');
+        closeNameForms();
+      }}
+      onDragOver={(event) => {
+        // Dragging cameras over Layouts shows the layouts to drop them on
+        if (!Array.from(event.dataTransfer.types || []).includes('application/x-oneberry-camera')) return;
+        setDragShowsLayouts(view === 'layouts' && !isSearchingCameras);
+      }}
+    >
+      <span>{label}</span>
+      <span className="sidebar-view-count" data-testid={view === 'cameras' ? 'sidebar-camera-count' : 'sidebar-layout-count'}>{count}</span>
+    </button>
   );
 
-  const renderCameraContextMenu = () => {
-    if (!cameraContextMenu) return null;
-
-    const cameraNames = selectedCameraNames.has(cameraContextMenu.cameraName) && selectedCameraNameList.length > 0
-      ? selectedCameraNameList
-      : [cameraContextMenu.cameraName];
-    const canAddToCurrentWorkspace = activeNav === 'nav-live';
-    const hasSavedLayouts = liveLayouts.layouts.length > 0;
-
+  const renderAddButton = () => {
+    if (sidebarView === 'layouts') {
+      return (
+        <button
+          type="button"
+          className="sidebar-add-button"
+          data-testid="sidebar-create-layout"
+          aria-label="Create new layout"
+          title="Create new layout"
+          onClick={startCreateLayout}
+        >
+          <PlusIcon />
+        </button>
+      );
+    }
+    if (!canManageSidebarCameras) return null;
     return (
-      <div
-        className="sidebar-camera-context-menu"
-        role="menu"
-        style={{ left: `${cameraContextMenu.x}px`, top: `${cameraContextMenu.y}px` }}
-        onClick={(event) => event.stopPropagation()}
-        onContextMenu={(event) => event.preventDefault()}
+      <button
+        type="button"
+        className="sidebar-add-button"
+        aria-label="Add camera or folder"
+        title="Add camera or folder"
+        aria-haspopup="menu"
+        aria-expanded={sidebarMenu?.key === 'add:'}
+        onClick={(event) => openSidebarMenu(event, 'add')}
       >
-        <div className="sidebar-camera-context-title">
-          {cameraNames.length === 1 ? cameraNames[0] : `${cameraNames.length} cameras selected`}
-        </div>
-        <div className="sidebar-camera-context-group" aria-label="Add to layout">
-          <div className="sidebar-camera-context-label">Add to layout</div>
-          <button type="button" role="menuitem" onClick={handleCreateContextLayout}>
-            New layout
-          </button>
-          {canAddToCurrentWorkspace && (
-            <button type="button" role="menuitem" onClick={handleAddContextCamerasToWorkspace}>
-              Blank layout
-            </button>
-          )}
-          {hasSavedLayouts && liveLayouts.layouts.map((layout) => (
-            <button
-              type="button"
-              role="menuitem"
-              key={layout.id}
-              onClick={() => handleAddContextCamerasToLayout(layout.id)}
-            >
-              {layout.name}
-            </button>
-          ))}
-        </div>
-      </div>
+        <PlusIcon />
+      </button>
     );
   };
 
-  const renderLayoutMenu = (layout) => {
-    return (
-      <div className="sidebar-layout-menu-wrap" onClick={(event) => event.stopPropagation()}>
+  const renderSearch = () => (
+    <div className="sidebar-camera-search" role="search">
+      <input
+        type="search"
+        value={cameraSearch}
+        placeholder="Search cameras and layouts"
+        aria-label="Search cameras and layouts"
+        title="Cameras are found by name, tag, IP address or RTSP link"
+        data-testid="sidebar-camera-search"
+        autoComplete="off"
+        spellCheck={false}
+        onInput={(event) => setCameraSearch(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            setCameraSearch('');
+            event.currentTarget.blur();
+          } else if (event.key === 'ArrowDown') {
+            // Down arrow moves into the list of results
+            event.preventDefault();
+            event.currentTarget.closest('.sidebar-panel')?.querySelector('a[data-camera-id], .sidebar-layout-title')?.focus();
+          }
+        }}
+      />
+      {cameraSearch && (
         <button
           type="button"
-          className="sidebar-kebab-button"
-          aria-label={layout ? `Open ${layout.name} layout menu` : 'Open layouts menu'}
-          aria-expanded={openMenu === (layout ? `layout:${layout.id}` : 'layouts')}
-          onClick={(event) => {
-            event.stopPropagation();
-            setOpenMenu((current) => {
-              const key = layout ? `layout:${layout.id}` : 'layouts';
-              return current === key ? null : key;
-            });
-          }}
+          className="sidebar-camera-search-clear"
+          aria-label="Clear search"
+          title="Clear search"
+          onClick={() => setCameraSearch('')}
         >
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <circle cx="8" cy="3.25" r="1.2" />
-            <circle cx="8" cy="8" r="1.2" />
-            <circle cx="8" cy="12.75" r="1.2" />
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+            <path strokeLinecap="round" strokeWidth="1.6" d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
           </svg>
         </button>
-        {openMenu === (layout ? `layout:${layout.id}` : 'layouts') && (
-          <div className="sidebar-layout-menu" role="menu">
-            {layout ? (
-              <>
-                <button type="button" role="menuitem" data-testid="layout-menu-add-camera" onClick={() => openLayoutCameraPicker(layout)}>Add camera</button>
-                <button type="button" role="menuitem" onClick={() => startRenameLayout(layout)}>Rename</button>
-                <button type="button" role="menuitem" onClick={() => deleteLayout(layout.id)}>Delete</button>
-              </>
-            ) : (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={startCreateLayout}
-              >
-                Create Layout
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
-  const renderLayouts = () => (
-    <div className="sidebar-layouts-section">
-      <div className="sidebar-section-heading">
-        <span className="sidebar-section-label">Layouts</span>
-        {renderLayoutMenu(null)}
-      </div>
-      {liveLayouts.layouts.length > 0 ? (
-        // With saved layouts the list below is the way in; offer a new one instead of the blank one
-        !creatingLayout && (
-          <button
-            type="button"
-            className="sidebar-blank-layout-button"
-            data-testid="sidebar-create-layout"
-            onClick={startCreateLayout}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="M8 3v10M3 8h10" />
-            </svg>
-            <span>Create new layout</span>
-          </button>
-        )
-      ) : (
-        <a
-          href={makeLiveHref({ layout: 'workspace' })}
-          className={`sidebar-blank-layout-button ${activeNav === 'nav-live' && !liveSelection.layout && !liveSelection.stream ? 'is-active' : ''}`}
-          onClick={(event) => navigateToAppPage(makeLiveHref({ layout: 'workspace' }), event)}
-        >
-          <TreeIcon type="area" />
-          <span>Blank layout</span>
-        </a>
-      )}
-      {creatingLayout && (
-        <form className="sidebar-layout-inline-form" onSubmit={handleCreateLayout}>
-          <input
-            type="text"
-            value={newLayoutName}
-            autoFocus
-            maxLength="96"
-            placeholder="Layout name"
-            onInput={(event) => setNewLayoutName(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                setCreatingLayout(false);
-                setNewLayoutName('');
-              }
-            }}
-          />
-          <button type="submit" disabled={!newLayoutName.trim()}>Save</button>
-        </form>
-      )}
-      {liveLayouts.layouts.length === 0 && !creatingLayout ? (
-        <div className="sidebar-building-empty">No layouts</div>
-      ) : (
-        <ul className="sidebar-layout-tree">
-          {liveLayouts.layouts.map((layout) => {
-            const expanded = expandedLayouts[layout.id] !== false;
-            const layoutEditable = canEditSidebarLayout(layout.id);
-            const isDropTarget = layoutEditable && dragOverLayoutId === layout.id;
-
-            return (
-              <li
-                key={layout.id}
-                className={`sidebar-layout-node ${isDropTarget ? 'is-drop-target' : ''}`}
-                onDragOver={(event) => {
-                  if (!layoutEditable) return;
-                  const types = Array.from(event.dataTransfer.types || []);
-                  if (!types.includes('application/x-oneberry-camera')) return;
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = 'copy';
-                  setDragOverLayoutId(layout.id);
-                }}
-                onDragLeave={() => setDragOverLayoutId('')}
-                onDrop={(event) => {
-                  if (!layoutEditable) return;
-                  const types = Array.from(event.dataTransfer.types || []);
-                  if (!types.includes('application/x-oneberry-camera')) return;
-                  event.preventDefault();
-                  let cameraNames = [];
-                  if (types.includes('application/x-oneberry-cameras')) {
-                    try {
-                      cameraNames = getCameraNameList(JSON.parse(event.dataTransfer.getData('application/x-oneberry-cameras')));
-                    } catch (error) {
-                      cameraNames = [];
-                    }
-                  }
-                  const cameraName = event.dataTransfer.getData('application/x-oneberry-camera') || event.dataTransfer.getData('text/plain');
-                  setDragOverLayoutId('');
-                  addCamerasToLayout(layout.id, cameraNames.length > 0 ? cameraNames : [cameraName]);
-                  setSelectedCameraNames(new Set());
-                  cameraSelectionBeforeClickRef.current = new Set();
-                  setCameraContextMenu(null);
-                }}
-              >
-                <div className="sidebar-layout-row">
-                  <button
-                    type="button"
-                    className="sidebar-tree-toggle"
-                    onClick={() => toggleLayoutNode(layout.id)}
-                    aria-label={expanded ? `Collapse ${layout.name}` : `Expand ${layout.name}`}
-                    aria-expanded={expanded}
-                  >
-                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={expanded ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4'} />
-                    </svg>
-                  </button>
-                  {renamingLayoutId === layout.id ? (
-                    <form className="sidebar-layout-rename-form" onSubmit={handleRenameLayout}>
-                      <input
-                        type="text"
-                        value={renameLayoutName}
-                        autoFocus
-                        maxLength="96"
-                        onInput={(event) => setRenameLayoutName(event.currentTarget.value)}
-                        onBlur={handleRenameLayout}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Escape') {
-                            setRenamingLayoutId('');
-                            setRenameLayoutName('');
-                          }
-                        }}
-                      />
-                    </form>
-                  ) : (
-                    <a
-                      href={makeLiveHref({ layout: layout.id })}
-                      className={`sidebar-layout-title no-underline ${activeNav === 'nav-live' && liveSelection.layout === layout.id ? 'is-active' : ''}`}
-                      title={layout.name}
-                      aria-current={activeNav === 'nav-live' && liveSelection.layout === layout.id ? 'page' : undefined}
-                      onClick={(event) => handleOpenLayout(layout.id, event)}
-                    >
-                      <TreeIcon type="area" />
-                      <span className="sidebar-tree-label">{layout.name}</span>
-                      <span className="sidebar-tree-count">{layout.tiles.length}</span>
-                    </a>
-                  )}
-                  {renderLayoutMenu(layout)}
-                </div>
-                {expanded && (
-                  <ul className="sidebar-layout-camera-tree">
-                    {layout.tiles.map((tile, index) => {
-                      const cameraName = tile.camera;
-                      const stream = streamByName.get(cameraName);
-                      const statusKind = stream ? getStreamStatusKind(stream) : 'offline';
-                      const cameraHref = makeLiveHref({ layout: layout.id, camera: cameraName });
-                      const cameraActive = activeNav === 'nav-live' && liveSelection.layout === layout.id && liveSelection.camera === cameraName;
-                      return (
-                        <li key={`${tile.id}-${index}`} className={`sidebar-layout-camera-node ${cameraActive ? 'is-active' : ''}`}>
-                          <a
-                            href={cameraHref}
-                            className={`sidebar-camera-link sidebar-layout-camera-link ${cameraActive ? 'is-active' : ''}`}
-                            title={`${cameraName}${stream ? ` - ${t(`sidebar.status.${statusKind}`)}` : ''}`}
-                            aria-current={cameraActive ? 'page' : undefined}
-                            onClick={(event) => handleOpenLayoutCamera(layout.id, cameraName, event)}
-                          >
-                            <span className={`sidebar-camera-status is-${statusKind}`} aria-hidden="true"></span>
-                            <TreeIcon type="camera" />
-                            <span className="sidebar-camera-name">{cameraName}</span>
-                          </a>
-                          {layoutEditable && (
-                            <button
-                              type="button"
-                              className="sidebar-layout-camera-remove"
-                              aria-label={`Remove ${cameraName} from ${layout.name}`}
-                              title={`Remove ${cameraName}`}
-                              onClick={() => removeCameraFromLayout(layout.id, tile)}
-                            >
-                              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
-                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4l8 8M12 4l-8 8" />
-                              </svg>
-                            </button>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </li>
-            );
-          })}
-        </ul>
       )}
     </div>
   );
+
+  // Cameras | Layouts, one search over both, and the list
+  const renderPanel = () => {
+    const searchText = cameraSearch.trim();
+    const showCameras = isSearchingCameras ? visibleCameraCount > 0 : shownView === 'cameras';
+    const showLayouts = isSearchingCameras ? layoutMatches.length > 0 : shownView === 'layouts';
+    const camerasPart = (
+      // Browsers end a drag when the dragged row is hidden, so while the layouts
+      // take its place the list is only moved out of sight
+      <div
+        key="cameras"
+        id="sidebar-camera-list-panel"
+        className={dragShowsLayouts ? 'is-out-of-sight' : ''}
+        hidden={!dragShowsLayouts && !showCameras}
+      >
+        {isSearchingCameras && <div className="sidebar-result-heading">Cameras</div>}
+        {(showCameras || dragShowsLayouts) && renderCameraList()}
+        {!isSearchingCameras && renderFoundCameras()}
+      </div>
+    );
+    const layoutsPart = (showLayouts || dragShowsLayouts) && (
+      <div key="layouts" id="sidebar-layouts-panel">
+        {isSearchingCameras && !dragShowsLayouts && <div className="sidebar-result-heading">Layouts</div>}
+        {renderLayouts()}
+      </div>
+    );
+    return (
+      <section className="sidebar-panel" aria-label="Cameras and layouts">
+        <div className="sidebar-panel-head">
+          <div className="sidebar-view-switch" role="group" aria-label="Show cameras or layouts">
+            {renderViewButton('cameras', 'Cameras', isSearchingCameras ? visibleCameraCount : sidebarCameraList.length)}
+            {renderViewButton('layouts', 'Layouts', layoutMatches.length)}
+          </div>
+          <div className="sidebar-search-row">
+            {renderSearch()}
+            {renderAddButton()}
+          </div>
+        </div>
+        <div
+          className="sidebar-panel-list"
+          onContextMenu={(event) => {
+            // Empty space: what the + button offers
+            if (event.target.closest('.sidebar-layout-camera')) event.preventDefault();
+            else if (sidebarView === 'layouts') openSidebarMenu(event, 'new-layout');
+            else if (canManageSidebarCameras) openSidebarMenu(event, 'add');
+          }}
+        >
+          {isSearchingCameras && !showCameras && !showLayouts && (
+            <div className="sidebar-building-empty" data-testid="sidebar-camera-search-empty">
+              Nothing matches "{searchText}"
+            </div>
+          )}
+          {sidebarView === 'layouts' ? [layoutsPart, camerasPart] : [camerasPart, layoutsPart]}
+        </div>
+        {selectedCameraNames.size > 1 && (
+          <div className="sidebar-selection-bar" data-testid="sidebar-selection-bar">
+            <div className="sidebar-selection-head">
+              <span>{selectedCameraNames.size} cameras selected</span>
+              <button type="button" onClick={() => selectCameras(EMPTY_SELECTION)}>Clear</button>
+            </div>
+            <button type="button" className="sidebar-selection-open" onClick={() => openCameras(selectedCameraNameList)}>
+              Show together
+            </button>
+            <p>Or drag them onto the view, or onto Layouts.</p>
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  // What the open menu offers: { title, items, hint }, or null when its
+  // camera, folder or layout is gone
+  const getSidebarMenu = () => {
+    const { type, id } = sidebarMenu;
+    if (type === 'camera') {
+      if (!streamByName.has(id)) return null;
+      const names = selectedCameraNames.has(id) ? selectedCameraNameList : [id];
+      const isSingle = names.length === 1;
+      const layoutChoices = liveLayouts.layouts.filter(canChangeLayout);
+      return {
+        title: isSingle ? names[0] : `${names.length} cameras selected`,
+        items: [
+          { label: isSingle ? 'Show' : 'Show together', onSelect: () => openCameras(names) },
+          layoutChoices.length > 0 && {
+            label: 'Add to layout',
+            items: layoutChoices.map((layout) => ({ key: layout.id, label: layout.name, onSelect: () => openCameras(names, layout.id) })),
+          },
+          canManageSidebarCameras && isSingle && { label: 'Edit', onSelect: () => editCameraFromSidebar(names[0]) },
+          canManageSidebarCameras && names.some((name) => camerasInFolders.has(name)) && {
+            label: 'Remove from folder',
+            onSelect: () => moveCamerasToFolder(null, names),
+          },
+          canManageSidebarCameras && isSingle && { label: 'Delete', danger: true, onSelect: () => deleteCameraFromSidebar(names[0]) },
+        ],
+      };
+    }
+    if (type === 'folder') {
+      const folder = allCameraFolders.find((item) => item.id === id);
+      if (!folder) return null;
+      const isEmpty = folder.streams.length === 0;
+      return {
+        title: folder.name,
+        items: [
+          isAdmin && { label: 'Add new camera', onSelect: () => addNewCameraToFolder(folder) },
+          { label: 'Move cameras here', onSelect: () => openFolderCameraPicker(folder) },
+          { label: 'Rename', onSelect: () => startRenameFolder(folder) },
+          { label: 'Delete folder', danger: true, disabled: !isEmpty, onSelect: () => requestDeleteFolder(folder) },
+        ],
+        hint: isEmpty ? '' : 'Only empty folders can be deleted',
+      };
+    }
+    if (type === 'layout') {
+      const layout = liveLayouts.layouts.find((item) => item.id === id);
+      if (!layout) return null;
+      const canChange = canChangeLayout(layout);
+      return {
+        title: layout.name,
+        items: [
+          { label: 'Open', onSelect: (event) => handleOpenLayout(layout.id, event, true) },
+          canChange && { label: 'Add camera', testId: 'layout-menu-add-camera', onSelect: () => openLayoutCameraPicker(layout) },
+          canChange && { label: 'Rename', onSelect: () => startRenameLayout(layout) },
+          canChange && { label: 'Delete', danger: true, onSelect: () => setLayoutToDelete(layout) },
+        ],
+        hint: canChange ? '' : (layout.sharedWithMe ? 'Shared with you, to watch only' : 'Locked. Open and unlock it to change it.'),
+      };
+    }
+    if (type === 'found') {
+      const device = sidebarDiscoveredCameraList.find((item) => item.ip_address === id);
+      return device ? {
+        title: device.name || device.ip_address,
+        items: [
+          { label: 'Add', onSelect: () => addFoundCamera(device) },
+          { label: 'Remove from list', danger: true, onSelect: () => setDiscoveredDeviceToRemove(device) },
+        ],
+      } : null;
+    }
+    if (type === 'new-layout') return { items: [{ label: 'Create layout', onSelect: startCreateLayout }] };
+    return {
+      items: [
+        isAdmin && {
+          label: 'Add camera',
+          onSelect: () => {
+            setMobileMenuOpen(false);
+            setCameraDialogRequest({ action: 'add' });
+          },
+        },
+        { label: 'Create folder', onSelect: startCreateFolder },
+      ],
+    };
+  };
+
+  const renderSidebarMenu = () => {
+    const menu = sidebarMenu && getSidebarMenu();
+    if (!menu) return null;
+    return (
+      <SidebarMenu
+        key={sidebarMenu.key}
+        place={sidebarMenu.place}
+        title={menu.title}
+        items={menu.items.filter(Boolean)}
+        hint={menu.hint}
+        onClose={() => setSidebarMenu(null)}
+      />
+    );
+  };
+
+  const renderLayoutRow = (layout) => {
+    const expanded = expandedLayouts[layout.id] === true;
+    const canDrop = canChangeLayout(layout);
+    const isDropTarget = canDrop && dragOverLayoutId === layout.id;
+    const isActive = activeNav === 'nav-live' && liveSelection.layout === layout.id;
+
+    return (
+      <li
+        key={layout.id}
+        className={`sidebar-layout-node ${sidebarMenu?.key === `layout:${layout.id}` ? 'is-menu-open' : ''} ${isDropTarget ? 'is-drop-target' : ''} ${draggingCameraNames.length > 0 && !canDrop ? 'is-not-droppable' : ''}`}
+        onDragOver={(event) => {
+          if (!canDrop) return;
+          const types = Array.from(event.dataTransfer.types || []);
+          if (!types.includes('application/x-oneberry-camera')) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'copy';
+          setDragOverLayoutId(layout.id);
+        }}
+        onDragLeave={() => setDragOverLayoutId('')}
+        onDrop={(event) => {
+          if (!canDrop) return;
+          const types = Array.from(event.dataTransfer.types || []);
+          if (!types.includes('application/x-oneberry-camera')) return;
+          event.preventDefault();
+          setDragOverLayoutId('');
+          openCameras(readDraggedCameraNames(event), layout.id);
+        }}
+      >
+        <div className="sidebar-layout-row" onContextMenu={(event) => openSidebarMenu(event, 'layout', layout.id)}>
+          <button
+            type="button"
+            className="sidebar-tree-toggle"
+            onClick={() => toggleLayoutNode(layout.id)}
+            aria-label={expanded ? `Collapse ${layout.name}` : `Expand ${layout.name}`}
+            aria-expanded={expanded}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={expanded ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4'} />
+            </svg>
+          </button>
+          {renamingLayoutId === layout.id ? (
+            <NameForm
+              inRow
+              label="Layout name"
+              value={renameLayoutName}
+              onChange={setRenameLayoutName}
+              onSubmit={handleRenameLayout}
+              onCancel={() => {
+                setRenamingLayoutId('');
+                setRenameLayoutName('');
+              }}
+            />
+          ) : (
+            <a
+              href={makeLiveHref({ layout: layout.id })}
+              className={`sidebar-layout-title no-underline ${isActive ? 'is-active' : ''}`}
+              title={`${layout.name}, ${layout.tiles.length} ${layout.tiles.length === 1 ? 'camera' : 'cameras'}. Double-click to keep it open in its own tab.`}
+              aria-current={isActive ? 'true' : undefined}
+              draggable={true}
+              onDragStart={(event) => handleLayoutDragStart(layout, event)}
+              onDragEnd={handleLayoutDragEnd}
+              onClick={(event) => handleOpenLayout(layout.id, event)}
+              onDblClick={(event) => handleOpenLayout(layout.id, event, true)}
+            >
+              <span className="sidebar-tree-label">{layout.name}</span>
+              {liveCameras.unsavedLayoutIds.has(layout.id) && <span className="sidebar-layout-unsaved">Unsaved</span>}
+              <span className="sidebar-tree-count">{layout.tiles.length}</span>
+            </a>
+          )}
+          {renamingLayoutId !== layout.id && (
+            <RowMenuButton
+              label={`Open ${layout.name} layout menu`}
+              isOpen={sidebarMenu?.key === `layout:${layout.id}`}
+              onOpen={(event) => openSidebarMenu(event, 'layout', layout.id)}
+            />
+          )}
+        </div>
+        {expanded && (
+          <ul className="sidebar-layout-camera-tree">
+            {layout.tiles.map((tile, index) => {
+              const cameraName = tile.camera;
+              const stream = streamByName.get(cameraName);
+              const statusKind = stream ? getStreamStatusKind(stream) : 'offline';
+              return (
+                <li
+                  key={`${tile.id}-${index}`}
+                  className="sidebar-layout-camera"
+                  title={`${cameraName}${stream ? ` - ${t(`sidebar.status.${statusKind}`)}` : ''}`}
+                >
+                  <span className={`sidebar-camera-status is-${statusKind}`} aria-hidden="true"></span>
+                  <span className="sidebar-camera-name">{cameraName}</span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </li>
+    );
+  };
+
+  const renderLayouts = () => {
+    const shared = layoutMatches.filter((layout) => layout.sharedWithMe);
+    const mine = layoutMatches.filter((layout) => !layout.sharedWithMe);
+    return (
+      <>
+        {creatingLayout && (
+          <NameForm label="Layout name" value={newLayoutName} onChange={setNewLayoutName} onSubmit={handleCreateLayout} onCancel={closeNameForms} />
+        )}
+        {liveLayouts.layouts.length === 0 && !creatingLayout && (
+          <div className="sidebar-building-empty">
+            No layouts yet. Put cameras on the view, then choose Save as layout.
+          </div>
+        )}
+        {[['Shared', shared], ['Mine', mine]].map(([title, layouts]) => layouts.length > 0 && (
+          <Fragment key={title}>
+            {/* Headings only matter once there are two kinds */}
+            {shared.length > 0 && <div className="sidebar-result-heading">{title === 'Shared' ? 'Shared with me' : title}</div>}
+            <ul className="sidebar-layout-tree">{layouts.map(renderLayoutRow)}</ul>
+          </Fragment>
+        ))}
+      </>
+    );
+  };
 
   return (
       <>
-      <header className={`app-header dashboard-sidebar ${mobileMenuOpen ? 'is-mobile-open' : ''} ${sidebarCollapsed ? 'is-collapsed' : ''} ${isDraggingSidebar ? 'is-resizing' : ''}`}>
+      <header className={`app-header dashboard-sidebar ${hasPanel ? '' : 'is-menu-only'} ${mobileMenuOpen ? 'is-mobile-open' : ''} ${sidebarCollapsed ? 'is-collapsed' : ''} ${isDraggingSidebar ? 'is-resizing' : ''}`}>
+        {/* Top bar on small screens; the menu below replaces it on wide ones */}
         <div className="sidebar-brand-row">
           <div className="logo sidebar-brand">
             <span className="sidebar-brand-mark">O</span>
-            <span className="sidebar-brand-copy">
-              <h1>Oneberry</h1>
-              <span className="version">v{version}</span>
-            </span>
+            <h1>Oneberry</h1>
           </div>
-
           <button
               type="button"
-              className="sidebar-collapse-toggle"
-              onClick={toggleSidebarCollapsed}
-              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              aria-pressed={sidebarCollapsed}
-              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={sidebarCollapsed ? "M9 18l6-6-6-6" : "M15 18l-6-6 6-6"} />
-            </svg>
-          </button>
-
-          <button
               className="mobile-menu-toggle"
               onClick={toggleMobileMenu}
               aria-label={t('nav.toggleMenu')}
@@ -2466,44 +2283,75 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         </div>
 
         <div className="sidebar-content">
-          <nav className="sidebar-main-nav" aria-label="Primary navigation">
-            {renderCameraListSection()}
-            {renderLayouts()}
-
-            <div className="sidebar-section-label">Workspace</div>
-            <ul>
-              {navItems.map((navItem) => renderNavItem(navItem, true))}
-            </ul>
-          </nav>
-
-          <div className="sidebar-account">
-            <div className="sidebar-section-label">Account</div>
-            <div className="sidebar-account-tools">
-              <ThemeToggle className="sidebar-theme-toggle" />
-              <LanguageSelector mobile={true}/>
-              {demoMode && !localStorage.getItem('auth') && (
-                <span className="sidebar-demo-badge">{t('auth.demoMode')}</span>
-              )}
+          <div className="sidebar-rail">
+            <span className="sidebar-brand-mark sidebar-rail-mark" title={`Oneberry v${version}`} aria-hidden="true">O</span>
+            <nav className="sidebar-main-nav" aria-label="Primary navigation">
+              <ul>
+                {navItems.map((navItem) => renderNavItem(navItem, true))}
+              </ul>
+            </nav>
+            <div className="sidebar-rail-foot">
+              {hasPanel && <button
+                type="button"
+                className="sidebar-nav-link sidebar-collapse-toggle"
+                onClick={toggleSidebarCollapsed}
+                aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                title={sidebarCollapsed ? 'Show cameras and layouts' : 'Hide cameras and layouts'}
+              >
+                <NavIcon id="nav-toggle-list" />
+                <span className="sidebar-nav-label">{sidebarCollapsed ? 'Show list' : 'Hide list'}</span>
+              </button>}
+              <div className="sidebar-account">
+                <button
+                  type="button"
+                  className={`sidebar-nav-link ${accountMenuOpen ? 'is-active' : ''}`}
+                  data-testid="sidebar-account-button"
+                  title={displayUsername}
+                  aria-haspopup="true"
+                  aria-expanded={accountMenuOpen}
+                  onClick={() => setAccountMenuOpen((open) => !open)}
+                >
+                  <NavIcon id="nav-editProfile" />
+                  <span className="sidebar-nav-label">{displayUsername}</span>
+                </button>
+                {accountMenuOpen && (
+                  <div className="sidebar-account-popover" data-testid="sidebar-account-menu">
+                    <div className="sidebar-account-head">
+                      <strong>{displayUsername}</strong>
+                      <span className="version">Oneberry v{version}</span>
+                      {demoMode && !localStorage.getItem('auth') && (
+                        <span className="sidebar-demo-badge">{t('auth.demoMode')}</span>
+                      )}
+                    </div>
+                    <div className="sidebar-account-tools">
+                      <ThemeToggle className="sidebar-theme-toggle" />
+                      <LanguageSelector mobile={true}/>
+                    </div>
+                    <ul className="sidebar-user-actions">
+                      {canEditCurrentUser && renderEditProfile(true)}
+                      {isAdmin && renderCreateUserGroup(true)}
+                      {authEnabled && (
+                        demoMode && !localStorage.getItem('auth') ? renderLoginLogout(true, true) : renderLoginLogout(false, true)
+                      )}
+                    </ul>
+                  </div>
+                )}
+              </div>
             </div>
-            <ul className="sidebar-user-actions">
-              {renderUsername(true)}
-              {isAdmin && renderCreateUserGroup(true)}
-              {authEnabled && (
-                demoMode && !localStorage.getItem('auth') ? renderLoginLogout(true, true) : renderLoginLogout(false, true)
-              )}
-            </ul>
           </div>
+          {hasPanel && renderPanel()}
         </div>
-        <div
+        {hasPanel && <div
           className="sidebar-resize-handle"
           role="separator"
           aria-orientation="vertical"
           aria-label="Resize sidebar"
           title="Drag to resize. Drag left to collapse."
           onPointerDown={handleSidebarDragStart}
-        />
+        />}
       </header>
-      {renderCameraContextMenu()}
+      {renderSidebarMenu()}
+      {hasPanel && cameraDialogRequest && <CameraDialogs request={cameraDialogRequest} streams={sidebarCameraList} />}
       <ConfirmDialog
         isOpen={discoveredDeviceToRemove !== null}
         onClose={() => setDiscoveredDeviceToRemove(null)}
@@ -2511,6 +2359,14 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         title="Are you sure?"
         message={`Remove ${discoveredDeviceToRemove?.name || discoveredDeviceToRemove?.ip_address || ''} from the camera list? It will no longer be shown here, even after the next network scan.`}
         confirmLabel="Remove"
+      />
+      <ConfirmDialog
+        isOpen={layoutToDelete !== null}
+        onClose={() => setLayoutToDelete(null)}
+        onConfirm={() => deleteLayout(layoutToDelete.id)}
+        title="Delete layout?"
+        message={`"${layoutToDelete?.name || ''}" is removed for good. Its cameras are not affected.`}
+        confirmLabel="Delete"
       />
       <ConfirmDialog
         isOpen={folderToDelete !== null}

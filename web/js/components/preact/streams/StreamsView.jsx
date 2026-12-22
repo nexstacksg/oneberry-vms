@@ -7,19 +7,14 @@ import { StreamsToolbar } from './list/StreamsToolbar.jsx';
 import { StreamsTable } from './list/StreamsTable.jsx';
 import { StreamCard } from './list/StreamCard.jsx';
 import { useState, useEffect, useMemo } from 'preact/hooks';
-import { showStatusMessage } from '../ToastContainer.jsx';
 import { ContentLoader } from '../LoadingIndicator.jsx';
 import { ConfirmDialog, Tabs } from '../../ui/index.js';
-import { StreamDeleteModal } from './StreamDeleteModal.jsx';
 import { StreamBulkActionModal } from './StreamBulkActionModal.jsx';
-import { StreamConfigModal } from './config/StreamConfigModal.jsx';
-import { AddCameraDialog } from './add/AddCameraDialog.jsx';
+import { useCameraDialogs } from './useCameraDialogs.jsx';
 import { HealthView } from './health/HealthView.jsx';
 import { useSessionRole } from '../../../hooks/use-session-role.js';
 import { useQuery } from '../../../query-client.js';
 import { useStreamStatuses } from './hooks/useStreamStatuses.js';
-import { useStreamForm } from './config/useStreamForm.js';
-import { useStreamMutations } from './hooks/useStreamMutations.js';
 import { useStreamSelection } from './hooks/useStreamSelection.js';
 import { useStableHandlers } from './hooks/useStableHandlers.js';
 import { useI18n } from '../../../i18n.js';
@@ -34,8 +29,6 @@ const streamSortValues = {
   fps: (stream) => stream.fps || 0,
   recording: (stream) => stream.record ? 1 : 0,
 };
-
-const DISCOVERY_CAMERA_HANDOFF_KEY = 'oneberry.discoveryCameraHandoff';
 
 /**
  * StreamsView component
@@ -59,9 +52,6 @@ export function StreamsView() {
     if (typeof window === 'undefined') return 'table';
     return localStorage.getItem('oneberry.streamsViewMode') === 'grid' ? 'grid' : 'table';
   });
-  // Add Camera dialog: null = closed, else {view, host, folderId} to open it with
-  const [addCameraRequest, setAddCameraRequest] = useState(null);
-
   // Track which stream rows are expanded to show health/status details
   const [expandedStreams, setExpandedStreams] = useState({});
 
@@ -107,38 +97,6 @@ export function StreamsView() {
     retryDelay: 1000
   }, { refetchOnMount: 'always' });
 
-  const {
-    data: locationCatalog = { buildings: [] }
-  } = useQuery(['locations'], '/api/locations', {
-    timeout: 10000,
-    retries: 1,
-    retryDelay: 1000
-  });
-
-  // Fetch detection models
-  const {
-    data: detectionModelsData
-  } = useQuery(['detectionModels'], '/api/detection/models', {
-    timeout: 5000,
-    retries: 1,
-    retryDelay: 1000
-  });
-
-  // Sidebar camera folders (same cache key as the sidebar, so both stay in sync)
-  const { data: cameraFoldersData } = useQuery(['camera-folders'], '/api/camera-folders', {
-    timeout: 10000,
-    retries: 1,
-    retryDelay: 1000
-  });
-  const cameraFolders = Array.isArray(cameraFoldersData?.folders) ? cameraFoldersData.folders : [];
-
-  // Per-camera display settings (forced picture shape), shared with Live View
-  const { data: cameraDisplayData } = useQuery(['camera-display'], '/api/camera-display', {
-    timeout: 10000,
-    retries: 1,
-    retryDelay: 1000
-  });
-
   // Process the response to handle both array and object formats
   const inventory = Array.isArray(streamsResponse) ? streamsResponse : (streamsResponse.streams || []);
   const streams = useStreamStatuses(inventory, dataUpdatedAt, activeTab === 'streams');
@@ -153,143 +111,21 @@ export function StreamsView() {
       : sortedStreams
   ), [sortedStreams, streamSearchTerms]);
 
-  // State for delete modal
-  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
-  const [streamToDelete, setStreamToDelete] = useState(null);
-
   // Compute hasData from streams
   const hasData = streams && streams.length > 0;
 
-  // Extract detection models from query result
-  const detectionModels = detectionModelsData?.models || [];
-
-  // Open delete modal
-  const openDeleteModal = (stream) => {
-    setStreamToDelete(stream);
-    setDeleteModalVisible(true);
-  };
-
-  // Close delete modal
-  const closeDeleteModal = () => {
-    setDeleteModalVisible(false);
-    setStreamToDelete(null);
-  };
-
   const {
-    saveStream, handleCamerasAdded, handleToggleStreamEnabled,
-    disableStream, deleteStream, isDeleting, isDisabling,
-    streamToDisable, confirmDisableStream, cancelDisableStream,
-    isSaving, enablingStream
-  } = useStreamMutations({ canCreateStreams, cameraFolders, closeDeleteModal });
-
-  const { modalVisible, modalProps, openEditStreamModal, openCloneStreamModal } =
-    useStreamForm({ canCreateStreams, cameraDisplayData, saveStream });
+    dialogs, mutations, openAddCameraDialog, openEditStreamModal, openCloneStreamModal, openDeleteModal
+  } = useCameraDialogs({ streams, canCreateStreams, hideCredentials: shouldHideCredentials });
+  const {
+    handleToggleStreamEnabled, isDisabling, streamToDisable, confirmDisableStream, cancelDisableStream, enablingStream
+  } = mutations;
 
   const {
     selectionMode, enterSelectionMode, exitSelectionMode, selectedStreams,
     selectStream, toggleSelectAll, isBulkWorking, bulkActionModal,
     requestAction, confirmAction, cancelAction
   } = useStreamSelection({ visibleStreams, isSearchingStreams });
-
-  // Open the Add Camera dialog (optionally at a camera's address or with a
-  // folder chosen, for links from the sidebar)
-  const openAddCameraDialog = ({ view = 'discover', host = '', folderId = '' } = {}) => {
-    if (!canCreateStreams) {
-      showStatusMessage(t('streams.createStreamForbidden'), 'error', 5000);
-      return;
-    }
-    setAddCameraRequest({ view, host, folderId });
-  };
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !canCreateStreams) {
-      return;
-    }
-
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('discover') !== '1') {
-      return;
-    }
-
-    let handoffDevice = null;
-    try {
-      const rawHandoff = sessionStorage.getItem(DISCOVERY_CAMERA_HANDOFF_KEY);
-      if (rawHandoff) {
-        const parsed = JSON.parse(rawHandoff);
-        if (parsed?.device?.ip_address) {
-          handoffDevice = parsed.device;
-        }
-      }
-      sessionStorage.removeItem(DISCOVERY_CAMERA_HANDOFF_KEY);
-    } catch (error) {
-      // Ignore malformed or unavailable session storage.
-    }
-
-    // A camera found by background discovery (sidebar "Found cameras"):
-    // open Add Camera at its address
-    const cameraIp = params.get('camera') || handoffDevice?.ip_address || '';
-    openAddCameraDialog(cameraIp ? { view: 'manual', host: cameraIp } : {});
-
-    params.delete('discover');
-    params.delete('camera');
-    const nextSearch = params.toString();
-    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash || ''}`;
-    window.history.replaceState({}, '', nextUrl);
-  }, [canCreateStreams]);
-
-  // Edit / Delete requested from the sidebar camera menu via
-  // streams.html?edit=<name> or ?delete=<name>. The SPA keeps this view
-  // mounted when navigating within it, so also re-check on oneberry:navigate.
-  const [sidebarActionTick, setSidebarActionTick] = useState(0);
-  useEffect(() => {
-    const onNavigate = () => setSidebarActionTick(tick => tick + 1);
-    window.addEventListener('oneberry:navigate', onNavigate);
-    return () => window.removeEventListener('oneberry:navigate', onNavigate);
-  }, []);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || roleLoading || isLoading) {
-      return;
-    }
-
-    const params = new URLSearchParams(window.location.search);
-    const editName = params.get('edit');
-    const deleteName = params.get('delete');
-    const addToFolder = params.get('add') === '1' ? (params.get('folder') || '') : null;
-    if (!editName && !deleteName && addToFolder === null) {
-      return;
-    }
-
-    params.delete('edit');
-    params.delete('delete');
-    params.delete('add');
-    params.delete('folder');
-    const nextSearch = params.toString();
-    window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash || ''}`);
-
-    if (addToFolder !== null) {
-      openAddCameraDialog({ folderId: addToFolder });
-      return;
-    }
-
-    if (!canModifyStreams) {
-      showStatusMessage('You do not have permission to edit or delete cameras.', 'error', 5000);
-      return;
-    }
-
-    const targetName = editName || deleteName;
-    const stream = streams.find(s => s.name === targetName);
-    if (!stream) {
-      showStatusMessage(`Camera "${targetName}" was not found`, 'error', 5000);
-      return;
-    }
-
-    if (editName) {
-      openEditStreamModal(stream.name);
-    } else {
-      openDeleteModal(stream);
-    }
-  }, [roleLoading, isLoading, canModifyStreams, canCreateStreams, streamsResponse, sidebarActionTick]);
 
   const getStreamStatusMeta = (stream) => {
     const statusColor =
@@ -443,18 +279,6 @@ export function StreamsView() {
         </div>
       )}
 
-      {deleteModalVisible && streamToDelete && (
-        <StreamDeleteModal
-            streamId={streamToDelete.name}
-            streamName={streamToDelete.name}
-            onClose={closeDeleteModal}
-            onDisable={disableStream}
-            onDelete={deleteStream}
-            isDeleting={isDeleting}
-            isDisabling={isDisabling}
-        />
-      )}
-
       {streamToDisable && (
         <ConfirmDialog
           title={t('streams.confirmDisable')}
@@ -480,29 +304,7 @@ export function StreamsView() {
         />
       )}
 
-      {modalVisible && (
-        <StreamConfigModal
-          {...modalProps}
-          isSaving={isSaving}
-          detectionModels={detectionModels}
-          cameraFolders={cameraFolders}
-          hideCredentials={shouldHideCredentials}
-          streams={streams}
-          locationCatalog={locationCatalog}
-        />
-      )}
-
-      <AddCameraDialog
-        isOpen={addCameraRequest !== null}
-        initialView={addCameraRequest?.view}
-        initialHost={addCameraRequest?.host}
-        initialFolderId={addCameraRequest?.folderId}
-        onClose={() => setAddCameraRequest(null)}
-        existingNames={streams.map(stream => stream.name)}
-        folders={cameraFolders}
-        onCamerasAdded={handleCamerasAdded}
-        onEditCamera={(name) => { setAddCameraRequest(null); openEditStreamModal(name); }}
-      />
+      {dialogs}
     </section>
   );
 }

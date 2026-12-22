@@ -19,15 +19,22 @@ import { GridPicker, computeOptimalGrid, MAX_GRID_CELLS } from './GridPicker.jsx
 import { buildBuildingTree } from '../../utils/building-hierarchy.js';
 import { getAuthHeaders } from '../../utils/auth-utils.js';
 import { useI18n } from '../../i18n.js';
+import { Button, ConfirmDialog, Dialog, DialogBody, DialogFooter, Field, Input } from '../ui/index.js';
 
 import { normalizeItemQuality } from './useItemQuality.js';
 import {
   createLayoutTab,
   createTabKey,
+  keepTab,
   loadLayoutTabs,
+  openLayoutTab,
   reconcileTabsWithLayouts,
   saveLayoutTabs,
   tabKeyAfterClose,
+  createMainTab,
+  MAIN_TAB_KEY,
+  UNSAVED_LAYOUT_TITLE,
+  withMainTab,
 } from '../../utils/live-layout-tabs.js';
 import { pickLiveLayoutExtras } from '../../utils/live-layout-extras.js';
 import { validateSession } from '../../utils/auth-utils.js';
@@ -76,7 +83,6 @@ const DEFAULT_WORKSPACE_TILE_H = 1;
 // Cell shape and screen shape used when tiles are arranged automatically
 // (kept up to date by Live View on every render)
 const sceneContext = { cellAspect: 16 / 9, viewportAspect: 16 / 9 };
-const PENDING_BLANK_WORKSPACE_CAMERAS_KEY = 'oneberry.pendingBlankWorkspaceCameras';
 const WORKSPACE_LAYOUT_PRESETS = [
   { count: 4, cols: 2, rows: 2, label: '2x2' },
   { count: 9, cols: 3, rows: 3, label: '3x3' },
@@ -140,6 +146,8 @@ function getLiveInitDelay({ isWebRTC, useMSE, go2rtcAvailable, index, totalStrea
   }
   return Math.ceil((index - immediateCount + 1) / 4) * 150;
 }
+
+const LAYOUT_DRAG_TYPE = 'application/x-oneberry-layout';
 
 function getDraggedCameraNames(dataTransfer) {
   const types = Array.from(dataTransfer?.types || []);
@@ -547,6 +555,52 @@ function buildWorkspacePresetSlots(preset) {
   }));
 }
 
+/** Name for a new or renamed layout. Stays open if saving fails. */
+function LayoutNameDialog({ title, confirmLabel, name: initialName, run, onClose }) {
+  const [name, setName] = useState(initialName || '');
+  const [isSaving, setIsSaving] = useState(false);
+  const trimmed = name.trim();
+  const submit = async (event) => {
+    event.preventDefault();
+    if (!trimmed || isSaving) return;
+    setIsSaving(true);
+    try {
+      await run(trimmed);
+    } catch {
+      // The reason is already shown in a message
+      setIsSaving(false);
+      return;
+    }
+    onClose(true);
+  };
+  return (
+    <Dialog
+      as="form"
+      size="sm"
+      title={title}
+      data-testid="layout-name-dialog"
+      onSubmit={submit}
+      onClose={isSaving ? undefined : () => onClose(false)}
+    >
+      <DialogBody>
+        <Field label="Layout name">
+          <Input
+            value={name}
+            maxLength={96}
+            autoComplete="off"
+            onFocus={(event) => event.currentTarget.select()}
+            onInput={(event) => setName(event.currentTarget.value)}
+          />
+        </Field>
+      </DialogBody>
+      <DialogFooter>
+        <Button disabled={isSaving} onClick={() => onClose(false)}>Cancel</Button>
+        <Button type="submit" variant="primary" disabled={!trimmed} loading={isSaving}>{confirmLabel}</Button>
+      </DialogFooter>
+    </Dialog>
+  );
+}
+
 function LiveEmptyState({ t, title, message, actionHref, actionLabel, actionOnClick, secondaryText }) {
   return (
     <div className="live-empty-state col-span-full row-span-full">
@@ -681,19 +735,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     }
     return layoutParam || localStorage.getItem(`lightnvr-${storagePrefix}-last-layout`) || '';
   });
-  const [singleCameraView, setSingleCameraView] = useState(() => {
-    const p = new URLSearchParams(window.location.search);
-    const layoutParam = p.get('layout');
-    const cameraParam = p.get('camera');
-    if (!layoutParam || layoutParam === 'none' || layoutParam === 'workspace' || !cameraParam) {
-      return null;
-    }
-    return {
-      selectedLayoutId: layoutParam,
-      selectedCameraId: cameraParam,
-      previousLayoutState: null,
-    };
-  });
   const [hydratedLayoutId, setHydratedLayoutId] = useState('');
   const saveLayoutTimeoutRef = useRef(null);
   const workspaceGridRef = useRef(null);
@@ -715,13 +756,28 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const [activeTabKey, setActiveTabKey] = useState(() => createTabKey());
   const [tabsReady, setTabsReady] = useState(false);
   const initialSearchRef = useRef(typeof window !== 'undefined' ? window.location.search : '');
+  // Cameras asked for before the view was ready: [{ names, layoutId }]
+  const cameraRequestsRef = useRef([]);
+  // Cameras shown before the saved tabs came back; they join the main view
+  const earlyCamerasRef = useRef([]);
+  // Cameras to select once their tiles are there
+  const selectWhenShownRef = useRef(null);
+  // Cameras being dragged from the sidebar, and where they would land
+  const [draggedCameras, setDraggedCameras] = useState([]);
+  // A layout dragged from the sidebar: { name, isOver }
+  const [draggedLayout, setDraggedLayout] = useState(null);
+  const [cameraDropPreview, setCameraDropPreview] = useState(null);
   // What the open layout looked like when it was opened or last saved
   const [savedPayloadKey, setSavedPayloadKey] = useState('');
   const [tabContextMenu, setTabContextMenu] = useState(null);
   const [closeTabPrompt, setCloseTabPrompt] = useState(null);
+  // Name a layout: { title, confirmLabel, name, run(name), done(saved) }
+  const [layoutNameRequest, setLayoutNameRequest] = useState(null);
+  const [layoutToDelete, setLayoutToDelete] = useState(null);
+  // The dialogs call the latest version of these: layouts can refresh while one is open
+  const layoutActionsRef = useRef({});
   // Tabs that were left, with their cameras still connected: [{ tabKey, view }]
   const [keptAliveTabs, setKeptAliveTabs] = useState([]);
-  const [urlStreamHydrated, setUrlStreamHydrated] = useState(false);
   const [removingTileIds, setRemovingTileIds] = useState(new Set());
   const [isMobileViewport, setIsMobileViewport] = useState(false);
   const removeTimeoutsRef = useRef(new Map());
@@ -839,11 +895,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
   // True when we're in single-stream mode
   const isSingleStream = maxStreams === 1;
-  const singleCameraMode = Boolean(
-    singleCameraView?.selectedLayoutId &&
-    singleCameraView?.selectedCameraId &&
-    singleCameraView.selectedLayoutId === activeLayoutId
-  );
 
   // Initialize selectedStream from URL or sessionStorage if available
   const [selectedStream, setSelectedStream] = useState(() => {
@@ -929,6 +980,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const {
     data: liveLayoutsData = { layouts: [] },
     isSuccess: liveLayoutsLoaded,
+    isError: liveLayoutsFailed,
   } = useQuery(
     ['live-layouts'],
     '/api/live-layouts',
@@ -1037,20 +1089,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               setAutoGrid(false);
             }
 
-            // Set selectedStream based on URL parameter if it exists and is valid
-            const urlParams = new URLSearchParams(window.location.search);
-            const streamParam = urlParams.get('stream');
-
-            if (!activeLayoutId && streamParam && filteredStreams.some(stream => stream.name === streamParam)) {
-              // If the stream from URL exists in the loaded streams, use it
-              setSelectedStream(streamParam);
-              if (!urlStreamHydrated) {
-                setWorkspaceTiles(buildResponsiveWorkspaceLayout([createWorkspaceTile(streamParam)]));
-                setWorkspaceStarted(true);
-                setWorkspaceAutoGrid(true);
-                setUrlStreamHydrated(true);
-              }
-            } else if (!selectedStream || !filteredStreams.some(stream => stream.name === selectedStream)) {
+            if (!selectedStream || !filteredStreams.some(stream => stream.name === selectedStream)) {
               // Otherwise use the first stream if selectedStream is not set or invalid
               setSelectedStream(filteredStreams[0].name);
             }
@@ -1089,21 +1128,15 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       url.searchParams.delete('rows');
     }
     url.searchParams.delete('layout'); // remove legacy param
+    url.searchParams.delete('camera'); // no longer used
 
     if (activeLayoutId) {
       url.searchParams.set('layout', activeLayoutId);
       url.searchParams.delete('stream');
-      if (singleCameraMode && singleCameraView?.selectedCameraId) {
-        url.searchParams.set('camera', singleCameraView.selectedCameraId);
-      } else {
-        url.searchParams.delete('camera');
-      }
     } else {
       url.searchParams.delete('layout');
-      url.searchParams.delete('camera');
-      // Stream selection (single-stream mode only)
-      if (isSingleStream && selectedStream) url.searchParams.set('stream', selectedStream);
-      else url.searchParams.delete('stream');
+      // ?stream= only opens a camera once (see below); keeping it would open it again on every reload
+      url.searchParams.delete('stream');
     }
 
     window.history.replaceState({}, '', url);
@@ -1117,9 +1150,8 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     localStorage.removeItem(`lightnvr-${storagePrefix}-cols`);
     localStorage.removeItem(`lightnvr-${storagePrefix}-rows`);
     localStorage.removeItem(`lightnvr-${storagePrefix}-layout`);
-    if (!activeLayoutId && isSingleStream && selectedStream) sessionStorage.setItem(`${storagePrefix}_selected_stream`, selectedStream);
-    else sessionStorage.removeItem(`${storagePrefix}_selected_stream`);
-  }, [activeLayoutId, currentPage, cols, rows, isSingleStream, selectedStream, singleCameraMode, singleCameraView?.selectedCameraId, streams.length]);
+    sessionStorage.removeItem(`${storagePrefix}_selected_stream`);
+  }, [activeLayoutId, currentPage, cols, rows, isSingleStream, selectedStream, streams.length]);
 
   // Sync UI preference controls (group, labels, controls) to URL and localStorage.
   // Runs independently of streams-loaded state so the URL is always accurate.
@@ -1191,74 +1223,14 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const isSharedLayout = Boolean(activeLayout?.sharedWithMe);
   const isLockedLayout = Boolean(activeLayout?.locked);
   // Layouts can be changed any time (changes are a draft until saved), except
-  // a locked layout, one shared by someone else, or the single camera view
-  const workspaceLocked = singleCameraMode || (Boolean(activeLayoutId) && (isSharedLayout || isLockedLayout));
+  // a locked layout, or one shared by someone else
+  const workspaceLocked = Boolean(activeLayoutId) && (isSharedLayout || isLockedLayout);
   workspaceLockedRef.current = workspaceLocked;
   const lockedReasonRef = useRef('');
-  lockedReasonRef.current = singleCameraMode
-    ? 'Go back to the layout to change it'
-    : isSharedLayout
-      ? 'This layout is shared with you (view only). Use Save As to make your own copy.'
-      : 'This layout is locked. Unlock it to make changes.';
+  lockedReasonRef.current = isSharedLayout
+    ? 'This layout is shared with you (view only). Use Save As to make your own copy.'
+    : 'This layout is locked. Unlock it to make changes.';
   const showLockedLayoutMessage = () => showStatusMessage(lockedReasonRef.current, 'error', 5000);
-
-  const captureCurrentLayoutState = useCallback(() => ({
-    selectedLayoutId: activeLayoutId,
-    workspaceTiles,
-    workspaceAutoGrid,
-    currentPage,
-    hydratedLayoutId,
-  }), [activeLayoutId, currentPage, hydratedLayoutId, workspaceAutoGrid, workspaceTiles]);
-
-  const exitSingleCameraView = useCallback((layoutId = '') => {
-    const previousLayoutState = singleCameraView?.previousLayoutState || null;
-    const targetLayoutId = String(layoutId || previousLayoutState?.selectedLayoutId || '').trim();
-
-    setSingleCameraView(null);
-    if (targetLayoutId) {
-      setActiveLayoutId(targetLayoutId);
-    }
-
-    if (previousLayoutState && (!targetLayoutId || previousLayoutState.selectedLayoutId === targetLayoutId)) {
-      setWorkspaceTiles(previousLayoutState.workspaceTiles);
-      setWorkspaceAutoGrid(previousLayoutState.workspaceAutoGrid);
-      setHydratedLayoutId(previousLayoutState.hydratedLayoutId);
-      setCurrentPage(previousLayoutState.currentPage);
-    } else {
-      setCurrentPage(0);
-    }
-  }, [singleCameraView]);
-
-  const enterSingleCameraView = useCallback((layoutId, cameraId) => {
-    const selectedLayoutId = String(layoutId || '').trim();
-    const selectedCameraId = String(cameraId || '').trim();
-    if (!selectedLayoutId || !selectedCameraId) return;
-
-    setSingleCameraView((previousView) => {
-      if (
-        previousView?.selectedLayoutId === selectedLayoutId &&
-        previousView?.selectedCameraId === selectedCameraId
-      ) {
-        return previousView;
-      }
-
-      return {
-        selectedLayoutId,
-        selectedCameraId,
-        previousLayoutState: previousView?.previousLayoutState || captureCurrentLayoutState(),
-      };
-    });
-    setActiveLayoutId((previousLayoutId) => {
-      if (previousLayoutId === selectedLayoutId) return previousLayoutId;
-      setHydratedLayoutId('');
-      return selectedLayoutId;
-    });
-    setWorkspaceStarted(true);
-    setWorkspaceAutoGrid(false);
-    setLayoutPresetMenuOpen(false);
-    setWorkspaceMenuOpen(false);
-    setCurrentPage(0);
-  }, [captureCurrentLayoutState]);
 
   const saveLiveLayouts = useCallback(async (nextLayouts, previousLayouts = liveLayouts) => {
     const normalized = normalizeLiveLayouts(nextLayouts);
@@ -1297,54 +1269,45 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   useEffect(() => {
     if (!activeLayoutId || isLoadingStreams || liveLayouts.layouts.length === 0) return;
     if (activeLayout) return;
-    setSingleCameraView(null);
     setActiveLayoutId('');
     setHydratedLayoutId('');
     setSavedPayloadKey('');
   }, [activeLayout, activeLayoutId, isLoadingStreams, liveLayouts.layouts.length]);
 
-  useEffect(() => {
-    if (!singleCameraView?.selectedLayoutId) return;
-    const layout = liveLayouts.layouts.find((candidate) => candidate.id === singleCameraView.selectedLayoutId);
-    if (!layout) {
-      setSingleCameraView(null);
-      return;
-    }
-
-    const hasCamera = layout.tiles.some((tile) => tile.camera === singleCameraView.selectedCameraId);
-    if (!hasCamera) {
-      setSingleCameraView(null);
-    }
-  }, [liveLayouts.layouts, singleCameraView?.selectedCameraId, singleCameraView?.selectedLayoutId]);
-
-  useEffect(() => {
-    if (!activeLayoutId || !activeLayout || streams.length === 0 || hydratedLayoutId === activeLayoutId) return;
-
-    const rawTiles = activeLayout.tiles
+  // A saved layout as Live View shows it, and what "no changes" looks like for it
+  const savedLayoutView = (layout) => {
+    const rawTiles = layout.tiles
       .filter((tile) => streamByName.has(tile.camera))
       .map((tile, index) => createWorkspaceTile(tile.camera, {
         ...tile,
         id: tile.id || `tile-${index + 1}`,
       }));
-    const rawSlots = (activeLayout.slots || []).map((slot, index) => createWorkspaceSlot({
+    const rawSlots = (layout.slots || []).map((slot, index) => createWorkspaceSlot({
       ...slot,
       id: slot.id || `slot-${index + 1}`,
     }));
     // Layouts saved before the scene used whole cells are converted on open
-    const areas = activeLayout.units === 'cells'
+    const areas = layout.units === 'cells'
       ? normalizeSceneOrigin([...rawTiles, ...rawSlots])
       : convertLegacyAreasToCells([...rawTiles, ...rawSlots]);
-    const tiles = areas.filter((area) => area.type !== 'slot');
-    const slots = areas.filter((area) => area.type === 'slot');
+    const tiles = [...areas.filter((area) => area.type !== 'slot'), ...areas.filter((area) => area.type === 'slot')];
+    const cellAspect = layout.cellAspect || 'auto';
+    const cellSpacing = layout.cellSpacing || 'medium';
+    return { tiles, cellAspect, cellSpacing, baseline: layoutPayloadKey(layout.id, cellAspect, cellSpacing, tiles) };
+  };
 
-    setWorkspaceTiles([...tiles, ...slots]);
+  useEffect(() => {
+    if (!activeLayoutId || !activeLayout || streams.length === 0 || hydratedLayoutId === activeLayoutId) return;
+
+    const { tiles: areas, baseline } = savedLayoutView(activeLayout);
+    setWorkspaceTiles(areas);
     setWorkspaceStarted(true);
-    setWorkspaceAutoGrid(tiles.length === 0 && slots.length === 0);
+    setWorkspaceAutoGrid(areas.length === 0);
     setLayoutCellAspect(activeLayout.cellAspect || 'auto');
     setLayoutCellSpacing(activeLayout.cellSpacing || 'medium');
     setCurrentPage(0);
 
-    setSavedPayloadKey(layoutPayloadKey(activeLayout.id, activeLayout.cellAspect || 'auto', activeLayout.cellSpacing || 'medium', [...tiles, ...slots]));
+    setSavedPayloadKey(baseline);
     setHydratedLayoutId(activeLayoutId);
   }, [activeLayout, activeLayoutId, hydratedLayoutId, streamByName, streams.length]);
 
@@ -1358,8 +1321,11 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     ? hydratedLayoutId === activeLayoutId && Boolean(savedPayloadKey) && activeLayoutPayloadKey !== savedPayloadKey
     : workspaceTiles.length > 0;
   const activeTab = layoutTabs.find((tab) => tab.key === activeTabKey) || null;
+  // The main view is simply what the user is watching: nothing on it is "unsaved"
+  const isMainView = activeTabKey === MAIN_TAB_KEY && !activeLayoutId;
+  const viewHasCameras = workspaceTiles.some((tile) => tile.type !== 'slot' && tile.cameraId);
   const activeTabTitleRef = useRef('');
-  activeTabTitleRef.current = activeTab && !activeTab.layoutId ? activeTab.title : '';
+  activeTabTitleRef.current = activeTab && !activeTab.layoutId && !isMainView ? activeTab.title : '';
 
   // Unsaved changes of the open tab, as kept in its tab
   const currentTabDraft = () => (isActiveDraft ? {
@@ -1376,7 +1342,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     activeTabKey,
     activeLayoutId,
     isDraft: isActiveDraft,
-    singleCameraView,
     draft: currentTabDraft,
     keptAliveTabs,
     view: {
@@ -1395,7 +1360,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     const state = tabStateRef.current;
     let next = state.keptAliveTabs.filter((entry) => entry.tabKey !== state.activeTabKey);
     const cameraCount = state.view.tiles.filter((tile) => tile.type !== 'slot' && tile.cameraId).length;
-    if (!state.singleCameraView && state.activeTabKey && cameraCount > 0) {
+    if (state.activeTabKey && cameraCount > 0) {
       next = [{ tabKey: state.activeTabKey, cameraCount, view: state.view }, ...next];
     }
     const limited = [];
@@ -1411,7 +1376,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // The open tab with its latest changes, ready to be put away
   function tabsWithCurrentDraft() {
     const state = tabStateRef.current;
-    if (state.singleCameraView) return state.layoutTabs;
     return state.layoutTabs.map((tab) => (
       tab.key === state.activeTabKey
         ? { ...tab, layoutId: state.activeLayoutId || '', draft: state.draft() }
@@ -1421,7 +1385,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
   // Show a tab: its draft if it has one, otherwise the saved layout
   function showTabContents(tab, keptView = null) {
-    setSingleCameraView(null);
     setSelectedTileIds([]);
     setTileContextMenu(null);
     setCurrentPage(0);
@@ -1459,7 +1422,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     }
   }
 
-  function switchToLayoutTab(key, tabs = null) {
+  function switchToLayoutTab(key, tabs = null, { fresh = false } = {}) {
     const state = tabStateRef.current;
     const nextTabs = tabs || tabsWithCurrentDraft();
     const target = nextTabs.find((tab) => tab.key === key);
@@ -1473,7 +1436,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       const kept = leavingTabStays
         ? keptAliveWithActiveTab()
         : state.keptAliveTabs.filter((entry) => entry.tabKey !== state.activeTabKey);
-      keptView = kept.find((entry) => entry.tabKey === key)?.view || null;
+      keptView = (!fresh && kept.find((entry) => entry.tabKey === key)?.view) || null;
       // A kept view of a saved layout is only used if it still matches the tab
       if (keptView && (keptView.layoutId || '') !== (target.layoutId || '')) keptView = null;
       setKeptAliveTabs(kept.filter((entry) => entry.tabKey !== key));
@@ -1484,46 +1447,100 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     showTabContents(target, keptView);
   }
 
-  function openNewLayoutTab() {
-    const tabs = tabsWithCurrentDraft();
-    const tab = createLayoutTab('', tabs);
-    switchToLayoutTab(tab.key, [...tabs, tab]);
+  // Cameras added to what a tab shows; those it already shows are not added twice
+  function withCameras(draft, names) {
+    let tiles = draft.tiles || [];
+    const missing = names.filter((name) => !tiles.some((tile) => tile.type !== 'slot' && tile.cameraId === name));
+    const room = layoutMaxItemsRef.current - tiles.filter((tile) => tile.type !== 'slot').length;
+    if (missing.length > room) showLayoutFullMessage();
+    missing.slice(0, Math.max(0, room)).forEach((name) => {
+      const span = cameraSpanRef.current(name, tiles);
+      const tile = createWorkspaceTile(name, { w: span.w, h: span.h });
+      const slot = tiles.find((candidate) => candidate.type === 'slot');
+      if (slot) {
+        tiles = tiles.map((candidate) => (
+          candidate === slot ? { ...tile, x: slot.x, y: slot.y, w: slot.w, h: slot.h } : candidate
+        ));
+      } else if (draft.autoGrid) {
+        tiles = buildResponsiveWorkspaceLayout([...tiles, tile]);
+      } else {
+        tiles = normalizeSceneOrigin([...tiles, { ...tile, ...findSequentialSpot(tiles, span.w, span.h) }]);
+      }
+    });
+    return { ...draft, tiles };
   }
 
-  // Before a blank layout is filled with cameras: use the open tab if it is an
-  // empty new layout, otherwise a new tab
-  function prepareNewLayoutTab() {
+  // Put cameras on screen: on the view that is open, or on the layout given.
+  // A layout only changes on disk when the user saves it.
+  function openCameras(cameraNames, layoutId = '') {
+    const names = [...new Set((cameraNames || []).map((name) => String(name || '').trim()))]
+      .filter((name) => streamByName.has(name));
+    if (names.length === 0) {
+      showStatusMessage('This camera cannot be shown in Live View: it is disabled or no longer exists', 'error', 5000);
+      return;
+    }
     const state = tabStateRef.current;
-    const current = state.layoutTabs.find((tab) => tab.key === state.activeTabKey);
-    if (!current || (!state.activeLayoutId && !state.isDraft)) return;
-    const tabs = tabsWithCurrentDraft();
-    const tab = createLayoutTab('', tabs);
-    setKeptAliveTabs(keptAliveWithActiveTab());
-    setLayoutTabs([...tabs, tab]);
-    setActiveTabKey(tab.key);
+    if (!tabsReady) earlyCamerasRef.current.push(...names);
+    selectWhenShownRef.current = names;
+
+    const onScreen = !layoutId || layoutId === state.activeLayoutId;
+    const missing = names.filter((name) => !state.view.tiles.some((tile) => tile.type !== 'slot' && tile.cameraId === name));
+    if (onScreen && (missing.length === 0 || !workspaceLockedRef.current)) {
+      missing.forEach((name) => addWorkspaceTile(name));
+      // Nothing to add: select them where they are
+      if (missing.length === 0) selectShownCameras(names);
+      return;
+    }
+
+    let tabs = tabsWithCurrentDraft();
+    let tab;
+    if (layoutId) {
+      const layout = liveLayouts.layouts.find((candidate) => candidate.id === layoutId);
+      if (!layout || layout.sharedWithMe || layout.locked) return;
+      tab = tabs.find((candidate) => candidate.layoutId === layoutId);
+      if (!tab) {
+        tab = createLayoutTab(layoutId, tabs);
+        tabs = [...tabs, tab];
+      }
+      const saved = savedLayoutView(layout);
+      tab = { ...tab, draft: withCameras(tab.draft || { ...saved, autoGrid: saved.tiles.length === 0 }, names) };
+    } else {
+      // The layout on screen cannot be changed (locked or shared): use the main view
+      tab = tabs.find((candidate) => candidate.key === MAIN_TAB_KEY) || createMainTab();
+      tab = {
+        ...tab,
+        draft: withCameras(tab.draft || { tiles: [], cellAspect: 'auto', cellSpacing: 'medium', autoGrid: true, baseline: '' }, names),
+      };
+    }
+    switchToLayoutTab(tab.key, tabs.map((candidate) => (candidate.key === tab.key ? tab : candidate)), { fresh: true });
+  }
+  const openCamerasRef = useRef(null);
+  openCamerasRef.current = openCameras;
+
+  function selectShownCameras(names) {
+    selectWhenShownRef.current = null;
+    setSelectedTileIds(workspaceTilesRef.current
+      .filter((tile) => tile.type !== 'slot' && names.includes(tile.cameraId))
+      .map((tile) => tile.instanceId));
   }
 
-  // A saved layout opens in its own tab (Nx Witness); if it is open already,
-  // that tab is shown. An empty new-layout tab is reused.
-  function openLayoutInTab(layoutId) {
-    const state = tabStateRef.current;
-    const tabs = tabsWithCurrentDraft();
-    const existing = tabs.find((tab) => tab.layoutId === layoutId);
-    if (existing) {
-      switchToLayoutTab(existing.key, tabs);
-      return;
-    }
-    const current = tabs.find((tab) => tab.key === state.activeTabKey);
-    if (current && !current.layoutId && !current.draft) {
-      const reused = { ...current, layoutId, title: '', draft: null };
-      switchToLayoutTab(reused.key, tabs.map((tab) => (tab.key === reused.key ? reused : tab)));
-      return;
-    }
-    const tab = createLayoutTab(layoutId, tabs);
-    switchToLayoutTab(tab.key, [...tabs, tab]);
+  // Cameras just added are selected once their tiles are there
+  useEffect(() => {
+    const names = selectWhenShownRef.current;
+    if (names && workspaceTiles.some((tile) => names.includes(tile.cameraId))) selectShownCameras(names);
+  }, [workspaceTiles]);
+
+  // A saved layout opens in a tab. Unless it is to be kept, the next layout
+  // opened takes the place of that tab.
+  function openLayoutInTab(layoutId, keep = false) {
+    const { tabs, key } = openLayoutTab(tabsWithCurrentDraft(), layoutId, { keep });
+    // On screen already: nothing to load again
+    if (key === tabStateRef.current.activeTabKey) setLayoutTabs(tabs);
+    else switchToLayoutTab(key, tabs);
   }
 
   function closeLayoutTab(key, { force = false } = {}) {
+    if (key === MAIN_TAB_KEY) return;
     const tabs = tabsWithCurrentDraft();
     const closing = tabs.find((tab) => tab.key === key);
     if (!closing) return;
@@ -1535,11 +1552,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     }
     setKeptAliveTabs((entries) => entries.filter((entry) => entry.tabKey !== key));
     const nextActive = tabKeyAfterClose(tabs, key, tabStateRef.current.activeTabKey);
-    let remaining = tabs.filter((tab) => tab.key !== key);
-    if (remaining.length === 0) {
-      // There is always one tab
-      remaining = [createLayoutTab('', [])];
-    }
+    const remaining = tabs.filter((tab) => tab.key !== key);
     const nextKey = remaining.some((tab) => tab.key === nextActive) ? nextActive : remaining[0].key;
     if (nextKey === tabStateRef.current.activeTabKey) {
       setLayoutTabs(remaining);
@@ -1563,37 +1576,30 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     if (tabsReady || currentUsername === null || !liveLayoutsLoaded) return;
     const layoutIds = liveLayouts.layouts.map((layout) => layout.id);
     const stored = loadLayoutTabs(currentUsername);
-    let tabs = reconcileTabsWithLayouts(stored?.tabs || [], layoutIds);
+    const restored = withMainTab(reconcileTabsWithLayouts(stored?.tabs || [], layoutIds), stored?.activeKey);
+    let { tabs } = restored;
     // The address as it was when the page opened (it is tidied up while loading)
     const urlParams = new URLSearchParams(initialSearchRef.current);
     const urlLayout = urlParams.get('layout') || '';
-    // ?stream=<camera> shows that camera in a new layout (it is already on screen)
-    const urlCamera = !urlLayout ? (urlParams.get('stream') || '') : '';
-    const wantsNewLayout = urlLayout === 'workspace' || urlLayout === 'none' || Boolean(urlCamera);
-    const wantedLayoutId = !wantsNewLayout && layoutIds.includes(activeLayoutId) ? activeLayoutId : '';
-    let active = null;
+    const wantsMainView = urlLayout === 'workspace' || urlLayout === 'none' ||
+      (!urlLayout && urlParams.has('stream')) || earlyCamerasRef.current.length > 0;
+    const wantedLayoutId = !wantsMainView && layoutIds.includes(activeLayoutId) ? activeLayoutId : '';
+    let active = tabs.find((tab) => tab.key === (wantsMainView ? MAIN_TAB_KEY : restored.activeKey)) || tabs[0];
     if (wantedLayoutId) {
-      active = tabs.find((tab) => tab.layoutId === wantedLayoutId) || null;
+      active = tabs.find((tab) => tab.layoutId === wantedLayoutId);
       if (!active) {
         active = createLayoutTab(wantedLayoutId, tabs);
         tabs = [...tabs, active];
       }
-    } else if (wantsNewLayout) {
-      active = tabs.find((tab) => !tab.layoutId && !tab.draft) || null;
-      if (!active) {
-        active = createLayoutTab('', tabs);
-        tabs = [...tabs, active];
-      }
-    } else {
-      active = tabs.find((tab) => tab.key === stored?.activeKey) || tabs[0] || null;
     }
-    if (!active) {
-      active = createLayoutTab('', tabs);
-      tabs = [...tabs, active];
+    if (earlyCamerasRef.current.length > 0) {
+      const empty = { tiles: [], cellAspect: 'auto', cellSpacing: 'medium', autoGrid: true, baseline: '' };
+      active = { ...active, draft: withCameras(active.draft || empty, earlyCamerasRef.current) };
+      tabs = tabs.map((tab) => (tab.key === active.key ? active : tab));
+      earlyCamerasRef.current = [];
     }
-    // Show the tab unless Live View already shows exactly that: the saved
-    // layout, or the camera asked for in the URL
-    const mustShow = !urlCamera && (active.draft || (active.layoutId || '') !== (activeLayoutId || '') || !active.layoutId);
+    // Show the tab unless Live View already shows exactly that saved layout
+    const mustShow = active.draft || !active.layoutId || active.layoutId !== activeLayoutId;
     if (!mustShow) {
       // Keep the cameras already on screen: the tab takes the current key
       const currentKey = activeTabKey;
@@ -1606,19 +1612,24 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     setTabsReady(true);
   }, [currentUsername, liveLayoutsLoaded, liveLayouts, tabsReady]);
 
+  // Changing a layout keeps its tab
+  useEffect(() => {
+    if (tabsReady && isActiveDraft) setLayoutTabs((tabs) => (tabs.some((tab) => tab.key === activeTabKey && tab.temporary) ? keepTab(tabs, activeTabKey) : tabs));
+  }, [activeTabKey, isActiveDraft, tabsReady]);
+
   // Keep the open tab pointing at the layout it shows (e.g. after Save As)
   useEffect(() => {
-    if (!tabsReady || singleCameraView) return;
+    if (!tabsReady) return;
     setLayoutTabs((tabs) => {
       let changed = false;
       const next = tabs.map((tab) => {
-        if (tab.key !== activeTabKey || (tab.layoutId || '') === (activeLayoutId || '')) return tab;
+        if (tab.key !== activeTabKey || tab.key === MAIN_TAB_KEY || (tab.layoutId || '') === (activeLayoutId || '')) return tab;
         changed = true;
-        return { ...tab, layoutId: activeLayoutId || '', title: activeLayoutId ? '' : (tab.title || 'New Layout') };
+        return { ...tab, temporary: false, layoutId: activeLayoutId || '', title: activeLayoutId ? '' : (tab.title || UNSAVED_LAYOUT_TITLE) };
       });
       return changed ? next : tabs;
     });
-  }, [activeLayoutId, activeTabKey, singleCameraView, tabsReady]);
+  }, [activeLayoutId, activeTabKey, tabsReady]);
 
   // Layouts deleted elsewhere (or no longer shared) lose their tabs
   useEffect(() => {
@@ -1627,7 +1638,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     const tabs = tabsWithCurrentDraft();
     const next = reconcileTabsWithLayouts(tabs, layoutIds);
     if (next.length === tabs.length && next.every((tab, index) => tab.layoutId === tabs[index].layoutId)) return;
-    if (next.length === 0) next.push(createLayoutTab('', []));
     setKeptAliveTabs((entries) => entries.filter((entry) => next.some((tab) => tab.key === entry.tabKey && tab.layoutId === entry.view.layoutId)));
     const activeStill = next.find((tab) => tab.key === activeTabKey);
     if (activeStill) {
@@ -1681,6 +1691,39 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       y: Math.max(0, Math.min(gridRows - 1, y)),
     };
   }, []);
+
+  // Where cameras dragged over the view would land, in pixels of the view
+  const previewCameraDrop = (event) => {
+    const viewport = sceneViewportRef.current?.getBoundingClientRect();
+    const grid = workspaceGridRef.current;
+    const tiles = workspaceTilesRef.current;
+    if (!viewport || !grid || tiles.length === 0 || isMobileViewport) {
+      setCameraDropPreview({ area: null });
+      return;
+    }
+    const point = getWorkspaceGridPoint(event);
+    const slot = tiles.find((tile) => (
+      tile.type === 'slot' && point.x >= tile.x && point.x < tile.x + tile.w && point.y >= tile.y && point.y < tile.y + tile.h
+    ));
+    const span = cameraSpanRef.current(draggedCameras[0], tiles);
+    const cells = slot || {
+      ...(isAreaFree(tiles, point.x, point.y, span.w, span.h)
+        ? point
+        : findSceneSpot(tiles, span.w, span.h, { preferred: point, ...sceneContext })),
+      ...span,
+    };
+    const rect = getGridContentRect(grid, sceneZoomRef.current.scale);
+    const cellW = rect.width / gridDimsRef.current.cols;
+    const cellH = rect.height / gridDimsRef.current.rows;
+    // A new column or row starts at the edge: keep a strip of it in sight
+    const edge = 28;
+    const left = Math.max(0, Math.min(viewport.width - edge, rect.left - viewport.left + cells.x * cellW));
+    const top = Math.max(0, Math.min(viewport.height - edge, rect.top - viewport.top + cells.y * cellH));
+    const right = Math.min(viewport.width, Math.max(left + edge, rect.left - viewport.left + (cells.x + cells.w) * cellW));
+    const bottom = Math.min(viewport.height, Math.max(top + edge, rect.top - viewport.top + (cells.y + cells.h) * cellH));
+    const area = [left, top, right - left, bottom - top].map(Math.round);
+    setCameraDropPreview((previous) => (previous?.area?.join() === area.join() ? previous : { area }));
+  };
 
   const updateWorkspaceTile = useCallback((instanceId, updater) => {
     setWorkspaceTiles((previousTiles) => {
@@ -1777,51 +1820,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     setCurrentPage(0);
     setSelectedStream(cameraId);
   }, [activeLayoutId, streamByName, workspaceAutoGrid, workspaceLocked]);
-
-  const openBlankWorkspaceWithCameras = useCallback((cameraNames) => {
-    const requestedCameraNames = Array.isArray(cameraNames) ? cameraNames : [];
-    const availableCameraNames = requestedCameraNames
-      .map((cameraName) => String(cameraName || '').trim())
-      .filter(Boolean)
-      .filter((cameraName, index, list) => list.indexOf(cameraName) === index)
-      .filter((cameraName) => streamByName.has(cameraName));
-    if (availableCameraNames.length > layoutMaxItemsRef.current) {
-      availableCameraNames.length = layoutMaxItemsRef.current;
-      window.setTimeout(showLayoutFullMessage, 0);
-    }
-
-    if (availableCameraNames.length === 0) {
-      if (streamByName.size === 0) {
-        try {
-          sessionStorage.setItem(PENDING_BLANK_WORKSPACE_CAMERAS_KEY, JSON.stringify(requestedCameraNames));
-        } catch {}
-      } else {
-        showStatusMessage('Selected cameras are not available in Live View', 'error', 5000);
-      }
-      return;
-    }
-
-    // Opens in its own "New Layout" tab (or the current one if it is an empty new layout)
-    prepareNewLayoutTab();
-    setActiveLayoutId('');
-    setSingleCameraView(null);
-    setHydratedLayoutId('');
-    setSavedPayloadKey('');
-    setWorkspaceStarted(true);
-    setWorkspaceAutoGrid(true);
-    captureTileRects();
-    setWorkspaceTiles(buildResponsiveWorkspaceLayout(
-      availableCameraNames.reduce((tiles, cameraName) => {
-        // The first camera sets the cell shape; the others get cells shaped like their picture
-        const span = cameraSpanRef.current(cameraName, tiles);
-        return [...tiles, createWorkspaceTile(cameraName, { w: span.w, h: span.h })];
-      }, [])
-    ));
-    setCurrentPage(0);
-    setSelectedStream(availableCameraNames[0]);
-    setLayoutPresetMenuOpen(false);
-    setWorkspaceMenuOpen(false);
-  }, [streamByName]);
 
   const applyWorkspacePreset = useCallback((preset) => {
     if (workspaceLocked) {
@@ -1980,6 +1978,8 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     const handleKeyDown = (event) => {
       const target = event.target;
       if (target?.closest?.('input, textarea, select, [contenteditable="true"], [role="dialog"], .modal')) return;
+      // The camera list has its own keys
+      if (event.key !== 'Escape' && target?.closest?.('.dashboard-sidebar')) return;
       if (document.fullscreenElement) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a') {
         const cameraIds = workspaceTilesRef.current
@@ -2261,103 +2261,109 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     }
   }, []);
 
+  // Cameras opened from the sidebar, dropped on one of its layouts, or asked for
+  // in the address (?stream=). Kept until cameras and tabs are loaded.
+  const layoutsUnavailable = liveLayoutsFailed && !liveLayoutsLoaded;
+  const viewReady = streamByName.size > 0 && (tabsReady || (layoutsUnavailable && currentUsername !== null));
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    window.dispatchEvent(new CustomEvent('oneberry:live-layout-edit-mode', {
+    const openRequested = () => {
+      if (!viewReady) return;
+      cameraRequestsRef.current.splice(0).forEach(({ names, layoutId }) => openCamerasRef.current(names, layoutId));
+    };
+    const handleOpenCameras = (event) => {
+      cameraRequestsRef.current.push({ names: event.detail?.cameraNames, layoutId: event.detail?.layoutId || '' });
+      openRequested();
+    };
+    openRequested();
+    window.addEventListener('oneberry:open-cameras', handleOpenCameras);
+    return () => window.removeEventListener('oneberry:open-cameras', handleOpenCameras);
+  }, [viewReady]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(initialSearchRef.current);
+    const layout = params.get('layout') || '';
+    if (params.get('stream') && (!layout || layout === 'none')) {
+      cameraRequestsRef.current.push({ names: [params.get('stream')], layoutId: '' });
+    }
+  }, []);
+
+  // The sidebar and the view share one selection
+  useEffect(() => {
+    const handleSelect = (event) => {
+      const names = new Set(event.detail?.cameraNames || []);
+      const cameraTiles = workspaceTilesRef.current.filter((tile) => tile.type !== 'slot' && tile.cameraId);
+      const selected = new Set(cameraTiles
+        .filter((tile) => selectedTileIdsRef.current.includes(tile.instanceId))
+        .map((tile) => tile.cameraId));
+      const wanted = new Set(cameraTiles.map((tile) => tile.cameraId).filter((name) => names.has(name)));
+      if (selected.size === wanted.size && [...wanted].every((name) => selected.has(name))) return;
+      setSelectedTileIds(cameraTiles.filter((tile) => names.has(tile.cameraId)).map((tile) => tile.instanceId));
+    };
+    const handleDrag = (event) => {
+      setDraggedCameras(event.detail?.cameraNames || []);
+      setCameraDropPreview(null);
+    };
+    const handleLayoutDrag = (event) => {
+      const name = event.detail?.name;
+      setDraggedLayout(name ? { name, isOver: false } : null);
+    };
+    // A renamed camera keeps its place, in the open view and in the other tabs
+    const handleRenamed = (event) => {
+      const { from, to } = event.detail || {};
+      if (!from || !to) return;
+      const rename = (tiles) => tiles.map((tile) => (tile.cameraId === from ? { ...tile, cameraId: to } : tile));
+      const renameKey = (key) => String(key || '').split(JSON.stringify(from)).join(JSON.stringify(to));
+      setWorkspaceTiles(rename);
+      setSavedPayloadKey(renameKey);
+      setKeptAliveTabs([]);
+      setLayoutTabs((tabs) => tabs.map((tab) => (tab.draft
+        ? { ...tab, draft: { ...tab.draft, tiles: rename(tab.draft.tiles), baseline: renameKey(tab.draft.baseline) } }
+        : tab)));
+    };
+    window.addEventListener('oneberry:select-live-cameras', handleSelect);
+    window.addEventListener('oneberry:camera-drag', handleDrag);
+    window.addEventListener('oneberry:layout-drag', handleLayoutDrag);
+    window.addEventListener('oneberry:camera-renamed', handleRenamed);
+    return () => {
+      window.removeEventListener('oneberry:select-live-cameras', handleSelect);
+      window.removeEventListener('oneberry:camera-drag', handleDrag);
+      window.removeEventListener('oneberry:layout-drag', handleLayoutDrag);
+      window.removeEventListener('oneberry:camera-renamed', handleRenamed);
+    };
+  }, []);
+
+  // Tell the sidebar which cameras are on screen, which are selected, and
+  // which layouts have changes that are not saved
+  const unsavedLayoutIds = layoutTabs
+    .filter((tab) => tab.layoutId && (tab.key === activeTabKey ? isActiveDraft : tab.draft))
+    .map((tab) => tab.layoutId);
+  const unsavedLayoutKey = unsavedLayoutIds.join('\n');
+  useEffect(() => {
+    const tiles = workspaceTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId);
+    window.dispatchEvent(new CustomEvent('oneberry:live-cameras', {
       detail: {
-        layoutId: activeLayoutId,
-        // The sidebar can add cameras to (or remove them from) the open layout
-        editing: Boolean(activeLayoutId && !workspaceLocked),
+        cameraNames: tiles.map((tile) => tile.cameraId),
+        selected: tiles.filter((tile) => selectedTileIds.includes(tile.instanceId)).map((tile) => tile.cameraId),
+        unsavedLayoutIds,
       },
     }));
-  }, [activeLayoutId, workspaceLocked]);
-
+  }, [selectedTileIds, unsavedLayoutKey, workspaceTiles]);
   useEffect(() => () => {
-    if (typeof window === 'undefined') return;
-    window.dispatchEvent(new CustomEvent('oneberry:live-layout-edit-mode', {
-      detail: { layoutId: activeLayoutId, editing: false },
-    }));
-  }, [activeLayoutId]);
-
-
-  useEffect(() => {
-    const handleAddCamera = (event) => {
-      const cameraNames = Array.isArray(event.detail?.cameraNames)
-        ? event.detail.cameraNames
-        : [event.detail?.cameraName];
-      cameraNames
-        .map((cameraName) => String(cameraName || '').trim())
-        .filter(Boolean)
-        .forEach((cameraName) => addWorkspaceTile(cameraName, null, {
-          autoFit: event.detail?.autoFit !== false,
-        }));
-    };
-
-    window.addEventListener('oneberry:add-live-camera', handleAddCamera);
-    return () => window.removeEventListener('oneberry:add-live-camera', handleAddCamera);
-  }, [addWorkspaceTile]);
-
-  useEffect(() => {
-    const handleOpenBlankLayout = (event) => {
-      const cameraNames = Array.isArray(event.detail?.cameraNames)
-        ? event.detail.cameraNames
-        : [event.detail?.cameraName];
-      openBlankWorkspaceWithCameras(cameraNames);
-    };
-
-    window.addEventListener('oneberry:open-blank-live-layout', handleOpenBlankLayout);
-    return () => window.removeEventListener('oneberry:open-blank-live-layout', handleOpenBlankLayout);
-  }, [openBlankWorkspaceWithCameras]);
-
-  useEffect(() => {
-    if (streamByName.size === 0) return;
-
-    let pendingCameraNames = [];
-    try {
-      const raw = sessionStorage.getItem(PENDING_BLANK_WORKSPACE_CAMERAS_KEY);
-      pendingCameraNames = raw ? JSON.parse(raw) : [];
-      sessionStorage.removeItem(PENDING_BLANK_WORKSPACE_CAMERAS_KEY);
-    } catch {
-      pendingCameraNames = [];
-    }
-
-    if (Array.isArray(pendingCameraNames) && pendingCameraNames.length > 0) {
-      openBlankWorkspaceWithCameras(pendingCameraNames);
-    }
-  }, [openBlankWorkspaceWithCameras, streamByName.size]);
+    window.dispatchEvent(new CustomEvent('oneberry:live-cameras', { detail: {} }));
+  }, []);
 
   useEffect(() => {
     const handleShowLayout = (event) => {
       const layoutId = String(event.detail?.layoutId || '').trim();
       setLayoutPresetMenuOpen(false);
       setWorkspaceMenuOpen(false);
-      // Back from the single camera view of the layout that is already open
-      if (tabStateRef.current.singleCameraView && layoutId === tabStateRef.current.activeLayoutId) {
-        exitSingleCameraView(layoutId);
-        return;
-      }
-      if (layoutId) {
-        openLayoutInTab(layoutId);
-      } else {
-        exitSingleCameraView(layoutId);
-      }
-      setWorkspaceMenuOpen(false);
-    };
-
-    const handleShowLayoutCamera = (event) => {
-      const layoutId = String(event.detail?.layoutId || '').trim();
-      const cameraId = String(event.detail?.cameraId || event.detail?.cameraName || '').trim();
-      enterSingleCameraView(layoutId, cameraId);
+      if (layoutId) openLayoutInTab(layoutId, Boolean(event.detail?.keep));
     };
 
     const handleNavigate = () => {
       const layoutParam = new URLSearchParams(window.location.search).get('layout') || '';
       if (layoutParam === 'workspace') {
-        const state = tabStateRef.current;
-        const emptyTab = state.layoutTabs.find((tab) => !tab.layoutId && !tab.draft && tab.key !== state.activeTabKey);
-        if (!state.activeLayoutId && !state.isDraft) return;
-        if (emptyTab) switchToLayoutTab(emptyTab.key);
-        else openNewLayoutTab();
+        if (tabStateRef.current.activeTabKey !== MAIN_TAB_KEY) switchToLayoutTab(MAIN_TAB_KEY);
       } else if (layoutParam && layoutParam !== tabStateRef.current.activeLayoutId) {
         openLayoutInTab(layoutParam);
       }
@@ -2365,37 +2371,12 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     window.addEventListener('oneberry:navigate', handleNavigate);
     window.addEventListener('popstate', handleNavigate);
     window.addEventListener('oneberry:show-live-layout', handleShowLayout);
-    window.addEventListener('oneberry:show-live-layout-camera', handleShowLayoutCamera);
     return () => {
       window.removeEventListener('oneberry:show-live-layout', handleShowLayout);
-      window.removeEventListener('oneberry:show-live-layout-camera', handleShowLayoutCamera);
       window.removeEventListener('oneberry:navigate', handleNavigate);
       window.removeEventListener('popstate', handleNavigate);
     };
-  }, [enterSingleCameraView, exitSingleCameraView]);
-
-  useEffect(() => {
-    const handleRemoveLayoutCamera = (event) => {
-      const detail = event.detail || {};
-      if (detail.layoutId !== activeLayoutId || workspaceLocked) return;
-
-      const tileId = String(detail.tileId || '');
-      const cameraName = String(detail.cameraName || '');
-      const tile = workspaceTiles.find((candidate) => (
-        candidate.type !== 'slot' &&
-        (
-          (tileId && candidate.instanceId === tileId) ||
-          (!tileId && cameraName && candidate.cameraId === cameraName)
-        )
-      ));
-      if (tile) {
-        removeWorkspaceTile(tile.instanceId);
-      }
-    };
-
-    window.addEventListener('oneberry:remove-live-layout-camera', handleRemoveLayoutCamera);
-    return () => window.removeEventListener('oneberry:remove-live-layout-camera', handleRemoveLayoutCamera);
-  }, [activeLayoutId, removeWorkspaceTile, workspaceLocked, workspaceTiles]);
+  }, []);
 
   const saveCurrentWorkspaceAsLayout = useCallback(async (layoutName) => {
     const name = String(layoutName || '').trim();
@@ -2418,6 +2399,12 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       layouts: [...liveLayouts.layouts, nextLayout],
     }, previousLayouts);
     const savedLayout = saved.layouts.find((layout) => layout.id === nextLayout.id) || nextLayout;
+    if (tabStateRef.current.activeTabKey === MAIN_TAB_KEY) {
+      // The layout gets its own tab, and the main view is free again
+      const tab = createLayoutTab(savedLayout.id);
+      setLayoutTabs((tabs) => [createMainTab(), ...tabs.filter((candidate) => candidate.key !== MAIN_TAB_KEY), tab]);
+      setActiveTabKey(tab.key);
+    }
     // The tab now shows the saved layout, with no unsaved changes
     setActiveLayoutId(savedLayout.id);
     setHydratedLayoutId(savedLayout.id);
@@ -2426,19 +2413,46 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     return savedLayout;
   }, [layoutCellAspect, layoutCellSpacing, liveLayouts, saveLiveLayouts, workspaceTiles]);
 
+  // Disabled cameras are not shown, but saving must not take them out of the
+  // layout: they keep their place, or get the next free one
+  const withHiddenCameras = (tiles, slots, layout) => {
+    const hidden = layout.tiles.filter((tile) => (
+      !streamByName.has(tile.camera) &&
+      (streamsData || []).some((stream) => stream.name === tile.camera && !stream.is_deleted)
+    ));
+    return hidden.reduce((placed, tile) => {
+      const taken = [...placed, ...slots];
+      const { w, h } = layout.units === 'cells' ? tile : { w: 1, h: 1 };
+      const spot = layout.units === 'cells' && isAreaFree(taken, tile.x, tile.y, w, h)
+        ? { x: tile.x, y: tile.y }
+        : findSequentialSpot(taken, w, h);
+      return [...placed, { ...tile, ...spot, w, h }];
+    }, tiles);
+  };
+
+  // Ask for a name and save what is on screen as a new layout. Resolves to
+  // whether it was saved.
+  const askForLayoutCopy = (name) => new Promise((resolve) => {
+    setLayoutNameRequest({
+      title: 'Save as layout',
+      confirmLabel: 'Save',
+      name,
+      run: (newName) => layoutActionsRef.current.saveAs(newName),
+      done: resolve,
+    });
+  });
+
   const saveCurrentWorkspaceLayout = useCallback(async () => {
     if (!activeLayoutId || !activeLayout) {
-      const name = window.prompt('Layout name', activeTabTitleRef.current || '');
-      if (!name) return false;
-      return Boolean(await saveCurrentWorkspaceAsLayout(name));
+      return askForLayoutCopy(activeTabTitleRef.current || '');
     }
     if (activeLayout.sharedWithMe || activeLayout.locked) {
       showLockedLayoutMessage();
       return false;
     }
 
-    const tiles = serializeWorkspaceTilesForSave(workspaceTiles);
     const slots = serializeWorkspaceSlotsForSave(workspaceTiles);
+    const tiles = withHiddenCameras(serializeWorkspaceTilesForSave(workspaceTiles), slots, activeLayout);
     const previousLayouts = liveLayouts;
     const nextLayouts = {
       layouts: liveLayouts.layouts.map((layout) => (
@@ -2459,9 +2473,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     setSavedPayloadKey(layoutPayloadKey(activeLayoutId, layoutCellAspect, layoutCellSpacing, workspaceTiles));
     showStatusMessage('Layout saved');
     return true;
-  }, [activeLayout, activeLayoutId, layoutCellAspect, layoutCellSpacing, liveLayouts, saveCurrentWorkspaceAsLayout, saveLiveLayouts, workspaceTiles]);
+  }, [activeLayout, activeLayoutId, layoutCellAspect, layoutCellSpacing, liveLayouts, saveCurrentWorkspaceAsLayout, saveLiveLayouts, streamByName, streamsData, workspaceTiles]);
 
   saveActiveTabRef.current = () => {
+    if (layoutNameRequest || closeTabPrompt || layoutToDelete) return;
     if (workspaceLocked) {
       if (activeLayoutId) showLockedLayoutMessage();
       return;
@@ -2469,29 +2484,37 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     saveCurrentWorkspaceLayout();
   };
 
-  const renameCurrentWorkspaceLayout = useCallback(async () => {
+  const renameCurrentWorkspaceLayout = () => {
     if (!activeLayoutId || !activeLayout) return;
-    const name = window.prompt('Layout name', activeLayout.name);
-    const trimmed = String(name || '').trim();
-    if (!trimmed || trimmed === activeLayout.name) return;
+    const { id, name } = activeLayout;
+    setLayoutNameRequest({
+      title: 'Rename layout',
+      confirmLabel: 'Rename',
+      name,
+      run: (newName) => (newName === name ? null : layoutActionsRef.current.rename(id, newName)),
+      done: () => {},
+    });
+  };
 
-    await saveLiveLayouts({
-      layouts: liveLayouts.layouts.map((layout) => (
-        layout.id === activeLayoutId ? { ...layout, name: trimmed } : layout
-      )),
-    }, liveLayouts);
-  }, [activeLayout, activeLayoutId, liveLayouts, saveLiveLayouts]);
+  layoutActionsRef.current = {
+    saveAs: saveCurrentWorkspaceAsLayout,
+    rename: (layoutId, name) => saveLiveLayouts({
+      layouts: liveLayouts.layouts.map((layout) => (layout.id === layoutId ? { ...layout, name } : layout)),
+    }, liveLayouts),
+  };
 
-  const deleteCurrentWorkspaceLayout = useCallback(async () => {
-    if (!activeLayoutId || !activeLayout) return;
-    if (!window.confirm(`Delete layout "${activeLayout.name}"?`)) return;
-
-    await saveLiveLayouts({
-      layouts: liveLayouts.layouts.filter((layout) => layout.id !== activeLayoutId),
-    }, liveLayouts);
-    // Its tab closes
-    closeLayoutTab(tabStateRef.current.activeTabKey, { force: true });
-  }, [activeLayout, activeLayoutId, liveLayouts, saveLiveLayouts]);
+  const deleteLayout = async (layoutId) => {
+    setLayoutToDelete(null);
+    const tab = tabStateRef.current.layoutTabs.find((candidate) => candidate.layoutId === layoutId);
+    try {
+      await saveLiveLayouts({
+        layouts: liveLayouts.layouts.filter((layout) => layout.id !== layoutId),
+      }, liveLayouts);
+    } catch {
+      return; // The reason is already shown in a message
+    }
+    if (tab) closeLayoutTab(tab.key, { force: true });
+  };
 
   // Change settings of the open saved layout (lock, sharing, background) and save
   const updateActiveLayout = useCallback(async (changes, message) => {
@@ -2786,17 +2809,15 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
   const isWorkspaceMode = workspaceStarted;
   const orderedTotalPages = Math.ceil(orderedStreams.length / maxStreams);
-  const visibleWorkspaceTileCount = singleCameraMode ? 1 : (isWorkspaceMode ? streamsToShow.length : 0);
+  const visibleWorkspaceTileCount = isWorkspaceMode ? streamsToShow.length : 0;
   workspaceTilesRef.current = workspaceTiles;
 
   // Cell shape: chosen for the layout, or (auto) the shape of the first camera's picture
-  const firstCameraName = singleCameraMode
-    ? singleCameraView?.selectedCameraId
-    : isWorkspaceMode
-      ? [...workspaceTiles]
-        .filter((tile) => tile.type !== 'slot' && tile.cameraId)
-        .sort((a, b) => (a.y - b.y) || (a.x - b.x))[0]?.cameraId
-      : streamsToShow[0]?.name;
+  const firstCameraName = isWorkspaceMode
+    ? [...workspaceTiles]
+      .filter((tile) => tile.type !== 'slot' && tile.cameraId)
+      .sort((a, b) => (a.y - b.y) || (a.x - b.x))[0]?.cameraId
+    : streamsToShow[0]?.name;
   const firstCameraStream = firstCameraName ? streamByName.get(firstCameraName) : null;
   const effectiveCellAspect =
     parseAspectRatio(layoutCellAspect) ||
@@ -2804,11 +2825,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     videoAspectByCamera[firstCameraName] ||
     (firstCameraStream?.width > 0 && firstCameraStream?.height > 0 ? firstCameraStream.width / firstCameraStream.height : null) ||
     16 / 9;
-  const cellArrangement = singleCameraMode
-    ? { cols: 1, rows: 1 }
-    : isWorkspaceMode
-      ? { cols: workspaceGridCols, rows: workspaceGridRows }
-      : { cols, rows };
+  const cellArrangement = isWorkspaceMode
+    ? { cols: workspaceGridCols, rows: workspaceGridRows }
+    : { cols, rows };
 
   // Shape of each camera's picture: forced in its settings, else what it sends
   const getCameraAspect = (cameraName) => {
@@ -2872,7 +2891,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     const observer = new ResizeObserver(compute);
     observer.observe(grid);
     return () => observer.disconnect();
-  }, [cellArrangement.cols, cellArrangement.rows, effectiveCellAspect, isMobileViewport, isWorkspaceMode, layoutCellSpacing, singleCameraMode, streamsToShow.length]);
+  }, [cellArrangement.cols, cellArrangement.rows, effectiveCellAspect, isMobileViewport, isWorkspaceMode, layoutCellSpacing, streamsToShow.length]);
 
   // Mouse wheel zooms the scene around the pointer (Nx Witness style)
   useEffect(() => {
@@ -2927,7 +2946,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Zoom resets when another layout is opened
   useEffect(() => {
     setSceneZoom({ scale: 1, x: 0, y: 0 });
-  }, [activeLayoutId, singleCameraMode]);
+  }, [activeLayoutId]);
 
   // Glide tiles from where they were to their new cells (FLIP)
   useLayoutEffect(() => {
@@ -2974,10 +2993,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     } catch {}
   }, [activeLayoutId, layoutCellAspect, layoutCellSpacing]);
   const workspaceEmptySlotCount = isWorkspaceMode
-    ? (singleCameraMode ? 0 : workspaceTiles.filter((tile) => tile.type === 'slot').length)
+    ? workspaceTiles.filter((tile) => tile.type === 'slot').length
     : 0;
   const workspacePresetLabel = getWorkspacePresetLabel(workspaceTiles);
-  const singleCameraStream = singleCameraMode ? streamByName.get(singleCameraView.selectedCameraId) : null;
 
   const gridHasEmptySlots = !isWorkspaceMode
     && !isLoadingStreams
@@ -3252,8 +3270,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               {layoutTabs.map((tab) => {
                 const isActive = tab.key === activeTabKey;
                 const tabLayout = tab.layoutId ? liveLayouts.layouts.find((layout) => layout.id === tab.layoutId) : null;
-                const name = tabLayout?.name || tab.title || 'New Layout';
-                const isDraft = isActive ? isActiveDraft : Boolean(tab.draft);
+                const name = tabLayout?.name || tab.title || UNSAVED_LAYOUT_TITLE;
+                const isMain = tab.key === MAIN_TAB_KEY;
+                const isDraft = !isMain && (isActive ? isActiveDraft : Boolean(tab.draft));
                 return (
                   <div
                     key={tab.key}
@@ -3262,9 +3281,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     aria-selected={isActive}
                     data-tab-key={tab.key}
                     data-layout-id={tab.layoutId || ''}
-                    className={`live-layout-tab ${isActive ? 'is-active' : ''} ${isDraft ? 'is-draft' : ''}`}
-                    title={isDraft ? `${name} (unsaved changes)` : name}
+                    className={`live-layout-tab ${isActive ? 'is-active' : ''} ${isDraft ? 'is-draft' : ''} ${tab.temporary && !isDraft ? 'is-temporary' : ''}`}
+                    title={isDraft ? `${name} (unsaved changes)` : tab.temporary ? `${name}. The next layout you open replaces this tab. Double-click to keep it.` : name}
                     onClick={() => switchToLayoutTab(tab.key)}
+                    onDblClick={() => setLayoutTabs((tabs) => keepTab(tabs, tab.key))}
                     onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeLayoutTab(tab.key); } }}
                     onContextMenu={(event) => {
                       event.preventDefault();
@@ -3280,7 +3300,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     )}
                     <span className="live-layout-tab-name">{name}</span>
                     {isDraft && <span className="live-layout-tab-draft" aria-label="Unsaved changes">*</span>}
-                    <button
+                    {!isMain && <button
                       type="button"
                       className="live-layout-tab-close"
                       aria-label={`Close ${name}`}
@@ -3290,33 +3310,28 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
                         <path strokeLinecap="round" strokeWidth="1.8" d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
                       </svg>
-                    </button>
+                    </button>}
                   </div>
                 );
               })}
-              <button
-                type="button"
-                className="live-layout-tab-new"
-                data-testid="layout-tab-new"
-                aria-label="New layout tab"
-                title="New layout"
-                onClick={() => openNewLayoutTab()}
-              >
-                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
-                  <path strokeLinecap="round" strokeWidth="1.8" d="M8 3.5v9M3.5 8h9" />
-                </svg>
-              </button>
             </div>
             <div className="live-workspace-header-actions">
-              {singleCameraMode ? (
-                <span className="live-layout-status">Single camera{singleCameraStream ? ` · ${singleCameraStream.name}` : ''}</span>
-              ) : isSharedLayout ? (
+              {isSharedLayout ? (
                 <span className="live-layout-status" title="Shared with you: view only. Use Save As to make your own copy.">View only</span>
               ) : isLockedLayout ? (
                 <span className="live-layout-status" title="Unlock the layout (menu) to change it">Locked</span>
-              ) : isActiveDraft ? (
+              ) : isMainView ? (viewHasCameras && (
+                <div className="live-layout-draft-actions" data-testid="main-view-actions">
+                  <button type="button" className="live-layout-discard" data-testid="main-view-clear" title="Take all cameras off the main view" onClick={() => resetCurrentWorkspaceLayout()}>
+                    Clear
+                  </button>
+                  <button type="button" className="live-layout-discard" data-testid="main-view-save" title="Keep this set of cameras as a layout (Ctrl+S)" onClick={() => saveCurrentWorkspaceLayout()}>
+                    Save as layout
+                  </button>
+                </div>
+              )) : isActiveDraft ? (
                 <div className="live-layout-draft-actions" data-testid="layout-draft-actions">
-                  <span className="live-layout-status is-draft">Draft · unsaved changes</span>
+                  <span className="live-layout-status is-draft">Unsaved changes</span>
                   <button type="button" className="live-layout-discard" data-testid="layout-discard" onClick={() => discardActiveTabChanges()}>
                     Discard
                   </button>
@@ -3484,7 +3499,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                       onClick={() => {
                         setWorkspaceMenuOpen(false);
                         // The sidebar owns the camera list and shows the picker; picked
-                        // cameras come back through 'oneberry:add-live-camera'
+                        // cameras come back through 'oneberry:open-cameras'
                         window.dispatchEvent(new CustomEvent('oneberry:open-layout-camera-picker', {
                           detail: {
                             title: activeLayout?.name || activeTab?.title || '',
@@ -3498,11 +3513,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     <button type="button" role="menuitem" disabled={workspaceLocked} onClick={() => { setWorkspaceMenuOpen(false); saveCurrentWorkspaceLayout(); }}>Save Layout</button>
                     <button type="button" role="menuitem" onClick={() => {
                       setWorkspaceMenuOpen(false);
-                      const name = window.prompt('Layout name', activeLayout?.name ? `${activeLayout.name} Copy` : '');
-                      if (name) saveCurrentWorkspaceAsLayout(name);
+                      askForLayoutCopy(activeLayout?.name ? `${activeLayout.name} Copy` : '');
                     }}>Save As</button>
                     <button type="button" role="menuitem" disabled={!activeLayoutId || isSharedLayout || isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); renameCurrentWorkspaceLayout(); }}>Rename Layout</button>
-                    <button type="button" role="menuitem" disabled={!activeLayoutId || isSharedLayout || isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); deleteCurrentWorkspaceLayout(); }}>Delete Layout</button>
+                    <button type="button" role="menuitem" disabled={!activeLayoutId || isSharedLayout || isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); setLayoutToDelete({ id: activeLayout.id, name: activeLayout.name }); }}>Delete Layout</button>
                     <button type="button" role="menuitem" disabled={workspaceLocked} onClick={() => { setWorkspaceMenuOpen(false); resetCurrentWorkspaceLayout(); }}>Reset Layout</button>
                   </div>
                 )}
@@ -3536,12 +3550,13 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             </button>
             <button type="button" role="menuitem" onClick={() => {
               setTabContextMenu(null);
-              const name = window.prompt('Layout name', activeLayout?.name ? `${activeLayout.name} Copy` : activeTabTitleRef.current);
-              if (name) saveCurrentWorkspaceAsLayout(name);
+              askForLayoutCopy(activeLayout?.name ? `${activeLayout.name} Copy` : activeTabTitleRef.current);
             }}>Save Layout As…</button>
-            <button type="button" role="menuitem" disabled={!isActiveDraft} onClick={() => { setTabContextMenu(null); discardActiveTabChanges(); }}>Discard Changes</button>
-            <button type="button" role="menuitem" onClick={() => { setTabContextMenu(null); openNewLayoutTab(); }}>New Layout Tab</button>
-            <button type="button" role="menuitem" onClick={() => { setTabContextMenu(null); closeLayoutTab(activeTabKey); }}>Close</button>
+            <button type="button" role="menuitem" disabled={!isActiveDraft || isMainView} onClick={() => { setTabContextMenu(null); discardActiveTabChanges(); }}>Discard Changes</button>
+            {layoutTabs.some((tab) => tab.key === activeTabKey && tab.temporary) && (
+              <button type="button" role="menuitem" onClick={() => { setTabContextMenu(null); setLayoutTabs((tabs) => keepTab(tabs, activeTabKey)); }}>Keep Open</button>
+            )}
+            <button type="button" role="menuitem" disabled={isMainView} onClick={() => { setTabContextMenu(null); closeLayoutTab(activeTabKey); }}>Close</button>
             <button
               type="button"
               role="menuitem"
@@ -3550,7 +3565,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                 setTabContextMenu(null);
                 // Tabs with unsaved changes stay open
                 const tabs = tabsWithCurrentDraft();
-                setLayoutTabs(tabs.filter((tab) => tab.key === activeTabKey || tab.draft));
+                setLayoutTabs(tabs.filter((tab) => tab.key === MAIN_TAB_KEY || tab.key === activeTabKey || tab.draft));
               }}
             >
               Close Other Tabs
@@ -3558,27 +3573,50 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           </div>
         )}
         {closeTabPrompt && (
-          <div className="live-share-dialog-backdrop" role="presentation" onClick={() => setCloseTabPrompt(null)}>
-            <div className="live-share-dialog" role="dialog" aria-modal="true" aria-labelledby="close-tab-title" data-testid="close-tab-dialog" onClick={(event) => event.stopPropagation()}>
-              <h3 id="close-tab-title">Save changes to "{activeLayout?.name || activeTabTitleRef.current || 'New Layout'}"?</h3>
+          <Dialog
+            data-testid="close-tab-dialog"
+            title={`Save changes to "${activeLayout?.name || activeTabTitleRef.current || UNSAVED_LAYOUT_TITLE}"?`}
+            onClose={() => setCloseTabPrompt(null)}
+          >
+            <DialogBody>
               <p>This layout has unsaved changes. If you close it without saving, they are lost.</p>
-              <div className="live-share-actions">
-                <button type="button" className="btn btn-secondary" data-testid="close-tab-cancel" onClick={() => setCloseTabPrompt(null)}>Cancel</button>
-                <button type="button" className="btn btn-secondary" data-testid="close-tab-discard" onClick={() => {
-                  const { key } = closeTabPrompt;
-                  setCloseTabPrompt(null);
-                  closeLayoutTab(key, { force: true });
-                }}>Don't Save</button>
-                <button type="button" className="btn btn-primary" data-testid="close-tab-save" onClick={async () => {
-                  const { key } = closeTabPrompt;
-                  const saved = await saveCurrentWorkspaceLayout();
-                  if (!saved) return;
-                  setCloseTabPrompt(null);
-                  closeLayoutTab(key, { force: true });
-                }}>Save</button>
-              </div>
-            </div>
-          </div>
+            </DialogBody>
+            <DialogFooter>
+              <Button data-testid="close-tab-cancel" onClick={() => setCloseTabPrompt(null)}>Cancel</Button>
+              <Button data-testid="close-tab-discard" onClick={() => {
+                const { key } = closeTabPrompt;
+                setCloseTabPrompt(null);
+                closeLayoutTab(key, { force: true });
+              }}>Don't save</Button>
+              <Button variant="primary" data-testid="close-tab-save" onClick={async () => {
+                const { key } = closeTabPrompt;
+                const saved = await saveCurrentWorkspaceLayout();
+                if (!saved) return;
+                setCloseTabPrompt(null);
+                closeLayoutTab(key, { force: true });
+              }}>Save</Button>
+            </DialogFooter>
+          </Dialog>
+        )}
+        {layoutToDelete && (
+          <ConfirmDialog
+            title="Delete layout?"
+            tone="danger"
+            confirmLabel="Delete"
+            onConfirm={() => deleteLayout(layoutToDelete.id)}
+            onClose={() => setLayoutToDelete(null)}
+          >
+            <p>"{layoutToDelete.name}" is removed for good. Its cameras are not affected.</p>
+          </ConfirmDialog>
+        )}
+        {layoutNameRequest && (
+          <LayoutNameDialog
+            {...layoutNameRequest}
+            onClose={(saved) => {
+              setLayoutNameRequest(null);
+              layoutNameRequest.done(saved);
+            }}
+          />
         )}
         {shareDialogOpen && (
           <div className="live-share-dialog-backdrop" role="presentation" onClick={() => setShareDialogOpen(false)}>
@@ -3700,11 +3738,78 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             window.addEventListener('pointermove', move);
             window.addEventListener('pointerup', up);
           }}
+          onDragOver={(event) => {
+            if (Array.from(event.dataTransfer.types || []).includes(LAYOUT_DRAG_TYPE)) {
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'copy';
+              setDraggedLayout((current) => (current && !current.isOver ? { ...current, isOver: true } : current));
+              return;
+            }
+            if (reorderMode || !Array.from(event.dataTransfer.types || []).includes('application/x-oneberry-camera')) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = workspaceLocked ? 'none' : 'copy';
+            previewCameraDrop(event);
+          }}
+          onDragLeave={(event) => {
+            if (event.currentTarget.contains(event.relatedTarget)) return;
+            setCameraDropPreview(null);
+            setDraggedLayout((current) => (current ? { ...current, isOver: false } : current));
+          }}
+          onDrop={(event) => {
+            setCameraDropPreview(null);
+            setDraggedCameras([]);
+            setDraggedLayout(null);
+            const layoutId = event.dataTransfer.getData(LAYOUT_DRAG_TYPE);
+            if (layoutId) {
+              event.preventDefault();
+              openLayoutInTab(layoutId, true);
+              return;
+            }
+            if (reorderMode || workspaceLocked) return;
+            const cameraNames = getDraggedCameraNames(event.dataTransfer);
+            if (cameraNames.length === 0) return;
+            event.preventDefault();
+            const placement = getWorkspaceGridPoint(event);
+            selectWhenShownRef.current = cameraNames;
+            cameraNames.forEach((cameraName, index) => {
+              addWorkspaceTile(cameraName, index === 0 ? placement : null, { autoFit: false });
+            });
+          }}
           onDblClick={(event) => {
             if (!isWorkspaceMode || event.target.closest('.live-workspace-tile, .live-workspace-slot')) return;
             setSceneZoom({ scale: 1, x: 0, y: 0 });
           }}
         >
+        {draggedLayout && (
+          <div className={`live-drop-area ${draggedLayout.isOver ? 'is-over' : ''}`} data-testid="live-layout-drop-area" aria-hidden="true">
+            <span className="live-drop-label">{draggedLayout.isOver ? 'Release' : 'Drag here'} to open {draggedLayout.name}</span>
+          </div>
+        )}
+        {draggedCameras.length > 0 && (
+          <div
+            className={`live-drop-area ${cameraDropPreview ? 'is-over' : ''} ${workspaceLocked ? 'is-locked' : ''}`}
+            data-testid="live-drop-area"
+            aria-hidden="true"
+          >
+            {!workspaceLocked && cameraDropPreview?.area && (
+              <div
+                className="live-drop-cell"
+                data-testid="live-drop-cell"
+                style={{
+                  left: `${cameraDropPreview.area[0]}px`,
+                  top: `${cameraDropPreview.area[1]}px`,
+                  width: `${cameraDropPreview.area[2]}px`,
+                  height: `${cameraDropPreview.area[3]}px`,
+                }}
+              />
+            )}
+            <span className="live-drop-label">
+              {workspaceLocked
+                ? lockedReasonRef.current
+                : `${cameraDropPreview ? 'Release' : 'Drag here'} to add ${draggedCameras.length === 1 ? draggedCameras[0] : `${draggedCameras.length} cameras`}`}
+            </span>
+          </div>
+        )}
         {isWorkspaceMode && selectionBox && (
           <div
             className="live-scene-selection-box"
@@ -3747,7 +3852,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         <div
           id="video-grid"
           ref={workspaceGridRef}
-          className={`video-container ${isWorkspaceMode ? 'is-workspace-grid' : gridHasEmptySlots ? 'is-partial-grid' : 'is-filled-grid'} ${visibleWorkspaceTileCount === 1 ? 'is-single-camera' : ''} ${singleCameraMode ? 'is-single-camera-view' : ''} ${isMobileViewport && isWorkspaceMode && !singleCameraMode ? 'is-mobile-workspace-stack' : ''} ${movingTileId ? 'is-moving-tile' : ''}`}
+          className={`video-container ${isWorkspaceMode ? 'is-workspace-grid' : gridHasEmptySlots ? 'is-partial-grid' : 'is-filled-grid'} ${visibleWorkspaceTileCount === 1 ? 'is-single-camera' : ''} ${isMobileViewport && isWorkspaceMode ? 'is-mobile-workspace-stack' : ''} ${movingTileId ? 'is-moving-tile' : ''}`}
           style={{
             '--grid-cols': workspaceGridCols,
             '--grid-rows': workspaceGridRows,
@@ -3756,7 +3861,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               transform: Math.abs(sceneZoom.scale - 1) > 0.001 ? `translate(${sceneZoom.x}px, ${sceneZoom.y}px) scale(${sceneZoom.scale})` : 'none',
               transformOrigin: '0 0',
             } : {}),
-            ...(activeLayout?.background && !singleCameraMode ? {
+            ...(activeLayout?.background ? {
               // Map or floor plan behind the cameras, dimmed by its opacity
               backgroundImage: `linear-gradient(rgba(0, 0, 0, ${(1 - (activeLayout.background.opacity || 0.6)).toFixed(2)}), rgba(0, 0, 0, ${(1 - (activeLayout.background.opacity || 0.6)).toFixed(2)})), url(/api/live-layouts/${encodeURIComponent(activeLayout.id)}/background?v=${activeLayout.background.version})`,
               backgroundSize: 'contain',
@@ -3768,23 +3873,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             } : {}),
           }}
           data-has-background={activeLayout?.background ? 'true' : undefined}
-          onDragOver={(event) => {
-            if (reorderMode || workspaceLocked) return;
-            const types = Array.from(event.dataTransfer.types || []);
-            if (!types.includes('application/x-oneberry-camera')) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'copy';
-          }}
-          onDrop={(event) => {
-            if (reorderMode || workspaceLocked) return;
-            const cameraNames = getDraggedCameraNames(event.dataTransfer);
-            if (cameraNames.length === 0) return;
-            event.preventDefault();
-            const placement = getWorkspaceGridPoint(event);
-            cameraNames.forEach((cameraName, index) => {
-              addWorkspaceTile(cameraName, index === 0 ? placement : null, { autoFit: false });
-            });
-          }}
         >
           {isLoadingStreams ? (
               <div className="flex justify-center items-center col-span-full row-span-full h-64 w-full" style={{ pointerEvents: 'none', zIndex: 1 }}>
@@ -3822,7 +3910,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               t={t}
               title={t('live.noCameraViewsTitle')}
               message={t('live.noCameraViewsMessage')}
-              actionHref="streams.html"
+              actionOnClick={() => window.dispatchEvent(new CustomEvent('oneberry:camera-dialog', { detail: { action: 'add' } }))}
               actionLabel={t('live.configureStreams')}
               secondaryText={t('live.noCameraViewsSecondary')}
             />
@@ -3831,8 +3919,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               t={t}
               title={t('live.emptyWorkspaceTitle')}
               message={t('live.emptyWorkspaceMessage')}
-              actionHref="streams.html"
-              actionLabel={t('live.manageCameras')}
               secondaryText={t('live.emptyWorkspaceSecondary')}
             />
           ) : !isWorkspaceMode && streamsToShow.length === 0 ? (
@@ -3853,35 +3939,15 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                 const isWorkspaceSlot = isWorkspaceMode && workspaceTile?.type === 'slot';
                 const stream = isWorkspaceMode ? streamByName.get(workspaceTile?.cameraId) : item;
                 const tileInstanceId = isWorkspaceMode ? workspaceTile?.instanceId : '';
-                const isSingleCameraActiveTile = singleCameraMode && !isWorkspaceSlot && workspaceTile?.cameraId === singleCameraView?.selectedCameraId;
-                const isSingleCameraInactiveTile = singleCameraMode && !isSingleCameraActiveTile;
                 if (isWorkspaceSlot) {
                   return (
                     <div
                       key={tileInstanceId}
                       data-tile-id={tileInstanceId}
-                      className={`live-workspace-slot ${isSingleCameraInactiveTile ? 'is-single-camera-inactive' : ''} ${tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
+                      className={`live-workspace-slot ${tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
                       style={{
                         gridColumn: `${Math.min(workspaceGridCols, workspaceTile.x + 1)} / span ${Math.max(1, Math.min(workspaceGridCols - workspaceTile.x, workspaceTile.w || DEFAULT_WORKSPACE_TILE_W))}`,
                         gridRow: `${Math.min(workspaceGridRows, workspaceTile.y + 1)} / span ${Math.max(1, Math.min(workspaceGridRows - workspaceTile.y, workspaceTile.h || DEFAULT_WORKSPACE_TILE_H))}`,
-                      }}
-                      onDragOver={(event) => {
-                        if (workspaceLocked) return;
-                        const types = Array.from(event.dataTransfer.types || []);
-                        if (!types.includes('application/x-oneberry-camera')) return;
-                        event.preventDefault();
-                        event.stopPropagation();
-                        event.dataTransfer.dropEffect = 'copy';
-                      }}
-                      onDrop={(event) => {
-                        if (workspaceLocked) return;
-                        const cameraNames = getDraggedCameraNames(event.dataTransfer);
-                        if (cameraNames.length === 0) return;
-                        event.preventDefault();
-                        event.stopPropagation();
-                        cameraNames.forEach((cameraName, cameraIndex) => {
-                          addWorkspaceTile(cameraName, cameraIndex === 0 ? { x: workspaceTile.x, y: workspaceTile.y } : null, { autoFit: false });
-                        });
                       }}
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
@@ -3912,25 +3978,22 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     data-tile-id={!isKeptAlive && tileInstanceId ? tileInstanceId : undefined}
                     data-kept-alive-tab={isKeptAlive ? keptAliveTabKey : undefined}
                     title={stream.name}
-                    className={isKeptAlive ? 'live-workspace-tile-kept-alive' : `live-workspace-tile ${removingTileIds.has(tileInstanceId) ? 'is-removing' : ''} ${isSingleCameraActiveTile ? 'is-single-camera-active' : ''} ${isSingleCameraInactiveTile ? 'is-single-camera-inactive' : ''} ${tileInstanceId && selectedTileIds.includes(tileInstanceId) ? 'is-selected' : ''} ${tileInstanceId && movingTileId === tileInstanceId ? 'is-moving' : ''} ${tileInstanceId && resizingTileId === tileInstanceId ? 'is-resizing' : ''} ${tileInstanceId && tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
+                    className={isKeptAlive ? 'live-workspace-tile-kept-alive' : `live-workspace-tile ${removingTileIds.has(tileInstanceId) ? 'is-removing' : ''} ${tileInstanceId && selectedTileIds.includes(tileInstanceId) ? 'is-selected' : ''} ${tileInstanceId && movingTileId === tileInstanceId ? 'is-moving' : ''} ${tileInstanceId && resizingTileId === tileInstanceId ? 'is-resizing' : ''} ${tileInstanceId && tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
                     style={{
                       position: 'relative',
-                      ...(isSingleCameraActiveTile ? {
-                        gridColumn: '1 / -1',
-                        gridRow: '1 / -1',
-                      } : isWorkspaceMode && workspaceTile ? {
+                      ...(isWorkspaceMode && workspaceTile ? {
                         gridColumn: `${Math.min(workspaceGridCols, workspaceTile.x + 1)} / span ${Math.max(1, Math.min(workspaceGridCols - workspaceTile.x, workspaceTile.w || DEFAULT_WORKSPACE_TILE_W))}`,
                         gridRow: `${Math.min(workspaceGridRows, workspaceTile.y + 1)} / span ${Math.max(1, Math.min(workspaceGridRows - workspaceTile.y, workspaceTile.h || DEFAULT_WORKSPACE_TILE_H))}`,
                       } : {}),
                     }}
-                    draggable={!singleCameraMode && !isWorkspaceMode && reorderMode}
+                    draggable={!isWorkspaceMode && reorderMode}
                     onDragStart={!isWorkspaceMode && reorderMode ? () => handleDragStart(globalIndex) : undefined}
                     onDragOver={!isWorkspaceMode && reorderMode ? (e) => handleDragOver(e, globalIndex) : undefined}
                     onDrop={!isWorkspaceMode && reorderMode ? handleDrop : undefined}
                     onDragEnd={!isWorkspaceMode && reorderMode ? handleDragEnd : undefined}
-                    onPointerDown={!isKeptAlive && !singleCameraMode && isWorkspaceMode && workspaceTile ? (event) => startWorkspacePointer(event, workspaceTile, 'move') : undefined}
-                    onClick={!isKeptAlive && !singleCameraMode && isWorkspaceMode && tileInstanceId ? (event) => selectTileFromClick(event, tileInstanceId) : undefined}
-                    onContextMenu={!isKeptAlive && !singleCameraMode && isWorkspaceMode && tileInstanceId ? (event) => openTileContextMenu(event, tileInstanceId) : undefined}
+                    onPointerDown={!isKeptAlive && isWorkspaceMode && workspaceTile ? (event) => startWorkspacePointer(event, workspaceTile, 'move') : undefined}
+                    onClick={!isKeptAlive && isWorkspaceMode && tileInstanceId ? (event) => selectTileFromClick(event, tileInstanceId) : undefined}
+                    onContextMenu={!isKeptAlive && isWorkspaceMode && tileInstanceId ? (event) => openTileContextMenu(event, tileInstanceId) : undefined}
                   >
                     {!isWorkspaceMode && reorderMode && (
                       <div
@@ -3960,7 +4023,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                         } : undefined;
                       })()}
                     >
-                    {isWorkspaceMode && tileInstanceId && !isKeptAlive && !workspaceLocked && !singleCameraMode && (
+                    {isWorkspaceMode && tileInstanceId && !isKeptAlive && !workspaceLocked && (
                       <button
                         type="button"
                         className="live-workspace-tile-close"
@@ -3973,7 +4036,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                         </svg>
                       </button>
                     )}
-                    {isWorkspaceMode && workspaceTile && !isKeptAlive && !workspaceLocked && !isMobileViewport && !singleCameraMode && (
+                    {isWorkspaceMode && workspaceTile && !isKeptAlive && !workspaceLocked && !isMobileViewport && (
                       // Resize from the corners of the picture, like Nx Witness
                       ['ne', 'se', 'sw', 'nw'].map((handle) => (
                         <span
@@ -3997,7 +4060,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                       onVideoDimensions={handleVideoDimensions}
                       itemQuality={workspaceTile ? workspaceTile.quality : (classicItemQuality[stream.name] || 'auto')}
                       onItemQualityChange={(quality) => setTileItemQuality(tileInstanceId, stream.name, quality)}
-                      isOnlyItem={isKeptAlive ? item.keptAliveOnlyItem : (singleCameraMode || streamsToShow.length === 1)}
+                      isOnlyItem={isKeptAlive ? item.keptAliveOnlyItem : streamsToShow.length === 1}
                     />
                     </div>
                   </div>

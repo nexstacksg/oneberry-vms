@@ -86,7 +86,9 @@ class NavigationMenu {
    */
   async logout() {
     try {
-      const link = await this.driver.findElement(By.css(this.logoutLink));
+      // Log out is in the account menu at the bottom of the sidebar
+      await this.driver.findElement(By.css('[data-testid="sidebar-account-button"]')).click();
+      const link = await this.driver.wait(until.elementLocated(By.css(this.logoutLink)), 5000);
       await link.click();
       return true;
     } catch (error) {
