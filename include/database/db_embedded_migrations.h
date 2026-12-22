@@ -2573,6 +2573,12 @@ static const char migration_9009_down[] =
     "DROP TABLE recording_events;\n"
     "DROP TABLE recording_volumes;";
 
+static const char migration_9010_up[] =
+    "ALTER TABLE recording_volumes ADD COLUMN marker TEXT NOT NULL DEFAULT '';";
+
+static const char migration_9010_down[] =
+    "ALTER TABLE recording_volumes DROP COLUMN marker;";
+
 static const migration_t embedded_migrations_data[] = {
     {
         .version = "0001",
@@ -3351,8 +3357,15 @@ static const migration_t embedded_migrations_data[] = {
         .sql_down = migration_9009_down,
         .is_embedded = true
     },
+    {
+        .version = "9010",
+        .description = "recording_volume_marker",
+        .sql_up = migration_9010_up,
+        .sql_down = migration_9010_down,
+        .is_embedded = true
+    },
 };
 
-#define EMBEDDED_MIGRATIONS_COUNT 111
+#define EMBEDDED_MIGRATIONS_COUNT 112
 
 #endif /* DB_EMBEDDED_MIGRATIONS_H */

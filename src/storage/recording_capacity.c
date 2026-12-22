@@ -8,6 +8,7 @@
 #include "database/db_storage_targets.h"
 #include "database/db_streams.h"
 #include "storage/nas_storage.h"
+#include "utils/uuid.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -57,40 +58,148 @@ static bool same_directory(const struct stat *a, const struct stat *b) {
 }
 
 // The health probe reports whichever device is present now. Keep the expected
-// directory independently so a missing mount cannot become the new default.
-static bool volume_identity(const char *root, const struct stat *st, bool bind) {
+// volume independently so a missing mount cannot become the new default.
+// Device and inode numbers can change when a share is remounted or the server
+// restarts, so a marker file kept on the volume identifies it.
+#define VOLUME_MARKER ".lightnvr-volume"
+
+static pthread_mutex_t volume_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef enum {
+    VOLUME_WRONG,
+    VOLUME_MATCH,
+    VOLUME_MOVED,    // Marker matches, but the device or inode number is new.
+    VOLUME_UNMARKED  // Acceptable, but its marker is missing or not recorded.
+} volume_state_t;
+
+// 1 with a valid marker, 0 without one, -1 when the volume cannot be read or
+// is no longer the directory described by st.
+static int read_marker(const char *root, const struct stat *st,
+                       char marker[LIGHTNVR_UUID_STRING_SIZE]) {
+    int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return -1;
+    struct stat opened;
+    int result = -1;
+    if (!fstat(dir, &opened) && same_directory(&opened, st)) {
+        int fd = openat(dir, VOLUME_MARKER, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            result = errno == ENOENT ? 0 : -1;
+        } else {
+            ssize_t size = read(fd, marker, LIGHTNVR_UUID_STRING_SIZE - 1);
+            if (size >= 0) {
+                marker[size] = 0;
+                result = lightnvr_uuid_is_valid(marker);
+            }
+            close(fd);
+        }
+    }
+    close(dir);
+    return result;
+}
+
+// Rename a finished file into place so a crash cannot leave a partial marker.
+static bool write_marker(const char *root, const struct stat *st, const char *marker) {
+    int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    const char *temporary = VOLUME_MARKER ".tmp";
+    const size_t size = LIGHTNVR_UUID_STRING_SIZE - 1;
+    struct stat opened;
+    bool ok = false;
+    if (!fstat(dir, &opened) && same_directory(&opened, st)) {
+        (void)unlinkat(dir, temporary, 0);
+        int fd = openat(dir, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            ok = write(fd, marker, size) == (ssize_t)size && !fsync(fd);
+            if (close(fd)) ok = false;
+            if (ok) ok = !renameat(dir, temporary, dir, VOLUME_MARKER);
+            if (ok) (void)fsync(dir); // Not supported by every network filesystem.
+            else (void)unlinkat(dir, temporary, 0);
+        }
+    }
+    close(dir);
+    return ok;
+}
+
+// Volume access can hang on a dead share, so it never holds the database mutex.
+static volume_state_t volume_state(const char *root, const struct stat *st,
+                                   char expected[LIGHTNVR_UUID_STRING_SIZE],
+                                   char found[LIGHTNVR_UUID_STRING_SIZE]) {
+    expected[0] = found[0] = 0;
     sqlite3 *db = get_db_handle();
-    if (!db) return false;
+    if (!db) return VOLUME_WRONG;
+    bool same = false;
     pthread_mutex_lock(get_db_mutex());
     sqlite3_stmt *stmt = NULL;
-    bool ok = false;
-    int rc = sqlite3_prepare_v2(db, "SELECT device,inode FROM recording_volumes WHERE root=?",
+    int rc = sqlite3_prepare_v2(db, "SELECT device,inode,marker FROM recording_volumes WHERE root=?",
                                 -1, &stmt, NULL);
     if (rc == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, root, -1, SQLITE_STATIC);
         rc = sqlite3_step(stmt);
         if (rc == SQLITE_ROW) {
-            ok = (dev_t)sqlite3_column_int64(stmt, 0) == st->st_dev &&
-                 (ino_t)sqlite3_column_int64(stmt, 1) == st->st_ino;
+            same = (dev_t)sqlite3_column_int64(stmt, 0) == st->st_dev &&
+                   (ino_t)sqlite3_column_int64(stmt, 1) == st->st_ino;
+            const char *marker = (const char *)sqlite3_column_text(stmt, 2);
+            snprintf(expected, LIGHTNVR_UUID_STRING_SIZE, "%s", marker ? marker : "");
         }
     }
     sqlite3_finalize(stmt);
-    if (rc == SQLITE_DONE) {
-        if (!bind) {
-            ok = true;
-        } else {
-            stmt = NULL;
-            if (sqlite3_prepare_v2(db, "INSERT INTO recording_volumes VALUES(?,?,?)",
-                                   -1, &stmt, NULL) == SQLITE_OK) {
-                sqlite3_bind_text(stmt, 1, root, -1, SQLITE_STATIC);
-                sqlite3_bind_int64(stmt, 2, (sqlite3_int64)st->st_dev);
-                sqlite3_bind_int64(stmt, 3, (sqlite3_int64)st->st_ino);
-                ok = sqlite3_step(stmt) == SQLITE_DONE;
-            }
-            sqlite3_finalize(stmt);
-        }
-    }
     pthread_mutex_unlock(get_db_mutex());
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) return VOLUME_WRONG;
+
+    int marked = read_marker(root, st, found);
+    if (marked < 0) return VOLUME_WRONG;
+    if (!marked) found[0] = 0;
+    if (rc == SQLITE_DONE) return VOLUME_UNMARKED;
+    // Without a marker on both sides, only the original directory is trusted.
+    if (!expected[0] || !marked) return same ? VOLUME_UNMARKED : VOLUME_WRONG;
+    if (strcmp(expected, found)) return VOLUME_WRONG;
+    return same ? VOLUME_MATCH : VOLUME_MOVED;
+}
+
+static bool volume_save(const char *root, const struct stat *st, const char *marker) {
+    sqlite3 *db = get_db_handle();
+    if (!db) return false;
+    pthread_mutex_lock(get_db_mutex());
+    sqlite3_stmt *stmt = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO recording_volumes(root,device,inode,marker)"
+                           " VALUES(?,?,?,?)", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, root, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)st->st_dev);
+        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)st->st_ino);
+        sqlite3_bind_text(stmt, 4, marker, -1, SQLITE_STATIC);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+    }
+    sqlite3_finalize(stmt);
+    pthread_mutex_unlock(get_db_mutex());
+    return ok;
+}
+
+static bool volume_identity(const char *root, const struct stat *st, bool bind) {
+    char expected[LIGHTNVR_UUID_STRING_SIZE], found[LIGHTNVR_UUID_STRING_SIZE];
+    volume_state_t state = volume_state(root, st, expected, found);
+    if (state == VOLUME_WRONG || state == VOLUME_MATCH || !bind) return state != VOLUME_WRONG;
+
+    // Cameras can start together. Let one of them mark the volume.
+    pthread_mutex_lock(&volume_lock);
+    state = volume_state(root, st, expected, found);
+    bool ok = state != VOLUME_WRONG;
+    if (state == VOLUME_MOVED) {
+        log_info("Recording drive at %s was reconnected and recognised by its marker", root);
+        ok = volume_save(root, st, expected);
+    } else if (state == VOLUME_UNMARKED) {
+        char marker[LIGHTNVR_UUID_STRING_SIZE] = "";
+        if (expected[0]) snprintf(marker, sizeof(marker), "%s", expected);
+        else if (found[0]) snprintf(marker, sizeof(marker), "%s", found);
+        else if (lightnvr_uuid_generate_v4(marker)) marker[0] = 0;
+        if (!found[0] && (!marker[0] || !write_marker(root, st, marker))) {
+            // Keep recording by directory identity and try again next time.
+            log_warn("Could not mark the recording drive at %s", root);
+            snprintf(marker, sizeof(marker), "%s", expected);
+        }
+        ok = volume_save(root, st, marker);
+    }
+    pthread_mutex_unlock(&volume_lock);
     return ok;
 }
 

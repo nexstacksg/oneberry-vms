@@ -265,6 +265,115 @@ static void test_gap_history(void) {
     cJSON_Delete(gaps);
 }
 
+static const char *marker_path(const char *dir) {
+    static char path[256];
+    snprintf(path, sizeof(path), "%s/.lightnvr-volume", dir);
+    return path;
+}
+
+static bool marked(const char *dir) {
+    return !access(marker_path(dir), F_OK);
+}
+
+static void unmark(const char *dir) {
+    TEST_ASSERT_EQUAL_INT(0, unlink(marker_path(dir)));
+}
+
+static void write_mark(const char *dir, const char *text) {
+    FILE *file = fopen(marker_path(dir), "w");
+    TEST_ASSERT_NOT_NULL(file);
+    fputs(text, file);
+    TEST_ASSERT_EQUAL_INT(0, fclose(file));
+}
+
+static void read_mark(const char *dir, char text[64]) {
+    FILE *file = fopen(marker_path(dir), "r");
+    TEST_ASSERT_NOT_NULL(file);
+    text[fread(text, 1, 63, file)] = 0;
+    fclose(file);
+}
+
+static void volume_sql(const char *format, const char *path) {
+    char *sql = sqlite3_mprintf(format, path);
+    int rc = sqlite3_exec(get_db_handle(), sql, NULL, NULL, NULL);
+    sqlite3_free(sql);
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
+}
+
+// New device and inode numbers, as after remounting a share.
+#define REMOUNT "UPDATE recording_volumes SET device=device+1,inode=inode+1 WHERE root=%Q"
+
+static void test_remounted_volume_is_recognised(void) {
+    char path[160], text[64], again[64];
+    snprintf(path, sizeof(path), "%s-share", root);
+    TEST_ASSERT_EQUAL_INT(0, mkdir(path, 0700));
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+    read_mark(path, text);
+    volume_sql(REMOUNT, path);
+    TEST_ASSERT_NULL(recording_volume_check(path, 6, 60));
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+
+    // The new numbers were saved, so a lost marker is restored unchanged.
+    unmark(path);
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+    read_mark(path, again);
+    TEST_ASSERT_EQUAL_STRING(text, again);
+
+    // The bare mount folder and another marked drive are both refused.
+    volume_sql(REMOUNT, path);
+    unmark(path);
+    TEST_ASSERT_FALSE(recording_volume_valid(path, false));
+    TEST_ASSERT_FALSE(marked(path));
+    write_mark(path, "11111111-1111-4111-8111-111111111111");
+    TEST_ASSERT_EQUAL_STRING("wrong_volume", recording_volume_check(path, 6, 60));
+    TEST_ASSERT_FALSE(recording_volume_valid(path, false));
+    write_mark(path, text);
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+    unmark(path);
+    TEST_ASSERT_EQUAL_INT(0, rmdir(path));
+}
+
+static void test_volume_saved_before_markers(void) {
+    char path[160];
+    snprintf(path, sizeof(path), "%s-legacy", root);
+    TEST_ASSERT_EQUAL_INT(0, mkdir(path, 0700));
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+    unmark(path);
+    volume_sql("UPDATE recording_volumes SET marker='' WHERE root=%Q", path);
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+    TEST_ASSERT_TRUE(marked(path));
+    volume_sql(REMOUNT, path);
+    TEST_ASSERT_TRUE(recording_volume_valid(path, false));
+
+    // Never marked and no longer the same directory.
+    unmark(path);
+    volume_sql("UPDATE recording_volumes SET marker='',device=device+1 WHERE root=%Q", path);
+    TEST_ASSERT_FALSE(recording_volume_valid(path, false));
+    TEST_ASSERT_FALSE(marked(path));
+    TEST_ASSERT_EQUAL_INT(0, rmdir(path));
+}
+
+static void test_recording_resumes_after_remount(void) {
+    AVIOContext *io = NULL;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    char text[64];
+    read_mark(root, text);
+    volume_sql(REMOUNT, root);
+    unmark(root);
+    offset += 6;
+    TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, second, "a", 60));
+    expect_status("a", "storage_unavailable");
+    TEST_ASSERT_EQUAL_INT(-1, access(second, F_OK));
+    write_mark(root, text);
+    offset += 6;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, second, "a", 60));
+    recording_file_video_packet(io);
+    avio_write(io, media, sizeof(media));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    expect_status("a", "");
+}
+
 static void test_path_check_does_not_claim_the_volume(void) {
     char path[160], old[180];
     snprintf(path, sizeof(path), "%s-candidate", root);
@@ -276,7 +385,10 @@ static void test_path_check_does_not_claim_the_volume(void) {
     TEST_ASSERT_EQUAL_INT(0, rename(path, old));
     TEST_ASSERT_EQUAL_INT(0, mkdir(path, 0700));
     TEST_ASSERT_NULL(recording_volume_check(path, 6, 60));
+    TEST_ASSERT_FALSE(marked(path));
     TEST_ASSERT_TRUE(recording_volume_valid(path, true));
+    TEST_ASSERT_TRUE(marked(path));
+    unmark(path);
     TEST_ASSERT_EQUAL_INT(0, rmdir(path));
     TEST_ASSERT_EQUAL_INT(0, rename(old, path));
     TEST_ASSERT_EQUAL_STRING("wrong_volume", recording_volume_check(path, 6, 60));
@@ -404,6 +516,9 @@ int main(void) {
     RUN_TEST(test_write_failure_and_recovery_events);
     RUN_TEST(test_concurrent_admission);
     RUN_TEST(test_missing_and_replaced_directory);
+    RUN_TEST(test_remounted_volume_is_recognised);
+    RUN_TEST(test_volume_saved_before_markers);
+    RUN_TEST(test_recording_resumes_after_remount);
     RUN_TEST(test_path_check_does_not_claim_the_volume);
     RUN_TEST(test_path_check_uses_draft_policy);
     RUN_TEST(test_gap_history);
@@ -411,6 +526,7 @@ int main(void) {
     int result = UNITY_END();
     shutdown_database();
     unlink(db);
+    unlink(marker_path(root));
     rmdir(root);
     free(g_config.streams);
     return result;
