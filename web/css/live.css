@@ -128,15 +128,14 @@
        spaced by margins instead. Keep --tile-gap-px in px: Live View reads it. */
     gap: 0;
     --tile-gap-px: 8px;
-    height: calc(100dvh - 2.15rem - 17px - var(--live-timeline-height, 0px));
-    padding:
-        calc(clamp(0.55rem, 0.9vw, 0.9rem) + var(--cell-pad-y, 0px))
-        calc(clamp(0.55rem, 0.9vw, 0.9rem) + var(--cell-pad-x, 0px));
+    height: calc(100dvh - 2.15rem - 11px - var(--live-timeline-height, 0px));
+    /* No edge of its own: the pictures get the space, their gap keeps them off the edge */
+    padding: var(--cell-pad-y, 0px) var(--cell-pad-x, 0px);
     border-radius: 0 0 0.75rem 0.75rem;
     background:
         linear-gradient(180deg, hsl(var(--muted) / 0.46), hsl(var(--background) / 0.92)),
         hsl(var(--background));
-    min-height: calc(100dvh - 2.15rem - 17px - var(--live-timeline-height, 0px));
+    min-height: calc(100dvh - 2.15rem - 11px - var(--live-timeline-height, 0px));
 }
 
 .live-workspace-shell {
@@ -169,7 +168,7 @@
     border-bottom: 0;
     border-radius: 0.5rem 0.5rem 0 0;
     background: hsl(var(--card) / 0.94);
-    padding: 4px;
+    padding: 1px 4px;
 }
 
 .live-workspace-title {
@@ -352,7 +351,7 @@
 
 .live-workspace-main .video-container {
     flex: 1 1 auto;
-    min-height: calc(100dvh - 2.15rem - 17px - var(--live-timeline-height, 0px));
+    min-height: calc(100dvh - 2.15rem - 11px - var(--live-timeline-height, 0px));
 }
 
 .live-workspace-main .video-container:not(.is-workspace-grid) {
@@ -364,6 +363,7 @@
     min-height: 100%;
 }
 
+/* No box of its own: the message is part of the view */
 .live-empty-state {
     position: relative;
     display: flex;
@@ -376,41 +376,8 @@
     justify-content: center;
     gap: clamp(1.25rem, 2.1vh, 1.85rem);
     padding: clamp(3rem, 8vh, 6rem) clamp(2rem, 6vw, 5.5rem);
-    border: 1px solid hsl(var(--border-color) / 0.82);
-    border-radius: 0.625rem;
-    background:
-        radial-gradient(circle at 50% 38%, hsl(var(--primary) / 0.075) 0%, transparent 32rem),
-        linear-gradient(135deg, hsl(var(--card)) 0%, hsl(var(--muted) / 0.44) 50%, hsl(var(--background)) 100%),
-        hsl(var(--card));
     color: hsl(var(--card-foreground));
     text-align: center;
-    box-shadow:
-        inset 0 1px 0 hsl(var(--background) / 0.92),
-        inset 0 -1px 0 hsl(var(--border-color) / 0.28),
-        0 22px 60px -38px hsl(var(--foreground) / 0.58);
-}
-
-.live-empty-state::before {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    content: "";
-    background-image:
-        linear-gradient(hsl(var(--border-color) / 0.32) 1px, transparent 1px),
-        linear-gradient(90deg, hsl(var(--border-color) / 0.32) 1px, transparent 1px);
-    background-size: 56px 56px;
-    -webkit-mask-image: radial-gradient(circle at center, black 0%, transparent 72%);
-    mask-image: radial-gradient(circle at center, black 0%, transparent 72%);
-    opacity: 0.42;
-}
-
-.live-empty-state::after {
-    position: absolute;
-    inset: clamp(1rem, 2.2vw, 2rem);
-    pointer-events: none;
-    border: 1px solid hsl(var(--border-color) / 0.34);
-    border-radius: 0.5rem;
-    content: "";
 }
 
 .live-empty-visual,
@@ -547,7 +514,7 @@
 
 .video-container.is-workspace-grid.is-single-camera {
     gap: 0;
-    padding: calc(0.75rem + var(--cell-pad-y, 0px)) calc(0.75rem + var(--cell-pad-x, 0px));
+    padding: calc(2px + var(--cell-pad-y, 0px)) calc(2px + var(--cell-pad-x, 0px));
 }
 
 .video-container.is-workspace-grid.is-single-camera .live-workspace-tile {
@@ -988,6 +955,19 @@
     transform: translateY(0);
 }
 
+/* One look for all that lies over a picture: camera name and buttons */
+.stream-name-overlay,
+.live-recording-tools,
+.video-cell .stream-controls {
+    border: 1px solid hsl(var(--on-overlay) / 0.16);
+    border-radius: clamp(4px, 1cqw, 8px) !important;
+    background: hsl(var(--overlay) / 0.68) !important;
+    box-shadow: 0 8px 22px -16px hsl(var(--overlay) / 0.95);
+    color: hsl(var(--on-overlay));
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+}
+
 .video-cell .stream-controls {
     display: flex;
     justify-content: flex-end;
@@ -999,12 +979,6 @@
     bottom: 0.75rem !important;
     right: 0.75rem !important;
     padding: 0.1875rem !important;
-    border: 1px solid hsl(var(--on-overlay) / 0.16);
-    border-radius: 0.4375rem !important;
-    background-color: hsl(var(--overlay) / 0.68) !important;
-    box-shadow: 0 8px 22px -16px hsl(var(--overlay) / 0.95);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
     opacity: 0;
     pointer-events: none;
     transform: translateY(0.35rem);
@@ -1054,17 +1028,23 @@
     height: 17px !important;
 }
 
-.video-cell .stream-controls > .timeline-btn svg,
-.video-cell .stream-controls > div:not(.stream-quality-selector) > .timeline-btn svg {
-    width: 18px !important;
-    height: 18px !important;
-}
-
 .video-cell .stream-controls .ptz-toggle-btn.active,
 .video-cell .stream-controls .detection-toggle-btn.active,
-.video-cell .stream-controls .audio-toggle-btn.active,
 .video-cell .stream-controls .fullscreen-btn.active {
     background-color: hsl(var(--on-overlay) / 0.25);
+}
+
+.video-cell .stream-controls .audio-toggle-btn.active {
+    background-color: hsl(var(--success) / 0.8);
+}
+
+.video-cell .stream-controls .ptt-btn.talking {
+    background-color: hsl(var(--danger) / 0.8);
+}
+
+.video-cell .stream-controls .talk-mode-btn {
+    font-size: 10px !important;
+    opacity: 0.7;
 }
 
 .video-cell .stream-controls.stream-controls-fullscreen {
@@ -1954,21 +1934,15 @@ body.is-scene-resizing-nesw * {
     bottom: clamp(4px, 1.4cqw, 10px) !important;
     gap: clamp(2px, 1cqw, 8px) !important;
     padding: clamp(2px, 0.6cqw, 5px) !important;
-    border-radius: clamp(4px, 1cqw, 8px) !important;
     max-width: calc(100% - 8px);
     min-width: 0 !important;
     align-items: center;
 }
 
-.video-cell .stream-controls:not(.stream-controls-fullscreen) > button,
-.video-cell .stream-controls:not(.stream-controls-fullscreen) > div:not(.stream-quality-selector),
-.video-cell .stream-controls:not(.stream-controls-fullscreen) > div:not(.stream-quality-selector) button {
-    padding: clamp(2px, 0.6cqw, 5px) !important;
-}
-
 .video-cell .stream-controls:not(.stream-controls-fullscreen) svg {
-    width: clamp(14px, 2.6cqw, 22px) !important;
-    height: clamp(14px, 2.6cqw, 22px) !important;
+    width: clamp(14px, 2.6cqw, 18px) !important;
+    height: clamp(14px, 2.6cqw, 18px) !important;
+    flex: none; /* never squeezed by the button */
 }
 
 .video-cell .stream-controls:not(.stream-controls-fullscreen) .stream-quality-selector {
@@ -1986,14 +1960,13 @@ body.is-scene-resizing-nesw * {
 /* Smaller tiles keep only the most used buttons */
 @container camera-cell (max-width: 560px) {
     .stream-controls:not(.stream-controls-fullscreen) .privacy-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .talk-mode-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .timeline-btn {
+    .stream-controls:not(.stream-controls-fullscreen) .talk-mode-btn {
         display: none !important;
     }
 }
 
 @container camera-cell (max-width: 420px) {
-    .stream-controls:not(.stream-controls-fullscreen) .snapshot-control,
+    .stream-controls:not(.stream-controls-fullscreen) .snapshot-btn,
     .stream-controls:not(.stream-controls-fullscreen) .force-refresh-btn,
     .stream-controls:not(.stream-controls-fullscreen) .detection-toggle-btn,
     .stream-controls:not(.stream-controls-fullscreen) .ptz-toggle-btn,
@@ -2040,6 +2013,32 @@ body.is-scene-resizing-nesw * {
 .video-container.is-workspace-grid .live-workspace-tile .live-workspace-tile-close svg {
     width: 60%;
     height: 60%;
+}
+
+/* Camera name: only on the hovered camera, sized with the tile */
+.stream-name-overlay {
+    position: absolute;
+    top: clamp(4px, 1.4cqw, 10px);
+    left: clamp(4px, 1.4cqw, 10px);
+    z-index: 25; /* above "no signal" and other messages */
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    max-width: calc(100% - 52px); /* room for the remove button */
+    padding: 0.25em 0.65em;
+    font-size: clamp(12px, 2.6cqw, 15px);
+    line-height: 1.4;
+    white-space: nowrap;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 140ms ease;
+}
+.stream-name-overlay span { overflow: hidden; text-overflow: ellipsis; }
+.stream-name-overlay i { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+
+.live-workspace-tile:hover .stream-name-overlay,
+.live-workspace-tile:focus-within .stream-name-overlay {
+    opacity: 1;
 }
 
 /* Selected cameras (click, Ctrl+click, Ctrl+A) */
@@ -2292,8 +2291,16 @@ body.is-scene-resizing-nesw * {
     --timeline-playback: hsl(214 91% 53%);
 }
 
-#live-page.has-timeline:not(.fullscreen-mode) { --live-timeline-height: 128px; }
-#live-page.has-timeline.is-timeline-closed:not(.fullscreen-mode) { --live-timeline-height: 41px; }
+/* A real length, so that the timeline and the tiles above slide together */
+@property --live-timeline-height {
+    syntax: '<length>';
+    inherits: true;
+    initial-value: 0px;
+}
+
+/* Same easing as the sidebar's list */
+#live-page.has-timeline:not(.fullscreen-mode) { --live-timeline-height: 100px; transition: --live-timeline-height 180ms ease; }
+#live-page.has-timeline.is-timeline-closed:not(.fullscreen-mode) { --live-timeline-height: 34px; }
 
 /* The tiles above already reach down to the timeline */
 #live-page.has-timeline .video-container.is-workspace-grid { border-radius: 0; }
@@ -2304,7 +2311,7 @@ body.is-scene-resizing-nesw * {
     flex: 0 0 auto;
     box-sizing: border-box;
     height: var(--live-timeline-height);
-    padding: 0 12px;
+    padding: 0 12px 4px;
     border: 1px solid hsl(var(--border-color) / 0.66);
     border-radius: 0 0 0.5rem 0.5rem;
     background: hsl(var(--card));
@@ -2312,6 +2319,9 @@ body.is-scene-resizing-nesw * {
     font-size: var(--text-caption);
     user-select: none;
 }
+
+/* Only while sliding: the calendar and the preview reach outside */
+.live-timeline.is-moving { overflow: hidden; }
 
 .live-timeline.is-playback {
     --timeline-footage: hsl(214 54% 40%);
@@ -2323,7 +2333,7 @@ body.is-scene-resizing-nesw * {
     grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
     align-items: center;
     gap: 12px;
-    height: 39px;
+    height: 32px;
 }
 
 .live-timeline-source {
@@ -2365,7 +2375,7 @@ body.is-scene-resizing-nesw * {
     align-items: center;
     justify-content: center;
     gap: 4px;
-    height: 28px;
+    height: 26px;
     min-height: 0;
     padding: 0 8px;
     border: 0;
@@ -2381,6 +2391,7 @@ body.is-scene-resizing-nesw * {
 .live-timeline-transport select { padding: 0 4px; cursor: pointer; }
 .live-timeline-transport select option { background: hsl(var(--card)); color: hsl(var(--foreground)); }
 .live-timeline-toggle { padding: 0 4px; }
+.live-timeline-transport button.is-on { background: hsl(var(--muted)); }
 
 .live-timeline button:hover:not(:disabled),
 .live-timeline-transport select:hover:not(:disabled) { background: hsl(var(--muted)); }
@@ -2413,7 +2424,7 @@ body.is-scene-resizing-nesw * {
 
 .live-timeline-zoom { display: flex; border: 1px solid hsl(var(--border-color)); border-radius: 4px; overflow: hidden; }
 .live-timeline-zoom button {
-    height: 26px;
+    height: 24px;
     padding: 0 9px;
     color: hsl(var(--muted-foreground));
     font-weight: 500;
@@ -2425,7 +2436,7 @@ body.is-scene-resizing-nesw * {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 28px;
+    height: 26px;
     padding: 0 10px;
     border: 1px solid hsl(var(--foreground) / 0.4);
     border-radius: 4px;
@@ -2438,14 +2449,16 @@ body.is-scene-resizing-nesw * {
 
 .live-timeline-track {
     position: relative;
-    height: 78px;
+    display: flex;
+    flex-direction: column;
+    height: 62px;
     cursor: pointer;
     touch-action: none;
 }
 .live-timeline-track.is-disabled { cursor: default; }
 .live-timeline-track.is-dragging { cursor: grabbing; }
 
-.live-timeline-ruler { position: relative; height: 22px; overflow: hidden; }
+.live-timeline-ruler { position: relative; flex: none; height: 18px; overflow: hidden; }
 .live-timeline-ruler span {
     position: absolute;
     bottom: 0;
@@ -2458,11 +2471,12 @@ body.is-scene-resizing-nesw * {
     line-height: 13px;
     white-space: nowrap;
 }
-.live-timeline-ruler span.is-major { height: 18px; }
+.live-timeline-ruler span.is-major { height: 16px; }
 
 .live-timeline-bar {
     position: relative;
-    height: 44px;
+    flex: 1; /* all the height the ruler and the thin line below leave */
+    min-height: 0;
     overflow: hidden;
     background: hsl(var(--background));
     box-shadow: inset 0 0 0 1px hsl(var(--border-color) / 0.6);
@@ -2474,20 +2488,27 @@ body.is-scene-resizing-nesw * {
 .live-timeline-bar > p {
     position: absolute;
     top: 0;
+    bottom: 0;
+    display: grid;
+    place-items: center;
     margin: 0;
     color: hsl(var(--muted-foreground));
     font-size: 11px;
     font-style: normal;
-    line-height: 44px;
     text-align: center;
     pointer-events: none;
 }
 .live-timeline-bar > p { inset: 0; font-size: var(--text-caption); }
 
+/* One camera is shown: where any camera has footage */
+.live-timeline-any { position: relative; flex: none; height: 3px; margin-top: 2px; }
+.live-timeline-any > span { position: absolute; top: 0; bottom: 0; background: hsl(var(--muted-foreground) / 0.75); }
+.live-timeline-any > .is-recording { opacity: 0.4; }
+
 .live-timeline-marker {
     position: absolute;
-    top: 3px;
-    bottom: 8px;
+    top: 0;
+    bottom: 0;
     width: 0;
     border-left: 1px solid hsl(var(--foreground));
     pointer-events: none;
@@ -2511,14 +2532,14 @@ body.is-scene-resizing-nesw * {
 
 .live-timeline-hover-line {
     position: absolute;
-    top: 22px;
-    height: 44px;
+    top: 18px;
+    bottom: 0;
     border-left: 1px solid hsl(var(--foreground) / 0.7);
     pointer-events: none;
 }
 .live-timeline-preview {
     position: absolute;
-    bottom: calc(100% - 18px);
+    bottom: calc(100% - 14px);
     z-index: 5;
     display: flex;
     flex-direction: column;
@@ -2537,7 +2558,29 @@ body.is-scene-resizing-nesw * {
 .live-timeline-preview span { padding: 5px 8px 0; color: hsl(var(--muted-foreground)); }
 .live-timeline-preview b { padding: 4px 8px; font-variant-numeric: tabular-nums; font-weight: 600; }
 
-/* A tile that plays a recording: never to be mistaken for live */
+/* All tiles play recordings: never to be mistaken for live */
+.live-playback-frame {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    border: 2px solid hsl(214 91% 53%);
+    pointer-events: none;
+}
+.live-playback-frame span {
+    padding: 0 10px 1px;
+    border-radius: 0 0 3px 3px;
+    background: hsl(221 83% 53%);
+    color: #fff;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.7;
+    white-space: nowrap;
+}
+.live-playback-frame b { margin-right: 4px; font-weight: 600; letter-spacing: 0.03em; }
+
 .live-recording {
     position: absolute;
     inset: 0;
@@ -2548,34 +2591,8 @@ body.is-scene-resizing-nesw * {
     color: #fff;
 }
 .live-recording video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-.live-recording::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    border: 2px solid hsl(214 91% 53%);
-    border-radius: inherit;
-    pointer-events: none;
-}
-/* The selection border is on top of it: keep the blue one visible inside */
-.live-workspace-tile.is-selected .live-recording::after { inset: 2px; }
-
-.live-recording-label {
-    position: absolute;
-    top: clamp(4px, 2cqh, 10px);
-    left: clamp(4px, 2cqw, 10px);
-    display: flex;
-    max-width: calc(100% - 44px);
-    border-radius: 3px;
-    overflow: hidden;
-    font-size: clamp(9px, 3.4cqw, 13px);
-    line-height: 1.75;
-    white-space: nowrap;
-}
-.live-recording-name { overflow: hidden; padding: 0 8px; background: hsl(0 0% 0% / 0.62); text-overflow: ellipsis; }
-.live-recording-badge { flex: 0 0 auto; padding: 0 8px; background: hsl(221 83% 53%); font-variant-numeric: tabular-nums; font-weight: 600; }
-.live-recording-word { letter-spacing: 0.03em; }
 @container (max-width: 260px) {
-    .live-recording-word, .live-recording-name, .live-recording-message span { display: none; }
+    .live-recording-message span { display: none; }
 }
 
 .live-recording-message {
@@ -2590,6 +2607,7 @@ body.is-scene-resizing-nesw * {
     font-size: clamp(10px, 3cqw, 13px);
     text-align: center;
 }
+.live-recording-message.is-over-picture { background: hsl(0 0% 0% / 0.35); }
 .live-recording-message strong { font-size: 1.15em; font-weight: 600; }
 .live-recording-message span { color: hsl(0 0% 100% / 0.66); }
 .live-recording-message button {
@@ -2603,19 +2621,18 @@ body.is-scene-resizing-nesw * {
 
 .live-recording-tools {
     position: absolute;
-    right: clamp(4px, 2cqw, 10px);
-    bottom: clamp(4px, 2cqh, 10px);
+    right: clamp(4px, 1.4cqw, 10px);
+    bottom: clamp(4px, 1.4cqw, 10px);
     display: flex;
-    border-radius: 4px;
-    background: hsl(0 0% 0% / 0.62);
+    padding: clamp(2px, 0.6cqw, 5px);
     opacity: 0;
     transition: opacity 140ms ease;
 }
 .live-workspace-tile:hover .live-recording-tools,
 .live-workspace-tile:focus-within .live-recording-tools { opacity: 1; }
-.live-recording-tools button { display: grid; width: 30px; height: 30px; place-items: center; border-radius: 4px; }
-.live-recording-tools button:hover { background: hsl(0 0% 100% / 0.16); }
-.live-recording-tools svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.live-recording-tools button { display: grid; width: 28px; height: 28px; place-items: center; border-radius: 0.3125rem; }
+.live-recording-tools button:hover { background: hsl(var(--on-overlay) / 0.14); }
+.live-recording-tools svg { width: clamp(14px, 2.6cqw, 18px); height: clamp(14px, 2.6cqw, 18px); fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2; }
 @media (hover: none) { .live-recording-tools { opacity: 1; } }
 
 @media (max-width: 1180px) {

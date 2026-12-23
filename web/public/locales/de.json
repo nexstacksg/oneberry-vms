@@ -59,8 +59,6 @@
   "live.hlsView": "HLS-Ansicht",
   "live.mseView": "MSE-Ansicht",
   "live.toggleFullscreen": "Vollbild umschalten",
-  "live.showStreamLabels": "Stream-Beschriftungen anzeigen",
-  "live.hideStreamLabels": "Stream-Beschriftungen ausblenden",
   "live.showStreamControls": "Stream-Steuerung anzeigen",
   "live.hideStreamControls": "Stream-Steuerung ausblenden",
   "live.showAllDetectionOverlays": "Alle Erkennungs-Overlays anzeigen",

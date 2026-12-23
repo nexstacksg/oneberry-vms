@@ -59,8 +59,6 @@
   "live.hlsView": "Vue HLS",
   "live.mseView": "Vue MSE",
   "live.toggleFullscreen": "Basculer en plein écran",
-  "live.showStreamLabels": "Afficher les libellés des flux",
-  "live.hideStreamLabels": "Masquer les libellés des flux",
   "live.showStreamControls": "Afficher les contrôles des flux",
   "live.hideStreamControls": "Masquer les contrôles des flux",
   "live.showAllDetectionOverlays": "Afficher toutes les superpositions de détection",

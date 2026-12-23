@@ -59,8 +59,6 @@
   "live.hlsView": "HLS表示",
   "live.mseView": "MSE表示",
   "live.toggleFullscreen": "全画面切替",
-  "live.showStreamLabels": "ストリームラベルを表示",
-  "live.hideStreamLabels": "ストリームラベルを非表示",
   "live.showStreamControls": "ストリーム操作を表示",
   "live.hideStreamControls": "ストリーム操作を非表示",
   "live.showAllDetectionOverlays": "すべての検出オーバーレイを表示",

@@ -16,8 +16,6 @@ import { getGo2rtcBaseUrl, getGo2rtcWebSocketUrl } from '../../utils/settings-ut
 import { browserCanPlayMse, startMseLive } from '../../utils/mse-live-player.js';
 import { decodedFrameCount } from '../../utils/live-progress.js';
 import { currentDateInputValue, getLocalDayIsoRange } from '../../utils/date-utils.js';
-import { forceNavigation } from '../../utils/navigation-utils.js';
-import { formatUtils } from './recordings/formatUtils.js';
 import { useI18n } from '../../i18n.js';
 import { useQueryClient, fetchJSON } from '../../query-client.js';
 import { createPlayerTelemetry } from '../../utils/player-telemetry.js';
@@ -400,7 +398,6 @@ export function WebRTCVideoCell({
   streamId,
   onToggleFullscreen,
   initDelay = 0,
-  showLabels = true,
   showControls = true,
   globalShowDetections = true,
   isPageFullscreen = false,
@@ -408,7 +405,10 @@ export function WebRTCVideoCell({
   onVideoDimensions,
   itemQuality = 'auto',
   onItemQualityChange,
-  isOnlyItem = false
+  isOnlyItem = false,
+  // Set where one sound control serves all tiles; otherwise the tile has its own
+  soundOn,
+  onToggleSound
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -538,7 +538,11 @@ export function WebRTCVideoCell({
   const [talkMode, setTalkMode] = useState('ptt'); // 'ptt' (push-to-talk) or 'toggle'
 
   // Audio playback state (for hearing audio from camera)
-  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(Boolean(soundOn));
+  const hasSharedSound = soundOn !== undefined;
+  useEffect(() => {
+    if (hasSharedSound) setAudioEnabled(soundOn);
+  }, [hasSharedSound, soundOn]);
 
   // Effect to directly set the muted property on the video element
   // This is necessary because React/Preact doesn't always update the muted attribute correctly
@@ -2781,19 +2785,13 @@ export function WebRTCVideoCell({
       // )}
       }
 
-      {/* Stream name overlay with connection quality indicator */}
+      {/* Camera name; its dot also shows a weak connection */}
       <StreamStatusBadge
         stream={stream}
         t={t}
-        show={showLabels && !isFullscreenCell}
-        className="stream-name-overlay"
-        style={{
-          zIndex: 3,
-          gap: '8px',
-        }}
+        show={!isFullscreenCell}
         isPlaying={isPlaying}
         connectionQuality={connectionQuality}
-        showConnectionQuality
       />
 
       {/* Stream controls */}
@@ -2825,22 +2823,11 @@ export function WebRTCVideoCell({
             />
         )}
         {showFullStreamControls && (
-          <div
-            className="snapshot-control"
-            style={{
-              backgroundColor: 'transparent',
-              padding: '5px',
-              borderRadius: '4px'
-            }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-            onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
-          >
               <SnapshotButton
                 streamId={streamId}
                 streamName={stream.name}
                 onSnapshot={handleSnapshot}
               />
-          </div>
         )}
         {/* Pause for privacy button */}
         {showFullStreamControls && (
@@ -2849,44 +2836,19 @@ export function WebRTCVideoCell({
           className="privacy-btn"
           title={t('live.pauseForPrivacy')}
           onClick={() => setShowPrivacyConfirm(true)}
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer',
-            transition: 'background-color 0.2s ease',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center'
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M18.36 6.64A9 9 0 1 1 5.64 17.36"/>
+            <path d="M18.36 6.64a9 9 0 1 1-12.72 0"/>
             <line x1="12" y1="2" x2="12" y2="12"/>
           </svg>
         </button>
         )}
         {/* Audio playback toggle button (for hearing camera audio) */}
-        {isPlaying && (
+        {isPlaying && (!hasSharedSound || isFullscreenCell) && (
           <button
             className={`audio-toggle-btn ${audioEnabled ? 'active' : ''}`}
             title={audioEnabled ? t('live.muteCameraAudio') : t('live.unmuteCameraAudio')}
-            onClick={() => setAudioEnabled(!audioEnabled)}
-            style={{
-              backgroundColor: audioEnabled ? 'hsl(var(--success) / 0.8)' : 'transparent',
-              border: 'none',
-              padding: '5px',
-              borderRadius: '4px',
-              color: 'white',
-              cursor: 'pointer',
-              transition: 'background-color 0.2s ease'
-            }}
-            onMouseOver={(e) => !audioEnabled && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
-            onMouseOut={(e) => !audioEnabled && (e.currentTarget.style.backgroundColor = 'transparent')}
+            onClick={() => (hasSharedSound ? onToggleSound?.() : setAudioEnabled(!audioEnabled))}
           >
             {/* Speaker icon - different icon based on muted state */}
             {audioEnabled ? (
@@ -2912,16 +2874,6 @@ export function WebRTCVideoCell({
               className="talk-mode-btn"
               title={talkMode === 'ptt' ? t('live.switchToToggleMode') : t('live.switchToPushToTalkMode')}
               onClick={() => setTalkMode(talkMode === 'ptt' ? 'toggle' : 'ptt')}
-              style={{
-                backgroundColor: 'transparent',
-                border: 'none',
-                padding: '3px',
-                borderRadius: '4px',
-                color: 'white',
-                cursor: 'pointer',
-                fontSize: '10px',
-                opacity: 0.7
-              }}
             >
               {talkMode === 'ptt' ? 'PTT' : 'TOG'}
             </button>
@@ -2937,18 +2889,6 @@ export function WebRTCVideoCell({
               onTouchStart={talkMode === 'ptt' ? (e) => { e.preventDefault(); startTalking(); } : undefined}
               onTouchEnd={talkMode === 'ptt' ? (e) => { e.preventDefault(); stopTalking(); } : undefined}
               onClick={talkMode === 'toggle' ? handleTalkToggle : undefined}
-              style={{
-                backgroundColor: isTalking ? 'hsl(var(--danger) / 0.8)' : 'transparent',
-                border: 'none',
-                padding: '5px',
-                borderRadius: '4px',
-                color: 'white',
-                cursor: 'pointer',
-                transition: 'background-color 0.2s ease',
-                position: 'relative'
-              }}
-              onMouseOver={(e) => !isTalking && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
-              onMouseOut={(e) => !isTalking && (e.currentTarget.style.backgroundColor = 'transparent')}
             >
               {/* Microphone icon */}
               <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill={isTalking ? 'white' : 'none'} stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3024,17 +2964,6 @@ export function WebRTCVideoCell({
             className={`ptz-toggle-btn ${showPTZControls ? 'active' : ''}`}
             title={showPTZControls ? t('live.hidePtzControls') : t('live.showPtzControls')}
             onClick={() => setShowPTZControls(!showPTZControls)}
-            style={{
-              backgroundColor: showPTZControls ? 'hsl(var(--on-overlay) / 0.25)' : 'transparent',
-              border: 'none',
-              padding: '5px',
-              borderRadius: '4px',
-              color: 'white',
-              cursor: 'pointer',
-              transition: 'background-color 0.2s ease'
-            }}
-            onMouseOver={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
-            onMouseOut={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'transparent')}
           >
             {/* PTZ/Joystick icon */}
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3050,17 +2979,6 @@ export function WebRTCVideoCell({
             className="force-refresh-btn"
             title={t('live.forceRefreshStream')}
             onClick={() => stream?.record ? setShowRefreshConfirm(true) : handleRetry()}
-            style={{
-              backgroundColor: 'transparent',
-              border: 'none',
-              padding: '5px',
-              borderRadius: '4px',
-              color: 'white',
-              cursor: 'pointer',
-              transition: 'background-color 0.2s ease'
-            }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-            onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
             {/* Refresh/reload icon */}
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3070,49 +2988,12 @@ export function WebRTCVideoCell({
             </svg>
           </button>
         )}
-        {showFullStreamControls && (
-        <button
-          type="button"
-          className="timeline-btn"
-          title={t('live.viewInTimeline')}
-          aria-label={t('live.viewInTimeline')}
-          onClick={(event) => {
-            const fromFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
-            forceNavigation(formatUtils.getTimelineUrl(stream.name, new Date().toISOString(), fromFullscreen), event);
-          }}
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer',
-            transition: 'background-color 0.2s ease'
-          }}
-          onMouseOver={(event) => (event.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
-          onMouseOut={(event) => (event.currentTarget.style.backgroundColor = 'transparent')}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 640 640" fill="white" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M320 128C426 128 512 214 512 320C512 426 426 512 320 512C254.8 512 197.1 479.5 162.4 429.7C152.3 415.2 132.3 411.7 117.8 421.8C103.3 431.9 99.8 451.9 109.9 466.4C156.1 532.6 233 576 320 576C461.4 576 576 461.4 576 320C576 178.6 461.4 64 320 64C234.3 64 158.5 106.1 112 170.7L112 144C112 126.3 97.7 112 80 112C62.3 112 48 126.3 48 144L48 256C48 273.7 62.3 288 80 288L104.6 288C105.1 288 105.6 288 106.1 288L192.1 288C209.8 288 224.1 273.7 224.1 256C224.1 238.3 209.8 224 192.1 224L153.8 224C186.9 166.6 249 128 320 128zM344 216C344 202.7 333.3 192 320 192C306.7 192 296 202.7 296 216L296 320C296 326.4 298.5 332.5 303 337L375 409C384.4 418.4 399.6 418.4 408.9 409C418.2 399.6 418.3 384.4 408.9 375.1L343.9 310.1L343.9 216z"/>
-          </svg>
-        </button>
-        )}
         <button
           className="fullscreen-btn"
           title={t('live.toggleFullscreen')}
           data-id={streamId}
           data-name={stream.name}
           onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)}
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer'
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
         </button>

@@ -59,8 +59,6 @@
   "live.hlsView": "Vista HLS",
   "live.mseView": "Vista MSE",
   "live.toggleFullscreen": "Alternar pantalla completa",
-  "live.showStreamLabels": "Mostrar etiquetas de stream",
-  "live.hideStreamLabels": "Ocultar etiquetas de stream",
   "live.showStreamControls": "Mostrar controles de stream",
   "live.hideStreamControls": "Ocultar controles de stream",
   "live.showAllDetectionOverlays": "Mostrar todas las superposiciones de detección",

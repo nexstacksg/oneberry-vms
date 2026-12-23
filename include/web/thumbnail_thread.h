@@ -20,28 +20,7 @@
 #include <stdint.h>
 #include <uv.h>
 
-/**
- * @brief Opaque handle for a deferred response action
- *
- * This handle is stored in the connection and used to send the response
- * after the thumbnail generation completes on a detached pthread.
- * In practice, this is a pointer to the libuv_connection_t.
- */
-typedef void* deferred_action_handle_t;
-
-/**
- * @brief Callback function type for sending deferred responses
- *
- * This function is called from the uv_async callback when a thumbnail
- * generation completes. It should send the appropriate response based
- * on the result.
- *
- * @param handle Deferred action handle (connection pointer)
- * @param output_path Path to the generated thumbnail (or NULL on failure)
- * @param result 0 on success, -1 on failure
- */
-typedef void (*deferred_response_callback_t)(deferred_action_handle_t handle,
-                                             const char *output_path, int result);
+struct libuv_connection;
 
 /**
  * @brief Initialize the thumbnail thread subsystem
@@ -62,25 +41,13 @@ int thumbnail_thread_init(uv_loop_t *loop);
  */
 void thumbnail_thread_shutdown(void);
 
-/**
- * @brief Submit a thumbnail generation request
- *
- * Spawns a detached pthread to generate the thumbnail. When complete, the
- * uv_async callback will invoke the callback to send the response.
- *
- * @param recording_id Recording ID
- * @param sample_key Stable thumbnail cache/sample key used for diagnostics
- * @param input_path Path to the recording file
- * @param output_path Path where the thumbnail should be saved
- * @param seek_seconds Seek time in the video
- * @param deferred_action Handle to the deferred response action
- * @param callback Function to call when generation completes
- * @return 0 on success (request submitted), -1 on error
- */
-int thumbnail_thread_submit(uint64_t recording_id, int64_t sample_key,
-                            const char *input_path, const char *output_path,
-                            double seek_seconds, deferred_action_handle_t deferred_action,
-                            deferred_response_callback_t callback);
+/** Prepare a request on the HTTP worker. The connection owns it until start. */
+int thumbnail_thread_defer(struct libuv_connection *conn, uint64_t recording_id,
+                           int64_t sample_key, const char *input_path,
+                           const char *output_path, double seek_seconds);
+
+/** Consume the deferred request on the loop after the HTTP worker returns. */
+int thumbnail_thread_start(struct libuv_connection *conn);
 
 /**
  * @brief Get the number of active thumbnail generation threads

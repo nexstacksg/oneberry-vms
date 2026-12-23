@@ -34,9 +34,27 @@ static void test_malformed_and_empty_ranges(void) {
     TEST_ASSERT_FALSE(libuv_parse_range_header("bytes=0-1", 1500, NULL, &end));
 }
 
+static void test_open_range_is_limited_to_a_piece(void) {
+    const size_t size = LIBUV_RANGE_PIECE_SIZE * 3;
+    size_t start = 0, end = 0;
+    TEST_ASSERT_TRUE(libuv_parse_range_header("bytes=100-", size, &start, &end));
+    libuv_limit_open_range("bytes=100-", start, &end);
+    TEST_ASSERT_EQUAL_UINT(100 + LIBUV_RANGE_PIECE_SIZE - 1, end);
+    // The rest of the file is smaller than a piece
+    start = size - 10;
+    end = size - 1;
+    libuv_limit_open_range("bytes=1572854-", start, &end);
+    TEST_ASSERT_EQUAL_UINT(size - 1, end);
+    // The client chose the end itself
+    TEST_ASSERT_TRUE(libuv_parse_range_header("bytes=0-1000000", size, &start, &end));
+    libuv_limit_open_range("bytes=0-1000000", start, &end);
+    TEST_ASSERT_EQUAL_UINT(1000000, end);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_valid_ranges);
     RUN_TEST(test_malformed_and_empty_ranges);
+    RUN_TEST(test_open_range_is_limited_to_a_piece);
     return UNITY_END();
 }

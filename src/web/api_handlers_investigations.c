@@ -76,6 +76,14 @@ static cJSON *segment_json(const timeline_segment_t *segment) {
     return item;
 }
 
+/* [id, start, end, in_progress]: a full wall has thousands of segments. */
+static cJSON *compact_segment_json(const timeline_segment_t *segment) {
+    const double values[] = {
+        (double)segment->id, (double)segment->start_time,
+        (double)segment->end_time, segment->in_progress ? 1 : 0};
+    return cJSON_CreateDoubleArray(values, 4);
+}
+
 static void set_json_response(http_response_t *response, cJSON *root) {
     char *encoded = cJSON_PrintUnformatted(root);
     if (!encoded) {
@@ -87,18 +95,36 @@ static void set_json_response(http_response_t *response, cJSON *root) {
     free(encoded);
 }
 
-static int resolve_authorized_cameras(
+static void add_unavailable_camera(cJSON *unavailable, const char *camera_uuid,
+                                   int status) {
+    cJSON *item = cJSON_CreateObject();
+    if (!item) return;
+    cJSON_AddStringToObject(item, "camera_uuid", camera_uuid);
+    cJSON_AddNumberToObject(item, "status", status);
+    cJSON_AddItemToArray(unavailable, item);
+}
+
+/*
+ * Resolves camera_uuids into cameras / fleet_cameras, which hold max_cameras
+ * entries. Without `unavailable` any unknown or denied camera fails the whole
+ * request. With it, those cameras are left out and listed there instead, as
+ * {camera_uuid, status}, so the result can be 0.
+ */
+static int resolve_authorized_camera_list(
     const cJSON *body, const http_request_t *request,
     http_response_t *response, stream_config_t *cameras,
-    fleet_camera_t *fleet_cameras, user_t *user) {
+    fleet_camera_t *fleet_cameras, user_t *user, int max_cameras,
+    cJSON *unavailable) {
     const cJSON *camera_uuids =
         cJSON_GetObjectItemCaseSensitive(body, "camera_uuids");
     int camera_count = cJSON_IsArray(camera_uuids)
         ? cJSON_GetArraySize(camera_uuids) : 0;
-    if (camera_count < 1 || camera_count > INVESTIGATION_MAX_CAMERAS) {
-        http_response_set_json_error(
-            response, 400,
-            "camera_uuids must contain between 1 and 16 cameras");
+    if (camera_count < 1 || camera_count > max_cameras) {
+        char message[80];
+        snprintf(message, sizeof(message),
+                 "camera_uuids must contain between 1 and %d cameras",
+                 max_cameras);
+        http_response_set_json_error(response, 400, message);
         return -1;
     }
     if (!httpd_check_action_access(request, user)) {
@@ -112,6 +138,7 @@ static int resolve_authorized_cameras(
                                      "Authorization context unavailable");
         return -1;
     }
+    int resolved = 0;
     for (int i = 0; i < camera_count; i++) {
         const cJSON *uuid = cJSON_GetArrayItem(camera_uuids, i);
         if (!cJSON_IsString(uuid) || !uuid->valuestring ||
@@ -122,16 +149,22 @@ static int resolve_authorized_cameras(
             return -1;
         }
         for (int previous = 0; previous < i; previous++) {
-            if (strcmp(cameras[previous].camera_uuid, uuid->valuestring) == 0) {
+            const cJSON *other = cJSON_GetArrayItem(camera_uuids, previous);
+            if (strcmp(other->valuestring, uuid->valuestring) == 0) {
                 authorization_context_free(auth_context);
                 http_response_set_json_error(
                     response, 400, "camera_uuids contains duplicates");
                 return -1;
             }
         }
-        if (get_stream_config_by_uuid(uuid->valuestring, &cameras[i]) != 0 ||
-            db_fleet_camera_find_by_name(cameras[i].name,
-                                         &fleet_cameras[i]) != 0) {
+        stream_config_t *camera = &cameras[resolved];
+        fleet_camera_t *fleet_camera = &fleet_cameras[resolved];
+        if (get_stream_config_by_uuid(uuid->valuestring, camera) != 0 ||
+            db_fleet_camera_find_by_name(camera->name, fleet_camera) != 0) {
+            if (unavailable) {
+                add_unavailable_camera(unavailable, uuid->valuestring, 404);
+                continue;
+            }
             authorization_context_free(auth_context);
             http_response_set_json_error(response, 404, "Camera not found");
             return -1;
@@ -139,9 +172,9 @@ static int resolve_authorized_cameras(
         authorization_evaluation_t evaluation = {0};
         if (authorization_evaluate_in_context(
                 auth_context, user, AUTHZ_RECORDINGS_REPLAY,
-                &fleet_cameras[i], &evaluation) != 0) {
+                fleet_camera, &evaluation) != 0) {
             audit_log_authorization(request, user, AUTHZ_RECORDINGS_REPLAY,
-                                    &fleet_cameras[i], NULL, "error");
+                                    fleet_camera, NULL, "error");
             authorization_context_free(auth_context);
             http_response_set_json_error(
                 response, 500, "Authorization policy evaluation failed");
@@ -149,14 +182,28 @@ static int resolve_authorized_cameras(
         }
         if (evaluation.decision != AUTHZ_DECISION_ALLOW) {
             audit_log_authorization(request, user, AUTHZ_RECORDINGS_REPLAY,
-                                    &fleet_cameras[i], &evaluation, "denied");
+                                    fleet_camera, &evaluation, "denied");
+            if (unavailable) {
+                add_unavailable_camera(unavailable, uuid->valuestring, 403);
+                continue;
+            }
             authorization_context_free(auth_context);
             http_response_set_json_error(response, 403, "Forbidden");
             return -1;
         }
+        resolved++;
     }
     authorization_context_free(auth_context);
-    return camera_count;
+    return resolved;
+}
+
+static int resolve_authorized_cameras(
+    const cJSON *body, const http_request_t *request,
+    http_response_t *response, stream_config_t *cameras,
+    fleet_camera_t *fleet_cameras, user_t *user) {
+    return resolve_authorized_camera_list(
+        body, request, response, cameras, fleet_cameras, user,
+        INVESTIGATION_MAX_CAMERAS, NULL);
 }
 
 static int resolve_authorized_search_cameras(
@@ -271,14 +318,34 @@ void handle_post_investigation_timeline(const http_request_t *request,
         return;
     }
 
-    stream_config_t cameras[INVESTIGATION_MAX_CAMERAS];
-    fleet_camera_t fleet_cameras[INVESTIGATION_MAX_CAMERAS];
-    memset(cameras, 0, sizeof(cameras));
-    memset(fleet_cameras, 0, sizeof(fleet_cameras));
+    const bool compact = cJSON_IsTrue(
+        cJSON_GetObjectItemCaseSensitive(body, "compact"));
+    const bool skip_unavailable = cJSON_IsTrue(
+        cJSON_GetObjectItemCaseSensitive(body, "skip_unavailable"));
+
+    /* Over a megabyte for a full wall: too large for the stack. */
+    stream_config_t *cameras = calloc(INVESTIGATION_TIMELINE_MAX_CAMERAS,
+                                      sizeof(*cameras));
+    fleet_camera_t *fleet_cameras = calloc(INVESTIGATION_TIMELINE_MAX_CAMERAS,
+                                           sizeof(*fleet_cameras));
+    cJSON *unavailable = skip_unavailable ? cJSON_CreateArray() : NULL;
+    if (!cameras || !fleet_cameras || (skip_unavailable && !unavailable)) {
+        free(cameras);
+        free(fleet_cameras);
+        cJSON_Delete(unavailable);
+        cJSON_Delete(body);
+        http_response_set_json_error(response, 500,
+                                     "Failed to allocate timeline cameras");
+        return;
+    }
     user_t user = {0};
-    int camera_count = resolve_authorized_cameras(
-        body, request, response, cameras, fleet_cameras, &user);
+    int camera_count = resolve_authorized_camera_list(
+        body, request, response, cameras, fleet_cameras, &user,
+        INVESTIGATION_TIMELINE_MAX_CAMERAS, unavailable);
+    free(fleet_cameras);
     if (camera_count < 0) {
+        free(cameras);
+        cJSON_Delete(unavailable);
         cJSON_Delete(body);
         return;
     }
@@ -286,6 +353,8 @@ void handle_post_investigation_timeline(const http_request_t *request,
     cJSON *root = cJSON_CreateObject();
     cJSON *tracks = cJSON_CreateArray();
     if (!root || !tracks) {
+        free(cameras);
+        cJSON_Delete(unavailable);
         cJSON_Delete(root);
         cJSON_Delete(tracks);
         cJSON_Delete(body);
@@ -299,12 +368,14 @@ void handle_post_investigation_timeline(const http_request_t *request,
     cJSON_AddNumberToObject(root, "max_active_decoders",
                             INVESTIGATION_ACTIVE_DECODER_LIMIT);
     cJSON_AddItemToObject(root, "tracks", tracks);
+    if (unavailable) cJSON_AddItemToObject(root, "unavailable", unavailable);
 
     timeline_segment_t *segments = calloc(
         INVESTIGATION_MAX_SEGMENTS_PER_CAMERA + 1, sizeof(*segments));
     timeline_coverage_interval_t *intervals = calloc(
         INVESTIGATION_MAX_SEGMENTS_PER_CAMERA, sizeof(*intervals));
     if (!segments || !intervals) {
+        free(cameras);
         free(segments);
         free(intervals);
         cJSON_Delete(root);
@@ -319,6 +390,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
             cameras[i].camera_uuid, start_time, end_time, segments,
             INVESTIGATION_MAX_SEGMENTS_PER_CAMERA + 1);
         if (segment_count < 0) {
+            free(cameras);
             free(segments);
             free(intervals);
             cJSON_Delete(root);
@@ -338,6 +410,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
                 INVESTIGATION_MAX_SEGMENTS_PER_CAMERA,
                 &source_segment_count, &aggregation_bucket_seconds);
             if (returned_count < 0) {
+                free(cameras);
                 free(segments);
                 free(intervals);
                 cJSON_Delete(root);
@@ -356,6 +429,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
             cJSON_Delete(track);
             cJSON_Delete(track_segments);
             cJSON_Delete(coverage);
+            free(cameras);
             free(segments);
             free(intervals);
             cJSON_Delete(root);
@@ -384,7 +458,8 @@ void handle_post_investigation_timeline(const http_request_t *request,
         for (int j = 0; j < returned_count; j++) {
             cJSON *item = NULL;
             if (!aggregated) {
-                item = segment_json(&segments[j]);
+                item = compact ? compact_segment_json(&segments[j])
+                               : segment_json(&segments[j]);
             } else {
                 item = cJSON_CreateObject();
                 if (item) {
@@ -416,6 +491,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
         cJSON_AddItemToArray(tracks, track);
     }
 
+    free(cameras);
     free(segments);
     free(intervals);
     set_json_response(response, root);

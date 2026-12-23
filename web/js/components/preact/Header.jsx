@@ -642,9 +642,10 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       // The list's scroll bar
       if (target.matches('.sidebar-panel-list') && event.clientX >= target.getBoundingClientRect().left + target.clientWidth) return;
       // Live View handles presses on its cameras and buttons (e.g. "Remove
-      // selected") itself: there, only cameras that are not on screen go
+      // selected") itself, and the sidebar's buttons (e.g. "Hide list") leave
+      // the view as it is: there, only cameras that are not on screen go
       const { selected } = cameraSelectionRef.current;
-      const kept = target.closest('.live-workspace-tile, .live-timeline, #live-page button, #live-page [role="menu"]')
+      const kept = target.closest('.live-workspace-tile, .live-timeline, #live-page button, #live-page [role="menu"], .dashboard-sidebar button')
         ? [...selected].filter((name) => liveCameraNamesRef.current.has(name))
         : [];
       if (kept.length < selected.size) selectCameras({ ...EMPTY_SELECTION, selected: new Set(kept) });
@@ -689,6 +690,8 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     closeNameForms();
     setCameraSelection(EMPTY_SELECTION);
     setSidebarMenu(null);
+    // The sidebar outlives the page: a kept request would open its dialog again on return
+    setCameraDialogRequest(null);
   }, [closeNameForms, hasPanel]);
 
   const setUsername = (username) => {
@@ -1637,6 +1640,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       setDragOverFolderId('');
       setDraggingCameraNames([]);
       moveCamerasToFolder(folderId, readDraggedCameraNames(event));
+      selectCameras(EMPTY_SELECTION);
     },
   } : {});
 
@@ -2162,6 +2166,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           event.preventDefault();
           setDragOverLayoutId('');
           openCameras(readDraggedCameraNames(event), layout.id);
+          selectCameras(EMPTY_SELECTION);
         }}
       >
         <div className="sidebar-layout-row" onContextMenu={(event) => openSidebarMenu(event, 'layout', layout.id)}>

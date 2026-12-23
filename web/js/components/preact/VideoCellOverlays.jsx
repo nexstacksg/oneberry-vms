@@ -21,78 +21,38 @@ function getStreamStatusText(t, status) {
     : (status || t('common.unknown'));
 }
 
-export function StreamStatusBadge({
-  stream,
-  t,
-  show = true,
-  className = 'stream-name-overlay',
-  style = {},
-  isPlaying = false,
-  connectionQuality,
-  showConnectionQuality = false,
-  children,
-  childrenPosition = 'end'
-}) {
+const WEAK_CONNECTION_COLORS = {
+  fair: 'hsl(var(--warning))',
+  poor: 'hsl(var(--warning))',
+  bad: 'hsl(var(--danger))'
+};
+
+/**
+ * Camera name, shown while the tile is hovered (styles: .stream-name-overlay).
+ * Its one dot is the camera's status, or the connection quality when a running
+ * camera's connection is weak.
+ * showStatus: false in playback, where the camera's live status says nothing
+ */
+export function StreamStatusBadge({ stream, t, show = true, showStatus = true, isPlaying = false, connectionQuality }) {
   if (!show) {
     return null;
   }
 
   const status = stream?.status;
-  const statusColor = getStreamStatusColor(status);
-  const statusText = getStreamStatusText(t, status);
-
-  const connectionColor =
-    connectionQuality === 'good' ? 'hsl(var(--success))' :
-    connectionQuality === 'fair' ? 'hsl(var(--warning))' :
-    connectionQuality === 'poor' ? 'hsl(var(--warning))' :
-    connectionQuality === 'bad' ? 'hsl(var(--danger))' : 'hsl(var(--data-motion))';
+  const weakColor = status === 'Running' && isPlaying ? WEAK_CONNECTION_COLORS[connectionQuality] : undefined;
 
   return (
-    <div
-      className={className}
-      style={{
-        position: 'absolute',
-        top: '10px',
-        left: '10px',
-        padding: '5px 10px',
-        backgroundColor: 'hsl(var(--overlay) / 0.5)',
-        color: 'white',
-        borderRadius: '4px',
-        fontSize: '14px',
-        zIndex: 10,
-        display: 'flex',
-        alignItems: 'center',
-        gap: '6px',
-        ...style,
-      }}
-    >
-      <span
-        style={{
-          width: '8px',
-          height: '8px',
-          borderRadius: '50%',
-          flexShrink: 0,
-          backgroundColor: statusColor,
-        }}
-        title={`${t('streams.streamStatus')}: ${statusText}`}
-      />
-      {childrenPosition === 'start' && children}
-      {stream?.name}
-      {childrenPosition === 'end' && children}
-
-      {showConnectionQuality && isPlaying && connectionQuality && connectionQuality !== 'unknown' && (
-        <div
-          className={`connection-quality-indicator quality-${connectionQuality}`}
-          title={t('live.connectionQuality', { quality: t(`live.connectionQuality.${connectionQuality}`) })}
-          style={{
-            width: '10px',
-            height: '10px',
-            borderRadius: '50%',
-            backgroundColor: connectionColor,
-            boxShadow: '0 0 4px hsl(var(--overlay) / 0.3)'
-          }}
+    <div className="stream-name-overlay">
+      {showStatus && (
+        <i
+          role="img"
+          aria-label={weakColor
+            ? t('live.connectionQuality', { quality: t(`live.connectionQuality.${connectionQuality}`) })
+            : `${t('streams.streamStatus')}: ${getStreamStatusText(t, status)}`}
+          style={{ backgroundColor: weakColor || getStreamStatusColor(status) }}
         />
       )}
+      <span>{stream?.name}</span>
     </div>
   );
 }

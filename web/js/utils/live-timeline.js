@@ -112,13 +112,79 @@ export function findNextClip(segments, clip) {
 }
 
 /**
- * Up to where the timeline can be played. A camera that records right now has
- * footage until its last finished clip; anything newer is live.
+ * Footage of several cameras as one: where at least one of them has some. The
+ * clip being recorded only counts where no camera has finished footage.
  */
-export function playableEdge(segments, now) {
-  const recording = segments.filter((segment) => segment.in_progress);
-  if (recording.length === 0) return now;
-  return Math.min(now, ...recording.map((segment) => segment.start_timestamp));
+export function combineFootage(lists) {
+  const all = lists.flat().sort((a, b) => a.start - b.start);
+  const union = (spans) => spans.reduce((merged, { start, end, recording }) => {
+    const last = merged[merged.length - 1];
+    if (last && start - last.end <= CLIP_JOIN_SECONDS) last.end = Math.max(last.end, end);
+    else merged.push({ start, end, recording });
+    return merged;
+  }, []);
+  const finished = union(all.filter((span) => !span.recording));
+  const recording = [];
+  union(all.filter((span) => span.recording)).forEach((span) => {
+    let from = span.start;
+    finished.forEach((done) => {
+      if (done.end <= from || done.start >= span.end) return;
+      if (done.start > from) recording.push({ start: from, end: done.start, recording: true });
+      from = done.end;
+    });
+    if (span.end > from) recording.push({ start: from, end: span.end, recording: true });
+  });
+  return [...finished, ...recording].sort((a, b) => a.start - b.start);
+}
+
+/** The gap in the footage around a time, or null when there is footage */
+export function findGapAt(spans, time) {
+  let start = null;
+  for (const span of spans) {
+    if (span.start > time) return { start, end: span.start };
+    if (span.end > time) return null;
+    start = span.end;
+  }
+  return { start, end: null };
+}
+
+/**
+ * Up to where cameras can be played: the end of the newest finished footage while
+ * one of them records. Anything newer is live. lists: the footage of each camera.
+ */
+export function playableEdge(lists, now) {
+  const spans = lists.flat();
+  if (!spans.some((span) => span.recording)) return now;
+  return Math.min(now, Math.max(...spans.map((span) => (span.recording ? span.start : span.end))));
+}
+
+/**
+ * Where a moment is in the file of a clip, in seconds. The start and end of a clip
+ * are whole seconds and its file can be slightly longer or shorter; spreading that
+ * difference makes clips follow on without a jump.
+ */
+export function clipOffset(clip, time, duration) {
+  const seconds = Math.max(0, time - clip.start_timestamp);
+  return seconds * clipRate(clip, duration);
+}
+
+export function clipRate(clip, duration) {
+  const length = clip.end_timestamp - clip.start_timestamp;
+  return length > 0 && Number.isFinite(duration) && Math.abs(duration - length) <= Math.min(3, length * 0.1)
+    ? duration / length : 1;
+}
+
+/**
+ * How a tile gets back in step with the clock. drift: seconds the picture is ahead
+ * (negative: behind). Small differences are caught up by playing a little faster or
+ * slower, large ones by jumping.
+ */
+export function followClock(drift, speed) {
+  const seconds = drift / speed;
+  if (Math.abs(seconds) > 1) return { jump: true, rate: 1 };
+  if (Math.abs(seconds) > 0.4) return { jump: false, rate: seconds > 0 ? 0.85 : 1.15 };
+  if (Math.abs(seconds) > 0.08) return { jump: false, rate: seconds > 0 ? 0.95 : 1.05 };
+  return { jump: false, rate: 1 };
 }
 
 /**

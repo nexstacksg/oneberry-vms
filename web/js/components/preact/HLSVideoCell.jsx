@@ -11,8 +11,6 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { PTZControls } from './PTZControls.jsx';
 import { ConfirmDialog } from './UI.jsx';
 import { getGo2rtcBaseUrl, getGo2rtcBaseUrlSync, isGo2rtcAvailable, isGo2rtcEnabled, isForceNativeHls } from '../../utils/settings-utils.js';
-import { forceNavigation } from '../../utils/navigation-utils.js';
-import { formatUtils } from './recordings/formatUtils.js';
 import { useI18n } from '../../i18n.js';
 import { useQueryClient } from '../../query-client.js';
 import { createPlayerTelemetry } from '../../utils/player-telemetry.js';
@@ -38,7 +36,6 @@ export function HLSVideoCell({
   streamId,
   onToggleFullscreen,
   initDelay = 0,
-  showLabels = true,
   showControls = true,
   globalShowDetections = true,
   isPageFullscreen = false,
@@ -675,24 +672,7 @@ export function HLSVideoCell({
       <StreamStatusBadge
         stream={stream}
         t={t}
-        show={showLabels}
-        className="stream-name-overlay"
-        style={{
-          zIndex: 15,
-        }}
-      >
-        <span
-          style={{
-            fontSize: '10px',
-            padding: '1px 4px',
-            borderRadius: '3px',
-            backgroundColor: hlsMode === 'go2rtc' ? 'hsl(var(--info) / 0.7)' : 'hsl(var(--data-motion) / 0.7)',
-            color: 'white'
-          }}
-        >
-          {hlsMode === 'go2rtc' ? 'go2rtc' : 'HLS'}
-        </span>
-      </StreamStatusBadge>
+      />
 
       {/* Stream controls */}
       {showControls && (
@@ -717,46 +697,20 @@ export function HLSVideoCell({
               onChange={handleItemQualityChange}
             />
         )}
-        <div
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer'
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
-        >
           <SnapshotButton
             streamId={streamId}
             streamName={stream.name}
             onSnapshot={handleSnapshot}
           />
-        </div>
         {/* Pause for privacy button */}
         <button
           type="button"
+          className="privacy-btn"
           title={t('live.pauseForPrivacy')}
           onClick={() => setShowPrivacyConfirm(true)}
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer',
-            transition: 'background-color 0.2s ease',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center'
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M18.36 6.64A9 9 0 1 1 5.64 17.36"/>
+            <path d="M18.36 6.64a9 9 0 1 1-12.72 0"/>
             <line x1="12" y1="2" x2="12" y2="12"/>
           </svg>
         </button>
@@ -800,17 +754,6 @@ export function HLSVideoCell({
             className={`ptz-toggle-btn ${showPTZControls ? 'active' : ''}`}
             title={showPTZControls ? t('live.hidePtzControls') : t('live.showPtzControls')}
             onClick={() => setShowPTZControls(!showPTZControls)}
-            style={{
-              backgroundColor: showPTZControls ? 'hsl(var(--on-overlay) / 0.25)' : 'transparent',
-              border: 'none',
-              padding: '5px',
-              borderRadius: '4px',
-              color: 'white',
-              cursor: 'pointer',
-              transition: 'background-color 0.2s ease'
-            }}
-            onMouseOver={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
-            onMouseOut={(e) => !showPTZControls && (e.currentTarget.style.backgroundColor = 'transparent')}
           >
             {/* PTZ/Joystick icon */}
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -826,17 +769,6 @@ export function HLSVideoCell({
             className="force-refresh-btn"
             title={t('live.forceRefreshStream')}
             onClick={() => stream?.record ? setShowRefreshConfirm(true) : handleRetry()}
-            style={{
-              backgroundColor: 'transparent',
-              border: 'none',
-              padding: '5px',
-              borderRadius: '4px',
-              color: 'white',
-              cursor: 'pointer',
-              transition: 'background-color 0.2s ease'
-            }}
-            onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-            onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
           >
             {/* Refresh/reload icon */}
             <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -847,46 +779,11 @@ export function HLSVideoCell({
           </button>
         )}
         <button
-          type="button"
-          className="timeline-btn"
-          title={t('live.viewInTimeline')}
-          aria-label={t('live.viewInTimeline')}
-          onClick={(event) => {
-            const fromFullscreen = !!(document.fullscreenElement || document.webkitFullscreenElement);
-            forceNavigation(formatUtils.getTimelineUrl(stream.name, new Date().toISOString(), fromFullscreen), event);
-          }}
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer',
-            transition: 'background-color 0.2s ease'
-          }}
-          onMouseOver={(event) => (event.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)')}
-          onMouseOut={(event) => (event.currentTarget.style.backgroundColor = 'transparent')}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 640 640" fill="white" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M320 128C426 128 512 214 512 320C512 426 426 512 320 512C254.8 512 197.1 479.5 162.4 429.7C152.3 415.2 132.3 411.7 117.8 421.8C103.3 431.9 99.8 451.9 109.9 466.4C156.1 532.6 233 576 320 576C461.4 576 576 461.4 576 320C576 178.6 461.4 64 320 64C234.3 64 158.5 106.1 112 170.7L112 144C112 126.3 97.7 112 80 112C62.3 112 48 126.3 48 144L48 256C48 273.7 62.3 288 80 288L104.6 288C105.1 288 105.6 288 106.1 288L192.1 288C209.8 288 224.1 273.7 224.1 256C224.1 238.3 209.8 224 192.1 224L153.8 224C186.9 166.6 249 128 320 128zM344 216C344 202.7 333.3 192 320 192C306.7 192 296 202.7 296 216L296 320C296 326.4 298.5 332.5 303 337L375 409C384.4 418.4 399.6 418.4 408.9 409C418.2 399.6 418.3 384.4 408.9 375.1L343.9 310.1L343.9 216z"/>
-          </svg>
-        </button>
-        <button
           className="fullscreen-btn"
           title={t('live.toggleFullscreen')}
           data-id={streamId}
           data-name={stream.name}
           onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)}
-          style={{
-            backgroundColor: 'transparent',
-            border: 'none',
-            padding: '5px',
-            borderRadius: '4px',
-            color: 'white',
-            cursor: 'pointer'
-          }}
-          onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.2)'}
-          onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}
         >
           <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
         </button>

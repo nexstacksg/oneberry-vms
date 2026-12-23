@@ -1,6 +1,7 @@
 /**
- * The picture of a Live View tile: the live camera, or one of its recordings
- * when the timeline was moved into the past.
+ * The picture of a Live View tile: the live camera, or its recording when Live View
+ * plays the past. All tiles follow the clock in live-playback.js; a tile never
+ * changes it, except when the user picks another time.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
@@ -8,239 +9,360 @@ import dayjs from 'dayjs';
 import { fetchJSON } from '../../fetch-utils.js';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import { formatFilenameTimestamp } from '../../utils/date-utils.js';
-import { SHORT_GAP_SECONDS, findNextClip } from '../../utils/live-timeline.js';
-import { getFootage, loadFootage, recordingNow, resolveFootage } from '../../utils/recorded-footage.js';
+import { SHORT_GAP_SECONDS, clipOffset, clipRate, findNextClip, followClock } from '../../utils/live-timeline.js';
 import {
-  getTilePlayback,
-  returnTileToLive,
-  seekTile,
-  updateTilePlayback,
-  useTilePlayback,
-} from '../../utils/tile-playback.js';
+  findLoadedClip,
+  getFootage,
+  loadFootage,
+  resolveFootage,
+  subscribeFootage,
+} from '../../utils/recorded-footage.js';
+import {
+  getPlayback,
+  getPlaybackTime,
+  returnToLive,
+  seekPlayback,
+  setTileState,
+  usePlayback,
+} from '../../utils/live-playback.js';
 import { showSnapshotPreview } from './UI.jsx';
+import { StreamStatusBadge } from './VideoCellOverlays.jsx';
 
+const TICK_MS = 250;
 const PRELOAD_SECONDS = 8;
 const LOADING_DELAY_MS = 400;
-// Playback that catches up with a camera recording right now returns to live
-const CAUGHT_UP_SECONDS = 90;
+// After a jump the picture gets this long to settle before the next one
+const JUMP_PAUSE_MS = 2500;
+const RETRY_MS = 10000;
+
+// Cameras whose recordings this browser can't play: ask for converted copies at once
+const camerasToConvert = new Set();
 
 const clock = (time) => dayjs.unix(time).format('HH:mm:ss');
 
-function dayAndClock(time) {
+export function dayAndClock(time) {
   const value = dayjs.unix(time);
   return value.isSame(dayjs(), 'day') ? value.format('HH:mm:ss') : value.format('MMM D, HH:mm:ss');
 }
 
-const clipUrl = (clip) => `/api/recordings/play/${clip.id}?v=${clip.id}-${clip.start_timestamp}-${clip.end_timestamp}`;
+// pieces: many videos share the few connections a browser opens to one server
+const clipUrl = (clip) => `/api/recordings/play/${clip.id}?pieces=1&v=${clip.id}-${clip.start_timestamp}-${clip.end_timestamp}`;
 
-function RecordingPlayer({ tileKey, stream, visible, forcedAspectRatio, showLabel }) {
-  const playback = useTilePlayback(tileKey);
+function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundBlocked }) {
+  const playback = usePlayback();
   const camera = stream.name;
   const videoRefs = [useRef(null), useRef(null)];
   // Two video elements: one shows, the other loads the next clip or the next
   // picked time, so the picture never goes black in between
   const clipsRef = useRef([null, null]);
   const activeRef = useRef(0);
+  // The slot that takes over as soon as it has its picture
   const pendingRef = useRef(null);
+  // What this camera has at the time of the clock, until when:
+  // { type: 'clip', clip, until }, { type: 'gap', until } or { type: 'error', until, retryAt }
+  const placeRef = useRef(null);
   const requestRef = useRef(0);
-  const preloadedForRef = useRef(null);
+  const isLocatingRef = useRef(false);
+  const jumpRef = useRef({ at: 0, seconds: 0 });
+  const slowSinceRef = useRef(0);
   const [activeSlot, setActiveSlot] = useState(0);
   const [hasPicture, setHasPicture] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(false);
+  const [gap, setGap] = useState(null);
   const [error, setError] = useState('');
-  const [muted, setMuted] = useState(true);
 
-  const applyPlayState = useCallback(() => {
-    const entry = getTilePlayback(tileKey);
-    videoRefs.forEach(({ current: video }, slot) => {
-      if (!video) return;
-      video.defaultPlaybackRate = entry?.speed || 1;
-      video.playbackRate = entry?.speed || 1;
-      const shouldPlay = Boolean(entry?.playing) && !entry.gap && visible &&
-        slot === activeRef.current && clipsRef.current[slot] && !pendingRef.current && !video.ended;
-      video.muted = muted || slot !== activeRef.current;
-      if (!shouldPlay) {
-        if (!video.paused) video.pause();
-      } else if (video.paused) {
-        video.play().catch((playError) => {
-          // Browsers refuse sound until the page was clicked
-          if (playError.name === 'NotAllowedError' && !video.muted) setMuted(true);
-        });
-      }
-    });
-  }, [muted, tileKey, visible]);
-  const applyPlayStateRef = useRef(applyPlayState);
-  applyPlayStateRef.current = applyPlayState;
+  const isActive = (slot) => slot === activeRef.current && pendingRef.current === null;
+
+  // Called often: tells the clock and the user whether this tile keeps up
+  const report = (state) => {
+    if (state !== 'loading') {
+      slowSinceRef.current = 0;
+      setIsLoading(false);
+      setTileState(tileKey, state);
+      return;
+    }
+    if (!slowSinceRef.current) slowSinceRef.current = Date.now();
+    if (Date.now() - slowSinceRef.current < LOADING_DELAY_MS) return;
+    setIsLoading(true);
+    setTileState(tileKey, 'loading');
+  };
+
+  const fail = (message, until = Infinity, retryAt = Infinity) => {
+    pendingRef.current = null;
+    placeRef.current = { type: 'error', until, retryAt };
+    setError(message);
+    report('empty');
+    pauseAll();
+  };
+
+  const pauseAll = () => videoRefs.forEach(({ current: video }) => { if (video && !video.paused) video.pause(); });
+
+  const targetOf = (clip, video) => {
+    const offset = clipOffset(clip, getPlaybackTime() ?? clip.start_timestamp, video.duration);
+    return Number.isFinite(video.duration) ? Math.min(offset, Math.max(0, video.duration - 0.05)) : offset;
+  };
 
   const loadClip = (slot, clip, converted = false) => {
+    const next = { ...clip, converted };
+    clipsRef.current[slot] = next;
+    if (!converted && camerasToConvert.has(camera)) {
+      convertClip(slot, next);
+      return;
+    }
     const video = videoRefs[slot].current;
-    clipsRef.current[slot] = { ...clip, converted };
     video.src = `${clipUrl(clip)}${converted ? '&transcode=1' : ''}`;
     video.load();
   };
 
-  const seekVideo = (video, offset) => {
-    const longest = Number.isFinite(video.duration) ? Math.max(0, video.duration - 0.05) : offset;
-    video.currentTime = Math.max(0, Math.min(offset, longest));
+  // This browser may not play the camera's codec: ask for a converted copy
+  const convertClip = async (slot, clip) => {
+    const isWanted = () => clipsRef.current[slot] === clip;
+    if (slot === activeRef.current && placeRef.current?.clip?.id === clip.id) pendingRef.current = slot;
+    const giveUpAt = Date.now() + 60000;
+    while (isWanted() && Date.now() < giveUpAt) {
+      const result = await fetchJSON(`/api/recordings/play/${clip.id}?prepare=1`, { retries: 0 }).catch(() => null);
+      if (!isWanted()) return;
+      if (!result) break;
+      if (result.status === 'ready') {
+        if (clip.isUnsupported) camerasToConvert.add(camera);
+        loadClip(slot, clip, true);
+        return;
+      }
+      await new Promise((resolve) => { window.setTimeout(resolve, 2000); });
+    }
+    if (isWanted()) clipFailed(slot);
+  };
+
+  const clipFailed = (slot) => {
+    const clip = clipsRef.current[slot];
+    clipsRef.current[slot] = null;
+    const place = placeRef.current;
+    if (clip && place?.type === 'clip' && place.clip.id === clip.id) fail("This recording can't be played.", place.until);
+  };
+
+  const handleVideoError = (slot) => {
+    const clip = clipsRef.current[slot];
+    if (!clip || !videoRefs[slot].current?.getAttribute('src')) return;
+    // 3: can't decode, 4: not supported (not a lost connection)
+    clip.isUnsupported = videoRefs[slot].current.error?.code >= 3;
+    if (clip.converted) clipFailed(slot);
+    else convertClip(slot, clip);
   };
 
   // The waiting clip has its picture: show it
   const showPending = (slot) => {
     const video = videoRefs[slot].current;
-    if (pendingRef.current?.slot !== slot || !video || video.seeking || video.readyState < 2) return;
+    if (pendingRef.current !== slot || !video || video.seeking || video.readyState < 2) return;
     pendingRef.current = null;
     activeRef.current = slot;
+    jumpRef.current = { ...jumpRef.current, at: Date.now() };
     setActiveSlot(slot);
     setHasPicture(true);
-    setIsLoading(false);
-    applyPlayStateRef.current();
+    report('ready');
+    tickRef.current();
   };
 
-  const showClip = (clip, offset) => {
+  // Footage goes on over the clip that follows, also after a short gap
+  const endOfClip = (clip) => {
+    const { segments } = getFootage(camera, clip.start_timestamp, clip.end_timestamp + SHORT_GAP_SECONDS);
+    const next = findNextClip(segments, clip);
+    const follows = next && !next.in_progress && next.start_timestamp - clip.end_timestamp <= SHORT_GAP_SECONDS;
+    return { next: follows ? next : null, until: follows ? next.start_timestamp : clip.end_timestamp };
+  };
+
+  const showClip = (clip) => {
     setError('');
+    setGap(null);
+    const { until } = endOfClip(clip);
+    placeRef.current = { type: 'clip', clip, until };
     const active = activeRef.current;
     const activeVideo = videoRefs[active].current;
     if (clipsRef.current[active]?.id === clip.id && activeVideo.readyState >= 1) {
-      pendingRef.current = null;
-      setIsLoading(false);
-      setHasPicture(true);
-      seekVideo(activeVideo, offset);
-      applyPlayStateRef.current();
+      pendingRef.current = active;
+      const target = targetOf(clip, activeVideo);
+      if (Math.abs(activeVideo.currentTime - target) > 0.05) activeVideo.currentTime = target;
+      showPending(active);
       return;
     }
     const slot = 1 - active;
     const video = videoRefs[slot].current;
-    pendingRef.current = { slot, offset };
+    pendingRef.current = slot;
+    activeVideo.pause();
     if (clipsRef.current[slot]?.id !== clip.id) {
       loadClip(slot, clip);
     } else if (video.readyState >= 1) {
-      if (Math.abs(video.currentTime - offset) > 0.05) seekVideo(video, offset);
-      else showPending(slot);
+      const target = targetOf(clip, video);
+      if (Math.abs(video.currentTime - target) > 0.3) video.currentTime = target;
+      showPending(slot);
     }
-    applyPlayStateRef.current();
   };
 
-  const showGap = (gap) => {
+  const showGap = ({ start, end }) => {
+    const time = getPlaybackTime();
+    const { segments } = getFootage(camera, time, time);
+    const isRecording = segments.some((segment) => segment.in_progress && segment.start_timestamp <= time);
     pendingRef.current = null;
-    setIsLoading(false);
-    updateTilePlayback(tileKey, { gap });
+    placeRef.current = { type: 'gap', until: end ?? Infinity };
+    pauseAll();
+    setError('');
+    setGap({ start, end, time, isRecording });
+    report('empty');
   };
+
+  // Find what this camera has at the time of the clock
+  const locate = async () => {
+    requestRef.current += 1;
+    const request = requestRef.current;
+    const time = getPlaybackTime();
+    if (time === null) return;
+    const known = findLoadedClip(camera, time);
+    if (known) {
+      isLocatingRef.current = false;
+      showClip(known);
+      loadFootage(camera, time, time);
+      return;
+    }
+    isLocatingRef.current = true;
+    try {
+      let { segment, gap: found } = await resolveFootage(camera, time);
+      if (request !== requestRef.current) return;
+      if (!segment && found.start !== null && found.end !== null && found.end - found.start <= SHORT_GAP_SECONDS) {
+        segment = findLoadedClip(camera, found.end);
+      }
+      isLocatingRef.current = false;
+      if (segment) showClip(segment);
+      else showGap(found);
+    } catch (loadError) {
+      if (request !== requestRef.current) return;
+      isLocatingRef.current = false;
+      const isRefused = loadError?.status === 403;
+      fail(
+        isRefused ? "You don't have access to this camera's recordings." : "Couldn't load the recordings of this camera.",
+        Infinity,
+        isRefused ? Infinity : Date.now() + RETRY_MS,
+      );
+    }
+  };
+
+  const playVideo = (video) => {
+    video.play().catch((playError) => {
+      // Browsers refuse sound until the page was clicked
+      if (playError.name !== 'NotAllowedError' || video.muted) return;
+      video.muted = true;
+      onSoundBlocked?.();
+    });
+  };
+
+  // Keep the picture in step with the clock
+  const followWith = (video, clip) => {
+    const { playing, speed } = getPlayback();
+    const target = targetOf(clip, video);
+    const isAtEnd = video.ended || (Number.isFinite(video.duration) && target >= video.duration - 0.1);
+    if (video.seeking || (video.readyState < (playing ? 3 : 2) && !isAtEnd)) {
+      if (playing && video.paused && !video.seeking) playVideo(video);
+      report('loading');
+      return;
+    }
+    report('ready');
+    const drift = video.currentTime - target;
+    if (!playing) {
+      if (!video.paused) video.pause();
+      if (Math.abs(drift) > 0.15) video.currentTime = target;
+      return;
+    }
+    if (isAtEnd && drift > -0.5) return;
+    if (getPlaybackTime() < clip.start_timestamp) {
+      // In a short gap: its first picture is shown already
+      if (!video.paused) video.pause();
+      return;
+    }
+    const { jump, rate } = followClock(drift, speed);
+    if (jump && Date.now() - jumpRef.current.at > JUMP_PAUSE_MS) {
+      // Aim a little ahead: the clock runs on while the video jumps
+      const ahead = Math.min(2, jumpRef.current.seconds) * speed;
+      jumpRef.current = { at: Date.now(), seconds: jumpRef.current.seconds };
+      video.currentTime = Math.min(target + ahead, Math.max(target, (video.duration || target) - 0.1));
+    }
+    const wanted = speed * clipRate(clip, video.duration) * rate;
+    if (Math.abs(video.playbackRate - wanted) > 0.001) {
+      video.defaultPlaybackRate = wanted;
+      video.playbackRate = wanted;
+    }
+    if (video.paused && !video.ended) playVideo(video);
+  };
+
+  const tick = () => {
+    const entry = getPlayback();
+    const place = placeRef.current;
+    if (!entry) return;
+    if (isLocatingRef.current || !place) {
+      report('loading');
+      return;
+    }
+    const time = getPlaybackTime();
+    if (time >= place.until || (place.type === 'error' && Date.now() >= place.retryAt)) {
+      locate();
+      return;
+    }
+    if (place.type !== 'clip') return;
+    if (pendingRef.current !== null) report('loading');
+    else followWith(videoRefs[activeRef.current].current, place.clip);
+
+    if (pendingRef.current === null && (place.until - time) / entry.speed < PRELOAD_SECONDS) {
+      const { next } = endOfClip(place.clip);
+      const slot = 1 - activeRef.current;
+      if (next && clipsRef.current[slot]?.id !== next.id) loadClip(slot, next);
+    }
+  };
+  const tickRef = useRef(tick);
+  tickRef.current = tick;
+  const locateRef = useRef(locate);
+  locateRef.current = locate;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => tickRef.current(), TICK_MS);
+    const unsubscribe = subscribeFootage((changed) => {
+      const place = placeRef.current;
+      if (changed !== camera || !place || isLocatingRef.current) return;
+      // The clip that follows may be finished now, or a gap may have an end
+      if (place.type === 'clip') placeRef.current = { ...place, until: endOfClip(place.clip).until };
+      else if (place.type === 'gap') locateRef.current();
+    });
+    return () => {
+      requestRef.current += 1;
+      window.clearInterval(timer);
+      unsubscribe();
+      setTileState(tileKey, null);
+      videoRefs.forEach(({ current: video }, slot) => {
+        clipsRef.current[slot] = null;
+        if (!video) return;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      });
+    };
+  }, []);
 
   // The user picked another time
   useEffect(() => {
-    if (!playback) return undefined;
-    requestRef.current += 1;
-    const request = requestRef.current;
-    preloadedForRef.current = null;
-    const { time } = playback;
-    const loadingTimer = window.setTimeout(() => {
-      if (request === requestRef.current && (pendingRef.current || !clipsRef.current[activeRef.current])) setIsLoading(true);
-    }, LOADING_DELAY_MS);
-    resolveFootage(camera, time).then(({ segment, gap }) => {
-      if (request !== requestRef.current) return;
-      if (segment) showClip(segment, Math.max(0, time - segment.start_timestamp));
-      else showGap(gap);
-    }).catch((loadError) => {
-      if (request !== requestRef.current) return;
-      pendingRef.current = null;
-      setIsLoading(false);
-      setError(loadError?.status === 403
-        ? "You don't have access to this camera's recordings."
-        : "Couldn't load the recordings of this camera.");
-    });
-    return () => window.clearTimeout(loadingTimer);
-  }, [playback?.seekId, camera]);
+    if (!playback) return;
+    slowSinceRef.current = 0;
+    setTileState(tileKey, 'loading');
+    locate();
+  }, [playback?.seekId]);
 
   useEffect(() => {
-    applyPlayState();
-  }, [applyPlayState, playback?.playing, playback?.speed, playback?.gap]);
+    tick();
+  }, [playback?.playing, playback?.speed]);
 
-  useEffect(() => () => {
-    requestRef.current += 1;
-    videoRefs.forEach(({ current: video }) => {
-      if (!video) return;
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
+  const applySound = useCallback(() => {
+    videoRefs.forEach(({ current: video }, slot) => {
+      if (video) video.muted = !soundOn || slot !== activeSlot;
     });
-  }, []);
-
-  const loadNextClip = async (clip, maxAge) => {
-    await loadFootage(camera, clip.start_timestamp, clip.end_timestamp + SHORT_GAP_SECONDS, maxAge);
-    const { segments } = getFootage(camera, clip.start_timestamp, clip.end_timestamp + SHORT_GAP_SECONDS);
-    const next = findNextClip(segments, clip);
-    return next && next.start_timestamp - clip.end_timestamp <= SHORT_GAP_SECONDS ? next : null;
-  };
-
-  const handleTimeUpdate = async (slot) => {
-    const video = videoRefs[slot].current;
-    const clip = clipsRef.current[slot];
-    if (slot !== activeRef.current || pendingRef.current || !clip || !video || video.seeking) return;
-    const entry = getTilePlayback(tileKey);
-    if (!entry || entry.gap) return;
-    updateTilePlayback(tileKey, { time: Math.min(clip.start_timestamp + video.currentTime, clip.end_timestamp) });
-
-    const remaining = (video.duration - video.currentTime) / (entry.speed || 1);
-    if (!(remaining < PRELOAD_SECONDS) || preloadedForRef.current === clip.id) return;
-    preloadedForRef.current = clip.id;
-    const request = requestRef.current;
-    const next = await loadNextClip(clip).catch(() => null);
-    if (request !== requestRef.current || pendingRef.current || activeRef.current !== slot) return;
-    if (next && !next.in_progress && clipsRef.current[1 - slot]?.id !== next.id) loadClip(1 - slot, next);
-  };
-
-  const handleEnded = async (slot) => {
-    const clip = clipsRef.current[slot];
-    if (slot !== activeRef.current || pendingRef.current || !clip) return;
-    const request = requestRef.current;
-    let next = await loadNextClip(clip).catch(() => null);
-    // The list can be a few seconds old: ask again before stopping
-    if (!next || next.in_progress) next = await loadNextClip(clip, 1000).catch(() => null);
-    if (request !== requestRef.current) return;
-    if (next && !next.in_progress) {
-      showClip(next, 0);
-    } else if (next || recordingNow() - clip.end_timestamp < CAUGHT_UP_SECONDS) {
-      returnTileToLive(tileKey);
-    } else {
-      // A real gap: stop at its start and say so
-      seekTile(tileKey, clip.end_timestamp + SHORT_GAP_SECONDS / 2);
-    }
-  };
-
-  const handleVideoError = async (slot) => {
-    const clip = clipsRef.current[slot];
-    const video = videoRefs[slot].current;
-    if (!clip || !video?.getAttribute('src')) return;
-    const isWanted = () => clipsRef.current[slot] === clip && (pendingRef.current?.slot === slot || activeRef.current === slot);
-    if (!isWanted()) {
-      clipsRef.current[slot] = null;
-      return;
-    }
-    if (!clip.converted) {
-      // This browser may not play the camera's codec: ask for a converted copy
-      setIsLoading(true);
-      const giveUpAt = Date.now() + 60000;
-      while (isWanted() && Date.now() < giveUpAt) {
-        const result = await fetchJSON(`/api/recordings/play/${clip.id}?prepare=1`, { retries: 0 }).catch(() => null);
-        if (!isWanted()) return;
-        if (!result) break;
-        if (result.status === 'ready') {
-          if (!pendingRef.current) pendingRef.current = { slot, offset: Math.max(0, (getTilePlayback(tileKey)?.time || 0) - clip.start_timestamp) };
-          loadClip(slot, clip, true);
-          return;
-        }
-        await new Promise((resolve) => { window.setTimeout(resolve, 2000); });
-      }
-      if (!isWanted()) return;
-    }
-    pendingRef.current = null;
-    clipsRef.current[slot] = null;
-    setIsLoading(false);
-    setError("This recording can't be played.");
-  };
+  }, [soundOn, activeSlot]);
+  useEffect(applySound, [applySound]);
 
   if (!playback) return null;
-  const { gap, time } = playback;
   const forcedStyle = getForcedAspectVideoStyle(forcedAspectRatio);
 
   const takeSnapshot = () => {
@@ -250,7 +372,7 @@ function RecordingPlayer({ tileKey, stream, visible, forcedAspectRatio, showLabe
     canvas.width = video.videoWidth;
     canvas.height = video.videoHeight;
     canvas.getContext('2d').drawImage(video, 0, 0);
-    showSnapshotPreview(canvas.toDataURL('image/jpeg', 0.95), `${camera} ${formatFilenameTimestamp(dayjs.unix(time))}`);
+    showSnapshotPreview(canvas.toDataURL('image/jpeg', 0.95), `${camera} ${formatFilenameTimestamp(dayjs.unix(getPlaybackTime()))}`);
   };
 
   return (
@@ -265,52 +387,53 @@ function RecordingPlayer({ tileKey, stream, visible, forcedAspectRatio, showLabe
           disablePictureInPicture
           style={{ ...forcedStyle, visibility: slot === activeSlot && hasPicture && !gap && !error ? 'visible' : 'hidden' }}
           onLoadedMetadata={(event) => {
-            const pending = pendingRef.current;
-            if (pending?.slot === slot && pending.offset > 0.05) seekVideo(event.currentTarget, pending.offset);
+            const video = event.currentTarget;
+            if (pendingRef.current !== slot) return;
+            const target = targetOf(clipsRef.current[slot], video);
+            if (target > 0.05) video.currentTime = target;
           }}
           onLoadedData={() => showPending(slot)}
-          onSeeked={() => showPending(slot)}
+          onSeeking={() => { jumpRef.current.startedAt = Date.now(); }}
+          onSeeked={() => {
+            if (isActive(slot)) jumpRef.current.seconds = (Date.now() - (jumpRef.current.startedAt || Date.now())) / 1000;
+            showPending(slot);
+          }}
           onCanPlay={() => showPending(slot)}
-          onTimeUpdate={() => handleTimeUpdate(slot)}
-          onEnded={() => handleEnded(slot)}
           onError={() => handleVideoError(slot)}
         />
       ))}
 
       {error ? (
         <div className="live-recording-message" role="status"><strong>{error}</strong></div>
+      ) : gap?.isRecording ? (
+        <div className="live-recording-message" role="status" data-testid="tile-no-recording">
+          <strong>Still recording</strong>
+          <span>This part can be played in a moment</span>
+        </div>
       ) : gap ? (
         <div className="live-recording-message" role="status" data-testid="tile-no-recording">
           <strong>No recording</strong>
           <span>
             {gap.start !== null && gap.end !== null ? `${clock(gap.start)} to ${clock(gap.end)}`
               : gap.end !== null ? `Until ${dayAndClock(gap.end)}`
-                : gap.start !== null ? `Since ${dayAndClock(gap.start)}` : `At ${dayAndClock(time)}`}
+                : gap.start !== null ? `Since ${dayAndClock(gap.start)}` : `At ${dayAndClock(gap.time)}`}
           </span>
           {gap.end !== null ? (
-            <button type="button" onClick={() => seekTile(tileKey, gap.end, { playing: true })}>Skip to {dayAndClock(gap.end)}</button>
+            <button type="button" onClick={() => seekPlayback(gap.end, { playing: true })}>Skip to {dayAndClock(gap.end)}</button>
           ) : (
-            <button type="button" onClick={() => returnTileToLive(tileKey)}>Go live</button>
+            <button type="button" onClick={returnToLive}>Go live</button>
           )}
         </div>
       ) : isLoading ? (
-        <div className="live-recording-message" role="status"><span>Loading recording…</span></div>
+        <div className={`live-recording-message ${hasPicture ? 'is-over-picture' : ''}`} role="status" data-testid="tile-loading"><span>Loading recording…</span></div>
       ) : null}
 
-      <div className="live-recording-label">
-        {showLabel && <span className="live-recording-name">{camera}</span>}
-        <span className="live-recording-badge" data-testid="tile-playback-badge">
-          <span className="live-recording-word">PLAYBACK</span> {dayAndClock(time)}
-        </span>
-      </div>
+      <StreamStatusBadge stream={stream} showStatus={false} />
 
       {hasPicture && !gap && !error && (
         <div className="live-recording-tools">
-          <button type="button" aria-pressed={!muted} title={muted ? 'Turn sound on' : 'Turn sound off'} aria-label={muted ? 'Turn sound on' : 'Turn sound off'} onClick={() => setMuted((value) => !value)}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d={muted ? 'M4 9h4l5-4v14l-5-4H4zM17 9l5 6M22 9l-5 6' : 'M4 9h4l5-4v14l-5-4H4zM16.5 9a4.5 4.5 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11'} /></svg>
-          </button>
           <button type="button" title="Take snapshot" aria-label="Take snapshot" onClick={takeSnapshot}>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l1.5-2h5L16 7h4v12H4zM12 16a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z" /></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" /><circle cx="12" cy="13" r="4" /></svg>
           </button>
         </div>
       )}
@@ -319,21 +442,25 @@ function RecordingPlayer({ tileKey, stream, visible, forcedAspectRatio, showLabe
 }
 
 /**
- * tileKey    identifies the tile, also across tabs
- * visible    false for tiles of a tab in the background (the recording pauses)
- * VideoCell  the live player; not mounted while a recording plays
+ * tileKey       identifies the tile, also across tabs; empty where there is no timeline
+ * visible       false for tiles of a tab in the background: they don't play recordings
+ * soundOn       this is the tile the user listens to
+ * VideoCell     the live player; not mounted while a recording plays
  */
-export function LiveTileVideo({ tileKey, visible, VideoCell, ...cellProps }) {
-  const isPlayback = useTilePlayback(tileKey, Boolean);
-  if (!isPlayback) return <VideoCell {...cellProps} />;
+export function LiveTileVideo({ tileKey, visible, VideoCell, soundOn, onToggleSound, onSoundBlocked, ...cellProps }) {
+  const isPlayback = usePlayback(Boolean) && Boolean(tileKey);
+  if (!isPlayback) {
+    return <VideoCell {...cellProps} soundOn={tileKey ? soundOn : undefined} onToggleSound={onToggleSound} />;
+  }
+  if (!visible) return null;
   return (
     <RecordingPlayer
       key={cellProps.stream.name}
       tileKey={tileKey}
       stream={cellProps.stream}
-      visible={visible}
       forcedAspectRatio={cellProps.forcedAspectRatio}
-      showLabel={cellProps.showLabels}
+      soundOn={soundOn}
+      onSoundBlocked={onSoundBlocked}
     />
   );
 }

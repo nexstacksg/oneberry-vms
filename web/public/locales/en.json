@@ -722,8 +722,6 @@
   "live.webrtcView": "WebRTC View",
   "live.hlsView": "HLS View",
   "live.mseView": "MSE View",
-  "live.hideStreamLabels": "Hide Camera Labels",
-  "live.showStreamLabels": "Show Camera Labels",
   "live.hideStreamControls": "Hide Camera Controls",
   "live.showStreamControls": "Show Camera Controls",
   "live.hideAllDetectionOverlays": "Hide All Detection Overlays",

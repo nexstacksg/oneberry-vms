@@ -32,6 +32,7 @@
 #include <libswscale/swscale.h>
 
 #include "web/thumbnail_thread.h"
+#include "web/libuv_connection.h"
 #include "core/config.h"
 #define LOG_COMPONENT "Thumbnail"
 #include "core/logger.h"
@@ -59,8 +60,7 @@ typedef struct thumbnail_work {
     char input_path[MAX_PATH_LENGTH];
     char output_path[MAX_PATH_LENGTH];
     double seek_seconds;
-    deferred_action_handle_t deferred_action;
-    deferred_response_callback_t callback;
+    libuv_connection_t *conn;
     int result;  // 0 = success, -1 = failure
     struct thumbnail_work *next;
 } thumbnail_work_t;
@@ -75,8 +75,14 @@ static struct {
     thumbnail_work_t *done_queue_head;
     thumbnail_work_t *done_queue_tail;
     volatile int active_count;
-    volatile bool shutting_down;
+    atomic_bool initialized;
 } g_thumbnail_state = {0};
+
+// Let FFmpeg abort interruptible reads while shutdown drains worker threads.
+static int thumbnail_interrupted(void *opaque) {
+    (void)opaque;
+    return !atomic_load(&g_thumbnail_state.initialized);
+}
 
 /**
  * @brief Decode one frame from @p input_path near @p seek_seconds, scale to
@@ -112,6 +118,9 @@ static int generate_thumbnail_internal(const char *input_path, const char *outpu
     char av_errbuf[AV_ERROR_MAX_STRING_SIZE];
     int av_ret;
 
+    fmt_ctx = avformat_alloc_context();
+    if (!fmt_ctx) goto done;
+    fmt_ctx->interrupt_callback.callback = thumbnail_interrupted;
     av_ret = avformat_open_input(&fmt_ctx, input_path, NULL, NULL);
     if (av_ret < 0) {
         av_strerror(av_ret, av_errbuf, sizeof(av_errbuf));
@@ -354,6 +363,29 @@ static void *thumbnail_worker_thread(void *arg) {
     return NULL;
 }
 
+static void thumbnail_complete(thumbnail_work_t *work) {
+    libuv_connection_t *conn = work->conn;
+    // Release generation's ownership. File serving takes its own reference.
+    conn->async_response_pending = false;
+    if (conn->close_completed) {
+        if (!conn->handler_on_worker && conn->file_serve_refs == 0)
+            libuv_connection_destroy(conn);
+        return;
+    }
+    if (conn->server->shutting_down || uv_is_closing((uv_handle_t *)&conn->handle))
+        return;
+
+    if (work->result == 0 &&
+        libuv_serve_file(conn, work->output_path, "image/jpeg",
+                         "Cache-Control: private, max-age=86400\r\n") == 0)
+        return;
+
+    http_response_set_json_error(&conn->response, 500, work->result == 0
+                                 ? "Failed to serve thumbnail" : "Failed to generate thumbnail");
+    if (libuv_send_response_ex(conn, &conn->response, conn->deferred_action) != 0)
+        libuv_connection_close(conn);
+}
+
 /**
  * @brief uv_async callback - runs on the event loop thread
  *
@@ -371,12 +403,7 @@ static void thumbnail_async_cb(uv_async_t *handle) {
                   (long long)work->sample_key,
                   work->result == 0 ? "success" : "failure");
 
-        // Invoke the callback to send the response
-        if (work->callback) {
-            const char *output_path = work->result == 0 ? work->output_path : NULL;
-            work->callback(work->deferred_action, output_path, work->result);
-        }
-
+        thumbnail_complete(work);
         safe_free(work);
         work = next;
     }
@@ -392,7 +419,11 @@ int thumbnail_thread_init(uv_loop_t *loop) {
         return -1;
     }
 
+    // A failed server start may retry with the original async handle still live.
+    if (g_thumbnail_state.initialized)
+        return g_thumbnail_state.loop == loop ? 0 : -1;
     memset(&g_thumbnail_state, 0, sizeof(g_thumbnail_state));
+    atomic_init(&g_thumbnail_state.initialized, false);
     g_thumbnail_state.loop = loop;
 
     // Initialize mutex
@@ -408,64 +439,35 @@ int thumbnail_thread_init(uv_loop_t *loop) {
         return -1;
     }
 
+    g_thumbnail_state.initialized = true;
     log_info("thumbnail_thread_init: Thumbnail thread subsystem initialized");
     return 0;
 }
 
 void thumbnail_thread_shutdown(void) {
-    log_info("thumbnail_thread_shutdown: Shutting down thumbnail thread subsystem");
-    g_thumbnail_state.shutting_down = true;
+    if (!g_thumbnail_state.initialized) return;
+    g_thumbnail_state.initialized = false;
 
-    // Wait for all active threads to complete
-    int wait_count = 0;
-    while (__sync_fetch_and_add(&g_thumbnail_state.active_count, 0) > 0 && wait_count < 100) {
-        usleep(100000); // 100ms
-        wait_count++;
+    // A detached worker still needs both the mutex and the async handle.
+    int waits = 0;
+    while (thumbnail_thread_get_active_count() > 0) {
+        if (++waits == 100)
+            log_warn("thumbnail_thread_shutdown: Still waiting for thumbnail workers");
+        usleep(100000);
     }
 
-    if (g_thumbnail_state.active_count > 0) {
-        log_warn("thumbnail_thread_shutdown: %d threads still active after timeout",
-                 g_thumbnail_state.active_count);
-    }
-
-    // Close uv_async handle
-    if (!uv_is_closing((uv_handle_t *)&g_thumbnail_state.async_handle)) {
+    thumbnail_async_cb(&g_thumbnail_state.async_handle);
+    if (!uv_is_closing((uv_handle_t *)&g_thumbnail_state.async_handle))
         uv_close((uv_handle_t *)&g_thumbnail_state.async_handle, NULL);
-    }
-
-    // Destroy mutex
     pthread_mutex_destroy(&g_thumbnail_state.done_mutex);
-
-    // Free any remaining work items in the done queue
-    thumbnail_work_t *work = g_thumbnail_state.done_queue_head;
-    while (work) {
-        thumbnail_work_t *next = work->next;
-        safe_free(work);
-        work = next;
-    }
-
-    log_info("thumbnail_thread_shutdown: Shutdown complete");
 }
 
-int thumbnail_thread_submit(uint64_t recording_id, int64_t sample_key,
-                            const char *input_path, const char *output_path,
-                            double seek_seconds, deferred_action_handle_t deferred_action,
-                            deferred_response_callback_t callback) {
-    if (g_thumbnail_state.shutting_down) {
-        log_warn("thumbnail_thread_submit: Rejecting request during shutdown");
-        return -1;
-    }
-
-    // Enforce concurrency limit
-    if (__sync_fetch_and_add(&g_thumbnail_state.active_count, 0) >= MAX_CONCURRENT_THUMBNAILS) {
-        log_debug("thumbnail_thread_submit: Max concurrent thumbnails reached");
-        return -1;
-    }
-
-    // Allocate work item
+int thumbnail_thread_defer(libuv_connection_t *conn, uint64_t recording_id,
+                           int64_t sample_key, const char *input_path,
+                           const char *output_path, double seek_seconds) {
+    if (!conn || conn->deferred_thumbnail) return -1;
     thumbnail_work_t *work = safe_calloc(1, sizeof(thumbnail_work_t));
     if (!work) {
-        log_error("thumbnail_thread_submit: Failed to allocate work item");
         return -1;
     }
 
@@ -474,8 +476,20 @@ int thumbnail_thread_submit(uint64_t recording_id, int64_t sample_key,
     safe_strcpy(work->input_path, input_path, sizeof(work->input_path), 0);
     safe_strcpy(work->output_path, output_path, sizeof(work->output_path), 0);
     work->seek_seconds = seek_seconds;
-    work->deferred_action = deferred_action;
-    work->callback = callback;
+    work->conn = conn;
+    conn->deferred_thumbnail = work;
+    return 0;
+}
+
+int thumbnail_thread_start(libuv_connection_t *conn) {
+    if (!conn || !conn->deferred_thumbnail) return -1;
+    thumbnail_work_t *work = conn->deferred_thumbnail;
+    conn->deferred_thumbnail = NULL;
+    if (!g_thumbnail_state.initialized ||
+        thumbnail_thread_get_active_count() >= MAX_CONCURRENT_THUMBNAILS) {
+        safe_free(work);
+        return -1;
+    }
 
     // Increment active count
     __sync_add_and_fetch(&g_thumbnail_state.active_count, 1);
@@ -487,7 +501,7 @@ int thumbnail_thread_submit(uint64_t recording_id, int64_t sample_key,
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
     if (pthread_create(&thread, &attr, thumbnail_worker_thread, work) != 0) {
-        log_error("thumbnail_thread_submit: Failed to create thread");
+        log_error("thumbnail_thread_start: Failed to create thread");
         pthread_attr_destroy(&attr);
         __sync_sub_and_fetch(&g_thumbnail_state.active_count, 1);
         safe_free(work);
@@ -495,8 +509,7 @@ int thumbnail_thread_submit(uint64_t recording_id, int64_t sample_key,
     }
 
     pthread_attr_destroy(&attr);
-    log_debug("thumbnail_thread_submit: Submitted thumbnail generation for recording %llu sample %lld",
-              (unsigned long long)recording_id, (long long)sample_key);
+    conn->async_response_pending = true;
     return 0;
 }
 

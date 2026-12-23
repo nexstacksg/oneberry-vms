@@ -535,6 +535,87 @@ void test_timeline_rejects_duplicate_camera_ids(void) {
     cJSON_Delete(json);
 }
 
+/* Live View asks for a full wall at once */
+void test_timeline_serves_64_cameras_compact(void) {
+    const time_t now = time(NULL);
+    char body[4096];
+    int used = snprintf(body, sizeof(body), "{\"camera_uuids\":[");
+    uint64_t recording_id = 0;
+    uint64_t active_id = 0;
+    for (int i = 0; i < INVESTIGATION_TIMELINE_MAX_CAMERAS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "Wall Camera %d", i);
+        stream_config_t camera = create_camera(name);
+        if (i == INVESTIGATION_TIMELINE_MAX_CAMERAS - 1) {
+            recording_id = create_recording(camera.camera_uuid, name, now - 70);
+            active_id = create_incomplete_recording(camera.camera_uuid, name,
+                                                    now - 10);
+        }
+        used += snprintf(body + used, sizeof(body) - (size_t)used,
+                         "%s\"%s\"", i ? "," : "", camera.camera_uuid);
+    }
+    snprintf(body + used, sizeof(body) - (size_t)used,
+             "],\"compact\":true,\"start_time\":%lld,\"end_time\":%lld}",
+             (long long)now - 3600, (long long)now + 1);
+
+    cJSON *json = call_timeline(body, 200);
+    const cJSON *tracks = cJSON_GetObjectItemCaseSensitive(json, "tracks");
+    TEST_ASSERT_EQUAL_INT(INVESTIGATION_TIMELINE_MAX_CAMERAS,
+                          cJSON_GetArraySize(tracks));
+    TEST_ASSERT_NULL(cJSON_GetObjectItemCaseSensitive(json, "unavailable"));
+    const cJSON *segments = cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetArrayItem(tracks, INVESTIGATION_TIMELINE_MAX_CAMERAS - 1),
+        "segments");
+    TEST_ASSERT_EQUAL_INT(2, cJSON_GetArraySize(segments));
+    const cJSON *finished = cJSON_GetArrayItem(segments, 0);
+    const cJSON *active = cJSON_GetArrayItem(segments, 1);
+    TEST_ASSERT_EQUAL_INT(4, cJSON_GetArraySize(finished));
+    TEST_ASSERT_EQUAL_UINT64(
+        recording_id, (uint64_t)cJSON_GetArrayItem(finished, 0)->valuedouble);
+    TEST_ASSERT_EQUAL_INT64(
+        now - 70, (int64_t)cJSON_GetArrayItem(finished, 1)->valuedouble);
+    TEST_ASSERT_EQUAL_INT64(
+        now - 10, (int64_t)cJSON_GetArrayItem(finished, 2)->valuedouble);
+    TEST_ASSERT_EQUAL_INT(0, cJSON_GetArrayItem(finished, 3)->valueint);
+    TEST_ASSERT_EQUAL_UINT64(
+        active_id, (uint64_t)cJSON_GetArrayItem(active, 0)->valuedouble);
+    TEST_ASSERT_EQUAL_INT(1, cJSON_GetArrayItem(active, 3)->valueint);
+    cJSON_Delete(json);
+}
+
+void test_timeline_can_skip_unavailable_cameras(void) {
+    stream_config_t camera = create_camera("Known Camera");
+    const char *unknown = "00000000-0000-4000-8000-000000000000";
+    char body[512];
+    snprintf(body, sizeof(body),
+             "{\"camera_uuids\":[\"%s\",\"%s\"],"
+             "\"start_time\":100,\"end_time\":200}",
+             unknown, camera.camera_uuid);
+    cJSON_Delete(call_timeline(body, 404));
+
+    snprintf(body, sizeof(body),
+             "{\"camera_uuids\":[\"%s\",\"%s\"],\"skip_unavailable\":true,"
+             "\"start_time\":100,\"end_time\":200}",
+             unknown, camera.camera_uuid);
+    cJSON *json = call_timeline(body, 200);
+    const cJSON *tracks = cJSON_GetObjectItemCaseSensitive(json, "tracks");
+    TEST_ASSERT_EQUAL_INT(1, cJSON_GetArraySize(tracks));
+    TEST_ASSERT_EQUAL_STRING(
+        camera.camera_uuid,
+        cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tracks, 0),
+                                         "camera_uuid")->valuestring);
+    const cJSON *unavailable =
+        cJSON_GetObjectItemCaseSensitive(json, "unavailable");
+    TEST_ASSERT_EQUAL_INT(1, cJSON_GetArraySize(unavailable));
+    const cJSON *item = cJSON_GetArrayItem(unavailable, 0);
+    TEST_ASSERT_EQUAL_STRING(
+        unknown,
+        cJSON_GetObjectItemCaseSensitive(item, "camera_uuid")->valuestring);
+    TEST_ASSERT_EQUAL_INT(
+        404, cJSON_GetObjectItemCaseSensitive(item, "status")->valueint);
+    cJSON_Delete(json);
+}
+
 void test_timeline_aggregates_complete_30_second_multi_day_ranges(void) {
     const time_t range_start = 1701000000;
     const int segment_seconds = 30;
@@ -1345,6 +1426,8 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_capture_identity_survives_camera_rename_and_drives_timeline);
     RUN_TEST(test_timeline_rejects_duplicate_camera_ids);
+    RUN_TEST(test_timeline_serves_64_cameras_compact);
+    RUN_TEST(test_timeline_can_skip_unavailable_cameras);
     RUN_TEST(test_timeline_aggregates_complete_30_second_multi_day_ranges);
     RUN_TEST(test_recording_action_preview_is_exact_and_bounded);
     RUN_TEST(test_recording_action_preview_rejects_more_than_export_limit);

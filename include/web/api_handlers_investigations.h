@@ -11,6 +11,8 @@
 #include "web/request_response.h"
 
 #define INVESTIGATION_MAX_CAMERAS 16
+/* The timeline also serves Live View, which shows up to 64 cameras. */
+#define INVESTIGATION_TIMELINE_MAX_CAMERAS 64
 #define INVESTIGATION_MAX_SEGMENTS_PER_CAMERA 2048
 #define INVESTIGATION_MAX_ACTION_RECORDINGS 200
 

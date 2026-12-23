@@ -161,6 +161,26 @@ int libuv_connection_send_ex(libuv_connection_t *conn, char *data, size_t len,
 bool libuv_parse_range_header(const char *range_header, size_t file_size,
                                size_t *start, size_t *end);
 
+/** Most a player gets per request when it asks for pieces (?pieces=1) */
+#define LIBUV_RANGE_PIECE_SIZE ((size_t)512 * 1024)
+
+/**
+ * @brief Shorten an open-ended range ("bytes=500-") to one piece
+ *
+ * A browser opens at most 6 connections to a server, and a video that has
+ * buffered enough keeps its connection busy until it needs more. With many
+ * videos on a page the others then never load. Answering with a small piece
+ * frees the connection; the browser asks for the rest when it needs it.
+ * Ranges with an explicit end are left alone.
+ *
+ * @param range_header Range header value, already accepted by
+ *                     libuv_parse_range_header()
+ * @param start Range start
+ * @param end In/out: range end
+ */
+void libuv_limit_open_range(const char *range_header, size_t start,
+                            size_t *end);
+
 /**
  * @brief Get MIME type for file extension
  * 

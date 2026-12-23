@@ -18,6 +18,7 @@
 #include "web/libuv_connection.h"
 #include "web/libuv_server.h"
 #include "web/libuv_tls.h"
+#include "web/thumbnail_thread.h"
 
 extern int libuv_server_register_handler(http_server_handle_t, const char *, const char *, request_handler_t);
 extern int libuv_server_start(http_server_handle_t);
@@ -33,6 +34,7 @@ static pthread_cond_t release_start_cond = PTHREAD_COND_INITIALIZER;
 static bool release_start_open;
 static bool entered, released, finished, expired, server_state_valid;
 static bool suppress_fixture_for_subprocess_parent;
+static bool request_thumbnail;
 static libuv_connection_t *connection;
 static uv_async_t close_request;
 static uv_prepare_t next_iteration;
@@ -74,7 +76,13 @@ static void blocked_handler(const http_request_t *req, http_response_t *res) {
             break;
         }
     }
+    bool thumbnail = request_thumbnail;
     pthread_mutex_unlock(&mutex);
+    if (thumbnail) {
+        if (thumbnail_thread_defer(connection, 1, 0, "/dev/null", "/dev/null", 0) != 0)
+            http_response_set_json_error(res, 500, "Failed to prepare thumbnail");
+        return;
+    }
     // The connection, server, request and response must all survive the gate.
     bool valid = strcmp(((libuv_connection_t *)req->user_data)->server->config.web_root,
                         "/nonexistent-lifecycle-fixture") == 0;
@@ -138,6 +146,7 @@ void setUp(void) {
     release_start_open = false;
     pthread_mutex_unlock(&release_start_mutex);
     connection = NULL;
+    request_thumbnail = false;
     if (suppress_fixture_for_subprocess_parent) {
         server = NULL;
         client = -1;
@@ -185,6 +194,57 @@ static void test_disconnect_close_keeps_worker_response_alive(void) {
     TEST_ASSERT_TRUE(await_flag(&finished));
     TEST_ASSERT_FALSE(expired);
     TEST_ASSERT_TRUE(server_state_valid);
+}
+
+static void test_failed_thumbnail_releases_connection(void) {
+    pthread_mutex_lock(&mutex);
+    request_thumbnail = true;
+    pthread_mutex_unlock(&mutex);
+    release_handler();
+    struct timeval timeout = {.tv_sec = 3};
+    TEST_ASSERT_EQUAL_INT(0, setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+    char response[2048] = {0};
+    ssize_t n = recv(client, response, sizeof(response) - 1, MSG_WAITALL);
+    TEST_ASSERT_GREATER_THAN_INT(0, n);
+    TEST_ASSERT_NOT_NULL(strstr(response, "HTTP/1.1 500"));
+    TEST_ASSERT_NOT_NULL(strstr(response, "Failed to generate thumbnail"));
+    libuv_server_stop((http_server_handle_t)server);
+    TEST_ASSERT_NULL(server->connections);
+}
+
+static void start_and_close_thumbnail(uv_check_t *check) {
+    // Check runs after polling and before close callbacks. Even an immediate
+    // decode failure cannot reach the async callback until the next poll.
+    libuv_connection_t *conn = check->data;
+    uv_close((uv_handle_t *)check, NULL);
+    if (thumbnail_thread_start(conn) == 0)
+        libuv_connection_close(conn);
+}
+
+static void test_thumbnail_shutdown_drains_pending_connections(void) {
+    tearDown();
+    http_server_config_t config = {.bind_ip = "127.0.0.1", .web_root = "/nonexistent"};
+    server = (libuv_server_t *)libuv_server_init(&config);
+    TEST_ASSERT_NOT_NULL(server);
+    libuv_connection_t *closed = libuv_connection_create(server);
+    TEST_ASSERT_NOT_NULL(closed);
+    TEST_ASSERT_EQUAL_INT(0, thumbnail_thread_defer(closed, 1, 0, "/dev/null", "/dev/null", 0));
+    uv_check_t check;
+    TEST_ASSERT_EQUAL_INT(0, uv_check_init(server->loop, &check));
+    check.data = closed;
+    TEST_ASSERT_EQUAL_INT(0, uv_check_start(&check, start_and_close_thumbnail));
+    uv_run(server->loop, UV_RUN_NOWAIT);
+    TEST_ASSERT_EQUAL_PTR(closed, server->connections);
+    TEST_ASSERT_TRUE(closed->close_completed);
+    TEST_ASSERT_TRUE(closed->async_response_pending);
+
+    // Leave a second connection open. Shutdown must release both requests.
+    libuv_connection_t *open_conn = libuv_connection_create(server);
+    TEST_ASSERT_NOT_NULL(open_conn);
+    TEST_ASSERT_EQUAL_INT(0, thumbnail_thread_defer(open_conn, 2, 0, "/dev/null", "/dev/null", 0));
+    TEST_ASSERT_EQUAL_INT(0, thumbnail_thread_start(open_conn));
+    libuv_server_stop((http_server_handle_t)server);
+    TEST_ASSERT_NULL(server->connections);
 }
 
 static void test_shutdown_scenario(void) {
@@ -324,6 +384,8 @@ int main(int argc, char **argv) {
         RUN_TEST(test_shutdown_scenario);
         return UNITY_END();
     }
+    RUN_TEST(test_failed_thumbnail_releases_connection);
+    RUN_TEST(test_thumbnail_shutdown_drains_pending_connections);
     RUN_TEST(test_disconnect_close_keeps_worker_response_alive);
     suppress_fixture_for_subprocess_parent = true;
     RUN_TEST(test_shutdown_waits_for_handler_beyond_three_second_warning);

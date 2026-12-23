@@ -159,6 +159,15 @@ bool libuv_parse_range_header(const char *range_header, size_t file_size,
     return true;
 }
 
+void libuv_limit_open_range(const char *range_header, size_t start,
+                            size_t *end) {
+    size_t length = range_header ? strlen(range_header) : 0;
+    if (!end || length == 0 || range_header[length - 1] != '-') return;
+    if (*end - start >= LIBUV_RANGE_PIECE_SIZE) {
+        *end = start + LIBUV_RANGE_PIECE_SIZE - 1;
+    }
+}
+
 /**
  * @brief Serve a file asynchronously
  */
@@ -378,6 +387,13 @@ static void on_file_stat(uv_fs_t *req) {
             // Close the file descriptor
             uv_fs_close(conn->server->loop, &ctx->close_req, ctx->fd, on_file_close);
             return;
+        }
+        char pieces[4];
+        if (http_request_get_query_param(&conn->request, "pieces", pieces,
+                                         sizeof(pieces)) > 0 &&
+            strcmp(pieces, "1") == 0) {
+            libuv_limit_open_range(range_header, ctx->range_start,
+                                   &ctx->range_end);
         }
         ctx->offset = ctx->range_start;
         ctx->remaining = ctx->range_end - ctx->range_start + 1;

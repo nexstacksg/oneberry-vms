@@ -345,6 +345,8 @@ int libuv_server_start(http_server_handle_t handle) {
         }
         server->stop_async.data = server;
 
+        if (thumbnail_thread_init(server->loop) != 0)
+            log_error("libuv_server_start: Failed to restart thumbnail workers");
         log_info("libuv_server_start: Handles reinitialized successfully");
     }
 
@@ -578,6 +580,9 @@ void libuv_server_stop(http_server_handle_t handle) {
         uv_close((uv_handle_t *)&server->stop_async, NULL);
     }
 
+    // Drain thumbnail completions before the walk closes their async handle.
+    thumbnail_thread_shutdown();
+
     // Drain proxy workers before the generic walk closes their async handle
     // or their client connections. No worker may outlive the event loop.
     go2rtc_proxy_thread_shutdown();
@@ -671,9 +676,6 @@ void libuv_server_destroy(http_server_handle_t handle) {
     if (!server->shutting_down) {
         libuv_server_stop(handle);
     }
-
-    // Shutdown thumbnail thread subsystem
-    thumbnail_thread_shutdown();
 
     // Shutdown go2rtc proxy thread subsystem
     go2rtc_proxy_thread_shutdown();

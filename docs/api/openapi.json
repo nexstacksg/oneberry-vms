@@ -306,6 +306,8 @@
     "EvidenceTimeline",
     "EvidenceSegmentAt",
     "EvidenceRangeRequest",
+    "EvidenceTimelineRequest",
+    "EvidenceCompactSegment",
     "EvidenceSegmentAtRequest",
     "EvidenceThumbnailRequest",
     "EvidencePreviewRecording",
@@ -3014,7 +3016,7 @@
       "get": {
         "operationId": "playRecording",
         "summary": "Prepare or play an authorized recording",
-        "description": "Requires recordings.replay for capture identity before inspecting source availability. In-progress409; saved invalid_media/no_video/decode_error422 with recovery explanation. prepare=1 returns JSON ready/preparing; ordinary success serves media bytes. Archive/HEVC preparation can return202 (prepare) or503 (ordinary) with Retry-After2. Authorization uses the logical recording, never a caller-supplied filesystem path. Local byte ranges accept prefix, suffix and open-ended forms; excessive end/suffix clamp to EOF. Invalid unit, start\u2265size, reversed bounds and zero suffix yield416 JSON. Local416 currently omits Content-Range; archive416 supplies bytes */size. Existing parser is permissive: bytes=0 (missing dash) becomes full206 and multi-ranges are treated as their first numeric range, not multipart. Do not infer strict RFC rejection of malformed ranges.",
+        "description": "Requires recordings.replay for capture identity before inspecting source availability. In-progress409; saved invalid_media/no_video/decode_error422 with recovery explanation. prepare=1 returns JSON ready/preparing; ordinary success serves media bytes. Archive/HEVC preparation can return202 (prepare) or503 (ordinary) with Retry-After2. Authorization uses the logical recording, never a caller-supplied filesystem path. Local byte ranges accept prefix, suffix and open-ended forms; excessive end/suffix clamp to EOF. With pieces=1 a local open-ended range returns at most 524288 bytes. Invalid unit, start\u2265size, reversed bounds and zero suffix yield416 JSON. Local416 currently omits Content-Range; archive416 supplies bytes */size. Existing parser is permissive: bytes=0 (missing dash) becomes full206 and multi-ranges are treated as their first numeric range, not multipart. Do not infer strict RFC rejection of malformed ranges.",
         "tags": [
           "Recording reads"
         ],
@@ -22618,7 +22620,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/EvidenceRangeRequest"
+                "$ref": "#/components/schemas/EvidenceTimelineRequest"
               }
             }
           }
@@ -44533,7 +44535,14 @@
           "segments": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/EvidenceSegment"
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/EvidenceSegment"
+                },
+                {
+                  "$ref": "#/components/schemas/EvidenceCompactSegment"
+                }
+              ]
             }
           }
         },
@@ -44564,7 +44573,7 @@
           },
           "camera_count": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 0
           },
           "max_active_decoders": {
             "const": 4
@@ -44573,6 +44582,29 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/EvidenceTimelineTrack"
+            }
+          },
+          "unavailable": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "camera_uuid": {
+                  "type": "string",
+                  "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                },
+                "status": {
+                  "enum": [
+                    403,
+                    404
+                  ]
+                }
+              },
+              "required": [
+                "camera_uuid",
+                "status"
+              ],
+              "additionalProperties": false
             }
           }
         },
@@ -44633,6 +44665,54 @@
         ],
         "additionalProperties": true,
         "description": "End must exceed start by no more than 31 days. All explicit cameras must exist and permit recordings.replay; mixed unauthorized input is rejected."
+      },
+      "EvidenceTimelineRequest": {
+        "type": "object",
+        "properties": {
+          "start_time": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_time": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "camera_uuids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            },
+            "minItems": 1,
+            "maxItems": 64,
+            "uniqueItems": true
+          },
+          "compact": {
+            "type": "boolean",
+            "description": "Return segments as [id, start_time, end_time, in_progress]."
+          },
+          "skip_unavailable": {
+            "type": "boolean",
+            "description": "List unknown and unauthorized cameras in unavailable instead of rejecting the request."
+          }
+        },
+        "required": [
+          "start_time",
+          "end_time",
+          "camera_uuids"
+        ],
+        "additionalProperties": true,
+        "description": "End must exceed start by no more than 31 days. Without skip_unavailable all explicit cameras must exist and permit recordings.replay; mixed unauthorized input is rejected."
+      },
+      "EvidenceCompactSegment": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "minItems": 4,
+        "maxItems": 4,
+        "description": "[id, start_time, end_time, in_progress]; in_progress is 0 or 1."
       },
       "EvidenceSegmentAtRequest": {
         "type": "object",

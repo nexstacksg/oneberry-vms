@@ -59,8 +59,6 @@
   "live.hlsView": "HLS 视图",
   "live.mseView": "MSE 视图",
   "live.toggleFullscreen": "切换全屏",
-  "live.showStreamLabels": "显示视频流标签",
-  "live.hideStreamLabels": "隐藏视频流标签",
   "live.showStreamControls": "显示视频流控制",
   "live.hideStreamControls": "隐藏视频流控制",
   "live.showAllDetectionOverlays": "显示所有检测叠加层",

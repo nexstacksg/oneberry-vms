@@ -14,6 +14,7 @@ import { MSEVideoCell } from './MSEVideoCell.jsx';
 import { WebRTCVideoCell } from './WebRTCVideoCell.jsx';
 import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { LiveTileVideo } from './LiveTileVideo.jsx';
+import { LivePlaybackFrame } from './LivePlaybackFrame.jsx';
 import { LiveTimeline } from './LiveTimeline.jsx';
 import { isGo2rtcEnabled } from '../../utils/settings-utils.js';
 import { useCameraOrder } from './useCameraOrder.js';
@@ -40,8 +41,8 @@ import {
 } from '../../utils/live-layout-tabs.js';
 import { pickLiveLayoutExtras } from '../../utils/live-layout-extras.js';
 import { validateSession } from '../../utils/auth-utils.js';
-import { returnAllTilesToLive } from '../../utils/tile-playback.js';
-import { clearFootage } from '../../utils/recorded-footage.js';
+import { returnToLive } from '../../utils/live-playback.js';
+import { clearFootage, setFootageCameras } from '../../utils/recorded-footage.js';
 import {
   SCENE_MAX_SIDE,
   convertLegacyAreasToCells,
@@ -765,8 +766,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const cameraRequestsRef = useRef([]);
   // Cameras shown before the saved tabs came back; they join the main view
   const earlyCamerasRef = useRef([]);
-  // Cameras to select once their tiles are there
-  const selectWhenShownRef = useRef(null);
   // Cameras being dragged from the sidebar, and where they would land
   const [draggedCameras, setDraggedCameras] = useState([]);
   // A layout dragged from the sidebar: { name, isOver }
@@ -785,6 +784,8 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const [keptAliveTabs, setKeptAliveTabs] = useState([]);
   const [removingTileIds, setRemovingTileIds] = useState(new Set());
   const [isMobileViewport, setIsMobileViewport] = useState(false);
+  // Sound of the selected camera, live and in playback
+  const [isSoundOn, setIsSoundOn] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(() => {
     try { return localStorage.getItem(LIVE_TIMELINE_OPEN_STORAGE_KEY) !== 'false'; } catch { return true; }
   });
@@ -810,15 +811,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     return p.get('tag') || localStorage.getItem(`lightnvr-${storagePrefix}-tag-filter`) || '';
   });
 
-  // State for toggling stream labels and controls visibility
-  const [showLabels, setShowLabels] = useState(() => {
-    const p = new URLSearchParams(window.location.search);
-    const u = p.get('labels');
-    if (u !== null) return u !== '0';
-    // Camera names are off by default (v2 key: earlier versions stored "on" for everyone)
-    const stored = localStorage.getItem('lightnvr-show-labels-v2');
-    return stored === 'true';
-  });
+  // State for toggling controls visibility
   const [showControls, setShowControls] = useState(() => {
     const p = new URLSearchParams(window.location.search);
     const u = p.get('controls');
@@ -1087,6 +1080,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           const filteredStreams = await filterStreamsForLiveView(streamsData);
 
           if (filteredStreams.length > 0) {
+            setFootageCameras(filteredStreams);
             setStreams(filteredStreams);
 
             // Auto-size the grid to fit the stream count when no preference is stored
@@ -1170,9 +1164,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     else url.searchParams.delete('tag');
 
     // Omit params when at their defaults (true) to keep URL clean
-    if (!showLabels) url.searchParams.set('labels', '0');
-    else url.searchParams.delete('labels');
-
     if (!showControls) url.searchParams.set('controls', '0');
     else url.searchParams.delete('controls');
 
@@ -1181,10 +1172,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     // Persist to localStorage for sessions without URL
     if (tagFilter) localStorage.setItem(`lightnvr-${storagePrefix}-tag-filter`, tagFilter);
     else localStorage.removeItem(`lightnvr-${storagePrefix}-tag-filter`);
-    localStorage.setItem('lightnvr-show-labels-v2', String(showLabels));
     localStorage.setItem('lightnvr-show-controls', String(showControls));
     localStorage.setItem('lightnvr-show-detections', String(showDetections));
-  }, [tagFilter, showLabels, showControls, showDetections, storagePrefix]);
+  }, [tagFilter, showControls, showDetections, storagePrefix]);
 
   const filterStreamsForLiveView = async (sourceStreams) => {
     try {
@@ -1489,14 +1479,15 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     }
     const state = tabStateRef.current;
     if (!tabsReady) earlyCamerasRef.current.push(...names);
-    selectWhenShownRef.current = names;
 
     const onScreen = !layoutId || layoutId === state.activeLayoutId;
     const missing = names.filter((name) => !state.view.tiles.some((tile) => tile.type !== 'slot' && tile.cameraId === name));
     if (onScreen && (missing.length === 0 || !workspaceLockedRef.current)) {
       missing.forEach((name) => addWorkspaceTile(name));
-      // Nothing to add: select them where they are
-      if (missing.length === 0) selectShownCameras(names);
+      // Adding is done, so nothing stays selected. Nothing to add: show where they are
+      setSelectedTileIds(missing.length > 0 || layoutId ? [] : state.view.tiles
+        .filter((tile) => tile.type !== 'slot' && names.includes(tile.cameraId))
+        .map((tile) => tile.instanceId));
       return;
     }
 
@@ -1524,19 +1515,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   }
   const openCamerasRef = useRef(null);
   openCamerasRef.current = openCameras;
-
-  function selectShownCameras(names) {
-    selectWhenShownRef.current = null;
-    setSelectedTileIds(workspaceTilesRef.current
-      .filter((tile) => tile.type !== 'slot' && names.includes(tile.cameraId))
-      .map((tile) => tile.instanceId));
-  }
-
-  // Cameras just added are selected once their tiles are there
-  useEffect(() => {
-    const names = selectWhenShownRef.current;
-    if (names && workspaceTiles.some((tile) => names.includes(tile.cameraId))) selectShownCameras(names);
-  }, [workspaceTiles]);
 
   // A saved layout opens in a tab. Unless it is to be kept, the next layout
   // opened takes the place of that tab.
@@ -1985,10 +1963,13 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     if (!workspaceStarted) return undefined;
     const handleKeyDown = (event) => {
       const target = event.target;
-      if (target?.closest?.('input, textarea, select, [contenteditable="true"], [role="dialog"], .modal')) return;
-      // The camera list has its own keys
-      if (event.key !== 'Escape' && target?.closest?.('.dashboard-sidebar')) return;
+      const isDelete = event.key === 'Delete' || event.key === 'Backspace';
+      if (target?.closest?.('input, textarea, [contenteditable="true"], [role="dialog"], .modal')) return;
       if (document.fullscreenElement) return;
+      // Delete acts on the selected cameras, whichever button or list was used last
+      if (isDelete && document.querySelector('[role="dialog"]')) return;
+      if (!isDelete && target?.closest?.('select')) return;
+      if (!isDelete && event.key !== 'Escape' && target?.closest?.('.sidebar-panel')) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a') {
         const cameraIds = workspaceTilesRef.current
           .filter((tile) => tile.type !== 'slot')
@@ -1996,7 +1977,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         if (cameraIds.length === 0) return;
         event.preventDefault();
         setSelectedTileIds(cameraIds);
-      } else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedTileIdsRef.current.length > 0) {
+      } else if (isDelete && selectedTileIdsRef.current.length > 0) {
         event.preventDefault();
         removeSelectedTiles(selectedTileIdsRef.current);
       } else if (event.key === 'Escape') {
@@ -3005,15 +2986,18 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     : 0;
   const workspacePresetLabel = getWorkspacePresetLabel(workspaceTiles);
 
-  // The timeline shows one camera: the selected one, or the only one on the layout
+  // The timeline shows the selected camera, or the only one on the layout; otherwise
+  // all together. The same camera is the one the user hears.
   const cameraTiles = workspaceTiles.filter((tile) => tile.type !== 'slot' && streamByName.has(tile.cameraId));
   const timelineTile = cameraTiles.length === 1
     ? cameraTiles[0]
     : (selectedTileIds.length === 1 && cameraTiles.find((tile) => tile.instanceId === selectedTileIds[0])) || null;
 
+  const timelineCameras = [...new Set(cameraTiles.map((tile) => tile.cameraId))];
+
   // Coming back to Live View always starts live
   useEffect(() => () => {
-    returnAllTilesToLive();
+    returnToLive();
     clearFootage();
   }, []);
 
@@ -3177,21 +3161,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               </select>
             </div>
           )}
-
-          <button
-            type="button"
-            className="btn btn-ghost btn-circle"
-            aria-pressed={showLabels}
-            onClick={() => setShowLabels(v => !v)}
-            title={showLabels ? t('live.hideStreamLabels') : t('live.showStreamLabels')}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none"
-                 stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"></path>
-              <line x1="7" y1="7" x2="7.01" y2="7"></line>
-              {!showLabels && <line x1="2" y1="22" x2="22" y2="2" stroke="currentColor" strokeWidth="2"></line>}
-            </svg>
-          </button>
 
           <button
             type="button"
@@ -3717,6 +3686,11 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         <div
           ref={sceneViewportRef}
           className={`live-scene-viewport ${isWorkspaceMode && sceneZoom.scale > 1.001 ? 'is-zoomed' : ''} ${gridOverlay ? 'is-editing-scene' : ''}`}
+          onPointerDownCapture={(event) => {
+            // Dragging keeps the browser from moving the focus here, so keys would
+            // still go to the button or search box used before
+            if (!event.target.closest('button, input, select, textarea, a')) document.activeElement?.blur?.();
+          }}
           onPointerDown={(event) => {
             if (!isWorkspaceMode) return;
             const onEmptySpace = !event.target.closest('.live-workspace-tile, .live-workspace-slot, button, input, select, textarea, .live-tile-context-menu, .live-scene-zoom-badge');
@@ -3790,7 +3764,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             if (cameraNames.length === 0) return;
             event.preventDefault();
             const placement = getWorkspaceGridPoint(event);
-            selectWhenShownRef.current = cameraNames;
+            setSelectedTileIds([]);
             cameraNames.forEach((cameraName, index) => {
               addWorkspaceTile(cameraName, index === 0 ? placement : null, { autoFit: false });
             });
@@ -3997,7 +3971,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     key={isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : stream.name}
                     data-tile-id={!isKeptAlive && tileInstanceId ? tileInstanceId : undefined}
                     data-kept-alive-tab={isKeptAlive ? keptAliveTabKey : undefined}
-                    title={stream.name}
                     className={isKeptAlive ? 'live-workspace-tile-kept-alive' : `live-workspace-tile ${removingTileIds.has(tileInstanceId) ? 'is-removing' : ''} ${tileInstanceId && selectedTileIds.includes(tileInstanceId) ? 'is-selected' : ''} ${tileInstanceId && movingTileId === tileInstanceId ? 'is-moving' : ''} ${tileInstanceId && resizingTileId === tileInstanceId ? 'is-resizing' : ''} ${tileInstanceId && tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
                     style={{
                       position: 'relative',
@@ -4070,12 +4043,17 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     <LiveTileVideo
                       tileKey={isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : ''}
                       visible={!isKeptAlive}
+                      soundOn={isSoundOn && !isKeptAlive && timelineTile?.instanceId === tileInstanceId}
+                      onToggleSound={() => {
+                        setSelectedTileIds([tileInstanceId]);
+                        setIsSoundOn((on) => !(on && timelineTile?.instanceId === tileInstanceId));
+                      }}
+                      onSoundBlocked={() => setIsSoundOn(false)}
                       VideoCell={VideoCell}
                       stream={stream}
                       onToggleFullscreen={toggleStreamFullscreen}
                       streamId={stream.name}
                       initDelay={initDelay}
-                      showLabels={showLabels}
                       showControls={showControls}
                       globalShowDetections={showDetections}
                       isPageFullscreen={isFullscreen}
@@ -4091,6 +4069,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
               })
           )}
         </div>
+        {isWorkspaceMode && <LivePlaybackFrame cameras={timelineCameras} />}
         {isWorkspaceMode && Math.abs(sceneZoom.scale - 1) > 0.001 && (
           <div className="live-scene-zoom-badge" data-testid="scene-zoom-badge">
             <span>{Math.round(sceneZoom.scale * 100)}%</span>
@@ -4100,11 +4079,11 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         </div>
         {isWorkspaceMode && !isFullscreen && (
           <LiveTimeline
-            tileKey={timelineTile ? `${activeTabKey}|${timelineTile.instanceId}` : ''}
+            cameras={timelineCameras}
             cameraName={timelineTile?.cameraId || ''}
-            message={cameraTiles.length === 0
-              ? 'Open a camera to see its recordings'
-              : selectedTileIds.length > 1 ? 'Select one camera to see its recordings' : 'Click a camera to see its recordings'}
+            message="Open a camera to see its recordings"
+            soundOn={isSoundOn}
+            onToggleSound={() => setIsSoundOn((on) => !on)}
             isOpen={timelineOpen}
             onToggleOpen={() => setTimelineOpen((open) => {
               try { localStorage.setItem(LIVE_TIMELINE_OPEN_STORAGE_KEY, String(!open)); } catch { /* not remembered */ }

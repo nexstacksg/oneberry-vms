@@ -169,31 +169,6 @@ static int prepare_investigation_thumbnail_dir(const char *storage_path,
     return 0;
 }
 
-/**
- * @brief Callback invoked when thumbnail generation completes
- *
- * This runs on the event loop thread via uv_async.
- */
-static void thumbnail_complete_callback(deferred_action_handle_t handle,
-                                       const char *output_path, int result) {
-    libuv_connection_t *conn = (libuv_connection_t *)handle;
-
-    if (result == 0 && output_path) {
-        // Success - serve the generated thumbnail
-        log_debug("Serving generated thumbnail: %s", output_path);
-        if (libuv_serve_file(conn, output_path, "image/jpeg",
-                            "Cache-Control: private, max-age=86400\r\n") != 0) {
-            http_response_set_json_error(&conn->response, 500, "Failed to serve thumbnail");
-            libuv_send_response_ex(conn, &conn->response, conn->deferred_action);
-        }
-        // libuv_serve_file handles the response and connection lifecycle
-    } else {
-        // Failure - send error response
-        http_response_set_json_error(&conn->response, 500, "Failed to generate thumbnail");
-        libuv_send_response_ex(conn, &conn->response, conn->deferred_action);
-    }
-}
-
 static void serve_or_generate_thumbnail(
     const http_request_t *req, http_response_t *res,
     const recording_metadata_t *recording,
@@ -247,21 +222,10 @@ static void serve_or_generate_thumbnail(
         http_response_set_json_error(res, 500, "Internal server error");
         return;
     }
-    if (thumbnail_thread_submit(
-            request->recording_id, request->sample_key, source_path,
-            request->thumb_path, request->seek_seconds,
-            (deferred_action_handle_t)conn,
-            thumbnail_complete_callback) != 0) {
-        http_response_add_header(res, "Retry-After", "2");
-        http_response_set_json_error(
-            res, 503, "Thumbnail generation busy, try again later");
-        return;
+    if (thumbnail_thread_defer(conn, request->recording_id, request->sample_key,
+                               source_path, request->thumb_path, request->seek_seconds) != 0) {
+        http_response_set_json_error(res, 500, "Failed to prepare thumbnail");
     }
-
-    conn->async_response_pending = true;
-    log_debug("Submitted thumbnail generation for recording %llu sample %lld",
-              (unsigned long long)request->recording_id,
-              (long long)request->sample_key);
 }
 
 static bool parse_thumbnail_path(

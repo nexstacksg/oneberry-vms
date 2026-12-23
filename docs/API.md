@@ -1027,6 +1027,10 @@ playback does not probe or convert the video, including HEVC recordings.
 
 If a browser rejects the original with a decode or unsupported-format error,
 it can request a compatible H.264 copy by polling
+With `?pieces=1` an open-ended range request (`Range: bytes=N-`) is answered with
+at most 512 KB. Use it for pages with many videos: it frees the few connections a
+browser opens to one server. Players ask for the rest by themselves.
+
 `GET /api/recordings/play/{id}?prepare=1`:
 
 - `200` with `{"status":"ready"}`: load `/api/recordings/play/{id}?transcode=1`.
@@ -1159,9 +1163,17 @@ Streams video for timeline playback at a specified point in time.
 POST /api/investigations/timeline
 ```
 
-Returns aligned recording tracks for up to 16 authorized camera UUIDs in a UTC
+Returns aligned recording tracks for up to 64 authorized camera UUIDs in a UTC
 window. Each track includes recording intervals, capture methods, media
 availability, and explicit gaps used by the synchronized investigation player.
+
+Optional fields, used by Live View:
+
+- `compact: true` returns each segment as `[id, start_time, end_time, in_progress]`
+  (`in_progress` is 1 while it is still being recorded and can't be played). A track with `aggregated: true` keeps objects.
+- `skip_unavailable: true` leaves out cameras that are unknown or not allowed
+  instead of failing, and lists them in `unavailable` as `{camera_uuid, status}`
+  with status 404 or 403.
 
 #### Event and metadata search
 

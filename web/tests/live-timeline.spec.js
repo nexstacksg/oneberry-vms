@@ -1,7 +1,11 @@
 /** @jest-environment node */
 import {
+  clipOffset,
+  combineFootage,
   findFootageAt,
+  findGapAt,
   findNextClip,
+  followClock,
   keepMarkerInView,
   layoutFootage,
   mergeFootage,
@@ -64,9 +68,45 @@ test('findNextClip accepts overlapping clips and skips older ones', () => {
   expect(findNextClip(clips, clips[2])).toBeNull();
 });
 
-test('playableEdge ends at the clip being recorded', () => {
-  expect(playableEdge([clip(1, 0, 60), clip(2, 60, 70, { in_progress: true })], T + 80)).toBe(T + 60);
-  expect(playableEdge([clip(1, 0, 60)], T + 80)).toBe(T + 80);
+const span = (start, end, recording = false) => ({ start: T + start, end: end === Infinity ? end : T + end, recording });
+
+test('playableEdge is the newest finished footage while a camera records', () => {
+  expect(playableEdge([[span(0, 60), span(60, Infinity, true)]], T + 80)).toBe(T + 60);
+  // Nothing records: a gap until now can be played
+  expect(playableEdge([[span(0, 60)]], T + 80)).toBe(T + 80);
+  // As long as one camera has footage the view stays in the past
+  expect(playableEdge([[span(0, 60), span(60, Infinity, true)], [span(0, 75), span(75, Infinity, true)]], T + 80)).toBe(T + 75);
+});
+
+test('combineFootage shows where any camera has footage', () => {
+  expect(combineFootage([[span(0, 60), span(200, 260)], [span(50, 100)], []])).toEqual([span(0, 100), span(200, 260)]);
+  // Finished footage of one camera wins over the clip another is recording
+  expect(combineFootage([[span(0, 60), span(60, Infinity, true)], [span(70, 90)]]))
+    .toEqual([span(0, 60), span(60, 70, true), span(70, 90), span(90, Infinity, true)]);
+  expect(combineFootage([])).toEqual([]);
+});
+
+test('findGapAt', () => {
+  const spans = [span(0, 60), span(100, 160)];
+  expect(findGapAt(spans, T + 30)).toBeNull();
+  expect(findGapAt(spans, T + 80)).toEqual({ start: T + 60, end: T + 100 });
+  expect(findGapAt(spans, T - 5)).toEqual({ start: null, end: T });
+  expect(findGapAt(spans, T + 200)).toEqual({ start: T + 160, end: null });
+});
+
+test('clipOffset spreads a small difference between clip and file', () => {
+  expect(clipOffset(clip(1, 0, 60), T + 30, 61)).toBeCloseTo(30.5);
+  expect(clipOffset(clip(1, 0, 60), T + 30, 20)).toBe(30);
+  expect(clipOffset(clip(1, 0, 60), T + 30, NaN)).toBe(30);
+  expect(clipOffset(clip(1, 0, 60), T - 5, 60)).toBe(0);
+});
+
+test('followClock jumps only when far off, also at high speed', () => {
+  expect(followClock(0.05, 1)).toEqual({ jump: false, rate: 1 });
+  expect(followClock(-0.2, 1).rate).toBeGreaterThan(1);
+  expect(followClock(0.5, 1).rate).toBeLessThan(1);
+  expect(followClock(-3, 1).jump).toBe(true);
+  expect(followClock(-3, 8).jump).toBe(false);
 });
 
 test('timelineTicks fall on whole local times', () => {

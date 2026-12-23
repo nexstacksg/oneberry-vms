@@ -528,8 +528,6 @@
   "live.webrtcView": "Visualização WebRTC",
   "live.hlsView": "Visualização HLS",
   "live.mseView": "Visualização MSE",
-  "live.hideStreamLabels": "Ocultar rótulos dos streams",
-  "live.showStreamLabels": "Mostrar rótulos dos streams",
   "live.hideStreamControls": "Ocultar controles dos streams",
   "live.showStreamControls": "Mostrar controles dos streams",
   "live.hideAllDetectionOverlays": "Ocultar todas as sobreposições de detecção",

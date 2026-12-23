@@ -25,6 +25,7 @@
 #include "web/libuv_server.h"
 #include "web/libuv_connection.h"
 #include "web/recording_archive.h"
+#include "web/thumbnail_thread.h"
 #include "web/go2rtc_proxy_thread.h"
 #include "web/go2rtc_websocket.h"
 #include "web/api_handlers_health.h"
@@ -356,6 +357,7 @@ void libuv_connection_destroy(libuv_connection_t *conn) {
     recording_archive_disconnected(conn);
     http_response_free(&conn->response);
     safe_free(conn->request.body);
+    safe_free(conn->deferred_thumbnail);
     libuv_tls_session_free(conn);
     
     if (conn->recv_buffer) {
@@ -843,6 +845,13 @@ static void handler_after_work_cb(uv_work_t *req, int status) {
         log_debug("handler_after_work_cb: Work cancelled, closing connection");
         libuv_connection_close(conn);
         return;
+    }
+
+    // A fast decode must not complete while the worker still uses the response.
+    if (conn->deferred_thumbnail) {
+        if (thumbnail_thread_start(conn) == 0) return;
+        http_response_add_header(&conn->response, "Retry-After", "2");
+        http_response_set_json_error(&conn->response, 503, "Thumbnail generation busy, try again later");
     }
 
     if (conn->archive_stream) {
