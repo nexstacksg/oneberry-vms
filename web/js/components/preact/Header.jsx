@@ -1683,6 +1683,11 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     setCameraDialogRequest({ action: 'delete', cameraName });
   }, []);
 
+  const openBulkCameraDialog = (action, cameraNames) => {
+    setMobileMenuOpen(false);
+    setCameraDialogRequest({ action, cameraNames });
+  };
+
   const renderSidebarCameraRow = (stream, inFolder) => {
     const cameraHref = makeLiveHref({ cols: 1, rows: 1, stream: stream.name });
     const statusKind = getStreamStatusKind(stream);
@@ -2020,15 +2025,8 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           {sidebarView === 'layouts' ? [layoutsPart, camerasPart] : [camerasPart, layoutsPart]}
         </div>
         {selectedCameraNames.size > 1 && (
-          <div className="sidebar-selection-bar" data-testid="sidebar-selection-bar">
-            <div className="sidebar-selection-head">
-              <span>{selectedCameraNames.size} cameras selected</span>
-              <button type="button" onClick={() => selectCameras(EMPTY_SELECTION)}>Clear</button>
-            </div>
-            <button type="button" className="sidebar-selection-open" onClick={() => openCameras(selectedCameraNameList)}>
-              Show together
-            </button>
-            <p>Or drag them onto the view, or onto Layouts.</p>
+          <div className="sidebar-selection-bar" data-testid="sidebar-selection-bar" role="status">
+            {selectedCameraNames.size} cameras selected
           </div>
         )}
       </section>
@@ -2046,18 +2044,26 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       const layoutChoices = liveLayouts.layouts.filter(canChangeLayout);
       return {
         title: isSingle ? names[0] : `${names.length} cameras selected`,
-        items: [
-          { label: isSingle ? 'Show' : 'Show together', onSelect: () => openCameras(names) },
-          layoutChoices.length > 0 && {
-            label: 'Add to layout',
-            items: layoutChoices.map((layout) => ({ key: layout.id, label: layout.name, onSelect: () => openCameras(names, layout.id) })),
-          },
-          canManageSidebarCameras && isSingle && { label: 'Edit', onSelect: () => editCameraFromSidebar(names[0]) },
-          canManageSidebarCameras && names.some((name) => camerasInFolders.has(name)) && {
-            label: 'Remove from folder',
-            onSelect: () => moveCamerasToFolder(null, names),
-          },
-          canManageSidebarCameras && isSingle && { label: 'Delete', danger: true, onSelect: () => deleteCameraFromSidebar(names[0]) },
+        sections: [
+          [
+            { label: isSingle ? 'Show' : 'Show together', onSelect: () => openCameras(names) },
+            layoutChoices.length > 0 && {
+              label: 'Add to layout',
+              items: layoutChoices.map((layout) => ({ key: layout.id, label: layout.name, onSelect: () => openCameras(names, layout.id) })),
+            },
+          ],
+          canManageSidebarCameras && [
+            isSingle
+              ? { label: 'Edit', onSelect: () => editCameraFromSidebar(names[0]) }
+              : { label: 'Edit recording', testId: 'camera-menu-edit-recording', onSelect: () => openBulkCameraDialog('recording', names) },
+            names.some((name) => camerasInFolders.has(name)) && {
+              label: 'Remove from folder',
+              onSelect: () => moveCamerasToFolder(null, names),
+            },
+          ],
+          canManageSidebarCameras && [isSingle
+            ? { label: 'Delete', danger: true, onSelect: () => deleteCameraFromSidebar(names[0]) }
+            : { label: `Delete ${names.length} cameras`, testId: 'camera-menu-delete', danger: true, onSelect: () => openBulkCameraDialog('delete', names) }],
         ],
       };
     }
@@ -2067,11 +2073,13 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       const isEmpty = folder.streams.length === 0;
       return {
         title: folder.name,
-        items: [
-          isAdmin && { label: 'Add new camera', onSelect: () => addNewCameraToFolder(folder) },
-          { label: 'Move cameras here', onSelect: () => openFolderCameraPicker(folder) },
-          { label: 'Rename', onSelect: () => startRenameFolder(folder) },
-          { label: 'Delete folder', danger: true, disabled: !isEmpty, onSelect: () => requestDeleteFolder(folder) },
+        sections: [
+          [
+            isAdmin && { label: 'Add new camera', onSelect: () => addNewCameraToFolder(folder) },
+            { label: 'Move cameras here', onSelect: () => openFolderCameraPicker(folder) },
+          ],
+          [{ label: 'Rename', onSelect: () => startRenameFolder(folder) }],
+          [{ label: 'Delete folder', danger: true, disabled: !isEmpty, onSelect: () => requestDeleteFolder(folder) }],
         ],
         hint: isEmpty ? '' : 'Only empty folders can be deleted',
       };
@@ -2082,14 +2090,18 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       const canChange = canChangeLayout(layout);
       return {
         title: layout.name,
-        items: [
-          { label: 'Open', onSelect: (event) => handleOpenLayout(layout.id, event, true) },
-          canChange && { label: 'Add camera', testId: 'layout-menu-add-camera', onSelect: () => openLayoutCameraPicker(layout) },
-          canChange && { label: 'Rename', onSelect: () => startRenameLayout(layout) },
-          { label: 'Save a copy', testId: 'layout-menu-copy', onSelect: () => requestLayoutAction('copy', layout.id) },
-          !layout.sharedWithMe && isAdmin && { label: 'Share', testId: 'layout-menu-share', onSelect: () => requestLayoutAction('share', layout.id) },
-          !layout.sharedWithMe && { label: layout.locked ? 'Unlock' : 'Lock', testId: 'layout-menu-lock', onSelect: () => requestLayoutAction('lock', layout.id) },
-          canChange && { label: 'Delete', danger: true, onSelect: () => setLayoutToDelete(layout) },
+        sections: [
+          [{ label: 'Open', onSelect: (event) => handleOpenLayout(layout.id, event, true) }],
+          [
+            canChange && { label: 'Add camera', testId: 'layout-menu-add-camera', onSelect: () => openLayoutCameraPicker(layout) },
+            canChange && { label: 'Rename', onSelect: () => startRenameLayout(layout) },
+            !layout.sharedWithMe && { label: layout.locked ? 'Unlock' : 'Lock', testId: 'layout-menu-lock', onSelect: () => requestLayoutAction('lock', layout.id) },
+          ],
+          [
+            { label: 'Save a copy', testId: 'layout-menu-copy', onSelect: () => requestLayoutAction('copy', layout.id) },
+            !layout.sharedWithMe && isAdmin && { label: 'Share', testId: 'layout-menu-share', onSelect: () => requestLayoutAction('share', layout.id) },
+          ],
+          [canChange && { label: 'Delete', danger: true, onSelect: () => setLayoutToDelete(layout) }],
         ],
         hint: canChange ? '' : (layout.sharedWithMe ? 'Shared with you, to watch only' : 'Locked. Unlock it to change it.'),
       };
@@ -2098,15 +2110,15 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       const device = sidebarDiscoveredCameraList.find((item) => item.ip_address === id);
       return device ? {
         title: device.name || device.ip_address,
-        items: [
-          { label: 'Add', onSelect: () => addFoundCamera(device) },
-          { label: 'Remove from list', danger: true, onSelect: () => setDiscoveredDeviceToRemove(device) },
+        sections: [
+          [{ label: 'Add', onSelect: () => addFoundCamera(device) }],
+          [{ label: 'Remove from list', danger: true, onSelect: () => setDiscoveredDeviceToRemove(device) }],
         ],
       } : null;
     }
-    if (type === 'new-layout') return { items: [{ label: 'Create layout', onSelect: startCreateLayout }] };
+    if (type === 'new-layout') return { sections: [[{ label: 'Create layout', onSelect: startCreateLayout }]] };
     return {
-      items: [
+      sections: [[
         isAdmin && {
           label: 'Add camera',
           onSelect: () => {
@@ -2115,7 +2127,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           },
         },
         { label: 'Create folder', onSelect: startCreateFolder },
-      ],
+      ]],
     };
   };
 
@@ -2127,7 +2139,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         key={sidebarMenu.key}
         place={sidebarMenu.place}
         title={menu.title}
-        items={menu.items.filter(Boolean)}
+        sections={menu.sections.filter(Boolean)}
         hint={menu.hint}
         onClose={() => setSidebarMenu(null)}
       />

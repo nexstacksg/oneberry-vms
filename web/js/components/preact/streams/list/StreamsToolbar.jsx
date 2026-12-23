@@ -6,6 +6,7 @@ export function StreamsToolbar({
   selectionMode,
   selectedCount,
   isBulkWorking,
+  handleBulkRecording,
   handleBulkEnable,
   handleBulkDisable,
   handleBulkDelete,
@@ -186,6 +187,13 @@ export function StreamsToolbar({
               ? t("streams.selectedCount", { count: selectedCount })
               : t("streams.selectStreams")}
           </span>
+          <button
+            className="px-3 py-1 text-sm rounded border border-input bg-background hover:bg-accent transition-colors disabled:opacity-50"
+            disabled={isBulkWorking || selectedCount === 0}
+            onClick={handleBulkRecording}
+          >
+            {isBulkWorking ? t("streams.working") : t("bulkRecording.edit")}
+          </button>
           <button
             className="px-3 py-1 text-sm rounded border transition-colors disabled:opacity-50"
             style={{

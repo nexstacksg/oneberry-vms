@@ -10,13 +10,13 @@ import { useCameraDialogs } from './useCameraDialogs.jsx';
 
 /**
  * @param {Object} props
- * @param {Object} props.request { action: 'add'|'edit'|'delete', cameraName, view, host, folderId };
- *   a new object opens the dialog
+ * @param {Object} props.request { action: 'add'|'edit'|'delete', cameraName, view, host, folderId }, or
+ *   { action: 'recording'|'delete', cameraNames } for several cameras; a new object opens the dialog
  * @param {Object[]} props.streams all cameras
  */
 export function CameraDialogs({ request, streams }) {
   const { userRole, roleLoading, isDemoMode } = useSessionRole();
-  const { dialogs, openAddCameraDialog, openEditStreamModal, openDeleteModal } = useCameraDialogs({
+  const { dialogs, openAddCameraDialog, openEditStreamModal, openDeleteModal, openBulkAction } = useCameraDialogs({
     streams,
     canCreateStreams: roleLoading || userRole === 'admin',
     hideCredentials: isDemoMode || userRole === 'viewer',
@@ -28,6 +28,8 @@ export function CameraDialogs({ request, streams }) {
       openAddCameraDialog(request);
     } else if (userRole !== 'admin' && userRole !== 'user') {
       showStatusMessage('You do not have permission to edit or delete cameras.', 'error', 5000);
+    } else if (request.cameraNames) {
+      openBulkAction(request.action, request.cameraNames);
     } else if (request.action === 'edit') {
       openEditStreamModal(request.cameraName);
     } else {

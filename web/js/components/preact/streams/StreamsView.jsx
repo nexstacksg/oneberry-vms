@@ -9,7 +9,6 @@ import { StreamCard } from './list/StreamCard.jsx';
 import { useState, useEffect, useMemo } from 'preact/hooks';
 import { ContentLoader } from '../LoadingIndicator.jsx';
 import { ConfirmDialog, Tabs } from '../../ui/index.js';
-import { StreamBulkActionModal } from './StreamBulkActionModal.jsx';
 import { useCameraDialogs } from './useCameraDialogs.jsx';
 import { HealthView } from './health/HealthView.jsx';
 import { useSessionRole } from '../../../hooks/use-session-role.js';
@@ -115,7 +114,8 @@ export function StreamsView() {
   const hasData = streams && streams.length > 0;
 
   const {
-    dialogs, mutations, openAddCameraDialog, openEditStreamModal, openCloneStreamModal, openDeleteModal
+    dialogs, mutations, openAddCameraDialog, openEditStreamModal, openCloneStreamModal, openDeleteModal,
+    openBulkAction, isBulkWorking
   } = useCameraDialogs({ streams, canCreateStreams, hideCredentials: shouldHideCredentials });
   const {
     handleToggleStreamEnabled, isDisabling, streamToDisable, confirmDisableStream, cancelDisableStream, enablingStream
@@ -123,9 +123,9 @@ export function StreamsView() {
 
   const {
     selectionMode, enterSelectionMode, exitSelectionMode, selectedStreams,
-    selectStream, toggleSelectAll, isBulkWorking, bulkActionModal,
-    requestAction, confirmAction, cancelAction
+    selectStream, toggleSelectAll, keepSelected
   } = useStreamSelection({ visibleStreams, isSearchingStreams });
+  const requestBulkAction = (action) => openBulkAction(action, [...selectedStreams], keepSelected);
 
   const getStreamStatusMeta = (stream) => {
     const statusColor =
@@ -233,9 +233,10 @@ export function StreamsView() {
                 selectionMode={selectionMode}
                 selectedCount={selectedStreams.size}
                 isBulkWorking={isBulkWorking}
-                handleBulkEnable={() => requestAction('enable')}
-                handleBulkDisable={() => requestAction('disable')}
-                handleBulkDelete={() => requestAction('delete')}
+                handleBulkRecording={() => requestBulkAction('recording')}
+                handleBulkEnable={() => requestBulkAction('enable')}
+                handleBulkDisable={() => requestBulkAction('disable')}
+                handleBulkDelete={() => requestBulkAction('delete')}
                 toggleSelectAll={toggleSelectAll}
                 enterSelectionMode={enterSelectionMode}
                 exitSelectionMode={exitSelectionMode}
@@ -292,16 +293,6 @@ export function StreamsView() {
           <p class="font-medium text-foreground">{streamToDisable}</p>
           <p>{t('live.disableStreamConfirm')}</p>
         </ConfirmDialog>
-      )}
-
-      {bulkActionModal && (
-        <StreamBulkActionModal
-            action={bulkActionModal}
-            streamNames={[...selectedStreams]}
-            onClose={cancelAction}
-            onConfirm={confirmAction}
-            isWorking={isBulkWorking}
-        />
       )}
 
       {dialogs}

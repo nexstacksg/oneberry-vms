@@ -16,6 +16,7 @@ import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { LiveTileVideo } from './LiveTileVideo.jsx';
 import { LivePlaybackFrame } from './LivePlaybackFrame.jsx';
 import { LiveTimeline } from './LiveTimeline.jsx';
+import { getMenuPlace, SidebarMenu } from './SidebarMenu.jsx';
 import { isGo2rtcEnabled } from '../../utils/settings-utils.js';
 import { useCameraOrder } from './useCameraOrder.js';
 import { GridPicker, computeOptimalGrid, MAX_GRID_CELLS } from './GridPicker.jsx';
@@ -1775,13 +1776,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       ids = (event.ctrlKey || event.metaKey) ? [...ids, instanceId] : [instanceId];
       setSelectedTileIds(ids);
     }
-    const menuWidth = 208;
-    const menuHeight = 96;
-    setTileContextMenu({
-      x: Math.min(event.clientX, window.innerWidth - menuWidth - 8),
-      y: Math.min(event.clientY, window.innerHeight - menuHeight - 8),
-      ids,
-    });
+    setTileContextMenu({ place: getMenuPlace(event), ids });
   }, [selectedTileIds]);
 
   // Rubber-band selection: drag a box over empty space, cameras it touches are selected
@@ -1886,22 +1881,18 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     };
   }, [displayMenuOpen]);
 
-  // Close the camera (or tab) menu on any click elsewhere, scroll or window resize
+  // The menus close themselves on a click elsewhere; zooming or leaving the window closes them too
   useEffect(() => {
     if (!tileContextMenu && !tabContextMenu) return undefined;
     const close = (event) => {
-      if (event?.target?.closest?.('.live-tile-context-menu')) return;
+      if (event?.target?.closest?.('.sidebar-menu')) return;
       setTileContextMenu(null);
       setTabContextMenu(null);
     };
-    window.addEventListener('pointerdown', close, true);
     window.addEventListener('wheel', close, true);
-    window.addEventListener('resize', close);
     window.addEventListener('blur', close);
     return () => {
-      window.removeEventListener('pointerdown', close, true);
       window.removeEventListener('wheel', close, true);
-      window.removeEventListener('resize', close);
       window.removeEventListener('blur', close);
     };
   }, [tileContextMenu, tabContextMenu]);
@@ -2391,6 +2382,16 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       return false;
     }
   }, [liveLayouts, saveLiveLayouts]);
+
+  const askForLayoutName = (layout) => setLayoutNameRequest({
+    title: 'Rename layout',
+    confirmLabel: 'Rename',
+    name: layout.name,
+    run: async (name) => {
+      if (name !== layout.name && !(await updateLayout(layout.id, { name }))) throw new Error('Not renamed');
+    },
+    done: () => {},
+  });
 
   const toggleLayoutLock = async (layout) => {
     if (!layout.locked && unsavedLayoutIds.includes(layout.id)) {
@@ -3210,7 +3211,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     onContextMenu={(event) => {
                       event.preventDefault();
                       if (!isActive) switchToLayoutTab(tab.key);
-                      setTabContextMenu({ x: Math.min(event.clientX, window.innerWidth - 220), y: event.clientY + 4 });
+                      setTabContextMenu(getMenuPlace(event));
                     }}
                   >
                     {tabLayout?.locked && (
@@ -3330,40 +3331,35 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           }}
         />
         {tabContextMenu && (
-          <div
-            className="sidebar-camera-context-menu live-tile-context-menu"
-            role="menu"
-            data-testid="layout-tab-menu"
-            style={{ left: `${tabContextMenu.x}px`, top: `${tabContextMenu.y}px` }}
-            onContextMenu={(event) => event.preventDefault()}
-          >
-            <button type="button" role="menuitem" disabled={workspaceLocked} onClick={() => { setTabContextMenu(null); saveCurrentWorkspaceLayout(); }}>
-              Save Layout
-              <span style={{ marginLeft: 'auto', opacity: 0.6, fontWeight: 500 }}>Ctrl+S</span>
-            </button>
-            <button type="button" role="menuitem" onClick={() => {
-              setTabContextMenu(null);
-              askForLayoutCopy(activeLayout?.name ? `${activeLayout.name} Copy` : activeTabTitleRef.current);
-            }}>Save Layout As…</button>
-            <button type="button" role="menuitem" disabled={!isActiveDraft || isMainView} onClick={() => { setTabContextMenu(null); discardActiveTabChanges(); }}>Discard Changes</button>
-            {layoutTabs.some((tab) => tab.key === activeTabKey && tab.temporary) && (
-              <button type="button" role="menuitem" onClick={() => { setTabContextMenu(null); setLayoutTabs((tabs) => keepTab(tabs, activeTabKey)); }}>Keep Open</button>
-            )}
-            <button type="button" role="menuitem" disabled={isMainView} onClick={() => { setTabContextMenu(null); closeLayoutTab(activeTabKey); }}>Close</button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={layoutTabs.length < 2}
-              onClick={() => {
-                setTabContextMenu(null);
-                // Tabs with unsaved changes stay open
-                const tabs = tabsWithCurrentDraft();
-                setLayoutTabs(tabs.filter((tab) => tab.key === MAIN_TAB_KEY || tab.key === activeTabKey || tab.draft));
-              }}
-            >
-              Close Other Tabs
-            </button>
-          </div>
+          <SidebarMenu
+            place={tabContextMenu}
+            testId="layout-tab-menu"
+            onClose={() => setTabContextMenu(null)}
+            sections={[
+              [
+                activeLayout && {
+                  label: 'Rename',
+                  testId: 'layout-tab-rename',
+                  disabled: workspaceLocked,
+                  title: workspaceLocked ? lockedReasonRef.current : undefined,
+                  onSelect: () => askForLayoutName(activeLayout),
+                },
+                {
+                  label: 'Save layout as…',
+                  onSelect: () => askForLayoutCopy(activeLayout?.name ? `${activeLayout.name} Copy` : activeTabTitleRef.current),
+                },
+              ],
+              [{
+                label: 'Close other tabs',
+                disabled: layoutTabs.length < 2,
+                onSelect: () => {
+                  // Tabs with unsaved changes stay open
+                  const tabs = tabsWithCurrentDraft();
+                  setLayoutTabs(tabs.filter((tab) => tab.key === MAIN_TAB_KEY || tab.key === activeTabKey || tab.draft));
+                },
+              }],
+            ]}
+          />
         )}
         {closeTabPrompt && (
           <Dialog
@@ -3438,43 +3434,29 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           </div>
         )}
         {tileContextMenu && (
-          <div
-            className="sidebar-camera-context-menu live-tile-context-menu"
-            role="menu"
-            data-testid="tile-context-menu"
-            style={{ left: `${tileContextMenu.x}px`, top: `${tileContextMenu.y}px` }}
-            onContextMenu={(event) => event.preventDefault()}
-          >
-            <div className="sidebar-camera-context-title">
-              {tileContextMenu.ids.length === 1
-                ? (workspaceTiles.find((tile) => tile.instanceId === tileContextMenu.ids[0])?.cameraId || '1 camera selected')
-                : `${tileContextMenu.ids.length} cameras selected`}
-            </div>
-            <button
-              type="button"
-              role="menuitem"
-              className="is-danger"
-              data-testid="tile-context-remove"
-              disabled={workspaceLocked}
-              title={workspaceLocked ? lockedReasonRef.current : undefined}
-              onClick={() => removeSelectedTiles(tileContextMenu.ids)}
-            >
-              {tileContextMenu.ids.length === 1 ? 'Remove from layout' : `Remove ${tileContextMenu.ids.length} cameras from layout`}
-            </button>
-            {tileContextMenu.ids.length < workspaceTiles.length && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setSelectedTileIds(workspaceTiles.map((tile) => tile.instanceId));
-                  setTileContextMenu(null);
-                }}
-              >
-                Select all
-                <span style={{ marginLeft: 'auto', opacity: 0.6, fontWeight: 500 }}>Ctrl+A</span>
-              </button>
-            )}
-          </div>
+          <SidebarMenu
+            place={tileContextMenu.place}
+            testId="tile-context-menu"
+            title={tileContextMenu.ids.length === 1
+              ? (workspaceTiles.find((tile) => tile.instanceId === tileContextMenu.ids[0])?.cameraId || '1 camera selected')
+              : `${tileContextMenu.ids.length} cameras selected`}
+            onClose={() => setTileContextMenu(null)}
+            sections={[
+              [tileContextMenu.ids.length < workspaceTiles.length && {
+                label: 'Select all',
+                shortcut: 'Ctrl+A',
+                onSelect: () => setSelectedTileIds(workspaceTiles.map((tile) => tile.instanceId)),
+              }],
+              [{
+                label: 'Remove from layout',
+                shortcut: 'Del',
+                testId: 'tile-context-remove',
+                disabled: workspaceLocked,
+                title: workspaceLocked ? lockedReasonRef.current : undefined,
+                onSelect: () => removeSelectedTiles(tileContextMenu.ids),
+              }],
+            ]}
+          />
         )}
         <div
           ref={sceneViewportRef}
@@ -3486,7 +3468,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           }}
           onPointerDown={(event) => {
             if (!isWorkspaceMode) return;
-            const onEmptySpace = !event.target.closest('.live-workspace-tile, button, input, select, textarea, .live-tile-context-menu, .live-scene-zoom-badge');
+            const onEmptySpace = !event.target.closest('.live-workspace-tile, button, input, select, textarea, .sidebar-menu, .live-scene-zoom-badge');
             const onCamera = Boolean(event.target.closest('.live-workspace-tile')) &&
               !event.target.closest('button, input, select, textarea, .stream-controls, .live-workspace-resize-handle');
             if (event.button === 0 && (onEmptySpace || (event.shiftKey && onCamera))) {

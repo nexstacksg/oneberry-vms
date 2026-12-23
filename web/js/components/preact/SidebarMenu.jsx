@@ -1,3 +1,4 @@
+import { Fragment } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 
 const EDGE = 8;
@@ -38,13 +39,17 @@ export function getMenuPlace(event) {
 const enabledItems = (menu) => [...(menu?.children || [])].filter((el) => el.matches('[role="menuitem"]:not(:disabled)'));
 
 /**
- * The menu of something in the sidebar: the same one for a right-click and for
- * its menu button.
+ * The menu of a camera, folder, layout or tab: the same one for a right-click
+ * and for its menu button.
  *
- * items: { label, onSelect(event), danger, disabled, testId }, or
- *        { label, items } for a submenu
+ * sections: lists of items, with a line between them. Falsy items and empty
+ *           lists are left out. Order: open or view, change, delete last.
+ * item: { label, onSelect(event), danger, disabled, title, shortcut, testId }, or
+ *       { label, items } for a submenu
  */
-export function SidebarMenu({ place, title, items, hint, onClose }) {
+export function SidebarMenu({ place, title, sections, hint, testId, onClose }) {
+  const shownSections = sections.map((section) => section.filter(Boolean)).filter((section) => section.length > 0);
+  const items = shownSections.flat();
   const menuRef = useRef(null);
   const submenuRef = useRef(null);
   const [position, setPosition] = useState(null);
@@ -150,6 +155,7 @@ export function SidebarMenu({ place, title, items, hint, onClose }) {
         key={item.key || item.label}
         className={item.danger ? 'is-danger' : ''}
         disabled={item.disabled}
+        title={item.title}
         data-testid={item.testId}
         data-label={item.label}
         aria-haspopup={item.items ? 'menu' : undefined}
@@ -170,6 +176,7 @@ export function SidebarMenu({ place, title, items, hint, onClose }) {
         }}
       >
         <span className="sidebar-menu-label">{item.label}</span>
+        {item.shortcut && <span className="sidebar-menu-shortcut" aria-hidden="true">{item.shortcut}</span>}
         {item.items && (
           <svg className="sidebar-menu-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" d="M6 4l4 4-4 4" />
@@ -190,9 +197,14 @@ export function SidebarMenu({ place, title, items, hint, onClose }) {
   };
   return (
     <>
-      <div {...shared} ref={menuRef} aria-label={title || 'Menu'} style={styleAt(position)}>
+      <div {...shared} ref={menuRef} aria-label={title || 'Menu'} data-testid={testId} style={styleAt(position)}>
         {title && <div className="sidebar-camera-context-title">{title}</div>}
-        {items.map((item) => renderItem(item, false))}
+        {shownSections.map((section, index) => (
+          <Fragment key={section[0].key || section[0].label}>
+            {(index > 0 || title) && <div className="sidebar-menu-divider" role="separator" />}
+            {section.map((item) => renderItem(item, false))}
+          </Fragment>
+        ))}
         {hint && <div className="sidebar-layout-menu-hint">{hint}</div>}
       </div>
       {submenuItems && (

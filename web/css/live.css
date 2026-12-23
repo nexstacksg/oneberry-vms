@@ -1845,10 +1845,6 @@ body.is-scene-resizing-nesw * {
     pointer-events: none;
 }
 
-.live-tile-context-menu .is-danger {
-    color: hsl(0 72% 50%);
-}
-
 /* Drag on empty space: selection box (rubber band) */
 .live-scene-selection-box {
     position: absolute;

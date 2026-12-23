@@ -1,5 +1,5 @@
 /**
- * The add, edit, clone and delete camera dialogs, for any page that shows
+ * The add, edit, clone, delete and bulk camera dialogs, for any page that shows
  * cameras: the Cameras page, and Live View (through CameraDialogs).
  */
 
@@ -10,6 +10,7 @@ import { StreamConfigModal } from './config/StreamConfigModal.jsx';
 import { AddCameraDialog } from './add/AddCameraDialog.jsx';
 import { useQuery } from '../../../query-client.js';
 import { useStreamForm } from './config/useStreamForm.js';
+import { useBulkCameraActions } from './hooks/useBulkCameraActions.jsx';
 import { useStreamMutations } from './hooks/useStreamMutations.js';
 import { useI18n } from '../../../i18n.js';
 
@@ -33,6 +34,8 @@ export function useCameraDialogs({ streams, canCreateStreams, hideCredentials })
   const mutations = useStreamMutations({ canCreateStreams, cameraFolders, closeDeleteModal });
   const { modalVisible, modalProps, openEditStreamModal, openCloneStreamModal } =
     useStreamForm({ canCreateStreams, cameraDisplayData, saveStream: mutations.saveStream });
+
+  const { bulkDialog, isBulkWorking, openBulkAction } = useBulkCameraActions(streams);
 
   const openAddCameraDialog = ({ view = 'discover', host = '', folderId = '' } = {}) => {
     if (!canCreateStreams) {
@@ -77,6 +80,7 @@ export function useCameraDialogs({ streams, canCreateStreams, hideCredentials })
         onCamerasAdded={mutations.handleCamerasAdded}
         onEditCamera={(name) => { setAddCameraRequest(null); openEditStreamModal(name); }}
       />
+      {bulkDialog}
     </>
   );
 
@@ -87,5 +91,7 @@ export function useCameraDialogs({ streams, canCreateStreams, hideCredentials })
     openEditStreamModal,
     openCloneStreamModal,
     openDeleteModal: setStreamToDelete,
+    openBulkAction,
+    isBulkWorking,
   };
 }

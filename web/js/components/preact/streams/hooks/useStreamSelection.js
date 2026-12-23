@@ -1,40 +1,10 @@
 import { useEffect, useState } from 'preact/hooks';
-import { fetchJSON, useQueryClient } from '../../../../query-client.js';
-import { useI18n } from '../../../../i18n.js';
 import { EMPTY_SELECTION, clickSelection, toggleAllSelection } from '../../../../utils/range-selection.js';
-import { showStatusMessage } from '../../ToastContainer.jsx';
-
-const messages = {
-  enable: ['streams.enabledStreams', 'streams.enabledSomeStreams'],
-  disable: ['streams.disabledStreams', 'streams.disabledSomeStreams'],
-  delete: ['streams.deletedStreams', 'streams.deletedSomeStreams']
-};
-
-function applyBulkAction(name, action) {
-  const url = `/api/streams/${encodeURIComponent(name)}`;
-  if (action === 'enable') {
-    return fetchJSON(url, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      // The worker needs both flags to persist the enabled state.
-      body: JSON.stringify({ enable_disabled: true, enabled: true }),
-      timeout: 15000
-    });
-  }
-  return fetchJSON(action === 'delete' ? `${url}?permanent=true` : url, {
-    method: 'DELETE',
-    timeout: 15000
-  });
-}
 
 export function useStreamSelection({ visibleStreams, isSearchingStreams }) {
-  const { t } = useI18n();
-  const queryClient = useQueryClient();
   const [selectionMode, setSelectionMode] = useState(false);
   const [selection, setSelection] = useState(EMPTY_SELECTION);
   const selectedStreams = selection.selected;
-  const [isBulkWorking, setIsBulkWorking] = useState(false);
-  const [bulkActionModal, setBulkActionModal] = useState(null);
 
   const order = visibleStreams.map(stream => stream.name);
   const orderKey = JSON.stringify(order);
@@ -77,28 +47,8 @@ export function useStreamSelection({ visibleStreams, isSearchingStreams }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [selectionMode]);
 
-  const requestAction = (action) => {
-    if (selectedStreams.size && !isBulkWorking) setBulkActionModal(action);
-  };
-
-  const confirmAction = async () => {
-    if (!bulkActionModal || isBulkWorking || !selectedStreams.size) return;
-    const names = [...selectedStreams];
-    const [successMessage, partialMessage] = messages[bulkActionModal];
-    setIsBulkWorking(true);
-    const results = await Promise.allSettled(names.map(name => applyBulkAction(name, bulkActionModal)));
-    setIsBulkWorking(false);
-    setBulkActionModal(null);
-    setSelection(EMPTY_SELECTION);
-    queryClient.invalidateQueries({ queryKey: ['streams'] });
-
-    const failed = results.filter(result => result.status === 'rejected').length;
-    if (failed) {
-      showStatusMessage(t(partialMessage, { success: names.length - failed, failed }), 'warning', 5000);
-    } else {
-      showStatusMessage(t(successMessage, { count: names.length }), 'success');
-    }
-  };
+  // Cameras an action failed on stay selected, to try again
+  const keepSelected = (names) => setSelection({ ...EMPTY_SELECTION, selected: new Set(names) });
 
   return {
     selectionMode,
@@ -107,10 +57,6 @@ export function useStreamSelection({ visibleStreams, isSearchingStreams }) {
     selectedStreams,
     selectStream,
     toggleSelectAll,
-    isBulkWorking,
-    bulkActionModal,
-    requestAction,
-    confirmAction,
-    cancelAction: () => setBulkActionModal(null)
+    keepSelected
   };
 }
