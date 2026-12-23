@@ -1,4 +1,6 @@
 import {
+  addTileToScene,
+  applyScenePlan,
   convertLegacyAreasToCells,
   findSceneSpot,
   findSequentialSpot,
@@ -6,8 +8,8 @@ import {
   normalizeSceneOrigin,
   packSceneTiles,
   packSequentialTiles,
-  placeTileOnFreeCells,
-  placeTileWithDisplacement,
+  planTilePlace,
+  refitScene,
   stepCellSpacing,
   sceneBounds,
   sequenceColumns,
@@ -93,50 +95,83 @@ describe('convertLegacyAreasToCells', () => {
   });
 });
 
-describe('placeTileWithDisplacement (make a camera bigger, others make room)', () => {
-  const ctx = { cellAspect: 16 / 9, viewportAspect: 16 / 9 };
-  it('2x2 full scene: growing one camera to 2x2 moves the other three out, scene grows', () => {
-    const tiles = [tile('a', 0, 0), tile('b', 1, 0), tile('c', 0, 1), tile('d', 1, 1)];
-    const next = placeTileWithDisplacement(tiles, 'a', { x: 0, y: 0, w: 2, h: 2 }, ctx);
-    expect(next.find((t) => t.instanceId === 'a')).toMatchObject({ x: 0, y: 0, w: 2, h: 2 });
-    expect(next).toHaveLength(4);
-    next.forEach((t) => expect(isAreaFree(next, t.x, t.y, t.w, t.h, t.instanceId)).toBe(true));
-    const bounds = sceneBounds(next);
-    expect(bounds.cols * bounds.rows).toBeGreaterThan(4);
+const places = (tiles) => Object.fromEntries(tiles.map((t) => [t.instanceId, [t.x, t.y, t.w].join()]));
+const grid = (n) => Array.from({ length: n * n }, (_, i) => tile(String(i + 1), i % n, Math.floor(i / n)));
+const without = (tiles, ...ids) => ids.reduce((left, id) => refitScene(left.filter((t) => t.instanceId !== id)), tiles);
+// One large camera, two small ones on its right, three below
+const largeAndFive = [tile('big', 0, 0, 2, 2), tile('r1', 2, 0), tile('r2', 2, 1), tile('b1', 0, 2), tile('b2', 1, 2), tile('b3', 2, 2)];
+
+describe('refitScene (after a camera is removed or made smaller)', () => {
+  it('2x2, one removed: nothing moves', () => {
+    expect(places(without(grid(2), '2'))).toEqual({ 1: '0,0,1', 3: '0,1,1', 4: '1,1,1' });
   });
-  it('empty slots under the grown camera are removed, cameras are kept', () => {
-    const tiles = [tile('a', 0, 0), { ...tile('s', 1, 0), type: 'slot' }, tile('b', 0, 1)];
-    const next = placeTileWithDisplacement(tiles, 'a', { x: 0, y: 0, w: 2, h: 1 }, ctx);
-    expect(next.map((t) => t.instanceId).sort()).toEqual(['a', 'b']);
+  it('2x2, a diagonal pair left: side by side', () => {
+    expect(places(without(grid(2), '2', '3'))).toEqual({ 1: '0,0,1', 4: '1,0,1' });
   });
-  it('tiles not covered stay where they are', () => {
-    const tiles = [tile('a', 0, 0), tile('b', 3, 0), tile('c', 1, 0)];
-    const next = placeTileWithDisplacement(tiles, 'a', { x: 0, y: 0, w: 1, h: 2 }, ctx);
-    expect(next.find((t) => t.instanceId === 'b')).toMatchObject({ x: 3, y: 0 });
-    expect(next.find((t) => t.instanceId === 'c')).toMatchObject({ x: 1, y: 0 });
+  it('2x2, a full column left: stays stacked', () => {
+    expect(places(without(grid(2), '2', '4'))).toEqual({ 1: '0,0,1', 3: '0,1,1' });
+  });
+  it('first row or column removed: the rest starts at the top left', () => {
+    expect(places(without(grid(2), '1', '3'))).toEqual({ 2: '0,0,1', 4: '0,1,1' });
+    expect(places(without(grid(2), '1', '2'))).toEqual({ 3: '0,0,1', 4: '1,0,1' });
+  });
+  it('a large camera with two below stays that way when the right column goes', () => {
+    expect(places(without(largeAndFive, 'r1', 'r2', 'b3'))).toEqual({ big: '0,0,2', b1: '0,2,1', b2: '1,2,1' });
+  });
+  it('three left in one column: 2x2, because pictures get bigger', () => {
+    expect(sceneBounds(without(grid(3), '2', '5', '8', '3', '6', '9'))).toEqual({ cols: 2, rows: 2 });
+  });
+  it('3x3: stays until six are left, then 3x2 in reading order', () => {
+    expect(places(without(grid(3), '5'))['9']).toBe('2,2,1');
+    expect(places(without(grid(3), '1', '5', '9'))).toEqual({ 2: '0,0,1', 3: '1,0,1', 4: '2,0,1', 6: '0,1,1', 7: '1,1,1', 8: '2,1,1' });
+  });
+  it('uses the places on screen, not the order cameras were added', () => {
+    const swapped = [tile('a', 1, 1), tile('b', 0, 0)];
+    expect(places(refitScene(swapped))).toEqual({ b: '0,0,1', a: '1,0,1' });
   });
 });
 
-describe('placeTileOnFreeCells (Nx Witness: only free cells, green; occupied red)', () => {
-  it('grows a camera into free cells', () => {
-    const tiles = [tile('a', 0, 0), tile('b', 1, 0)];
-    const next = placeTileOnFreeCells(tiles, 'a', { x: 0, y: 0, w: 1, h: 2 });
-    expect(next.find((t) => t.instanceId === 'a')).toMatchObject({ w: 1, h: 2 });
+describe('addTileToScene', () => {
+  it('fills a hole without moving anyone', () => {
+    const holed = without(grid(2), '2');
+    expect(places(addTileToScene(holed, tile('n', 0, 0), true))).toEqual({ ...places(holed), n: '1,0,1' });
   });
-  it('refuses cells used by another camera', () => {
-    const tiles = [tile('a', 0, 0), tile('b', 1, 0)];
-    expect(placeTileOnFreeCells(tiles, 'a', { x: 0, y: 0, w: 2, h: 1 })).toBeNull();
+  it('full: automatic re-flows in reading order, arranged keeps every place', () => {
+    expect(places(addTileToScene(grid(2), tile('n', 0, 0), true))).toEqual({ 1: '0,0,1', 2: '1,0,1', 3: '2,0,1', 4: '0,1,1', n: '1,1,1' });
+    expect(places(addTileToScene(grid(2), tile('n', 0, 0), false))).toEqual({ ...places(grid(2)), n: '2,0,1' });
   });
-  it('allows growing left/up outside the scene and moves the scene origin', () => {
-    const tiles = [tile('a', 0, 0), tile('b', 1, 0)];
-    const next = placeTileOnFreeCells(tiles, 'a', { x: -1, y: -1, w: 2, h: 2 });
-    expect(next.find((t) => t.instanceId === 'a')).toMatchObject({ x: 0, y: 0, w: 2, h: 2 });
-    expect(next.find((t) => t.instanceId === 'b')).toMatchObject({ x: 2, y: 1 });
+  it('first camera', () => {
+    expect(places(addTileToScene([], tile('n', 5, 5), true))).toEqual({ n: '0,0,1' });
   });
-  it('empty slots under it are removed, not a reason to refuse', () => {
-    const tiles = [tile('a', 0, 0), { ...tile('s', 1, 0), type: 'slot' }];
-    const next = placeTileOnFreeCells(tiles, 'a', { x: 0, y: 0, w: 2, h: 1 });
-    expect(next.map((t) => t.instanceId)).toEqual(['a']);
+});
+
+describe('planTilePlace (others make room)', () => {
+  it('enlarging in a full 2x2 grows it to 3x3', () => {
+    const plan = planTilePlace(grid(2), '1', { x: 0, y: 0, w: 2, h: 2 });
+    expect(places(plan)).toEqual({ 1: '0,0,2', 2: '2,0,1', 3: '0,2,1', 4: '2,1,1' });
+  });
+  it('gives up when the grid would get too large', () => {
+    expect(planTilePlace(grid(2), '1', { x: 0, y: 0, w: 17, h: 17 })).toBeNull();
+  });
+  it('64 cameras: never overlaps, never loses or resizes one', () => {
+    let tiles = grid(8);
+    for (let i = 0; i < 25; i++) {
+      const id = String(1 + ((i * 37) % 64));
+      const size = 1 + (i % 3);
+      const plan = planTilePlace(tiles, id, { x: (i * 5) % 7, y: (i * 3) % 7, w: size, h: size });
+      if (!plan) continue;
+      const next = applyScenePlan(tiles, plan);
+      expect(next).toHaveLength(64);
+      next.forEach((t) => {
+        expect(isAreaFree(next, t.x, t.y, t.w, t.h, t.instanceId)).toBe(true);
+        if (t.instanceId !== id) expect(t.w).toBe(tiles.find((o) => o.instanceId === t.instanceId).w);
+      });
+      tiles = next;
+    }
+  });
+  it('a plan is dropped if a camera was removed meanwhile', () => {
+    const left = grid(2).slice(1);
+    expect(applyScenePlan(left, grid(2))).toBe(left);
   });
 });
 

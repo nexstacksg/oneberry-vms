@@ -213,7 +213,7 @@ export function findSequentialSpot(tiles, w, h) {
 /**
  * Layouts saved before the scene used whole cells (48-unit grid): scale them
  * so their smallest tile becomes one cell.
- * @param {Object[]} areas tiles and slots with x, y, w, h
+ * @param {Object[]} areas tiles with x, y, w, h
  */
 export function convertLegacyAreasToCells(areas) {
   const list = areas || [];
@@ -236,83 +236,155 @@ export function convertLegacyAreasToCells(areas) {
   return normalizeSceneOrigin(converted);
 }
 
-/**
- * Give one tile a new place/size; tiles it now covers move to the nearest
- * free cells (the scene grows if needed) and empty slots it covers go away.
- * This is how a camera is made bigger in Nx Witness: the others make room
- * and, with the scene fitted to the screen, show smaller.
- * @param {Object[]} tiles
- * @param {string} tileId
- * @param {{x:number,y:number,w:number,h:number}} rect
- * @param {Object} [context] { cellAspect, viewportAspect }
- * @returns {Object[]}
- */
-export function placeTileWithDisplacement(tiles, tileId, rect, context = {}) {
-  const resized = (tiles || []).find((tile) => tile.instanceId === tileId);
-  if (!resized) return tiles;
-  const placed = { ...resized, ...rect };
-  const covers = (tile) => (
-    tile.instanceId !== tileId &&
-    placed.x < tile.x + tile.w && placed.x + placed.w > tile.x &&
-    placed.y < tile.y + tile.h && placed.y + placed.h > tile.y
-  );
+const overlaps = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 
-  const kept = [];
-  const displaced = [];
-  tiles.forEach((tile) => {
-    if (tile.instanceId === tileId) return;
-    if (!covers(tile)) {
-      kept.push(tile);
-    } else if (tile.type !== 'slot') {
-      displaced.push(tile);
+/** Tiles in the order they are read on screen: top to bottom, left to right. */
+export function inReadingOrder(tiles) {
+  return [...(tiles || [])].sort((a, b) => (a.y - b.y) || (a.x - b.x));
+}
+
+/** Close every fully empty row and column; the arrangement stays the same. */
+export function trimScene(tiles) {
+  const list = tiles || [];
+  const { cols, rows } = sceneBounds(list);
+  const emptyBefore = (size, start, span) => {
+    const removed = [];
+    let count = 0;
+    for (let line = 0; line < size; line++) {
+      removed.push(count);
+      if (!list.some((tile) => tile[start] <= line && tile[start] + tile[span] > line)) count += 1;
     }
-  });
-
-  let result = [...kept, placed];
-  displaced
-    .sort((a, b) => (a.y - b.y) || (a.x - b.x))
-    .forEach((tile) => {
-      const spot = findSceneSpot(result, tile.w, tile.h, { ...context, preferred: { x: tile.x, y: tile.y } });
-      result = [...result, { ...tile, x: spot.x, y: spot.y }];
-    });
-
-  // Keep the original order of tiles (stable keys and drawing order)
-  const byId = new Map(result.map((tile) => [tile.instanceId, tile]));
-  return normalizeSceneOrigin(tiles.filter((tile) => byId.has(tile.instanceId)).map((tile) => byId.get(tile.instanceId)));
+    return removed;
+  };
+  const left = emptyBefore(cols, 'x', 'w');
+  const above = emptyBefore(rows, 'y', 'h');
+  if (!list.some((tile) => left[tile.x] || above[tile.y])) return list;
+  return list.map((tile) => ({ ...tile, x: tile.x - left[tile.x], y: tile.y - above[tile.y] }));
 }
 
-/** True if no camera (empty slots do not count) overlaps the rectangle. */
-export function isRectFreeOfCameras(tiles, rect, ignoreId = '') {
-  return !(tiles || []).some((tile) => (
-    tile.instanceId !== ignoreId && tile.type !== 'slot' &&
-    rect.x < tile.x + tile.w && rect.x + rect.w > tile.x &&
-    rect.y < tile.y + tile.h && rect.y + rect.h > tile.y
-  ));
+// A rearrangement must make pictures at least this much bigger to be worth moving cameras
+const WORTHWHILE_GAIN = 0.85;
+
+/**
+ * After a camera is removed or made smaller: close empty rows and columns, and
+ * rearrange the rest only if that makes the pictures clearly bigger, or gets
+ * rid of empty cells with a smaller grid. Otherwise cameras stay where they
+ * are, because users remember them by place. Cameras keep their size.
+ */
+export function refitScene(tiles, { cellAspect = 16 / 9, viewportAspect = 16 / 9 } = {}) {
+  const list = tiles || [];
+  if (list.length === 0) return list;
+  const trimmed = trimScene(list);
+  const byId = new Map(packSequentialTiles(inReadingOrder(trimmed)).map((tile) => [tile.instanceId, tile]));
+  const packed = trimmed.map((tile) => byId.get(tile.instanceId));
+  // The larger this is, the smaller each cell shows on the screen
+  const shrink = ({ cols, rows }) => Math.max((cols * cellAspect) / viewportAspect, rows);
+  const before = sceneBounds(trimmed);
+  const after = sceneBounds(packed);
+  const bigger = shrink(after) < shrink(before) * WORTHWHILE_GAIN;
+  const tidier = after.cols * after.rows < before.cols * before.rows && shrink(after) <= shrink(before) * 1.001;
+  return bigger || tidier ? packed : trimmed;
 }
 
 /**
- * Put a tile on free cells (Nx Witness: only free cells are allowed; they show
- * green, occupied ones red). The rectangle may lie outside the current scene,
- * even left of or above it; the scene then grows. Empty slots underneath go away.
- * Returns null when cameras are in the way or the scene would get too large.
+ * Add a camera: into the first free cell if there is one. A full automatic
+ * layout grows in reading order; an arranged one grows without moving cameras.
  */
-export function placeTileOnFreeCells(tiles, tileId, rect) {
+export function addTileToScene(tiles, tile, automatic) {
+  const list = tiles || [];
+  const spot = findSequentialSpot(list, tile.w, tile.h);
+  const { cols, rows } = sceneBounds(list);
+  const fits = list.length > 0 && spot.x + tile.w <= cols && spot.y + tile.h <= rows;
+  if (automatic && !fits) return packSequentialTiles([...inReadingOrder(list), tile]);
+  return normalizeSceneOrigin([...list, { ...tile, x: spot.x, y: spot.y }]);
+}
+
+/** Place cameras within `room` around the fixed one, or null if they do not fit. */
+function makeRoom(cameras, fixed, room, home) {
+  const placed = [fixed];
+  // Big cameras choose first, then the ones that are not in the way
+  const others = cameras
+    .filter((tile) => tile.instanceId !== fixed.instanceId)
+    .sort((a, b) => (
+      (b.w * b.h - a.w * a.h) ||
+      (Number(overlaps(a, fixed)) - Number(overlaps(b, fixed))) ||
+      (a.y - b.y) || (a.x - b.x)
+    ));
+  for (const tile of others) {
+    let best = null;
+    let bestCost = Number.POSITIVE_INFINITY;
+    for (let y = room.y0; y + tile.h <= room.y1; y++) {
+      for (let x = room.x0; x + tile.w <= room.x1; x++) {
+        const outside = x < home.x0 || y < home.y0 || x + tile.w > home.x1 || y + tile.h > home.y1;
+        // Nearest place, inside the current grid if possible
+        const cost = Math.abs(x - tile.x) + Math.abs(y - tile.y) + (outside ? 1000 : 0);
+        if (cost >= bestCost) continue;
+        const candidate = { ...tile, x, y };
+        if (placed.some((item) => overlaps(item, candidate))) continue;
+        best = candidate;
+        bestCost = cost;
+      }
+    }
+    if (!best) return null;
+    placed.push(best);
+  }
+  return placed;
+}
+
+/** The cells of a scene: { x0, y0, x1, y1 }, end not included. */
+export function sceneArea(tiles) {
+  const { cols, rows } = sceneBounds(tiles);
+  return { x0: 0, y0: 0, x1: cols, y1: rows };
+}
+
+/**
+ * Give one camera a new place or size; cameras in the way move to the nearest
+ * cells that fit them and keep their size. Stays within `area` if possible,
+ * else the grid grows by as little as needed. Cells may be negative (left of or
+ * above the scene).
+ * @returns {Object[]|null} null if the grid would get too large
+ */
+export function planTilePlace(tiles, tileId, rect, area = sceneArea(tiles)) {
   const list = tiles || [];
   const tile = list.find((item) => item.instanceId === tileId);
-  if (!tile || !isRectFreeOfCameras(list, rect, tileId)) return null;
-  const covers = (item) => (
-    rect.x < item.x + item.w && rect.x + rect.w > item.x &&
-    rect.y < item.y + item.h && rect.y + rect.h > item.y
-  );
-  const next = list
-    .filter((item) => item.instanceId === tileId || item.type !== 'slot' || !covers(item))
-    .map((item) => (item.instanceId === tileId ? { ...item, ...rect } : item));
-  const minX = Math.min(...next.map((item) => item.x));
-  const minY = Math.min(...next.map((item) => item.y));
-  const maxX = Math.max(...next.map((item) => item.x + item.w));
-  const maxY = Math.max(...next.map((item) => item.y + item.h));
-  if (maxX - minX > SCENE_MAX_SIDE || maxY - minY > SCENE_MAX_SIDE) return null;
-  return normalizeSceneOrigin(next);
+  if (!tile) return null;
+  const fixed = { ...tile, ...rect };
+  const home = {
+    x0: Math.min(area.x0, fixed.x),
+    y0: Math.min(area.y0, fixed.y),
+    x1: Math.max(area.x1, fixed.x + fixed.w),
+    y1: Math.max(area.y1, fixed.y + fixed.h),
+  };
+  const cells = list.reduce((sum, item) => sum + (item === tile ? fixed.w * fixed.h : item.w * item.h), 0);
+  const rooms = [];
+  for (let cols = home.x1 - home.x0; cols <= SCENE_MAX_SIDE; cols++) {
+    for (let rows = home.y1 - home.y0; rows <= SCENE_MAX_SIDE; rows++) {
+      if (cols * rows >= cells) rooms.push({ cols, rows });
+    }
+  }
+  rooms.sort((a, b) => (Math.max(a.cols, a.rows) - Math.max(b.cols, b.rows)) || (a.cols * a.rows - b.cols * b.rows));
+  for (const { cols, rows } of rooms) {
+    const room = { x0: home.x0, y0: home.y0, x1: home.x0 + cols, y1: home.y0 + rows };
+    const placed = makeRoom(list, fixed, room, home);
+    if (placed) {
+      const byId = new Map(placed.map((item) => [item.instanceId, item]));
+      return list.map((item) => byId.get(item.instanceId));
+    }
+  }
+  return null;
+}
+
+/**
+ * Use the places of a finished plan. Unchanged if cameras were added or removed
+ * since the plan was made.
+ */
+export function applyScenePlan(tiles, plan) {
+  const byId = new Map((plan || []).map((tile) => [tile.instanceId, tile]));
+  if (tiles.length !== byId.size || !tiles.every((tile) => byId.has(tile.instanceId))) return tiles;
+  return normalizeSceneOrigin(tiles.map((tile) => {
+    const { x, y, w, h } = byId.get(tile.instanceId);
+    return { ...tile, x, y, w, h };
+  }));
 }
 
 // Space between cameras (Nx Witness "Cell Spacing"), in pixels

@@ -46,7 +46,7 @@ export function createMainTab(draft = null) {
   return { key: MAIN_TAB_KEY, layoutId: '', title: MAIN_TAB_TITLE, draft };
 }
 
-const cameraCount = (tab) => (tab.draft?.tiles || []).filter((tile) => tile.type !== 'slot').length;
+const cameraCount = (tab) => (tab.draft?.tiles || []).length;
 
 /**
  * The main view, first. Before there was one, every camera opened made its own
@@ -124,7 +124,8 @@ export function loadLayoutTabs(username, storage = globalThis.localStorage) {
       key: tab.key,
       layoutId: tab.layoutId || '',
       title: tab.layoutId ? '' : (tab.title || UNSAVED_LAYOUT_TITLE),
-      draft: tab.draft || null,
+      // Older drafts may hold empty places from the 2x2, 3x3... presets
+      draft: tab.draft ? { ...tab.draft, tiles: (tab.draft.tiles || []).filter((tile) => tile.type !== 'slot') } : null,
       temporary: Boolean(tab.temporary && tab.layoutId),
     }));
     if (tabs.length === 0) return null;

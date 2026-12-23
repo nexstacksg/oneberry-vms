@@ -44,27 +44,37 @@ import { validateSession } from '../../utils/auth-utils.js';
 import { returnToLive } from '../../utils/live-playback.js';
 import { clearFootage, setFootageCameras } from '../../utils/recorded-footage.js';
 import {
+  addTileToScene,
+  applyScenePlan,
   SCENE_MAX_SIDE,
   convertLegacyAreasToCells,
   findSceneSpot,
   findSequentialSpot,
   isAreaFree,
   normalizeSceneOrigin,
-  packSequentialTiles,
-  placeTileOnFreeCells,
   CELL_SPACING_OPTIONS,
   CELL_SPACING_PX,
   stepCellSpacing,
-  sceneBounds,
+  refitScene,
+  sceneArea,
   spanForAspect,
 } from '../../utils/scene-layout.js';
 import {
+  areaToShow,
+  areaWithSide,
+  EDGE_HOLD_MS,
+  isOnOpenedSide,
+  planMove,
+  planResize,
+  PREVIEW_PAUSE_MS,
+  pushedSide,
+  stepsOf,
+} from '../../utils/scene-drag.js';
+import {
   CELL_ASPECT_OPTIONS,
   computeCellPadding,
-  findTileAtPoint,
   getTileArrangement,
   parseAspectRatio,
-  swapTilePlaces,
 } from '../../utils/aspect-ratio-utils.js';
 
 const LIVE_TIMELINE_OPEN_STORAGE_KEY = 'lightnvr-live-timeline-open';
@@ -80,6 +90,7 @@ const LIVE_CELL_SPACING_STORAGE_KEY = 'lightnvr-live-cell-spacing';
 const SCENE_MIN_ZOOM = 0.7;
 const SCENE_FIT_BACK_DELAY_MS = 900;
 const SCENE_MAX_ZOOM = 6;
+const SCENE_GLIDE_ID = 'scene-glide';
 // Live View scene (Nx Witness style): tiles sit in whole cells and the scene is
 // as large as they need; these are the most it may grow to in each direction.
 const WORKSPACE_GRID_COLS = SCENE_MAX_SIDE;
@@ -89,23 +100,6 @@ const DEFAULT_WORKSPACE_TILE_H = 1;
 // Cell shape and screen shape used when tiles are arranged automatically
 // (kept up to date by Live View on every render)
 const sceneContext = { cellAspect: 16 / 9, viewportAspect: 16 / 9 };
-const WORKSPACE_LAYOUT_PRESETS = [
-  { count: 4, cols: 2, rows: 2, label: '2x2' },
-  { count: 9, cols: 3, rows: 3, label: '3x3' },
-  { count: 16, cols: 4, rows: 4, label: '4x4' },
-  { count: 25, cols: 5, rows: 5, label: '5x5' },
-  { count: 36, cols: 6, rows: 6, label: '6x6' },
-  { count: 64, cols: 8, rows: 8, label: '8x8' },
-];
-
-const getWorkspacePresetLabel = (tiles) => {
-  const safeTiles = Array.isArray(tiles) ? tiles : [];
-  const slotCount = safeTiles.filter((tile) => tile.type === 'slot').length;
-  const count = Math.max(slotCount, safeTiles.length);
-  const matchedPreset = WORKSPACE_LAYOUT_PRESETS.find((preset) => preset.count === count);
-  return matchedPreset?.label || WORKSPACE_LAYOUT_PRESETS[0].label;
-};
-
 /**
  * Convert the old single-string layout value to cols/rows for backward compat.
  * Defined as a function declaration so it hoists safely in the bundle.
@@ -182,18 +176,6 @@ function createWorkspaceTile(cameraId, tile = {}) {
     quality: normalizeItemQuality(tile.quality),
     instanceId: tile.id || `tile-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
     cameraId,
-    x: Number.isFinite(Number(tile.x)) ? Math.max(0, Math.floor(Number(tile.x))) : 0,
-    y: Number.isFinite(Number(tile.y)) ? Math.max(0, Math.floor(Number(tile.y))) : 0,
-    w: Number.isFinite(Number(tile.w)) ? Math.max(1, Math.floor(Number(tile.w))) : DEFAULT_WORKSPACE_TILE_W,
-    h: Number.isFinite(Number(tile.h)) ? Math.max(1, Math.floor(Number(tile.h))) : DEFAULT_WORKSPACE_TILE_H,
-  };
-}
-
-function createWorkspaceSlot(tile = {}) {
-  return {
-    type: 'slot',
-    instanceId: tile.id || `slot-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-    cameraId: '',
     x: Number.isFinite(Number(tile.x)) ? Math.max(0, Math.floor(Number(tile.x))) : 0,
     y: Number.isFinite(Number(tile.y)) ? Math.max(0, Math.floor(Number(tile.y))) : 0,
     w: Number.isFinite(Number(tile.w)) ? Math.max(1, Math.floor(Number(tile.w))) : DEFAULT_WORKSPACE_TILE_W,
@@ -415,16 +397,6 @@ function normalizeWorkspaceBounds(tile, cols, rows) {
   };
 }
 
-function buildResponsiveWorkspaceLayout(workspaceTiles) {
-  if (workspaceTiles.length === 0) return [];
-  // Cameras keep the order they were added, row by row
-  return packSequentialTiles(workspaceTiles.map((tile) => ({
-    ...tile,
-    w: Math.max(1, Math.min(SCENE_MAX_SIDE, tile.w || 1)),
-    h: Math.max(1, Math.min(SCENE_MAX_SIDE, tile.h || 1)),
-  })), sceneContext);
-}
-
 function buildWorkspaceInsertionCells(count, cols, rows) {
   const [layoutCols, layoutRows] = computeOptimalGrid(count);
   return Array.from({ length: count }, (_, index) => {
@@ -503,7 +475,7 @@ function scaleLayoutTileToWorkspace(tile, layoutCols, layoutRows) {
 }
 
 function serializeWorkspaceTilesForSave(workspaceTiles) {
-  return workspaceTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId).map((tile) => ({
+  return workspaceTiles.filter((tile) => tile.cameraId).map((tile) => ({
     id: tile.instanceId,
     camera: tile.cameraId,
     ...(tile.quality && tile.quality !== 'auto' ? { quality: tile.quality } : {}),
@@ -522,18 +494,7 @@ function layoutPayloadKey(layoutId, cellAspect, cellSpacing, workspaceTiles) {
     cellAspect,
     cellSpacing,
     tiles: serializeWorkspaceTilesForSave(workspaceTiles),
-    slots: serializeWorkspaceSlotsForSave(workspaceTiles),
   });
-}
-
-function serializeWorkspaceSlotsForSave(workspaceTiles) {
-  return workspaceTiles.filter((tile) => tile.type === 'slot').map((tile) => ({
-    id: tile.instanceId,
-    x: Number.isFinite(Number(tile.x)) ? tile.x : 0,
-    y: Number.isFinite(Number(tile.y)) ? tile.y : 0,
-    w: Number.isFinite(Number(tile.w)) ? tile.w : DEFAULT_WORKSPACE_TILE_W,
-    h: Number.isFinite(Number(tile.h)) ? tile.h : DEFAULT_WORKSPACE_TILE_H,
-  }));
 }
 
 function reflowWorkspaceTiles(workspaceTiles, cols) {
@@ -547,18 +508,27 @@ function reflowWorkspaceTiles(workspaceTiles, cols) {
   }));
 }
 
-function buildWorkspacePresetSlots(preset) {
-  const layoutCols = Math.max(1, preset?.cols || 2);
-  const count = Math.max(1, preset?.count || layoutCols * Math.max(1, preset?.rows || 1));
-
-  // One cell per camera, like Nx Witness
-  return Array.from({ length: count }, (_, index) => createWorkspaceSlot({
-    id: `slot-${preset.count}-${index + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    x: index % layoutCols,
-    y: Math.floor(index / layoutCols),
-    w: 1,
-    h: 1,
-  }));
+/** One row of choices in the Display menu. */
+function renderDisplayOptions(label, options, className = '') {
+  return (
+    <div className="live-display-group" role="group" aria-label={label}>
+      <span className="live-display-label">{label}</span>
+      <div className={`live-display-options ${className}`}>
+        {options.map((option) => (
+          <button
+            key={option.label}
+            type="button"
+            aria-pressed={option.isActive}
+            title={option.title}
+            className={option.isActive ? 'is-active' : ''}
+            onClick={option.onSelect}
+          >
+            {option.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 /** Name for a new or renamed layout. Stays open if saving fails. */
@@ -687,8 +657,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       return 'medium';
     }
   });
-  // Grid lines drawn over the whole view while a camera is moved or resized
-  const [gridOverlay, setGridOverlay] = useState(null);
+  // While a camera is moved or resized: where everything would go
+  // ({ tiles, area: cells shown }), and the edge it is pushed against
+  const [dragScene, setDragScene] = useState(null);
+  const [pushedEdge, setPushedEdge] = useState('');
   // Picture shape each camera actually sends, reported by the video cells
   const [videoAspectByCamera, setVideoAspectByCamera] = useState({});
   // Item resolution per camera for the classic grid (layout tiles keep their own)
@@ -700,11 +672,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     }
   });
   const [isAdminUser, setIsAdminUser] = useState(false);
-  const [shareDialogOpen, setShareDialogOpen] = useState(false);
+  const [layoutToShare, setLayoutToShare] = useState(null);
   const [shareUsers, setShareUsers] = useState([]);
   const [shareSelection, setShareSelection] = useState([]);
   const backgroundInputRef = useRef(null);
-  // Tile being dragged, and the tile or empty slot it would swap with
   const [movingTileId, setMovingTileId] = useState('');
   // Selected cameras in the layout (click, Ctrl+click, Ctrl+A) and the right-click menu
   const [selectedTileIds, setSelectedTileIds] = useState([]);
@@ -714,9 +685,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const selectedTileIdsRef = useRef([]);
   selectedTileIdsRef.current = selectedTileIds;
   const [resizingTileId, setResizingTileId] = useState('');
-  // Cells a dragged/resized tile will snap to when released
-  const [snapPreview, setSnapPreview] = useState(null);
-  // Cameras a resize will move aside (dimmed until release)
   // Where tiles were on screen just before a change, so they can glide to their new place
   const flipFromRef = useRef(null);
   // Scene zoom and pan (mouse wheel / drag on empty space), like Nx Witness
@@ -732,7 +700,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   };
   sceneZoomRef.current = sceneZoom;
   const sceneViewportRef = useRef(null);
-  const [tileDropTargetId, setTileDropTargetId] = useState('');
   const [activeLayoutId, setActiveLayoutId] = useState(() => {
     const p = new URLSearchParams(window.location.search);
     const layoutParam = p.get('layout');
@@ -751,9 +718,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const workspaceLockedRef = useRef(false);
   const wheelSpacingAtRef = useRef(0);
   const fitBackTimerRef = useRef(null);
-  const workspaceAutoExpandedDropRef = useRef(false);
-  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
-  const [layoutPresetMenuOpen, setLayoutPresetMenuOpen] = useState(false);
+  const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
   // Layout tabs (Nx Witness style); changes stay a draft until saved
   const [currentUsername, setCurrentUsername] = useState(null);
   const [layoutTabs, setLayoutTabs] = useState([]);
@@ -777,7 +742,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const [closeTabPrompt, setCloseTabPrompt] = useState(null);
   // Name a layout: { title, confirmLabel, name, run(name), done(saved) }
   const [layoutNameRequest, setLayoutNameRequest] = useState(null);
-  const [layoutToDelete, setLayoutToDelete] = useState(null);
   // The dialogs call the latest version of these: layouts can refresh while one is open
   const layoutActionsRef = useRef({});
   // Tabs that were left, with their cameras still connected: [{ tabKey, view }]
@@ -877,12 +841,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Total streams per page — derived immediately so URL-sync useEffect can reference
   // isSingleStream in its dependency array without TDZ issues.
   const maxStreams = cols * rows;
-  // The scene is as big as its tiles; while a tile is resized it gets one spare
-  // column and row so it can grow (moving keeps the grid still under the pointer)
-  const sceneSize = sceneBounds(workspaceTiles);
-  const sceneGrowRoom = 0;
-  const workspaceGridCols = workspaceStarted ? Math.min(SCENE_MAX_SIDE, sceneSize.cols + sceneGrowRoom) : cols;
-  const workspaceGridRows = workspaceStarted ? Math.min(SCENE_MAX_SIDE, sceneSize.rows + sceneGrowRoom) : rows;
+  // The scene is as big as its tiles; during a drag also as the preview needs
+  const shownArea = dragScene?.area || sceneArea(workspaceTiles);
+  const workspaceGridCols = workspaceStarted ? Math.min(SCENE_MAX_SIDE, shownArea.x1 - shownArea.x0) : cols;
+  const workspaceGridRows = workspaceStarted ? Math.min(SCENE_MAX_SIDE, shownArea.y1 - shownArea.y0) : rows;
   const gridDimsRef = useRef({ cols: workspaceGridCols, rows: workspaceGridRows });
   gridDimsRef.current = { cols: workspaceGridCols, rows: workspaceGridRows };
 
@@ -1226,7 +1188,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   workspaceLockedRef.current = workspaceLocked;
   const lockedReasonRef = useRef('');
   lockedReasonRef.current = isSharedLayout
-    ? 'This layout is shared with you (view only). Use Save As to make your own copy.'
+    ? 'This layout is shared with you (view only). Use Save a copy in the layout list to make your own.'
     : 'This layout is locked. Unlock it to make changes.';
   const showLockedLayoutMessage = () => showStatusMessage(lockedReasonRef.current, 'error', 5000);
 
@@ -1280,15 +1242,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         ...tile,
         id: tile.id || `tile-${index + 1}`,
       }));
-    const rawSlots = (layout.slots || []).map((slot, index) => createWorkspaceSlot({
-      ...slot,
-      id: slot.id || `slot-${index + 1}`,
-    }));
     // Layouts saved before the scene used whole cells are converted on open
-    const areas = layout.units === 'cells'
-      ? normalizeSceneOrigin([...rawTiles, ...rawSlots])
-      : convertLegacyAreasToCells([...rawTiles, ...rawSlots]);
-    const tiles = [...areas.filter((area) => area.type !== 'slot'), ...areas.filter((area) => area.type === 'slot')];
+    const placed = layout.units === 'cells' ? normalizeSceneOrigin(rawTiles) : convertLegacyAreasToCells(rawTiles);
+    // Older layouts may have empty places (from the 2x2, 3x3... presets): close them up
+    const tiles = layout.slots?.length > 0 ? refitScene(placed, sceneContext) : placed;
     const cellAspect = layout.cellAspect || 'auto';
     const cellSpacing = layout.cellSpacing || 'medium';
     return { tiles, cellAspect, cellSpacing, baseline: layoutPayloadKey(layout.id, cellAspect, cellSpacing, tiles) };
@@ -1321,7 +1278,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const activeTab = layoutTabs.find((tab) => tab.key === activeTabKey) || null;
   // The main view is simply what the user is watching: nothing on it is "unsaved"
   const isMainView = activeTabKey === MAIN_TAB_KEY && !activeLayoutId;
-  const viewHasCameras = workspaceTiles.some((tile) => tile.type !== 'slot' && tile.cameraId);
+  const viewHasCameras = workspaceTiles.some((tile) => tile.cameraId);
   const activeTabTitleRef = useRef('');
   activeTabTitleRef.current = activeTab && !activeTab.layoutId && !isMainView ? activeTab.title : '';
 
@@ -1357,7 +1314,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   function keptAliveWithActiveTab() {
     const state = tabStateRef.current;
     let next = state.keptAliveTabs.filter((entry) => entry.tabKey !== state.activeTabKey);
-    const cameraCount = state.view.tiles.filter((tile) => tile.type !== 'slot' && tile.cameraId).length;
+    const cameraCount = state.view.tiles.filter((tile) => tile.cameraId).length;
     if (state.activeTabKey && cameraCount > 0) {
       next = [{ tabKey: state.activeTabKey, cameraCount, view: state.view }, ...next];
     }
@@ -1448,22 +1405,13 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Cameras added to what a tab shows; those it already shows are not added twice
   function withCameras(draft, names) {
     let tiles = draft.tiles || [];
-    const missing = names.filter((name) => !tiles.some((tile) => tile.type !== 'slot' && tile.cameraId === name));
-    const room = layoutMaxItemsRef.current - tiles.filter((tile) => tile.type !== 'slot').length;
+    const missing = names.filter((name) => !tiles.some((tile) => tile.cameraId === name));
+    const room = layoutMaxItemsRef.current - tiles.length;
     if (missing.length > room) showLayoutFullMessage();
     missing.slice(0, Math.max(0, room)).forEach((name) => {
       const span = cameraSpanRef.current(name, tiles);
       const tile = createWorkspaceTile(name, { w: span.w, h: span.h });
-      const slot = tiles.find((candidate) => candidate.type === 'slot');
-      if (slot) {
-        tiles = tiles.map((candidate) => (
-          candidate === slot ? { ...tile, x: slot.x, y: slot.y, w: slot.w, h: slot.h } : candidate
-        ));
-      } else if (draft.autoGrid) {
-        tiles = buildResponsiveWorkspaceLayout([...tiles, tile]);
-      } else {
-        tiles = normalizeSceneOrigin([...tiles, { ...tile, ...findSequentialSpot(tiles, span.w, span.h) }]);
-      }
+      tiles = addTileToScene(tiles, tile, Boolean(draft.autoGrid));
     });
     return { ...draft, tiles };
   }
@@ -1481,12 +1429,12 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     if (!tabsReady) earlyCamerasRef.current.push(...names);
 
     const onScreen = !layoutId || layoutId === state.activeLayoutId;
-    const missing = names.filter((name) => !state.view.tiles.some((tile) => tile.type !== 'slot' && tile.cameraId === name));
+    const missing = names.filter((name) => !state.view.tiles.some((tile) => tile.cameraId === name));
     if (onScreen && (missing.length === 0 || !workspaceLockedRef.current)) {
       missing.forEach((name) => addWorkspaceTile(name));
       // Adding is done, so nothing stays selected. Nothing to add: show where they are
       setSelectedTileIds(missing.length > 0 || layoutId ? [] : state.view.tiles
-        .filter((tile) => tile.type !== 'slot' && names.includes(tile.cameraId))
+        .filter((tile) => names.includes(tile.cameraId))
         .map((tile) => tile.instanceId));
       return;
     }
@@ -1688,11 +1636,8 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       return;
     }
     const point = getWorkspaceGridPoint(event);
-    const slot = tiles.find((tile) => (
-      tile.type === 'slot' && point.x >= tile.x && point.x < tile.x + tile.w && point.y >= tile.y && point.y < tile.y + tile.h
-    ));
     const span = cameraSpanRef.current(draggedCameras[0], tiles);
-    const cells = slot || {
+    const cells = {
       ...(isAreaFree(tiles, point.x, point.y, span.w, span.h)
         ? point
         : findSceneSpot(tiles, span.w, span.h, { preferred: point, ...sceneContext })),
@@ -1755,12 +1700,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       return;
     }
 
-    const shouldAutoTile = !activeLayoutId && !placement && options.autoFit !== false;
-    workspaceAutoExpandedDropRef.current = false;
     captureTileRects();
     setWorkspaceStarted(true);
     setWorkspaceTiles((previousTiles) => {
-      const cameraTileCount = previousTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId).length;
+      const cameraTileCount = previousTiles.filter((tile) => tile.cameraId).length;
       if (cameraTileCount >= layoutMaxItemsRef.current) {
         window.setTimeout(showLayoutFullMessage, 0);
         return previousTiles;
@@ -1768,113 +1711,48 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       // Cells shaped like the camera's picture (Nx Witness style)
       const span = cameraSpanRef.current(cameraId, previousTiles);
       const candidateTile = createWorkspaceTile(cameraId, { w: span.w, h: span.h });
-      const targetSlot = previousTiles.find((tile) => {
-        if (tile.type !== 'slot') return false;
-        if (!placement) return true;
-        return (
-          placement.x >= tile.x &&
-          placement.x < tile.x + tile.w &&
-          placement.y >= tile.y &&
-          placement.y < tile.y + tile.h
-        );
-      });
-      if (targetSlot) {
-        return previousTiles.map((tile) => (
-          tile.instanceId === targetSlot.instanceId
-            ? { ...candidateTile, x: targetSlot.x, y: targetSlot.y, w: targetSlot.w, h: targetSlot.h }
-            : tile
-        ));
+      if (!placement) {
+        return addTileToScene(previousTiles, candidateTile, workspaceAutoGrid && options.autoFit !== false);
       }
 
-      if (shouldAutoTile || (!placement && workspaceAutoGrid && options.autoFit !== false)) {
-        return buildResponsiveWorkspaceLayout([...previousTiles, candidateTile]);
-      }
-
-      const spot = placement && isAreaFree(previousTiles, placement.x, placement.y, span.w, span.h)
+      const spot = isAreaFree(previousTiles, placement.x, placement.y, span.w, span.h)
         ? placement
-        : placement
-          ? findSceneSpot(previousTiles, span.w, span.h, { preferred: placement, ...sceneContext })
-          // Next free cell in reading order; cameras already placed never move
-          : findSequentialSpot(previousTiles, span.w, span.h);
+        : findSceneSpot(previousTiles, span.w, span.h, { preferred: placement, ...sceneContext });
       return normalizeSceneOrigin([...previousTiles, { ...candidateTile, x: spot.x, y: spot.y }]);
     });
-    if (placement) {
-      setWorkspaceAutoGrid(workspaceAutoExpandedDropRef.current);
-    } else if (shouldAutoTile || (workspaceAutoGrid && options.autoFit !== false)) {
-      setWorkspaceAutoGrid(true);
-    }
+    if (placement) setWorkspaceAutoGrid(false);
     setCurrentPage(0);
     setSelectedStream(cameraId);
-  }, [activeLayoutId, streamByName, workspaceAutoGrid, workspaceLocked]);
+  }, [streamByName, workspaceAutoGrid, workspaceLocked]);
 
-  const applyWorkspacePreset = useCallback((preset) => {
+  const removeWorkspaceTiles = useCallback((instanceIds) => {
     if (workspaceLocked) {
       showLockedLayoutMessage();
       return;
     }
-    captureTileRects();
-    setWorkspaceTiles((previousTiles) => {
-      const presetSlots = buildWorkspacePresetSlots(preset);
-      const existingCameraTiles = previousTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId);
-      const arrangedTiles = existingCameraTiles.slice(0, presetSlots.length).map((tile, index) => {
-        const targetSlot = presetSlots[index];
-        return normalizeWorkspaceBounds({
-          ...tile,
-          x: targetSlot.x,
-          y: targetSlot.y,
-          w: targetSlot.w,
-          h: targetSlot.h,
-        }, WORKSPACE_GRID_COLS, WORKSPACE_GRID_ROWS);
-      });
-      const remainingSlots = presetSlots.slice(arrangedTiles.length);
-      const overflowTiles = existingCameraTiles.slice(presetSlots.length);
+    const ids = instanceIds.filter((id) => id && !removeTimeoutsRef.current.has(id));
+    if (ids.length === 0) return;
 
-      return [...arrangedTiles, ...remainingSlots, ...overflowTiles];
-    });
-    setWorkspaceStarted(true);
-    setWorkspaceAutoGrid(false);
-    setCurrentPage(0);
-  }, [workspaceLocked]);
-
-  const removeWorkspaceTile = useCallback((instanceId) => {
-    if (workspaceLocked) {
-      showLockedLayoutMessage();
-      return;
-    }
-    if (!instanceId || removeTimeoutsRef.current.has(instanceId)) return;
-
-    setRemovingTileIds((previousIds) => {
-      const nextIds = new Set(previousIds);
-      nextIds.add(instanceId);
-      return nextIds;
-    });
+    setRemovingTileIds((previousIds) => new Set([...previousIds, ...ids]));
 
     const timeoutId = window.setTimeout(() => {
       captureTileRects();
-      setWorkspaceTiles((previousTiles) => {
-        const nextTiles = previousTiles.filter((tile) => tile.instanceId !== instanceId);
-        return workspaceAutoGrid ? buildResponsiveWorkspaceLayout(nextTiles) : nextTiles;
-      });
-      setRemovingTileIds((previousIds) => {
-        const nextIds = new Set(previousIds);
-        nextIds.delete(instanceId);
-        return nextIds;
-      });
-      removeTimeoutsRef.current.delete(instanceId);
+      // All at once, so the others move at most one time
+      setWorkspaceTiles((previousTiles) => (
+        refitScene(previousTiles.filter((tile) => !ids.includes(tile.instanceId)), sceneContext)
+      ));
+      setRemovingTileIds((previousIds) => new Set([...previousIds].filter((id) => !ids.includes(id))));
+      ids.forEach((id) => removeTimeoutsRef.current.delete(id));
     }, 190);
 
-    removeTimeoutsRef.current.set(instanceId, timeoutId);
-  }, [workspaceAutoGrid, workspaceLocked]);
+    ids.forEach((id) => removeTimeoutsRef.current.set(id, timeoutId));
+  }, [captureTileRects, workspaceLocked]);
 
   const removeSelectedTiles = useCallback((instanceIds) => {
     setTileContextMenu(null);
-    if (workspaceLocked) {
-      showLockedLayoutMessage();
-      return;
-    }
-    instanceIds.forEach((instanceId) => removeWorkspaceTile(instanceId));
-    setSelectedTileIds([]);
-  }, [removeWorkspaceTile, workspaceLocked]);
+    removeWorkspaceTiles(instanceIds);
+    if (!workspaceLocked) setSelectedTileIds([]);
+  }, [removeWorkspaceTiles, workspaceLocked]);
 
   const selectTileFromClick = useCallback((event, instanceId) => {
     if (lastPointerDraggedRef.current) return;
@@ -1953,7 +1831,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Forget selected cameras that are no longer in the layout
   useEffect(() => {
     setSelectedTileIds((previousIds) => {
-      const nextIds = previousIds.filter((id) => workspaceTiles.some((tile) => tile.instanceId === id && tile.type !== 'slot'));
+      const nextIds = previousIds.filter((id) => workspaceTiles.some((tile) => tile.instanceId === id));
       return nextIds.length === previousIds.length ? previousIds : nextIds;
     });
   }, [workspaceTiles]);
@@ -1972,7 +1850,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       if (!isDelete && event.key !== 'Escape' && target?.closest?.('.sidebar-panel')) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a') {
         const cameraIds = workspaceTilesRef.current
-          .filter((tile) => tile.type !== 'slot')
           .map((tile) => tile.instanceId);
         if (cameraIds.length === 0) return;
         event.preventDefault();
@@ -1989,6 +1866,25 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [removeSelectedTiles, selectedTileIds, workspaceStarted]);
+
+  // Display menu: a click elsewhere or Esc closes it
+  useEffect(() => {
+    if (!displayMenuOpen) return undefined;
+    const handlePointerDown = (event) => {
+      if (!event.target?.closest?.('.live-display-menu-wrap')) setDisplayMenuOpen(false);
+    };
+    const handleKeyDown = (event) => {
+      if (event.key !== 'Escape') return;
+      event.stopImmediatePropagation();
+      setDisplayMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [displayMenuOpen]);
 
   // Close the camera (or tab) menu on any click elsewhere, scroll or window resize
   useEffect(() => {
@@ -2010,238 +1906,249 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     };
   }, [tileContextMenu, tabContextMenu]);
 
-  const getWorkspaceCellSize = useCallback(() => {
-    const grid = workspaceGridRef.current;
-    if (!grid) return { width: 1, height: 1 };
-
-    const rect = getGridContentRect(grid, sceneZoomRef.current.scale);
-    const styles = window.getComputedStyle(grid);
-    const gap = Number.parseFloat(styles.columnGap || styles.gap || '0') || 0;
-    const safeCols = Math.max(1, workspaceGridCols);
-    const safeRows = Math.max(1, workspaceGridRows);
-    return {
-      width: Math.max(1, (rect.width - (gap * (safeCols - 1))) / safeCols + gap),
-      height: Math.max(1, (rect.height - (gap * (safeRows - 1))) / safeRows + gap),
-    };
-  }, [workspaceGridCols, workspaceGridRows]);
-
-  const handleWorkspacePointerMove = useCallback((event) => {
-    const state = workspacePointerRef.current;
-    if (!state) return;
-
-    event.preventDefault();
-    if (Math.abs(event.clientX - state.startX) + Math.abs(event.clientY - state.startY) > 4) {
-      lastPointerDraggedRef.current = true;
-    }
-    const zoom = sceneZoomRef.current.scale || 1;
-    const dx = (event.clientX - state.startX) / zoom;
-    const dy = (event.clientY - state.startY) / zoom;
-    const start = state.startTile;
-    const element = state.element;
-    const tiles = workspaceTilesRef.current;
-    let target;
-
-    if (state.mode === 'move') {
-      // The tile follows the pointer; over another camera it swaps (Nx Witness style)
-      element.style.transform = `translate(${dx}px, ${dy}px)`;
-      const pointerCell = {
-        x: Math.floor((event.clientX - state.contentLeft) / (state.cellW * state.zoom)),
-        y: Math.floor((event.clientY - state.contentTop) / (state.cellH * state.zoom)),
-      };
-      const overTile = findTileAtPoint(tiles, pointerCell, state.instanceId);
-      const dropTarget = overTile && overTile.type !== 'slot' ? overTile : null;
-      const dropTargetId = dropTarget?.instanceId || '';
-      if (dropTargetId !== state.dropTargetId) {
-        state.dropTargetId = dropTargetId;
-        setTileDropTargetId(dropTargetId);
-      }
-      target = dropTarget
-        ? { x: dropTarget.x, y: dropTarget.y, w: dropTarget.w, h: dropTarget.h, valid: true }
-        : {
-          // Free cells anywhere on the grid, also outside the current scene
-          x: start.x + Math.round(dx / state.cellW),
-          y: start.y + Math.round(dy / state.cellH),
-          w: start.w,
-          h: start.h,
-        };
-    } else {
-      // Corner resize keeps the camera's shape: the frame follows the pointer
-      // proportionally, then snaps to whole multiples of the camera's cell span
-      const growsLeft = state.edges.includes('w');
-      const growsUp = state.edges.includes('n');
-      const scaleX = (state.startWidth + (growsLeft ? -dx : dx)) / state.startWidth;
-      const scaleY = (state.startHeight + (growsUp ? -dy : dy)) / state.startHeight;
-      // Follow the direction dragged most, so dragging straight down or sideways also resizes
-      const scale = Math.max(0.3, Math.abs(scaleX - 1) >= Math.abs(scaleY - 1) ? scaleX : scaleY);
-      const width = state.startWidth * scale;
-      const height = state.startHeight * scale;
-      element.style.width = `${width}px`;
-      element.style.height = `${height}px`;
-      element.style.justifySelf = 'start';
-      element.style.alignSelf = 'start';
-      element.style.transform = `translate(${growsLeft ? state.startWidth - width : 0}px, ${growsUp ? state.startHeight - height : 0}px)`;
-      const base = state.baseSpan;
-      const steps = Math.max(1, Math.min(
-        Math.floor(SCENE_MAX_SIDE / Math.max(base.w, base.h)),
-        Math.round(Math.max((width + state.tileGap) / state.cellW / base.w, (height + state.tileGap) / state.cellH / base.h))
-      ));
-      // Only free cells (Nx Witness): grow as far as free cells allow, never over another camera
-      const rectFor = (count) => {
-        const w = base.w * count;
-        const h = base.h * count;
-        return {
-          x: growsLeft ? start.x + start.w - w : start.x,
-          y: growsUp ? start.y + start.h - h : start.y,
-          w,
-          h,
-        };
-      };
-      let fitted = steps;
-      while (fitted > 1 && !placeTileOnFreeCells(tiles, state.instanceId, rectFor(fitted))) fitted -= 1;
-      target = rectFor(fitted);
-      target.valid = Boolean(placeTileOnFreeCells(tiles, state.instanceId, target));
-      // Asked for more than fits: other cameras are in the way
-      target.blocked = fitted < steps;
-    }
-
-    if (target.valid === undefined) {
-      const rect = { x: target.x, y: target.y, w: target.w, h: target.h };
-      // Moving: only free cells (green); cells used by another camera are red
-      target.valid = Boolean(placeTileOnFreeCells(tiles, state.instanceId, rect));
-    }
-    const previous = state.target;
-    if (!previous || previous.x !== target.x || previous.y !== target.y || previous.w !== target.w ||
-        previous.h !== target.h || previous.valid !== target.valid || previous.blocked !== target.blocked) {
-      state.target = target;
-      setSnapPreview(target);
-    }
-  }, [getWorkspaceGridPoint]);
-
-  const finishWorkspacePointer = useCallback(() => {
-    const state = workspacePointerRef.current;
-    if (state) {
-      // Start the glide from where the tile is now (following the pointer)
-      captureTileRects();
-      const element = state.element;
-      if (element) {
-        element.style.transform = '';
-        element.style.width = '';
-        element.style.height = '';
-        element.style.justifySelf = '';
-        element.style.alignSelf = '';
-      }
-      const target = state.target;
-      if (state.mode === 'move' && state.dropTargetId) {
-        const { instanceId, dropTargetId } = state;
-        setWorkspaceTiles((previousTiles) => normalizeSceneOrigin(swapTilePlaces(previousTiles, instanceId, dropTargetId)));
-      } else if (target?.valid) {
-        setWorkspaceAutoGrid(false);
-        setWorkspaceTiles((previousTiles) => placeTileOnFreeCells(
-          previousTiles,
-          state.instanceId,
-          { x: target.x, y: target.y, w: target.w, h: target.h }
-        ) || [...previousTiles]);
-      } else {
-        // Nowhere valid to go: glide back (re-render so the animation runs)
-        setWorkspaceTiles((previousTiles) => [...previousTiles]);
-      }
-    }
-    setMovingTileId('');
-    setResizingTileId('');
-    setTileDropTargetId('');
-    setSnapPreview(null);
-    setGridOverlay(null);
-    document.body.classList.remove('is-scene-resizing-nwse', 'is-scene-resizing-nesw');
-    workspacePointerRef.current = null;
-    // Zoomed out to drop a camera next to the layout: back to fit now
-    if (sceneZoomRef.current.scale < 1) window.setTimeout(springBackToFit, 120);
-    window.removeEventListener('pointermove', handleWorkspacePointerMove);
-    window.removeEventListener('pointerup', finishWorkspacePointer);
-    window.removeEventListener('pointercancel', finishWorkspacePointer);
-  }, [captureTileRects, handleWorkspacePointerMove]);
-
+  // Move a camera, or resize it from a corner. The others show where they would
+  // go while dragging; nothing is changed until the camera is let go.
   const startWorkspacePointer = useCallback((event, tile, mode = 'move', edges = '') => {
     lastPointerDraggedRef.current = false;
     // Only the main button moves or resizes; right-click opens the camera menu
     if (event.button !== undefined && event.button !== 0) return;
     // Shift + drag over a camera draws a selection box instead of moving it
     if (mode === 'move' && event.shiftKey) return;
-    if (!workspaceStarted || !tile) return;
+    if (!workspaceStarted || !tile || workspacePointerRef.current) return;
     if (workspaceLocked) return;
     if (isMobileViewport) return;
 
-    const target = event.target;
     if (
       mode === 'move' &&
-      target?.closest?.('button, input, select, textarea, a, .stream-controls, .live-workspace-tile-close, .live-workspace-resize-handle')
+      event.target?.closest?.('button, input, select, textarea, a, .stream-controls, .live-workspace-tile-close, .live-workspace-resize-handle')
     ) {
       return;
     }
 
+    const grid = workspaceGridRef.current;
+    const viewport = sceneViewportRef.current;
+    const element = event.currentTarget.closest?.('.live-workspace-tile') || event.currentTarget;
+    if (!grid || !viewport) return;
+
     event.preventDefault();
     event.stopPropagation();
-    // Zoomed out to reach free cells: stay zoomed out until the camera is dropped
     window.clearTimeout(fitBackTimerRef.current);
-    if (mode === 'resize') {
-      setWorkspaceAutoGrid(false);
-    }
-    if (mode === 'move') {
-      setMovingTileId(tile.instanceId);
-    } else {
-      setResizingTileId(tile.instanceId);
-    }
-    const element = event.currentTarget.closest?.('.live-workspace-tile') || event.currentTarget;
-    const grid = workspaceGridRef.current;
-    const styles = grid ? window.getComputedStyle(grid) : null;
-    const contentWidth = grid ? grid.clientWidth - (Number.parseFloat(styles.paddingLeft) || 0) - (Number.parseFloat(styles.paddingRight) || 0) : 1;
-    const contentHeight = grid ? grid.clientHeight - (Number.parseFloat(styles.paddingTop) || 0) - (Number.parseFloat(styles.paddingBottom) || 0) : 1;
-    // Grid lines across the whole view while editing, aligned with the cells
-    const zoom = sceneZoomRef.current.scale || 1;
-    const contentRect = grid ? getGridContentRect(grid, zoom) : { left: 0, top: 0 };
-    const viewportRect = sceneViewportRef.current?.getBoundingClientRect() || { left: 0, top: 0 };
-    const cellWidthPx = Math.max(1, contentWidth / Math.max(1, gridDimsRef.current.cols));
-    const cellHeightPx = Math.max(1, contentHeight / Math.max(1, gridDimsRef.current.rows));
-    setGridOverlay({
-      left: contentRect.left - viewportRect.left,
-      top: contentRect.top - viewportRect.top,
-      cellW: cellWidthPx * zoom,
-      cellH: cellHeightPx * zoom,
-    });
-    if (mode === 'resize') {
-      document.body.classList.add(edges === 'ne' || edges === 'sw' ? 'is-scene-resizing-nesw' : 'is-scene-resizing-nwse');
-    }
+
+    const { instanceId } = tile;
+    const tiles = workspaceTilesRef.current;
+    const area = sceneArea(tiles);
+    const resizing = mode === 'resize';
     // Smallest span with the camera's shape (e.g. 1x1 for 16:9 in 16:9 cells, 1x3 for portrait)
     const tileAspect = tile.cameraId ? getCameraAspectRef.current(tile.cameraId) : null;
-    const baseSpan = tileAspect ? spanForAspect(tileAspect, sceneContext.cellAspect) : { w: 1, h: 1 };
-    workspacePointerRef.current = {
-      mode,
-      edges,
-      dropTargetId: '',
-      element,
-      baseSpan,
-      // Top-left of cell (0, 0) on screen, to find the cell under the pointer anywhere
-      contentLeft: contentRect.left,
-      contentTop: contentRect.top,
-      zoom,
-      // Cell size and tile size in layout pixels (before zoom)
-      cellW: Math.max(1, contentWidth / Math.max(1, gridDimsRef.current.cols)),
-      cellH: Math.max(1, contentHeight / Math.max(1, gridDimsRef.current.rows)),
-      tileGap: Number.parseFloat(styles?.getPropertyValue('--tile-gap-px')) || 0,
-      startWidth: element.offsetWidth,
-      startHeight: element.offsetHeight,
-      target: null,
-      instanceId: tile.instanceId,
-      startTile: { ...tile },
-      startX: event.clientX,
-      startY: event.clientY,
+    const base = tileAspect ? spanForAspect(tileAspect, sceneContext.cellAspect) : { w: 1, h: 1 };
+    const growsLeft = edges.includes('w');
+    const growsUp = edges.includes('n');
+    const tileGap = Number.parseFloat(window.getComputedStyle(grid).getPropertyValue('--tile-gap-px')) || 0;
+
+    let pointer = { x: event.clientX, y: event.clientY };
+    let isDragging = false;
+    let plan = tiles;          // where everything goes if let go now
+    let shown = { tiles, area }; // what is on screen
+    let openedSide = '';       // extra row or column opened by holding at an edge
+    let pushedBigger = null;   // resize: pointer position when it was held at an edge
+    let waitingFor = null;     // edge change that happens if the pointer stays
+    let holdTimer = null;
+    let previewTimer = null;
+
+    // Cells on screen, in window pixels, as last drawn
+    const measure = () => {
+      const rect = getGridContentRect(grid, sceneZoomRef.current.scale);
+      return {
+        left: rect.left,
+        top: rect.top,
+        cellW: rect.width / Math.max(1, shown.area.x1 - shown.area.x0),
+        cellH: rect.height / Math.max(1, shown.area.y1 - shown.area.y0),
+      };
     };
-    window.addEventListener('pointermove', handleWorkspacePointerMove);
-    window.addEventListener('pointerup', finishWorkspacePointer);
-    window.addEventListener('pointercancel', finishWorkspacePointer);
-  }, [finishWorkspacePointer, handleWorkspacePointerMove, isMobileViewport, workspaceLocked, workspaceStarted]);
+    let cells = measure();
+    const startCells = cells;
+    const startPointer = pointer;
+    const grab = {
+      x: (pointer.x - cells.left - tile.x * cells.cellW) / (tile.w * cells.cellW),
+      y: (pointer.y - cells.top - tile.y * cells.cellH) / (tile.h * cells.cellH),
+    };
+    const pointerCell = () => ({
+      x: shown.area.x0 + (pointer.x - cells.left) / cells.cellW,
+      y: shown.area.y0 + (pointer.y - cells.top) / cells.cellH,
+    });
+
+    // The dragged camera itself stays with the pointer
+    const followPointer = () => {
+      const zoom = sceneZoomRef.current.scale || 1;
+      const place = shown.tiles.find((item) => item.instanceId === instanceId) || tile;
+      const at = pointerCell();
+      let x = at.x - grab.x * tile.w;
+      let y = at.y - grab.y * tile.h;
+      if (resizing) {
+        const fixedX = growsLeft ? tile.x + tile.w : tile.x;
+        const fixedY = growsUp ? tile.y + tile.h : tile.y;
+        const size = Math.max(0.3, Math.abs(at.x - fixedX) / tile.w, Math.abs(at.y - fixedY) / tile.h);
+        x = growsLeft ? fixedX - size * tile.w : fixedX;
+        y = growsUp ? fixedY - size * tile.h : fixedY;
+        element.style.width = `${Math.max(1, (size * tile.w * cells.cellW) / zoom - tileGap)}px`;
+        element.style.height = `${Math.max(1, (size * tile.h * cells.cellH) / zoom - tileGap)}px`;
+        element.style.justifySelf = 'start';
+        element.style.alignSelf = 'start';
+      }
+      element.style.transform = `translate(${((x - place.x) * cells.cellW) / zoom}px, ${((y - place.y) * cells.cellH) / zoom}px)`;
+    };
+
+    const show = (nextTiles) => {
+      const nextArea = areaToShow(areaWithSide(area, openedSide), nextTiles);
+      captureTileRects();
+      // Taken over once drawn (see onDrawn), so the camera does not jump in between
+      setDragScene({ tiles: nextTiles, area: nextArea });
+    };
+
+    const updatePlan = () => {
+      let next;
+      if (resizing) {
+        const across = ((growsLeft ? -1 : 1) * (pointer.x - startPointer.x)) / (startCells.cellW * base.w);
+        const down = ((growsUp ? -1 : 1) * (pointer.y - startPointer.y)) / (startCells.cellH * base.h);
+        // Follow the direction dragged most, so dragging straight down or sideways also resizes
+        const current = stepsOf(tile, base);
+        const steps = Math.round(current + (Math.abs(across) >= Math.abs(down) ? across : down));
+        next = planResize(tiles, instanceId, base, edges, pushedBigger ? Math.max(steps, current + 1) : steps, area, sceneContext);
+      } else {
+        next = planMove(tiles, instanceId, pointerCell(), grab, areaWithSide(area, openedSide));
+      }
+      const key = (list) => list.map((item) => [item.instanceId, item.x, item.y, item.w, item.h].join()).join(' ');
+      if (key(next) === key(plan)) return;
+      plan = next;
+      window.clearTimeout(previewTimer);
+      previewTimer = window.setTimeout(() => show(plan), PREVIEW_PAUSE_MS);
+    };
+
+    // Holding at an edge opens a row or column there; going back closes it
+    const watchEdges = () => {
+      const view = viewport.getBoundingClientRect();
+      const inView = { x: pointer.x - view.left, y: pointer.y - view.top };
+      const left = cells.left - view.left + (area.x0 - shown.area.x0) * cells.cellW;
+      const top = cells.top - view.top + (area.y0 - shown.area.y0) * cells.cellH;
+      const side = pushedSide(inView, view, {
+        left,
+        top,
+        right: left + (area.x1 - area.x0) * cells.cellW,
+        bottom: top + (area.y1 - area.y0) * cells.cellH,
+      }, resizing ? { edges, tile, area } : null);
+
+      let wanted;
+      let current;
+      if (resizing) {
+        const stayed = pushedBigger && Math.abs(pointer.x - pushedBigger.x) + Math.abs(pointer.y - pushedBigger.y) < 24;
+        wanted = side || stayed ? 'bigger' : '';
+        current = pushedBigger ? 'bigger' : '';
+      } else {
+        wanted = side;
+        if (openedSide) wanted = isOnOpenedSide(pointerCell(), area, openedSide) ? openedSide : '';
+        current = openedSide;
+      }
+      if (wanted === current) {
+        window.clearTimeout(holdTimer);
+        waitingFor = null;
+        setPushedEdge('');
+        return;
+      }
+      if (waitingFor === wanted) return;
+      window.clearTimeout(holdTimer);
+      waitingFor = wanted;
+      setPushedEdge(wanted ? side : '');
+      holdTimer = window.setTimeout(() => {
+        waitingFor = null;
+        setPushedEdge('');
+        if (resizing) {
+          pushedBigger = wanted ? pointer : null;
+          updatePlan();
+        } else {
+          openedSide = wanted;
+          // The plan follows once the new cells are on screen
+          show(shown.tiles);
+        }
+      }, EDGE_HOLD_MS);
+    };
+
+    const onMove = (moveEvent) => {
+      moveEvent.preventDefault();
+      pointer = { x: moveEvent.clientX, y: moveEvent.clientY };
+      if (!isDragging) {
+        if (Math.abs(pointer.x - startPointer.x) + Math.abs(pointer.y - startPointer.y) <= 4) return;
+        isDragging = true;
+        lastPointerDraggedRef.current = true;
+        if (resizing) {
+          setResizingTileId(instanceId);
+          document.body.classList.add(edges === 'ne' || edges === 'sw' ? 'is-scene-resizing-nesw' : 'is-scene-resizing-nwse');
+        } else {
+          setMovingTileId(instanceId);
+        }
+        setDragScene(shown);
+      }
+      followPointer();
+      updatePlan();
+      watchEdges();
+    };
+
+    const end = (keep) => {
+      window.clearTimeout(holdTimer);
+      window.clearTimeout(previewTimer);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.body.classList.remove('is-scene-resizing-nwse', 'is-scene-resizing-nesw');
+      workspacePointerRef.current = null;
+      if (isDragging) {
+        // Start the glide from where the tiles are now
+        captureTileRects();
+        ['transform', 'width', 'height', 'justifySelf', 'alignSelf'].forEach((name) => { element.style[name] = ''; });
+        setMovingTileId('');
+        setResizingTileId('');
+        setPushedEdge('');
+        setDragScene(null);
+        if (keep && plan !== tiles) {
+          // Swapping keeps an automatic layout; other changes make it the user's own
+          const isSwap = plan.every((item) => tiles.some((old) => old.x === item.x && old.y === item.y && old.w === item.w && old.h === item.h));
+          if (!isSwap) setWorkspaceAutoGrid(false);
+          const finished = plan;
+          setWorkspaceTiles((previousTiles) => applyScenePlan(previousTiles, finished));
+        }
+      }
+      // Zoomed out: back to fit now
+      if (sceneZoomRef.current.scale < 1) window.setTimeout(springBackToFit, 120);
+    };
+    const onUp = () => end(true);
+    const onCancel = () => end(false);
+    const onKeyDown = (keyEvent) => {
+      if (keyEvent.key !== 'Escape' || !isDragging) return;
+      // Only cancels the drag: does not also clear the selection or leave full screen
+      keyEvent.preventDefault();
+      keyEvent.stopImmediatePropagation();
+      end(false);
+    };
+
+    workspacePointerRef.current = {
+      instanceId,
+      cancel: onCancel,
+      onDrawn: (scene) => {
+        shown = scene;
+        cells = measure();
+        followPointer();
+        updatePlan();
+        watchEdges();
+      },
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onKeyDown, true);
+  }, [captureTileRects, isMobileViewport, workspaceLocked, workspaceStarted]);
 
   useEffect(() => () => {
-    finishWorkspacePointer();
+    workspacePointerRef.current?.cancel();
     removeTimeoutsRef.current.forEach((timeoutId) => window.clearTimeout(timeoutId));
     removeTimeoutsRef.current.clear();
     if (saveLayoutTimeoutRef.current) {
@@ -2280,7 +2187,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   useEffect(() => {
     const handleSelect = (event) => {
       const names = new Set(event.detail?.cameraNames || []);
-      const cameraTiles = workspaceTilesRef.current.filter((tile) => tile.type !== 'slot' && tile.cameraId);
+      const cameraTiles = workspaceTilesRef.current.filter((tile) => tile.cameraId);
       const selected = new Set(cameraTiles
         .filter((tile) => selectedTileIdsRef.current.includes(tile.instanceId))
         .map((tile) => tile.cameraId));
@@ -2328,7 +2235,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     .map((tab) => tab.layoutId);
   const unsavedLayoutKey = unsavedLayoutIds.join('\n');
   useEffect(() => {
-    const tiles = workspaceTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId);
+    const tiles = workspaceTiles.filter((tile) => tile.cameraId);
     window.dispatchEvent(new CustomEvent('oneberry:live-cameras', {
       detail: {
         cameraNames: tiles.map((tile) => tile.cameraId),
@@ -2344,8 +2251,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   useEffect(() => {
     const handleShowLayout = (event) => {
       const layoutId = String(event.detail?.layoutId || '').trim();
-      setLayoutPresetMenuOpen(false);
-      setWorkspaceMenuOpen(false);
+      setDisplayMenuOpen(false);
       if (layoutId) openLayoutInTab(layoutId, Boolean(event.detail?.keep));
     };
 
@@ -2372,7 +2278,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     if (!name) return null;
 
     const tiles = serializeWorkspaceTilesForSave(workspaceTiles);
-    const slots = serializeWorkspaceSlotsForSave(workspaceTiles);
     const nextLayout = {
       id: createLiveLayoutId(),
       name,
@@ -2380,7 +2285,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       cellAspect: layoutCellAspect,
       cellSpacing: layoutCellSpacing,
       tiles,
-      slots,
       cameras: tiles.map((tile) => tile.camera),
     };
     const previousLayouts = liveLayouts;
@@ -2404,17 +2308,16 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
   // Disabled cameras are not shown, but saving must not take them out of the
   // layout: they keep their place, or get the next free one
-  const withHiddenCameras = (tiles, slots, layout) => {
+  const withHiddenCameras = (tiles, layout) => {
     const hidden = layout.tiles.filter((tile) => (
       !streamByName.has(tile.camera) &&
       (streamsData || []).some((stream) => stream.name === tile.camera && !stream.is_deleted)
     ));
     return hidden.reduce((placed, tile) => {
-      const taken = [...placed, ...slots];
       const { w, h } = layout.units === 'cells' ? tile : { w: 1, h: 1 };
-      const spot = layout.units === 'cells' && isAreaFree(taken, tile.x, tile.y, w, h)
+      const spot = layout.units === 'cells' && isAreaFree(placed, tile.x, tile.y, w, h)
         ? { x: tile.x, y: tile.y }
-        : findSequentialSpot(taken, w, h);
+        : findSequentialSpot(placed, w, h);
       return [...placed, { ...tile, ...spot, w, h }];
     }, tiles);
   };
@@ -2440,8 +2343,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       return false;
     }
 
-    const slots = serializeWorkspaceSlotsForSave(workspaceTiles);
-    const tiles = withHiddenCameras(serializeWorkspaceTilesForSave(workspaceTiles), slots, activeLayout);
+    const tiles = withHiddenCameras(serializeWorkspaceTilesForSave(workspaceTiles), activeLayout);
     const previousLayouts = liveLayouts;
     const nextLayouts = {
       layouts: liveLayouts.layouts.map((layout) => (
@@ -2452,7 +2354,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             cellAspect: layoutCellAspect,
             cellSpacing: layoutCellSpacing,
             tiles,
-            slots,
+            slots: [],
             cameras: tiles.map((tile) => tile.camera),
           }
           : layout
@@ -2465,7 +2367,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   }, [activeLayout, activeLayoutId, layoutCellAspect, layoutCellSpacing, liveLayouts, saveCurrentWorkspaceAsLayout, saveLiveLayouts, streamByName, streamsData, workspaceTiles]);
 
   saveActiveTabRef.current = () => {
-    if (layoutNameRequest || closeTabPrompt || layoutToDelete) return;
+    if (layoutNameRequest || closeTabPrompt) return;
     if (workspaceLocked) {
       if (activeLayoutId) showLockedLayoutMessage();
       return;
@@ -2473,45 +2375,14 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     saveCurrentWorkspaceLayout();
   };
 
-  const renameCurrentWorkspaceLayout = () => {
-    if (!activeLayoutId || !activeLayout) return;
-    const { id, name } = activeLayout;
-    setLayoutNameRequest({
-      title: 'Rename layout',
-      confirmLabel: 'Rename',
-      name,
-      run: (newName) => (newName === name ? null : layoutActionsRef.current.rename(id, newName)),
-      done: () => {},
-    });
-  };
-
-  layoutActionsRef.current = {
-    saveAs: saveCurrentWorkspaceAsLayout,
-    rename: (layoutId, name) => saveLiveLayouts({
-      layouts: liveLayouts.layouts.map((layout) => (layout.id === layoutId ? { ...layout, name } : layout)),
-    }, liveLayouts),
-  };
-
-  const deleteLayout = async (layoutId) => {
-    setLayoutToDelete(null);
-    const tab = tabStateRef.current.layoutTabs.find((candidate) => candidate.layoutId === layoutId);
+  // Change settings of a saved layout (lock, sharing, background) and save
+  const updateLayout = useCallback(async (layoutId, changes, message) => {
+    const layout = liveLayouts.layouts.find((candidate) => candidate.id === layoutId);
+    if (!layout || layout.sharedWithMe) return false;
     try {
       await saveLiveLayouts({
-        layouts: liveLayouts.layouts.filter((layout) => layout.id !== layoutId),
-      }, liveLayouts);
-    } catch {
-      return; // The reason is already shown in a message
-    }
-    if (tab) closeLayoutTab(tab.key, { force: true });
-  };
-
-  // Change settings of the open saved layout (lock, sharing, background) and save
-  const updateActiveLayout = useCallback(async (changes, message) => {
-    if (!activeLayoutId || !activeLayout || activeLayout.sharedWithMe) return false;
-    try {
-      await saveLiveLayouts({
-        layouts: liveLayouts.layouts.map((layout) => (
-          layout.id === activeLayoutId ? { ...layout, ...changes } : layout
+        layouts: liveLayouts.layouts.map((candidate) => (
+          candidate.id === layoutId ? { ...candidate, ...changes } : candidate
         )),
       }, liveLayouts);
       if (message) showStatusMessage(message);
@@ -2519,37 +2390,78 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     } catch {
       return false;
     }
-  }, [activeLayout, activeLayoutId, liveLayouts, saveLiveLayouts]);
+  }, [liveLayouts, saveLiveLayouts]);
 
-  const toggleActiveLayoutLock = useCallback(async () => {
-    if (!activeLayout) return;
-    const locked = !activeLayout.locked;
-    if (locked) {
-      // Save pending edits first, then lock what is on screen
-      if (tabStateRef.current.isDraft) await saveCurrentWorkspaceLayout();
+  const toggleLayoutLock = async (layout) => {
+    if (!layout.locked && unsavedLayoutIds.includes(layout.id)) {
+      showStatusMessage(`"${layout.name}" has unsaved changes. Save or discard them, then lock it.`, 'error', 5000);
+      return;
     }
-    await updateActiveLayout({ locked }, locked ? 'Layout locked. Unlock it to make changes.' : 'Layout unlocked');
-  }, [activeLayout, saveCurrentWorkspaceLayout, updateActiveLayout]);
+    const locked = !layout.locked;
+    await updateLayout(layout.id, { locked }, locked ? `"${layout.name}" locked. Unlock it to make changes.` : `"${layout.name}" unlocked`);
+  };
 
-  const openShareDialog = useCallback(async () => {
+  // A copy of a layout as it was saved; the one on screen is copied as it is shown
+  const copyLayout = (layout) => {
+    const name = `${layout.name} copy`;
+    if (layout.id === activeLayoutId) {
+      askForLayoutCopy(name);
+      return;
+    }
+    setLayoutNameRequest({
+      title: 'Save a copy',
+      confirmLabel: 'Save',
+      name,
+      run: async (newName) => {
+        const { units, cellAspect, cellSpacing, tiles, slots, cameras } = layout;
+        const copy = { id: createLiveLayoutId(), name: newName, units, cellAspect, cellSpacing, tiles, slots, cameras };
+        await saveLiveLayouts({ layouts: [...liveLayouts.layouts, copy] }, liveLayouts);
+        showStatusMessage(`Layout "${newName}" saved`);
+        return copy;
+      },
+      done: () => {},
+    });
+  };
+
+  const openShareDialog = async (layout) => {
     try {
       const data = await fetchJSON('/api/auth/users', { headers: getAuthHeaders(), timeout: 10000, retries: 1 });
-      const ownerId = Number(activeLayout?.userId);
+      const ownerId = Number(layout.userId);
       setShareUsers((data?.users || []).filter((user) => user.is_active !== false && Number(user.id) !== ownerId));
-      setShareSelection(Array.isArray(activeLayout?.sharedWith) ? activeLayout.sharedWith : []);
-      setShareDialogOpen(true);
+      setShareSelection(Array.isArray(layout.sharedWith) ? layout.sharedWith : []);
+      setLayoutToShare({ id: layout.id, name: layout.name });
     } catch (error) {
       showStatusMessage(error.message || 'Could not load users', 'error', 6000);
     }
-  }, [activeLayout]);
+  };
+
+  // Lock, share and copy are chosen in the layout list (sidebar)
+  layoutActionsRef.current = {
+    saveAs: saveCurrentWorkspaceAsLayout,
+    lock: toggleLayoutLock,
+    share: openShareDialog,
+    copy: copyLayout,
+  };
+  const liveLayoutsRef = useRef(liveLayouts);
+  liveLayoutsRef.current = liveLayouts;
+  useEffect(() => {
+    const handleLayoutAction = (event) => {
+      const { action, layoutId } = event.detail || {};
+      const layout = liveLayoutsRef.current.layouts.find((candidate) => candidate.id === layoutId);
+      if (layout && ['lock', 'share', 'copy'].includes(action)) layoutActionsRef.current[action](layout);
+    };
+    window.addEventListener('oneberry:layout-action', handleLayoutAction);
+    return () => window.removeEventListener('oneberry:layout-action', handleLayoutAction);
+  }, []);
 
   const saveShareSelection = useCallback(async () => {
-    const ok = await updateActiveLayout(
+    const ok = await updateLayout(
+      layoutToShare.id,
       { sharedWith: shareSelection },
       shareSelection.length > 0 ? `Layout shared with ${shareSelection.length} user${shareSelection.length === 1 ? '' : 's'}` : 'Layout is no longer shared'
     );
-    if (ok) setShareDialogOpen(false);
-  }, [shareSelection, updateActiveLayout]);
+    if (ok) setLayoutToShare(null);
+  }, [layoutToShare, shareSelection, updateLayout]);
 
   // Background picture (map or floor plan): shrunk in the browser to fit the 1 MB upload limit
   const uploadLayoutBackground = useCallback(async (file) => {
@@ -2789,7 +2701,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Hidden cameras of the tabs kept alive (rendered with the visible ones)
   const keptAliveTileEntries = useMemo(() => keptAliveTabs.flatMap((entry) => (
     entry.view.tiles
-      .filter((tile) => tile.type !== 'slot' && tile.cameraId)
+      .filter((tile) => tile.cameraId)
       .map((tile) => ({ ...tile, keptAliveTabKey: entry.tabKey, keptAliveOnlyItem: entry.cameraCount === 1 }))
   )), [keptAliveTabs]);
 
@@ -2804,7 +2716,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Cell shape: chosen for the layout, or (auto) the shape of the first camera's picture
   const firstCameraName = isWorkspaceMode
     ? [...workspaceTiles]
-      .filter((tile) => tile.type !== 'slot' && tile.cameraId)
+      .filter((tile) => tile.cameraId)
       .sort((a, b) => (a.y - b.y) || (a.x - b.x))[0]?.cameraId
     : streamsToShow[0]?.name;
   const firstCameraStream = firstCameraName ? streamByName.get(firstCameraName) : null;
@@ -2818,6 +2730,19 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     ? { cols: workspaceGridCols, rows: workspaceGridRows }
     : { cols, rows };
 
+  // Grid cells of a tile on screen: during a drag, where it would go
+  const dragPlaces = dragScene ? new Map(dragScene.tiles.map((tile) => [tile.instanceId, tile])) : null;
+  const shownCells = (tile) => {
+    const { x, y, w, h } = dragPlaces?.get(tile.instanceId) || tile;
+    const column = x - shownArea.x0;
+    const row = y - shownArea.y0;
+    return {
+      gridColumn: `${Math.min(workspaceGridCols, column + 1)} / span ${Math.max(1, Math.min(workspaceGridCols - column, w || DEFAULT_WORKSPACE_TILE_W))}`,
+      gridRow: `${Math.min(workspaceGridRows, row + 1)} / span ${Math.max(1, Math.min(workspaceGridRows - row, h || DEFAULT_WORKSPACE_TILE_H))}`,
+    };
+  };
+  const dragTarget = dragPlaces?.get(movingTileId || resizingTileId) || null;
+
   // Shape of each camera's picture: forced in its settings, else what it sends
   const getCameraAspect = (cameraName) => {
     const stream = streamByName.get(cameraName);
@@ -2829,7 +2754,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // Cells a new camera takes; the first camera on an "auto" layout sets the cell shape
   cameraSpanRef.current = (cameraName, existingTiles) => {
     const cameraTiles = (existingTiles || [])
-      .filter((tile) => tile.type !== 'slot' && tile.cameraId)
+      .filter((tile) => tile.cameraId)
       .sort((a, b) => (a.y - b.y) || (a.x - b.x));
     if (cameraTiles.length === 0 && layoutCellAspect === 'auto') return { w: 1, h: 1 };
     // Auto cells take the shape of the layout's first camera
@@ -2889,6 +2814,8 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     const handleWheel = (event) => {
       if (event.deltaY === 0) return;
       event.preventDefault();
+      // The grid stays still while a camera is moved or resized
+      if (workspacePointerRef.current) return;
       if (event.ctrlKey || event.metaKey) {
         // Ctrl + wheel: more or less space between cameras (Nx Witness cell spacing)
         if (workspaceLockedRef.current) return;
@@ -2904,10 +2831,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       const pointerY = event.clientY - rect.top;
       // Past "fit" the view resists and springs back once the wheel stops
       window.clearTimeout(fitBackTimerRef.current);
-      fitBackTimerRef.current = window.setTimeout(() => {
-        // While a camera is moved or resized it springs back on release
-        if (!workspacePointerRef.current) springBackToFit();
-      }, SCENE_FIT_BACK_DELAY_MS);
+      fitBackTimerRef.current = window.setTimeout(springBackToFit, SCENE_FIT_BACK_DELAY_MS);
       setSceneZoom((previous) => {
         const zoomingOut = event.deltaY > 0;
         const factor = !zoomingOut ? 1.15 : (previous.scale <= 1 ? 1 / 1.06 : 1 / 1.15);
@@ -2937,6 +2861,11 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     setSceneZoom({ scale: 1, x: 0, y: 0 });
   }, [activeLayoutId]);
 
+  // A dragged camera's preview is on screen: measure it, before the glide starts
+  useLayoutEffect(() => {
+    if (dragScene) workspacePointerRef.current?.onDrawn(dragScene);
+  }, [dragScene]);
+
   // Glide tiles from where they were to their new cells (FLIP)
   useLayoutEffect(() => {
     const from = flipFromRef.current;
@@ -2947,7 +2876,14 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
     const easing = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
     // New cameras fade in one after another, in the order they were added
     let entering = 0;
-    grid.querySelectorAll('[data-tile-id]').forEach((element) => {
+    const elements = [...grid.querySelectorAll('[data-tile-id]')]
+      // A dragged camera follows the pointer
+      .filter((element) => element.dataset.tileId !== workspacePointerRef.current?.instanceId);
+    // A glide still running would be measured as the final place
+    elements.forEach((element) => element.getAnimations().forEach((animation) => {
+      if (animation.id === SCENE_GLIDE_ID) animation.cancel();
+    }));
+    elements.forEach((element) => {
       const first = from[element.dataset.tileId];
       const last = element.getBoundingClientRect();
       if (!last.width || !last.height) return;
@@ -2969,9 +2905,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       element.animate([
         { transformOrigin: '0 0', transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
         { transformOrigin: '0 0', transform: 'none' },
-      ], { duration: 260, easing });
+      ], { id: SCENE_GLIDE_ID, duration: 260, easing });
     });
-  }, [workspaceTiles, workspaceGridCols, workspaceGridRows, effectiveCellAspect, layoutCellSpacing]);
+  }, [dragScene, workspaceTiles, workspaceGridCols, workspaceGridRows, effectiveCellAspect, layoutCellSpacing]);
 
   // The unsaved workspace remembers its cell shape and spacing in this browser
   useEffect(() => {
@@ -2981,14 +2917,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
       localStorage.setItem(LIVE_CELL_SPACING_STORAGE_KEY, layoutCellSpacing);
     } catch {}
   }, [activeLayoutId, layoutCellAspect, layoutCellSpacing]);
-  const workspaceEmptySlotCount = isWorkspaceMode
-    ? workspaceTiles.filter((tile) => tile.type === 'slot').length
-    : 0;
-  const workspacePresetLabel = getWorkspacePresetLabel(workspaceTiles);
 
   // The timeline shows the selected camera, or the only one on the layout; otherwise
   // all together. The same camera is the one the user hears.
-  const cameraTiles = workspaceTiles.filter((tile) => tile.type !== 'slot' && streamByName.has(tile.cameraId));
+  const cameraTiles = workspaceTiles.filter((tile) => streamByName.has(tile.cameraId));
   const timelineTile = cameraTiles.length === 1
     ? cameraTiles[0]
     : (selectedTileIds.length === 1 && cameraTiles.find((tile) => tile.instanceId === selectedTileIds[0])) || null;
@@ -3306,9 +3238,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             </div>
             <div className="live-workspace-header-actions">
               {isSharedLayout ? (
-                <span className="live-layout-status" title="Shared with you: view only. Use Save As to make your own copy.">View only</span>
+                <span className="live-layout-status" title="Shared with you: view only. Use Save a copy in the layout list to make your own.">View only</span>
               ) : isLockedLayout ? (
-                <span className="live-layout-status" title="Unlock the layout (menu) to change it">Locked</span>
+                <span className="live-layout-status" title="Unlock it from its menu in the layout list to change it">Locked</span>
               ) : isMainView ? (viewHasCameras && (
                 <div className="live-layout-draft-actions" data-testid="main-view-actions">
                   <button type="button" className="live-layout-discard" data-testid="main-view-clear" title="Take all cameras off the main view" onClick={() => resetCurrentWorkspaceLayout()}>
@@ -3329,184 +3261,56 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                   </button>
                 </div>
               ) : null}
-              <div className="live-workspace-layout-control">
-                <span className="live-workspace-layout-label">Layout:</span>
-                <div className="live-workspace-preset-wrap">
-                  <button
-                    type="button"
-                    className="live-workspace-preset-button"
-                    onClick={() => {
-                      setWorkspaceMenuOpen(false);
-                      setLayoutPresetMenuOpen((open) => !open);
-                    }}
-                    disabled={workspaceLocked}
-                    title={workspaceLocked ? lockedReasonRef.current : 'Choose an empty grid layout'}
-                    aria-label="Choose empty grid layout"
-                    aria-expanded={layoutPresetMenuOpen}
-                  >
-                    <svg className="live-workspace-preset-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <rect x="3" y="3" width="4" height="4" rx="0.6" stroke="currentColor" strokeWidth="1.3" />
-                      <rect x="9" y="3" width="4" height="4" rx="0.6" stroke="currentColor" strokeWidth="1.3" />
-                      <rect x="3" y="9" width="4" height="4" rx="0.6" stroke="currentColor" strokeWidth="1.3" />
-                      <rect x="9" y="9" width="4" height="4" rx="0.6" stroke="currentColor" strokeWidth="1.3" />
-                    </svg>
-                    <span>{workspacePresetLabel}</span>
-                    <svg className="live-workspace-preset-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                  </button>
-                  {layoutPresetMenuOpen && (
-                    <div className="live-workspace-preset-menu" role="menu">
-                      {WORKSPACE_LAYOUT_PRESETS.map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setLayoutPresetMenuOpen(false);
-                            applyWorkspacePreset(preset);
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-              <div className="live-workspace-menu-wrap">
+              <div className="live-display-menu-wrap">
                 <button
                   type="button"
-                  className="live-workspace-menu-button"
-                  aria-label="Open workspace layout menu"
-                  aria-expanded={workspaceMenuOpen}
-                  onClick={() => {
-                    setLayoutPresetMenuOpen(false);
-                    setWorkspaceMenuOpen((open) => !open);
-                  }}
+                  className="live-display-button"
+                  data-testid="display-menu-button"
+                  aria-haspopup="dialog"
+                  aria-expanded={displayMenuOpen}
+                  disabled={workspaceLocked}
+                  title={workspaceLocked ? lockedReasonRef.current : 'Cell shape, spacing and background'}
+                  onClick={() => setDisplayMenuOpen((open) => !open)}
                 >
-                  <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                    <circle cx="8" cy="3.25" r="1.2" />
-                    <circle cx="8" cy="8" r="1.2" />
-                    <circle cx="8" cy="12.75" r="1.2" />
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden="true">
+                    <path d="M2.5 5h5M11.5 5h2M2.5 11h2M8.5 11h5" />
+                    <circle cx="9.5" cy="5" r="1.8" />
+                    <circle cx="6.5" cy="11" r="1.8" />
                   </svg>
+                  <span>Display</span>
                 </button>
-                {workspaceMenuOpen && (
-                  <div className="live-workspace-menu" role="menu">
-                    <div className="live-workspace-menu-group" role="group" aria-label="Cell shape">
-                      <span className="live-workspace-menu-label">Cell shape</span>
-                      <div className="live-workspace-menu-options">
-                        {CELL_ASPECT_OPTIONS.map((option) => (
-                          <button
-                            key={option}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={layoutCellAspect === option}
-                            data-cell-aspect={option}
-                            disabled={workspaceLocked}
-                            title={option === 'auto' ? 'Same shape as the first camera' : `${option} cells`}
-                            className={layoutCellAspect === option ? 'is-active' : ''}
-                            onClick={() => { captureTileRects(); setLayoutCellAspect(option); setWorkspaceMenuOpen(false); }}
-                          >
-                            {option === 'auto' ? 'Auto' : option}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="live-workspace-menu-group" role="group" aria-label="Cell spacing">
-                      <span className="live-workspace-menu-label">Cell spacing (Ctrl + wheel)</span>
-                      <div className="live-workspace-menu-options is-four">
-                        {CELL_SPACING_OPTIONS.map((option) => (
-                          <button
-                            key={option}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={layoutCellSpacing === option}
-                            data-cell-spacing={option}
-                            disabled={workspaceLocked}
-                            className={layoutCellSpacing === option ? 'is-active' : ''}
-                            onClick={() => { captureTileRects(); setLayoutCellSpacing(option); setWorkspaceMenuOpen(false); }}
-                          >
-                            {option.charAt(0).toUpperCase() + option.slice(1)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                    {isSharedLayout && (
-                      <div className="live-workspace-menu-note" data-testid="layout-shared-note">
-                        Shared by {activeLayout?.ownerName || 'another user'} (view only). Use Save As to make your own copy.
-                      </div>
-                    )}
-                    {activeLayoutId && !isSharedLayout && (
-                      <button type="button" role="menuitem" data-testid="layout-lock-toggle" onClick={() => { setWorkspaceMenuOpen(false); toggleActiveLayoutLock(); }}>
-                        {isLockedLayout ? 'Unlock Layout' : 'Lock Layout'}
-                      </button>
-                    )}
-                    {activeLayoutId && !isSharedLayout && isAdminUser && (
-                      <button type="button" role="menuitem" data-testid="layout-share" onClick={() => { setWorkspaceMenuOpen(false); openShareDialog(); }}>
-                        Share Layout…{activeLayout?.sharedWith?.length ? ` (${activeLayout.sharedWith.length})` : ''}
-                      </button>
-                    )}
-                    {activeLayoutId && !isSharedLayout && (
-                      <>
-                        <button type="button" role="menuitem" data-testid="layout-background-set" disabled={isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); backgroundInputRef.current?.click(); }}>
-                          {activeLayout?.background ? 'Change Background…' : 'Set Background…'}
+                {displayMenuOpen && !workspaceLocked && (
+                  // Stays open, so options can be compared on the cameras behind it
+                  <div className="live-display-menu" role="dialog" aria-label="Display" data-testid="display-menu">
+                    {renderDisplayOptions('Cell shape', CELL_ASPECT_OPTIONS.map((option) => ({
+                      label: option === 'auto' ? 'Auto' : option,
+                      title: option === 'auto' ? 'Same shape as the first camera' : `${option} cells`,
+                      isActive: layoutCellAspect === option,
+                      onSelect: () => { captureTileRects(); setLayoutCellAspect(option); },
+                    })))}
+                    {renderDisplayOptions('Spacing', CELL_SPACING_OPTIONS.map((option) => ({
+                      label: option.charAt(0).toUpperCase() + option.slice(1),
+                      title: 'Also Ctrl + mouse wheel',
+                      isActive: layoutCellSpacing === option,
+                      onSelect: () => { captureTileRects(); setLayoutCellSpacing(option); },
+                    })), 'is-four')}
+                    {activeLayoutId && activeLayout?.background && renderDisplayOptions('Background opacity', [0.3, 0.6, 1].map((opacity) => ({
+                      label: `${Math.round(opacity * 100)}%`,
+                      isActive: Math.abs((activeLayout.background.opacity || 0.6) - opacity) < 0.01,
+                      onSelect: () => updateLayout(activeLayoutId, { background: { ...activeLayout.background, opacity } }),
+                    })))}
+                    {activeLayoutId && (
+                      <div className="live-display-background">
+                        <button type="button" data-testid="layout-background-set" onClick={() => backgroundInputRef.current?.click()}>
+                          {activeLayout?.background ? 'Change background…' : 'Set background…'}
                         </button>
                         {activeLayout?.background && (
-                          <div className="live-workspace-menu-group" role="group" aria-label="Background opacity">
-                            <span className="live-workspace-menu-label">Background</span>
-                            <div className="live-workspace-menu-options">
-                              {[0.3, 0.6, 1].map((opacity) => (
-                                <button
-                                  key={opacity}
-                                  type="button"
-                                  role="menuitemradio"
-                                  data-background-opacity={opacity}
-                                  aria-checked={Math.abs((activeLayout.background.opacity || 0.6) - opacity) < 0.01}
-                                  className={Math.abs((activeLayout.background.opacity || 0.6) - opacity) < 0.01 ? 'is-active' : ''}
-                                  disabled={isLockedLayout}
-                                  onClick={() => updateActiveLayout({ background: { ...activeLayout.background, opacity } })}
-                                >
-                                  {Math.round(opacity * 100)}%
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                        {activeLayout?.background && (
-                          <button type="button" role="menuitem" data-testid="layout-background-remove" disabled={isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); removeLayoutBackground(); }}>
-                            Remove Background
+                          <button type="button" data-testid="layout-background-remove" onClick={() => removeLayoutBackground()}>
+                            Remove background
                           </button>
                         )}
-                      </>
+                      </div>
                     )}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid="layout-add-camera"
-                      disabled={workspaceLocked}
-                      onClick={() => {
-                        setWorkspaceMenuOpen(false);
-                        // The sidebar owns the camera list and shows the picker; picked
-                        // cameras come back through 'oneberry:open-cameras'
-                        window.dispatchEvent(new CustomEvent('oneberry:open-layout-camera-picker', {
-                          detail: {
-                            title: activeLayout?.name || activeTab?.title || '',
-                            existing: workspaceTiles.filter((tile) => tile.type !== 'slot' && tile.cameraId).map((tile) => tile.cameraId),
-                          },
-                        }));
-                      }}
-                    >
-                      Add Camera
-                    </button>
-                    <button type="button" role="menuitem" disabled={workspaceLocked} onClick={() => { setWorkspaceMenuOpen(false); saveCurrentWorkspaceLayout(); }}>Save Layout</button>
-                    <button type="button" role="menuitem" onClick={() => {
-                      setWorkspaceMenuOpen(false);
-                      askForLayoutCopy(activeLayout?.name ? `${activeLayout.name} Copy` : '');
-                    }}>Save As</button>
-                    <button type="button" role="menuitem" disabled={!activeLayoutId || isSharedLayout || isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); renameCurrentWorkspaceLayout(); }}>Rename Layout</button>
-                    <button type="button" role="menuitem" disabled={!activeLayoutId || isSharedLayout || isLockedLayout} onClick={() => { setWorkspaceMenuOpen(false); setLayoutToDelete({ id: activeLayout.id, name: activeLayout.name }); }}>Delete Layout</button>
-                    <button type="button" role="menuitem" disabled={workspaceLocked} onClick={() => { setWorkspaceMenuOpen(false); resetCurrentWorkspaceLayout(); }}>Reset Layout</button>
                   </div>
                 )}
               </div>
@@ -3587,17 +3391,6 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             </DialogFooter>
           </Dialog>
         )}
-        {layoutToDelete && (
-          <ConfirmDialog
-            title="Delete layout?"
-            tone="danger"
-            confirmLabel="Delete"
-            onConfirm={() => deleteLayout(layoutToDelete.id)}
-            onClose={() => setLayoutToDelete(null)}
-          >
-            <p>"{layoutToDelete.name}" is removed for good. Its cameras are not affected.</p>
-          </ConfirmDialog>
-        )}
         {layoutNameRequest && (
           <LayoutNameDialog
             {...layoutNameRequest}
@@ -3607,10 +3400,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             }}
           />
         )}
-        {shareDialogOpen && (
-          <div className="live-share-dialog-backdrop" role="presentation" onClick={() => setShareDialogOpen(false)}>
+        {layoutToShare && (
+          <div className="live-share-dialog-backdrop" role="presentation" onClick={() => setLayoutToShare(null)}>
             <div className="live-share-dialog" role="dialog" aria-modal="true" aria-labelledby="live-share-title" onClick={(event) => event.stopPropagation()}>
-              <h3 id="live-share-title">Share "{activeLayout?.name}"</h3>
+              <h3 id="live-share-title">Share "{layoutToShare.name}"</h3>
               <p>People you share with see this layout in their list. They can watch it but not change it.</p>
               {shareUsers.length === 0 ? (
                 <p className="live-share-empty">There are no other users yet. Add users under Users.</p>
@@ -3638,7 +3431,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                 </ul>
               )}
               <div className="live-share-actions">
-                <button type="button" className="btn btn-secondary" onClick={() => setShareDialogOpen(false)}>Cancel</button>
+                <button type="button" className="btn btn-secondary" onClick={() => setLayoutToShare(null)}>Cancel</button>
                 <button type="button" className="btn btn-primary" data-testid="layout-share-save" onClick={saveShareSelection}>Save</button>
               </div>
             </div>
@@ -3668,12 +3461,12 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             >
               {tileContextMenu.ids.length === 1 ? 'Remove from layout' : `Remove ${tileContextMenu.ids.length} cameras from layout`}
             </button>
-            {tileContextMenu.ids.length < workspaceTiles.filter((tile) => tile.type !== 'slot').length && (
+            {tileContextMenu.ids.length < workspaceTiles.length && (
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  setSelectedTileIds(workspaceTiles.filter((tile) => tile.type !== 'slot').map((tile) => tile.instanceId));
+                  setSelectedTileIds(workspaceTiles.map((tile) => tile.instanceId));
                   setTileContextMenu(null);
                 }}
               >
@@ -3685,7 +3478,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
         )}
         <div
           ref={sceneViewportRef}
-          className={`live-scene-viewport ${isWorkspaceMode && sceneZoom.scale > 1.001 ? 'is-zoomed' : ''} ${gridOverlay ? 'is-editing-scene' : ''}`}
+          className={`live-scene-viewport ${isWorkspaceMode && sceneZoom.scale > 1.001 ? 'is-zoomed' : ''} ${dragScene ? 'is-editing-scene' : ''}`}
           onPointerDownCapture={(event) => {
             // Dragging keeps the browser from moving the focus here, so keys would
             // still go to the button or search box used before
@@ -3693,7 +3486,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
           }}
           onPointerDown={(event) => {
             if (!isWorkspaceMode) return;
-            const onEmptySpace = !event.target.closest('.live-workspace-tile, .live-workspace-slot, button, input, select, textarea, .live-tile-context-menu, .live-scene-zoom-badge');
+            const onEmptySpace = !event.target.closest('.live-workspace-tile, button, input, select, textarea, .live-tile-context-menu, .live-scene-zoom-badge');
             const onCamera = Boolean(event.target.closest('.live-workspace-tile')) &&
               !event.target.closest('button, input, select, textarea, .stream-controls, .live-workspace-resize-handle');
             if (event.button === 0 && (onEmptySpace || (event.shiftKey && onCamera))) {
@@ -3770,7 +3563,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             });
           }}
           onDblClick={(event) => {
-            if (!isWorkspaceMode || event.target.closest('.live-workspace-tile, .live-workspace-slot')) return;
+            if (!isWorkspaceMode || event.target.closest('.live-workspace-tile')) return;
             setSceneZoom({ scale: 1, x: 0, y: 0 });
           }}
         >
@@ -3817,33 +3610,14 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
             }}
           />
         )}
-        {isWorkspaceMode && gridOverlay && (
-          <div
-            className="live-scene-grid-overlay"
-            aria-hidden="true"
-            data-testid="scene-grid-overlay"
-            style={{
-              backgroundSize: `${gridOverlay.cellW}px ${gridOverlay.cellH}px`,
-              backgroundPosition: `${gridOverlay.left}px ${gridOverlay.top}px`,
-            }}
-          />
-        )}
-        {isWorkspaceMode && gridOverlay && snapPreview && (
-          // Cells the camera will take: green where it can go, red where it cannot (Nx Witness)
-          <div
-            className={`live-scene-snap-preview ${snapPreview.valid ? '' : 'is-invalid'} ${snapPreview.valid && snapPreview.blocked ? 'is-blocked' : ''}`}
-            aria-hidden="true"
-            data-testid="scene-snap-preview"
-            data-cells={`${snapPreview.x},${snapPreview.y},${snapPreview.w},${snapPreview.h}`}
-            style={{
-              left: `${gridOverlay.left + snapPreview.x * gridOverlay.cellW}px`,
-              top: `${gridOverlay.top + snapPreview.y * gridOverlay.cellH}px`,
-              width: `${snapPreview.w * gridOverlay.cellW}px`,
-              height: `${snapPreview.h * gridOverlay.cellH}px`,
-            }}
-          />
+        {isWorkspaceMode && pushedEdge && (
+          // A row or column opens here if the camera is held a moment longer
+          <div className={`live-scene-edge is-${pushedEdge}`} aria-hidden="true" data-testid="scene-edge" />
         )}
         <div
+          // Without a key, elements shown before it (edge bar, selection box) could
+          // take its place, and every camera would reconnect
+          key="video-grid"
           id="video-grid"
           ref={workspaceGridRef}
           className={`video-container ${isWorkspaceMode ? 'is-workspace-grid' : gridHasEmptySlots ? 'is-partial-grid' : 'is-filled-grid'} ${visibleWorkspaceTileCount === 1 ? 'is-single-camera' : ''} ${isMobileViewport && isWorkspaceMode ? 'is-mobile-workspace-stack' : ''} ${movingTileId ? 'is-moving-tile' : ''}`}
@@ -3930,28 +3704,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                 const keptAliveTabKey = isWorkspaceMode ? (item?.keptAliveTabKey || '') : '';
                 const isKeptAlive = Boolean(keptAliveTabKey);
                 const workspaceTile = isWorkspaceMode ? item : null;
-                const isWorkspaceSlot = isWorkspaceMode && workspaceTile?.type === 'slot';
+                const cell = workspaceTile && !isKeptAlive ? shownCells(workspaceTile) : null;
                 const stream = isWorkspaceMode ? streamByName.get(workspaceTile?.cameraId) : item;
                 const tileInstanceId = isWorkspaceMode ? workspaceTile?.instanceId : '';
-                if (isWorkspaceSlot) {
-                  return (
-                    <div
-                      key={tileInstanceId}
-                      data-tile-id={tileInstanceId}
-                      className={`live-workspace-slot ${tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
-                      style={{
-                        gridColumn: `${Math.min(workspaceGridCols, workspaceTile.x + 1)} / span ${Math.max(1, Math.min(workspaceGridCols - workspaceTile.x, workspaceTile.w || DEFAULT_WORKSPACE_TILE_W))}`,
-                        gridRow: `${Math.min(workspaceGridRows, workspaceTile.y + 1)} / span ${Math.max(1, Math.min(workspaceGridRows - workspaceTile.y, workspaceTile.h || DEFAULT_WORKSPACE_TILE_H))}`,
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14" />
-                        <rect x="3" y="6" width="12" height="12" rx="2.2" strokeWidth="1.8" />
-                      </svg>
-                      <span>{t('live.dropCameraHere')}</span>
-                    </div>
-                  );
-                }
                 if (!stream) return null;
                 const VideoCell = isWebRTC ? WebRTCVideoCell : useMSE ? MSEVideoCell : HLSVideoCell;
                 const initDelay = isWorkspaceMode
@@ -3971,13 +3726,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     key={isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : stream.name}
                     data-tile-id={!isKeptAlive && tileInstanceId ? tileInstanceId : undefined}
                     data-kept-alive-tab={isKeptAlive ? keptAliveTabKey : undefined}
-                    className={isKeptAlive ? 'live-workspace-tile-kept-alive' : `live-workspace-tile ${removingTileIds.has(tileInstanceId) ? 'is-removing' : ''} ${tileInstanceId && selectedTileIds.includes(tileInstanceId) ? 'is-selected' : ''} ${tileInstanceId && movingTileId === tileInstanceId ? 'is-moving' : ''} ${tileInstanceId && resizingTileId === tileInstanceId ? 'is-resizing' : ''} ${tileInstanceId && tileDropTargetId === tileInstanceId ? 'is-drop-target' : ''}`}
+                    className={isKeptAlive ? 'live-workspace-tile-kept-alive' : `live-workspace-tile ${removingTileIds.has(tileInstanceId) ? 'is-removing' : ''} ${tileInstanceId && selectedTileIds.includes(tileInstanceId) ? 'is-selected' : ''} ${tileInstanceId && movingTileId === tileInstanceId ? 'is-moving' : ''} ${tileInstanceId && resizingTileId === tileInstanceId ? 'is-resizing' : ''}`}
                     style={{
                       position: 'relative',
-                      ...(isWorkspaceMode && workspaceTile ? {
-                        gridColumn: `${Math.min(workspaceGridCols, workspaceTile.x + 1)} / span ${Math.max(1, Math.min(workspaceGridCols - workspaceTile.x, workspaceTile.w || DEFAULT_WORKSPACE_TILE_W))}`,
-                        gridRow: `${Math.min(workspaceGridRows, workspaceTile.y + 1)} / span ${Math.max(1, Math.min(workspaceGridRows - workspaceTile.y, workspaceTile.h || DEFAULT_WORKSPACE_TILE_H))}`,
-                      } : {}),
+                      ...(cell || {}),
                     }}
                     draggable={!isWorkspaceMode && reorderMode}
                     onDragStart={!isWorkspaceMode && reorderMode ? () => handleDragStart(globalIndex) : undefined}
@@ -4022,7 +3774,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                         className="live-workspace-tile-close"
                         aria-label={`Remove ${stream.name} tile`}
                         title={`Remove ${stream.name}`}
-                        onClick={() => removeWorkspaceTile(tileInstanceId)}
+                        onClick={() => removeWorkspaceTiles([tileInstanceId])}
                       >
                         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 4l8 8M12 4l-8 8" />
@@ -4067,6 +3819,19 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                   </div>
                 );
               })
+          )}
+          {/* After the cameras and with a key, so it never takes a camera's place */}
+          {isWorkspaceMode && dragTarget && (
+            // Where the dragged camera goes, and how large, if it is let go now
+            <div
+              key="drag-target"
+              data-tile-id="drag-target" // glides along with the cameras
+              className="live-scene-snap-preview"
+              aria-hidden="true"
+              data-testid="scene-snap-preview"
+              data-cells={`${dragTarget.x},${dragTarget.y},${dragTarget.w},${dragTarget.h}`}
+              style={shownCells(dragTarget)}
+            />
           )}
         </div>
         {isWorkspaceMode && <LivePlaybackFrame cameras={timelineCameras} />}

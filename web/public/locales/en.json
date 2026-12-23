@@ -561,7 +561,6 @@
   "live.emptyWorkspaceTitle": "No cameras on this view",
   "live.emptyWorkspaceMessage": "Double-click a camera in the list to show it here.",
   "live.emptyWorkspaceSecondary": "You can also drag one or several cameras into this area.",
-  "live.dropCameraHere": "Drop camera here",
   "live.noVisibleCameraViewsTitle": "No cameras match this view",
   "live.noVisibleCameraViewsMessage": "Adjust the current building, area, camera, or layout selection to show cameras again.",
   "live.noVisibleCameraViewsSecondary": "Cameras are still configured; they are just not visible in this workspace right now.",

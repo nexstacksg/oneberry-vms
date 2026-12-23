@@ -1340,20 +1340,11 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     window.dispatchEvent(new CustomEvent('oneberry:open-cameras', { detail: { cameraNames: names, layoutId } }));
   }, []);
 
-  // "Add Camera" in the Live View layout menu: pick cameras for the open layout
-  useEffect(() => {
-    const handleOpenPicker = (event) => {
-      setLayoutCameraPicker({
-        layoutId: '',
-        title: String(event.detail?.title || ''),
-        existing: new Set(Array.isArray(event.detail?.existing) ? event.detail.existing : []),
-        selected: new Set(),
-        search: '',
-      });
-    };
-    window.addEventListener('oneberry:open-layout-camera-picker', handleOpenPicker);
-    return () => window.removeEventListener('oneberry:open-layout-camera-picker', handleOpenPicker);
-  }, []);
+  // Lock, share or copy a layout: Live View does it and shows the dialog
+  const requestLayoutAction = (action, layoutId) => {
+    setMobileMenuOpen(false);
+    window.dispatchEvent(new CustomEvent('oneberry:layout-action', { detail: { action, layoutId } }));
+  };
 
   // "Add camera" in a sidebar layout's menu: pick cameras for that saved layout
   const openLayoutCameraPicker = useCallback((layout) => {
@@ -2095,9 +2086,12 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           { label: 'Open', onSelect: (event) => handleOpenLayout(layout.id, event, true) },
           canChange && { label: 'Add camera', testId: 'layout-menu-add-camera', onSelect: () => openLayoutCameraPicker(layout) },
           canChange && { label: 'Rename', onSelect: () => startRenameLayout(layout) },
+          { label: 'Save a copy', testId: 'layout-menu-copy', onSelect: () => requestLayoutAction('copy', layout.id) },
+          !layout.sharedWithMe && isAdmin && { label: 'Share', testId: 'layout-menu-share', onSelect: () => requestLayoutAction('share', layout.id) },
+          !layout.sharedWithMe && { label: layout.locked ? 'Unlock' : 'Lock', testId: 'layout-menu-lock', onSelect: () => requestLayoutAction('lock', layout.id) },
           canChange && { label: 'Delete', danger: true, onSelect: () => setLayoutToDelete(layout) },
         ],
-        hint: canChange ? '' : (layout.sharedWithMe ? 'Shared with you, to watch only' : 'Locked. Open and unlock it to change it.'),
+        hint: canChange ? '' : (layout.sharedWithMe ? 'Shared with you, to watch only' : 'Locked. Unlock it to change it.'),
       };
     }
     if (type === 'found') {
