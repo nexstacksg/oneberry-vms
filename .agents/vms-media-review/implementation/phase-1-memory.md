@@ -1,0 +1,24 @@
+# Phase 1 — Bound memory and define ownership
+
+[Roadmap](roadmap.md) · [Design](../architecture/memory-management.md) · [Measurement plan](../benchmarks/methodology.md)
+
+**Pending.** Depends on [0 · Establish the baseline](phase-0-baseline.md). Map all allocations and references before changing storage behaviour.
+
+**Starting points** — [Subscriptions](../../../src/video/profile_subscription.c), [recording input](../../../src/video/recording_input.c), [reader registry](../../../src/video/profile_reader.c).
+
+## Implementation and verification
+
+- [ ] Define context generations, ownership transfer, cancellation, checked sizes and budget accounting. Introduce reusable blocks only where measurements support them.
+- [ ] Stress repeated start/stop, unsubscribe while publishing, privacy changes, allocation failures, stale callbacks, queue overflow and shutdown. Extend [reader tests](../../../tests/unit/test_profile_reader.c).
+- [ ] Use sanitizer and race builds separately. Check high-water marks, live object counts, outstanding pins and pool capacity after teardown.
+- [ ] Record build, workload, regression results and unresolved risks in the [results log](../benchmarks/results/README.md).
+
+## Acceptance
+
+No detected invalid access, leak or double release. Queues remain within limits and optional readers cannot exhaust recording reserves.
+
+## Rollback
+
+Restore the previous allocator and queue implementation as one compatible unit after draining references.
+
+Next phase — [2 · Reduce shared recording contention](phase-2-contention.md)

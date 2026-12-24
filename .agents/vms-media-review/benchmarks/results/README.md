@@ -1,0 +1,16 @@
+# Run records
+
+[Methodology](../methodology.md) · [Decisions](../../decisions/README.md)
+
+The integrated Phase 0 baseline is pending. The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
+
+Create a directory per run with a short summary and sanitized samples. Record the following.
+
+- Run identifier, phase, commit, exact commands, configuration changes, environment and control.
+- Hypothesis, acceptance threshold, duration, sample count, repetitions, warmup and cache state.
+- Workload, client mix, source validation, device layout and catalog size.
+- Observations, units, distributions, missing samples, frame-level evidence and memory after drain.
+- Failure timeline, confounding factors, highest passing load and first failed condition if reached.
+- Decision, rollback verification, links to regression tests and open questions.
+
+Keep raw footage, credentials, private endpoints, host paths and identifying data out of the repository.
