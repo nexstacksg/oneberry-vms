@@ -1,11 +1,11 @@
 # Oneberry recording and playback engine
 
-**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) are in. Phase 1 is in progress.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
+**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) and [Phase 1](benchmarks/results/phase-1-2026-12-24.md) are done. Phase 2 is in progress.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
 
 ## Start here
 
 1. Read the [architecture](architecture/overview.md), [memory contract](architecture/memory-management.md) and [phase gates](implementation/roadmap.md). Check the working revision against the audited paths.
-2. Start [Phase 1](implementation/phase-1-memory.md) from its [ownership map](implementation/phase-1-ownership.md). For new measurements use the [environment checklist](benchmarks/environment.md) and [measurement plan](benchmarks/methodology.md). Compare against the Phase 0 baseline.
+2. Continue with [Phase 2](implementation/phase-2-contention.md). Buffer owners and limits are in the [ownership map](implementation/phase-1-ownership.md). For new measurements use the [environment checklist](benchmarks/environment.md) and [measurement plan](benchmarks/methodology.md). Compare against the Phase 0 baseline.
 3. Save sanitized [results](benchmarks/results/README.md), record [decisions](decisions/README.md) and update the phase status here. Leave rollback instructions for each change.
 
 ## Progress
@@ -13,7 +13,7 @@
 - [x] Trace existing media paths and audit single-server risks.
 - [x] Agree on the design direction and implementation sequence.
 - [x] [0 · Establish the baseline](implementation/phase-0-baseline.md)
-- [ ] [1 · Bound memory and define ownership](implementation/phase-1-memory.md)
+- [x] [1 · Bound memory and define ownership](implementation/phase-1-memory.md)
 - [ ] [2 · Reduce recording contention](implementation/phase-2-contention.md)
 - [ ] [3 · Prototype progressive recording](implementation/phase-3-recording.md)
 - [ ] [4 · Coordinate storage writes](implementation/phase-4-storage.md)

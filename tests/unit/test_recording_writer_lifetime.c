@@ -115,6 +115,26 @@ static void test_shutdown_leaves_close_to_the_recorder(void) {
     TEST_ASSERT_FALSE(stream_has_continuous_writer(CAMERA));
 }
 
+static void *stop_camera(void *arg) {
+    (void)arg;
+    return (void *)(intptr_t)stop_mp4_recording(CAMERA);
+}
+
+// A slow stop keeps the slot, so a second recorder cannot start beside it.
+static void test_slow_stop_blocks_a_second_recorder(void) {
+    pthread_t thread;
+    void *result = NULL;
+    atomic_store(&hold_stop, true);
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, stop_camera, NULL));
+    sem_wait(&stop_entered);
+    TEST_ASSERT_EQUAL_INT(-1, claim_start_for_stream(CAMERA));
+    TEST_ASSERT_EQUAL_INT(-1, stop_mp4_recording(CAMERA));
+    sem_post(&stop_release);
+    pthread_join(thread, &result);
+    TEST_ASSERT_EQUAL_INT(0, (intptr_t)result);
+    TEST_ASSERT_EQUAL_INT(0, claim_start_for_stream(CAMERA));
+}
+
 static void test_shutdown_stops_a_running_recorder(void) {
     close_all_mp4_writers();
     TEST_ASSERT_NULL(recording_contexts[0]);
@@ -126,10 +146,11 @@ int main(int argc, char **argv) {
     void (*tests[])(void) = {
         test_recording_state_survives_close, test_runtime_info_survives_close,
         test_shutdown_leaves_close_to_the_recorder, test_shutdown_stops_a_running_recorder,
+        test_slow_stop_blocks_a_second_recorder,
     };
     int only = argc > 1 ? atoi(argv[1]) : -1; // run one case after a sanitizer abort
     UNITY_BEGIN();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (only < 0 || only == i) RUN_TEST(tests[i]);
     }
     return UNITY_END();

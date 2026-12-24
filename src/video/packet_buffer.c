@@ -21,6 +21,7 @@
 #include <errno.h>
 
 #include "video/packet_buffer.h"
+#include "video/media_memory.h"
 #include "video/streams.h"
 #include "core/logger.h"
 #include "core/config.h"
@@ -53,8 +54,7 @@ int init_packet_buffer_pool(size_t memory_limit_mb) {
         return -1;
     }
     
-    buffer_pool.total_memory_limit = memory_limit_mb * 1024 * 1024; // Convert MB to bytes
-    buffer_pool.current_memory_usage = 0;
+    media_memory_set_limit(MEDIA_MEMORY_PREBUFFER, memory_limit_mb * 1024 * 1024);
     buffer_pool.active_buffers = 0;
 
     // Buffers start inactive and without mutexes — mutexes are lazily initialized
@@ -62,7 +62,8 @@ int init_packet_buffer_pool(size_t memory_limit_mb) {
     // memset already zeroed active and mutex_initialized fields above.
 
     pool_initialized = true;
-    log_info("Packet buffer pool initialized (memory limit: %zu MB)", memory_limit_mb);
+    log_info("Packet buffer pool initialized (memory limit: %zu MB)",
+             media_memory_usage(MEDIA_MEMORY_PREBUFFER).limit_bytes / ((size_t)1024 * 1024));
     
     return 0;
 }
@@ -96,115 +97,19 @@ int packet_buffer_estimate_packet_count(int fps, int duration_seconds) {
     return (int)((fps * duration_seconds) * 1.2);
 }
 
-/**
- * Estimate the buffer memory (in MB) needed for one detection stream.
- *
- * Uses a conservative H.264 compressed-bitrate model:
- *   bytes/sec ≈ (width × height × fps × 0.1 bpp) / 8
- * plus ~64 kbps for an optional audio track.
- *
- * Falls back to sensible defaults when parameters are 0.
- */
-static size_t estimate_stream_buffer_mb(int width, int height, int fps, int pre_buffer_seconds) {
-    if (width <= 0)  width  = 1280;
-    if (height <= 0) height = 720;
-    if (fps <= 0)    fps    = 15;
-    if (pre_buffer_seconds <= 0) pre_buffer_seconds = DEFAULT_BUFFER_SECONDS;
-    if (pre_buffer_seconds > MAX_BUFFER_SECONDS) pre_buffer_seconds = MAX_BUFFER_SECONDS;
-
-    // H.264 compressed: ~0.1 bits-per-pixel is a conservative midpoint
-    double bytes_per_sec = ((double)width * height * fps * 0.1) / 8.0;
-
-    // Add ~64 kbps for audio overhead
-    bytes_per_sec += 8000.0;
-
-    // Total for the pre-buffer window with 25% structural overhead
-    double total_bytes = bytes_per_sec * pre_buffer_seconds * 1.25;
-
-    // Convert to MB, enforce minimum of 2 MB per stream
-    size_t mb = (size_t)(total_bytes / (1024.0 * 1024.0));
-    return mb < 2 ? 2 : mb;
+// Release one slot's packet. Caller must hold buffer->mutex.
+static void release_slot(packet_buffer_t *buffer, buffered_packet_t *slot) {
+    if (!slot->packet) return;
+    buffer->current_memory_usage -= slot->data_size;
+    media_memory_release(MEDIA_MEMORY_PREBUFFER, slot->data_size);
+    av_packet_free(&slot->packet);
 }
 
-/**
- * Calculate the total packet buffer pool size (in MB) based on all active
- * streams that use detection-based recording.
- *
- * Iterates over the current stream configuration and sums the estimated
- * per-stream buffer requirements.  A minimum of 16 MB is always returned
- * so the pool is useful even when no detection streams are configured yet.
- */
-size_t calculate_packet_buffer_pool_size(void) {
-    config_t *cfg = get_streaming_config();
-    if (!cfg) {
-        log_warn("calculate_packet_buffer_pool_size: config unavailable, using 32 MB default");
-        return 32;
-    }
-
-    size_t total_mb = 0;
-    int detection_streams = 0;
-
-    for (int i = 0; i < cfg->max_streams; i++) {
-        const stream_config_t *s = &cfg->streams[i];
-        if (!s->enabled || !s->detection_based_recording) {
-            continue;
-        }
-
-        int pre_buf = s->pre_detection_buffer > 0
-                      ? s->pre_detection_buffer
-                      : (cfg->default_pre_detection_buffer > 0
-                         ? cfg->default_pre_detection_buffer
-                         : DEFAULT_BUFFER_SECONDS);
-
-        total_mb += estimate_stream_buffer_mb(s->width, s->height, s->fps, pre_buf);
-        detection_streams++;
-    }
-
-    if (detection_streams == 0) {
-        // No detection streams configured yet — reserve a small pool
-        return 16;
-    }
-
-    // Add 20% pool-level headroom
-    total_mb = (size_t)((double)total_mb * 1.2);
-
-    // Sanity clamp: 16 MB minimum, 512 MB maximum
-    if (total_mb < 16)  total_mb = 16;
-    if (total_mb > 512) total_mb = 512;
-
-    log_info("Calculated packet buffer pool size: %zu MB for %d detection stream(s)",
-             total_mb, detection_streams);
-    return total_mb;
-}
-
-/**
- * Reinitialize the packet buffer pool with a new memory limit.
- *
- * If the pool is not yet initialized, delegates to init_packet_buffer_pool().
- * If the limit is unchanged, returns immediately.  Active buffers are NOT
- * disrupted — only the pool-level accounting ceiling is updated.
- */
-int reinit_packet_buffer_pool(size_t new_memory_limit_mb) {
-    if (!pool_initialized) {
-        return init_packet_buffer_pool(new_memory_limit_mb);
-    }
-
-    pthread_mutex_lock(&buffer_pool.pool_mutex);
-
-    size_t old_limit_mb = buffer_pool.total_memory_limit / ((size_t)1024 * 1024);
-
-    if (old_limit_mb == new_memory_limit_mb) {
-        pthread_mutex_unlock(&buffer_pool.pool_mutex);
-        return 0;  // No change needed
-    }
-
-    buffer_pool.total_memory_limit = new_memory_limit_mb * 1024 * 1024;
-
-    pthread_mutex_unlock(&buffer_pool.pool_mutex);
-
-    log_info("Packet buffer pool memory limit updated: %zu MB -> %zu MB",
-             old_limit_mb, new_memory_limit_mb);
-    return 0;
+// Caller must hold buffer->mutex and have checked that count is not 0.
+static void drop_oldest(packet_buffer_t *buffer) {
+    release_slot(buffer, &buffer->packets[buffer->tail]);
+    buffer->tail = (buffer->tail + 1) % buffer->max_packets;
+    buffer->count--;
 }
 
 /**
@@ -285,6 +190,9 @@ packet_buffer_t* create_packet_buffer(const char *stream_name, int buffer_second
                     "%s/.packet_buffer_%s", config->storage_path, stream_name);
             if (ensure_dir(buffer->disk_buffer_path)) {
                 log_error("Failed to create disk buffer directory %s: %s", buffer->disk_buffer_path, strerror(errno));
+                free(buffer->packets);
+                buffer->packets = NULL;
+                buffer->active = false;
                 pthread_mutex_destroy(&buffer->mutex);
                 buffer->mutex_initialized = false;
                 pthread_mutex_unlock(&buffer_pool.pool_mutex);
@@ -319,9 +227,7 @@ void destroy_packet_buffer(packet_buffer_t *buffer) {
     // Free all buffered packets
     if (buffer->packets) {
         for (int i = 0; i < buffer->max_packets; i++) {
-            if (buffer->packets[i].packet) {
-                av_packet_free(&buffer->packets[i].packet);
-            }
+            release_slot(buffer, &buffer->packets[i]);
         }
         free(buffer->packets);
         buffer->packets = NULL;
@@ -335,7 +241,6 @@ void destroy_packet_buffer(packet_buffer_t *buffer) {
 
     // Update pool statistics
     pthread_mutex_lock(&buffer_pool.pool_mutex);
-    buffer_pool.current_memory_usage -= buffer->current_memory_usage;
     buffer_pool.active_buffers--;
     pthread_mutex_unlock(&buffer_pool.pool_mutex);
 
@@ -420,13 +325,7 @@ int packet_buffer_add_packet(packet_buffer_t *buffer, const AVPacket *packet, ti
     while (buffer->count > 0) {
         time_t oldest = buffer->packets[buffer->tail].timestamp;
         if ((timestamp - oldest) > (time_t)buffer->buffer_seconds) {
-            if (buffer->packets[buffer->tail].packet) {
-                buffer->current_memory_usage -= buffer->packets[buffer->tail].data_size;
-                av_packet_free(&buffer->packets[buffer->tail].packet);
-                buffer->packets[buffer->tail].packet = NULL;
-            }
-            buffer->tail = (buffer->tail + 1) % buffer->max_packets;
-            buffer->count--;
+            drop_oldest(buffer);
             buffer->total_packets_dropped++;
         } else {
             break;
@@ -443,19 +342,28 @@ int packet_buffer_add_packet(packet_buffer_t *buffer, const AVPacket *packet, ti
         packet_buffer_grow_locked(buffer);
     }
     if (buffer->count >= buffer->max_packets) {
-        if (buffer->packets[buffer->tail].packet) {
-            buffer->current_memory_usage -= buffer->packets[buffer->tail].data_size;
-            av_packet_free(&buffer->packets[buffer->tail].packet);
-            buffer->packets[buffer->tail].packet = NULL;
-        }
-        buffer->tail = (buffer->tail + 1) % buffer->max_packets;
-        buffer->count--;
+        drop_oldest(buffer);
         buffer->total_packets_dropped++;
+    }
+
+    // At the shared ceiling this camera gives up its own oldest pre-roll rather
+    // than another camera's.
+    bool charged;
+    while (!(charged = media_memory_charge(MEDIA_MEMORY_PREBUFFER, (size_t)packet->size)) &&
+           buffer->count > 0) {
+        drop_oldest(buffer);
+        buffer->total_packets_dropped++;
+    }
+    if (!charged) {
+        buffer->total_packets_dropped++;
+        pthread_mutex_unlock(&buffer->mutex);
+        return -1;
     }
 
     // Clone the packet
     AVPacket *cloned_packet = av_packet_clone(packet);
     if (!cloned_packet) {
+        media_memory_release(MEDIA_MEMORY_PREBUFFER, (size_t)packet->size);
         log_error("Failed to clone packet for buffer");
         pthread_mutex_unlock(&buffer->mutex);
         return -1;
@@ -540,6 +448,7 @@ int packet_buffer_pop_oldest(packet_buffer_t *buffer, AVPacket **packet) {
 
     // Update statistics
     buffer->current_memory_usage -= buffer->packets[buffer->tail].data_size;
+    media_memory_release(MEDIA_MEMORY_PREBUFFER, buffer->packets[buffer->tail].data_size);
 
     // Advance tail
     buffer->tail = (buffer->tail + 1) % buffer->max_packets;
@@ -582,9 +491,7 @@ int packet_buffer_flush(packet_buffer_t *buffer,
             }
 
             // Free the packet
-            buffer->current_memory_usage -= buffer->packets[index].data_size;
-            av_packet_free(&buffer->packets[index].packet);
-            buffer->packets[index].packet = NULL;
+            release_slot(buffer, &buffer->packets[index]);
         }
     }
 
@@ -621,14 +528,7 @@ int packet_buffer_trim_before(packet_buffer_t *buffer, time_t cutoff, int video_
 
     int dropped = start > 0 ? start : 0;
     for (int i = 0; i < dropped; i++) {
-        buffered_packet_t *slot = &buffer->packets[buffer->tail];
-        if (slot->packet) {
-            buffer->current_memory_usage -= slot->data_size;
-            av_packet_free(&slot->packet);
-            slot->packet = NULL;
-        }
-        buffer->tail = (buffer->tail + 1) % buffer->max_packets;
-        buffer->count--;
+        drop_oldest(buffer);
     }
     if (buffer->count > 0) {
         buffer->oldest_packet_time = buffer->packets[buffer->tail].timestamp;
@@ -650,11 +550,7 @@ void packet_buffer_clear(packet_buffer_t *buffer) {
 
     // Free all packets
     for (int i = 0; i < buffer->max_packets; i++) {
-        if (buffer->packets[i].packet) {
-            buffer->current_memory_usage -= buffer->packets[i].data_size;
-            av_packet_free(&buffer->packets[i].packet);
-            buffer->packets[i].packet = NULL;
-        }
+        release_slot(buffer, &buffer->packets[i]);
     }
 
     // Reset buffer
@@ -781,15 +677,7 @@ int packet_buffer_set_memory_limit(packet_buffer_t *buffer, size_t limit_mb) {
  * Get total memory usage
  */
 size_t packet_buffer_get_total_memory_usage(void) {
-    if (!pool_initialized) {
-        return 0;
-    }
-
-    pthread_mutex_lock(&buffer_pool.pool_mutex);
-    size_t total = buffer_pool.current_memory_usage;
-    pthread_mutex_unlock(&buffer_pool.pool_mutex);
-
-    return total;
+    return media_memory_usage(MEDIA_MEMORY_PREBUFFER).bytes;
 }
 
 /**

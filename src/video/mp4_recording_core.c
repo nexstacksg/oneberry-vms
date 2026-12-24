@@ -749,6 +749,13 @@ void cleanup_mp4_recording_backend(void) {
         char stream_name[MAX_STREAM_NAME];
 
         pthread_mutex_lock(&recording_contexts_mutex);
+        // Another thread may be joining this one. It frees the slot, or hands
+        // it back, within its own 15 s limit.
+        while (recording_contexts[i] && recording_contexts[i]->reaping) {
+            pthread_mutex_unlock(&recording_contexts_mutex);
+            usleep(20000);
+            pthread_mutex_lock(&recording_contexts_mutex);
+        }
         if (recording_contexts[i]) {
             ctx = recording_contexts[i];
             thread = ctx->thread;
@@ -998,8 +1005,9 @@ int start_mp4_recording_with_url(const char *stream_name, const char *url) {
 int stop_mp4_recording(const char *stream_name) {
     log_info("Attempting to stop MP4 recording: %s", stream_name);
 
-    // Find and extract the context under the mutex, signal stop, and null the slot.
-    // We release the lock BEFORE joining so other threads are not blocked for 15 s.
+    // Signal stop under the mutex, then join without it so other threads are not
+    // blocked for 15 s. The slot stays taken until the thread has gone, so a
+    // second recorder cannot start beside a slow one.
     mp4_recording_ctx_t *ctx = NULL;
     int index = -1;
 
@@ -1012,15 +1020,15 @@ int stop_mp4_recording(const char *stream_name) {
         }
     }
 
-    if (!ctx) {
+    if (!ctx || ctx->reaping) {
         pthread_mutex_unlock(&recording_contexts_mutex);
-        log_warn("MP4 recording for stream %s not found for stopping", stream_name);
+        log_warn("MP4 recording for stream %s %s", stream_name,
+                 ctx ? "is already stopping" : "not found for stopping");
         return -1;
     }
 
-    // Signal stop and null the slot while still holding the lock
     ctx->running = 0;
-    recording_contexts[index] = NULL;
+    ctx->reaping = 1;
     log_info("Marked MP4 recording for stream %s as stopping (index: %d)", stream_name, index);
     pthread_mutex_unlock(&recording_contexts_mutex);
 
@@ -1029,13 +1037,17 @@ int stop_mp4_recording(const char *stream_name) {
     if (join_result != 0) {
         // Outer thread is still running — do NOT close the writer or call
         // unregister_mp4_writer_for_stream(); the thread will do both.
-        log_warn("Failed to join recording thread for stream %s (error: %d), detaching",
-                 stream_name, join_result);
-        pthread_detach(ctx->thread);
-        // Cannot safely free ctx — the detached thread still references it
-        log_info("Stopped MP4 recording for stream %s (thread detached)", stream_name);
+        // The next start, or shutdown, joins it.
+        pthread_mutex_lock(&recording_contexts_mutex);
+        ctx->reaping = 0;
+        pthread_mutex_unlock(&recording_contexts_mutex);
+        log_warn("Recording thread for stream %s has not exited yet (error: %d); "
+                 "it will be reaped later", stream_name, join_result);
         return 0;
     }
+    pthread_mutex_lock(&recording_contexts_mutex);
+    recording_contexts[index] = NULL;
+    pthread_mutex_unlock(&recording_contexts_mutex);
 
     log_info("Successfully joined thread for stream %s", stream_name);
 

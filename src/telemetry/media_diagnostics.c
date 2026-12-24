@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define _GNU_SOURCE
 #include "telemetry/media_diagnostics.h"
+#include "video/media_memory.h"
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -119,6 +120,17 @@ char *media_diagnostics_render(void) {
                 (double)atomic_load_explicit(&h->sum, memory_order_relaxed) * scale);
         fprintf(out, "lightnvr_media_%s_max{%s} %.9g\n", name, labels,
                 (double)atomic_load_explicit(&h->max, memory_order_relaxed) * scale);
+    }
+    static const char *const pools[MEDIA_MEMORY_POOLS] = {
+        [MEDIA_MEMORY_RECORDER] = "recorder", [MEDIA_MEMORY_PREBUFFER] = "prebuffer"};
+    for (int p = 0; p < MEDIA_MEMORY_POOLS; p++) {
+        media_memory_usage_t use = media_memory_usage(p);
+        fprintf(out, "lightnvr_media_memory_bytes{pool=\"%s\"} %zu\n"
+                     "lightnvr_media_memory_peak_bytes{pool=\"%s\"} %zu\n"
+                     "lightnvr_media_memory_limit_bytes{pool=\"%s\"} %zu\n"
+                     "lightnvr_media_memory_packets{pool=\"%s\"} %zu\n",
+                pools[p], use.bytes, pools[p], use.peak_bytes,
+                pools[p], use.limit_bytes, pools[p], use.packets);
     }
     if (fclose(out)) {
         free(text);

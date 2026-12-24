@@ -3,6 +3,7 @@
 #include "video/profile_reader.h"
 #include "video/recording_input.h"
 #include "video/profile_subscription.h"
+#include "video/media_memory.h"
 #include <libavformat/avformat.h>
 #include <libavutil/time.h>
 #include <stdatomic.h>
@@ -23,6 +24,8 @@ void setUp(void) {
 void tearDown(void) {
     profile_shutdown();
     TEST_ASSERT_FALSE(wrong_url);
+    TEST_ASSERT_EQUAL_size_t(0, media_memory_usage(MEDIA_MEMORY_RECORDER).bytes);
+    TEST_ASSERT_EQUAL_size_t(0, media_memory_usage(MEDIA_MEMORY_RECORDER).packets);
 }
 
 int __wrap_avformat_open_input(AVFormatContext **input, const char *url,
@@ -426,6 +429,48 @@ static void test_missing_dts(void) {
     avformat_free_context(tracks);
 }
 
+static void test_shared_queue_ceiling(void) {
+    const size_t mib = 1024 * 1024;
+    media_memory_set_limit(MEDIA_MEMORY_RECORDER, 2 * mib);
+    TEST_ASSERT_TRUE(media_memory_charge_fair(MEDIA_MEMORY_RECORDER, 2 * mib, 0));
+    // A stalled queue is refused at the ceiling. A small one still progresses.
+    TEST_ASSERT_FALSE(media_memory_charge_fair(MEDIA_MEMORY_RECORDER, 1000, 2 * mib));
+    TEST_ASSERT_TRUE(media_memory_charge_fair(MEDIA_MEMORY_RECORDER, 1000, 0));
+    media_memory_release(MEDIA_MEMORY_RECORDER, 1000);
+    media_memory_release(MEDIA_MEMORY_RECORDER, 2 * mib);
+    media_memory_set_limit(MEDIA_MEMORY_RECORDER, 0);
+}
+
+static atomic_bool churning;
+static void *churn_subscriptions(void *arg) {
+    (void)arg;
+    while (churning) {
+        profile_subscription_t *sub = profile_subscribe(camera.camera_uuid, PROFILE_MAIN, true, 4096, 1000);
+        for (int i = 0; sub && i < 5; i++) {
+            profile_event_t event = profile_next_timeout(sub, 5);
+            profile_event_clear(&event);
+        }
+        if (sub) profile_unsubscribe(sub);
+    }
+    return NULL;
+}
+
+// Unsubscribing during publication, while privacy mode removes the reader.
+static void test_churn_with_privacy_changes(void) {
+    pthread_t threads[4];
+    churning = true;
+    apply();
+    for (int i = 0; i < 4; i++) pthread_create(&threads[i], NULL, churn_subscriptions, NULL);
+    for (int i = 0; i < 20; i++) {
+        camera.privacy_mode = i % 2;
+        // The churn threads read only the UUID.
+        apply();
+        av_usleep(20000);
+    }
+    churning = false;
+    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_missing_dts);
@@ -438,5 +483,7 @@ int main(void) {
     RUN_TEST(test_cancel_and_remove_in_backoff);
     RUN_TEST(test_relay_outage);
     RUN_TEST(test_shutdown);
+    RUN_TEST(test_shared_queue_ceiling);
+    RUN_TEST(test_churn_with_privacy_changes);
     return UNITY_END();
 }

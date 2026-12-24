@@ -2,7 +2,7 @@
 
 [Phase 1](phase-1-memory.md) · [Memory contract](../architecture/memory-management.md)
 
-Source reading at `6beaaddc` plus the uncommitted Phase 0 diagnostics. Defect 1 has been reproduced and fixed. The others come from reading only. Line numbers refer to that tree.
+Source reading at `6beaaddc` plus the uncommitted Phase 0 diagnostics. The three defects below have since been reproduced and fixed. The tables describe the tree as it was read.
 
 ## Packet path
 
@@ -32,18 +32,23 @@ Generations already exist for input sessions: every description, packet and gap 
 ## Defects to fix or disprove first
 
 1. **Fixed: a late exit was reported as a timeout.** If a recorder exited during the timed join's extra one-second wait, `pthread_join_with_timeout` had already joined it but still returned `ETIMEDOUT`. The stop and cleanup paths then detached a joined thread, and the restart path joined it again, both undefined. [test_thread_utils](../../../tests/unit/test_thread_utils.c) reproduced this under AddressSanitizer. The function now uses `pthread_timedjoin_np`, so a reported timeout always leaves the thread joinable. The limit is now exactly 15 s rather than up to 16 s.
-2. **The writer can be read while it is being freed.** The recorder thread clears `ctx->mp4_writer` and closes the writer [without the contexts lock](../../../src/video/mp4_recording_core.c#L668). `get_mp4_recording_runtime_info` and `claim_start_for_stream` read that pointer under the lock and call into it. `running` is also a plain `int` shared between threads.
-3. **The prebuffer pool limit is not enforced.** `total_memory_limit` is only ever assigned. The pool's `current_memory_usage` is subtracted from when a buffer is destroyed but never added to, so it can wrap below zero.
+2. **Fixed: the writer could be read while it was being freed.** Status checks looked a writer up under a lock, dropped the lock and then used it. Four cases in [test_recording_writer_lifetime](../../../tests/unit/test_recording_writer_lifetime.c) failed first, two of them as use-after-free from ordinary status checks. Readers now borrow a counted reference and never hold the contexts lock while waiting for an RTSP reader to stop. Shutdown stops each recorder and lets it close its own file.
+3. **Fixed: the prebuffer pool limit was not enforced.** [media_memory.c](../../../src/video/media_memory.c) now charges every prebuffered packet. The old figure assumed 0.1 bits per pixel, about a quarter of the rate of the 21 Mbps test camera, so enforcing it would have cut pre-roll. The ceiling follows available memory instead.
 
-Also worth covering: `stop_mp4_recording` empties the slot before joining, so after a timeout a second recorder for the same camera can start beside the first. A failed disk prebuffer directory leaves an active slot with a destroyed mutex, though only memory mode is used today.
+Also fixed: a recorder that outlives its 15 s stop keeps its slot, so a second one cannot start beside it. A failed disk prebuffer directory no longer leaves an active slot with a destroyed mutex.
 
-## Existing coverage and gaps
+## Limits now
 
-[test_profile_reader](../../../tests/unit/test_profile_reader.c) covers subscriptions, format change, queue limits, cancel during backoff, relay outage, shutdown and missing timestamps. Not covered: unsubscribe racing publish, allocation failure, repeated start and stop of recording contexts, privacy changes while recording, and a global byte limit. There is no ThreadSanitizer build option.
+| Holder | Limit |
+|---|---|
+| One recorder queue | 16 MiB and 5 s, unchanged |
+| All recorder queues | A quarter of host or container memory, including queue nodes. At the ceiling a queue under 1 MiB still gets its packets, so a stalled one cannot starve the rest |
+| All detection prebuffers | A separate quarter. At the ceiling a camera drops its own oldest pre-roll |
 
-## Proposed order
+Usage, peak and packet counts appear as `lightnvr_media_memory_*` when `LIGHTNVR_MEDIA_DIAGNOSTICS=1`.
 
-1. Done: defect 1.
-2. Close defects 2 and 3 with focused tests, and add a separate race-checking build.
-3. Add counters for live packets, queue bytes and contexts, then a process-wide queue budget. Set the budget from Phase 0 measurements.
-4. Consider pooled blocks only if those measurements show allocation cost matters.
+## Not covered
+
+- Shared payloads are charged once per holder, so the totals can exceed physical memory in use. Packet side data and FFmpeg interleaving are not charged.
+- Allocation failure is handled in code but not injected in tests.
+- Pooled blocks were not added. Phase 0 showed no allocation cost worth pooling.

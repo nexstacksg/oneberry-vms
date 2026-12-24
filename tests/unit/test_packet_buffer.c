@@ -20,6 +20,7 @@
 
 #include "unity.h"
 #include "video/packet_buffer.h"
+#include "video/media_memory.h"
 
 /* ---- helpers ---- */
 
@@ -419,6 +420,36 @@ void test_slot_growth_stops_at_ceiling(void) {
  * main
  * ================================================================ */
 
+// The shared ceiling drops this camera's own oldest packets, and accounting
+// returns to zero once everything is released.
+static void test_shared_memory_ceiling(void) {
+    cleanup_packet_buffer_pool();
+    TEST_ASSERT_EQUAL_size_t(0, packet_buffer_get_total_memory_usage());
+    init_packet_buffer_pool(1);
+    packet_buffer_t *busy = create_packet_buffer("busy_cam", 5, BUFFER_MODE_MEMORY);
+    packet_buffer_t *late = create_packet_buffer("late_cam", 5, BUFFER_MODE_MEMORY);
+    AVPacket *p = make_pkt(300 * 1024, true);
+    for (int i = 0; i < 10; i++) {
+        p->pts = i;
+        TEST_ASSERT_EQUAL_INT(0, packet_buffer_add_packet(busy, p, 1000));
+        TEST_ASSERT_LESS_OR_EQUAL_size_t(1024 * 1024, packet_buffer_get_total_memory_usage());
+    }
+    TEST_ASSERT_EQUAL_INT(-1, packet_buffer_add_packet(late, p, 1000));
+    int count = 0;
+    TEST_ASSERT_EQUAL_INT(0, packet_buffer_get_stats(busy, &count, NULL, NULL));
+    TEST_ASSERT_EQUAL_INT(3, count);
+    AVPacket *oldest = NULL;
+    TEST_ASSERT_EQUAL_INT(0, packet_buffer_pop_oldest(busy, &oldest));
+    TEST_ASSERT_EQUAL_INT64(7, oldest->pts);
+    av_packet_free(&oldest);
+    TEST_ASSERT_EQUAL_INT(0, packet_buffer_add_packet(late, p, 1000));
+    av_packet_free(&p);
+    destroy_packet_buffer(busy);
+    destroy_packet_buffer(late);
+    TEST_ASSERT_EQUAL_size_t(0, packet_buffer_get_total_memory_usage());
+    TEST_ASSERT_EQUAL_size_t(0, media_memory_usage(MEDIA_MEMORY_PREBUFFER).packets);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_init_cleanup_cycle);
@@ -442,6 +473,7 @@ int main(void) {
     RUN_TEST(test_trim_before_starts_at_last_video_keyframe_before_cutoff);
     RUN_TEST(test_trim_before_keeps_everything_when_buffer_is_short);
     RUN_TEST(test_create_buffer_allows_trigger_headroom);
+    RUN_TEST(test_shared_memory_ceiling);
     return UNITY_END();
 }
 

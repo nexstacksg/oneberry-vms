@@ -3,6 +3,7 @@
 [Methodology](../methodology.md) · [Decisions](../../decisions/README.md)
 
 - [Phase 0 baseline, 24 December 2026](phase-0-2026-12-24/README.md) — four cameras, no lost frames, capacity lock scaling.
+- [Phase 1, 24 December 2026](phase-1-2026-12-24.md) — memory limits and ownership fixes.
 
 The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
 

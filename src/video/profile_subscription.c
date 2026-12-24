@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "profile_internal.h"
+#include "video/media_memory.h"
 #include <libavutil/time.h>
 #include <stdlib.h>
 
@@ -8,6 +9,11 @@ typedef struct packet_node {
     int64_t queued_us;
     AVPacket *packet;
 } packet_node_t;
+
+// Payload plus the structures that keep it queued.
+static size_t node_charge(const AVPacket *packet) {
+    return (size_t)packet->size + sizeof(packet_node_t) + sizeof(AVPacket);
+}
 
 struct profile_subscription {
     profile_subscription_t *next;
@@ -66,6 +72,7 @@ static void flush(profile_subscription_t *sub) {
     while (sub->head) {
         packet_node_t *node = sub->head;
         sub->head = node->next;
+        media_memory_release(MEDIA_MEMORY_RECORDER, node_charge(node->packet));
         av_packet_free(&node->packet);
         free(node);
     }
@@ -185,7 +192,9 @@ void profile_publish(profile_reader_t *reader, const AVPacket *packet, bool audi
             if ((size_t)packet->size > sub->max_bytes - sub->bytes) {
                 overflow(sub);
             }
-            packet_node_t *node = (size_t)packet->size <= sub->max_bytes ? calloc(1, sizeof(*node)) : NULL;
+            bool charged = (size_t)packet->size <= sub->max_bytes &&
+                media_memory_charge_fair(MEDIA_MEMORY_RECORDER, node_charge(packet), sub->bytes);
+            packet_node_t *node = charged ? calloc(1, sizeof(*node)) : NULL;
             if (node) node->packet = av_packet_clone(packet);
             if (node && node->packet) {
                 node->queued_us = now;
@@ -194,6 +203,7 @@ void profile_publish(profile_reader_t *reader, const AVPacket *packet, bool audi
                 sub->tail = node;
                 sub->bytes += packet->size;
             } else {
+                if (charged) media_memory_release(MEDIA_MEMORY_RECORDER, node_charge(packet));
                 free(node);
                 overflow(sub);
             }
@@ -246,6 +256,7 @@ static profile_event_t next_event(profile_subscription_t *sub, const struct time
         event.queued_us = av_gettime_relative() - node->queued_us;
         event.queued_bytes = sub->bytes;
         sub->bytes -= event.packet->size;
+        media_memory_release(MEDIA_MEMORY_RECORDER, node_charge(event.packet));
         free(node);
     }
     pthread_mutex_unlock(&sub->mutex);

@@ -101,42 +101,15 @@ typedef struct {
     packet_buffer_t buffers[MAX_STREAMS];    // One buffer per stream
     pthread_mutex_t pool_mutex;
     int active_buffers;
-    size_t total_memory_limit;      // Total memory limit for all buffers
-    size_t current_memory_usage;    // Current total memory usage
 } packet_buffer_pool_t;
 
 /**
  * Initialize the packet buffer pool
  *
- * @param memory_limit_mb Total memory limit in MB for all buffers (0 = unlimited)
+ * @param memory_limit_mb Total memory limit in MB for all buffers (0 = a share of available memory)
  * @return 0 on success, non-zero on failure
  */
 int init_packet_buffer_pool(size_t memory_limit_mb);
-
-/**
- * Reinitialize the packet buffer pool with a new memory limit.
- *
- * Safe to call while the pool is running — only updates the ceiling used for
- * future pool-level admission checks.  Active per-stream buffers are not
- * disrupted.  If the pool has not been initialized yet, delegates to
- * init_packet_buffer_pool().
- *
- * @param new_memory_limit_mb New total memory limit in MB
- * @return 0 on success, non-zero on failure
- */
-int reinit_packet_buffer_pool(size_t new_memory_limit_mb);
-
-/**
- * Calculate the packet buffer pool size (in MB) needed for all currently
- * configured detection streams.
- *
- * Iterates over the global stream configuration and sums per-stream estimates
- * based on resolution, fps, and pre_detection_buffer.  Falls back to 16 MB
- * when no detection streams are configured.
- *
- * @return Recommended pool size in MB
- */
-size_t calculate_packet_buffer_pool_size(void);
 
 /**
  * Cleanup the packet buffer pool

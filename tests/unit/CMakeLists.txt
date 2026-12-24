@@ -731,7 +731,9 @@ target_link_options(test_recording_export_io PRIVATE
     "-Wl,--wrap=get_recording_metadata_by_id" "-Wl,--wrap=storage_source_resolve")
 add_layer3_test(test_api_handlers_recording_preview CI_UNIT CI_SANITIZER)
 add_layer1_test(test_media_diagnostics CI_UNIT CI_SANITIZER)
-target_sources(test_media_diagnostics PRIVATE ${CMAKE_SOURCE_DIR}/src/telemetry/media_diagnostics.c)
+target_sources(test_media_diagnostics PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/telemetry/media_diagnostics.c
+    ${CMAKE_SOURCE_DIR}/src/video/media_memory.c)
 target_link_libraries(test_media_diagnostics pthread)
 add_layer2_test(test_thread_utils CI_UNIT CI_SANITIZER)
 set_tests_properties(test_thread_utils PROPERTIES TIMEOUT 20)

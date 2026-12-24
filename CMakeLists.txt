@@ -132,6 +132,13 @@ add_compile_options(
 # Export compile commands for clang-tidy and other static analysis tools
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Race checking. Cannot be combined with the sanitizers in Debug builds.
+option(ENABLE_TSAN "Build with ThreadSanitizer (use RelWithDebInfo)" OFF)
+if(ENABLE_TSAN)
+    add_compile_options(-fsanitize=thread)
+    add_link_options(-fsanitize=thread)
+endif()
+
 # Add ASan/UBSan flags for Debug builds with GCC/Clang
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     message(STATUS "Configuring AddressSanitizer and UndefinedBehaviorSanitizer for Debug configuration")
