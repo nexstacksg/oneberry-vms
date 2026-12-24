@@ -537,6 +537,54 @@ static void test_private_backup_creation_failure_is_reported_and_can_retry(void)
     tracked_fixture_db = NULL;
 }
 
+static int read_number(sqlite3 *connection, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(connection, sql, -1, &stmt, NULL));
+    TEST_ASSERT_EQUAL_INT(SQLITE_ROW, sqlite3_step(stmt));
+    int value = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+void test_readonly_connections_are_reused_and_see_new_data(void) {
+    TEST_ASSERT_EQUAL_INT(0, init_database(TEST_DB_PATH));
+    sqlite3 *first = NULL, *second = NULL;
+    TEST_ASSERT_EQUAL_INT(0, db_open_readonly_connection(&first));
+    TEST_ASSERT_GREATER_THAN_INT(0, read_number(first, "SELECT count(*) FROM sqlite_master;"));
+    // Return it with a snapshot still open, as an early return would
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(first, "BEGIN;", NULL, NULL, NULL));
+    read_number(first, "SELECT count(*) FROM sqlite_master;");
+    db_close_readonly_connection(first);
+
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(get_db_handle(),
+        "CREATE TABLE added_later(id INTEGER); INSERT INTO added_later VALUES (7);",
+        NULL, NULL, NULL));
+    reset_sqlite_open_instrumentation();
+    TEST_ASSERT_EQUAL_INT(0, db_open_readonly_connection(&second));
+    TEST_ASSERT_EQUAL_INT(0, sqlite3_open_v2_call_count);
+    TEST_ASSERT_EQUAL_PTR(first, second);
+    TEST_ASSERT_EQUAL_INT(1, sqlite3_get_autocommit(second));
+    TEST_ASSERT_EQUAL_INT(7, read_number(second, "SELECT id FROM added_later;"));
+    TEST_ASSERT_NOT_EQUAL(SQLITE_OK, sqlite3_exec(second,
+        "INSERT INTO added_later VALUES (8);", NULL, NULL, NULL));
+
+    // While it is out, another caller gets a connection of its own
+    TEST_ASSERT_EQUAL_INT(0, db_open_readonly_connection(&first));
+    TEST_ASSERT_NOT_EQUAL(first, second);
+    TEST_ASSERT_EQUAL_INT(1, sqlite3_open_v2_call_count);
+    db_close_readonly_connection(first);
+    db_close_readonly_connection(second);
+    shutdown_database();
+
+    // A restarted database does not hand out connections to the old one
+    TEST_ASSERT_EQUAL_INT(0, init_database(TEST_DB_PATH));
+    reset_sqlite_open_instrumentation();
+    TEST_ASSERT_EQUAL_INT(0, db_open_readonly_connection(&first));
+    TEST_ASSERT_EQUAL_INT(1, sqlite3_open_v2_call_count);
+    db_close_readonly_connection(first);
+    shutdown_database();
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_legacy_database_does_not_vacuum_during_startup);
@@ -547,6 +595,7 @@ int main(void) {
     RUN_TEST(test_backup_copy_is_private_without_changing_source_permissions);
     RUN_TEST(test_private_backup_creation_failure_is_reported_and_can_retry);
     RUN_TEST(test_read_only_initialization_cannot_write);
+    RUN_TEST(test_readonly_connections_are_reused_and_see_new_data);
     RUN_TEST(test_writable_initialization_removes_only_stale_backup_artifacts);
     int result = UNITY_END();
     if (test_paths_initialized && rmdir(test_fixture_dir) != 0) return 1;

@@ -78,7 +78,8 @@ pthread_mutex_t *get_db_mutex(void);
  */
 int db_open_readonly_connection(sqlite3 **connection);
 
-/** Close a connection returned by db_open_readonly_connection(). */
+/** Give back a connection from db_open_readonly_connection(). It may be reused:
+ * finalize its statements first, and do not change settings that outlive them. */
 void db_close_readonly_connection(sqlite3 *connection);
 
 /**

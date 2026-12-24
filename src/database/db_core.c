@@ -1178,6 +1178,21 @@ static int register_recording_policy(sqlite3 *connection) {
                                    NULL, sql_segment_seconds, NULL, NULL);
 }
 
+// Opening a connection reads the whole schema, which costs a request several
+// milliseconds. Idle connections are kept here with their schema and reused.
+#define READONLY_POOL_SIZE 8
+static pthread_mutex_t readonly_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static sqlite3 *readonly_pool[READONLY_POOL_SIZE];
+static int readonly_pool_count;
+static bool readonly_pool_open;
+
+static void reset_readonly_pool(bool open) {
+    pthread_mutex_lock(&readonly_pool_lock);
+    readonly_pool_open = open;
+    while (readonly_pool_count > 0) sqlite3_close_v2(readonly_pool[--readonly_pool_count]);
+    pthread_mutex_unlock(&readonly_pool_lock);
+}
+
 int init_database(const char *db_path) {
     return init_database_ex(db_path, DB_INIT_DEFAULT);
 }
@@ -1215,6 +1230,7 @@ int init_database_ex(const char *db_path, unsigned flags) {
 
     // Initialize SQLite with custom memory management
     // First, ensure SQLite is shut down to reset any previous state
+    reset_readonly_pool(true);
     sqlite3_shutdown();
 
     // Configure SQLite for aggressive memory management
@@ -1939,6 +1955,7 @@ void shutdown_database(void) {
      * without its lock after an arbitrary timeout. */
     log_info("Waiting for in-flight database operations before shutdown");
     pthread_mutex_lock(get_db_mutex());
+    reset_readonly_pool(false);
 
     if (db != NULL) {
         // Store the database handle locally but DO NOT set the global to NULL yet
@@ -2062,6 +2079,14 @@ int db_open_readonly_connection(sqlite3 **connection) {
         return -1;
     }
 
+    pthread_mutex_lock(&readonly_pool_lock);
+    if (readonly_pool_count > 0) *connection = readonly_pool[--readonly_pool_count];
+    pthread_mutex_unlock(&readonly_pool_lock);
+    if (*connection) {
+        sqlite3_busy_timeout(*connection, 10000);
+        return 0;
+    }
+
     int rc = sqlite3_open_v2(db_file_path, connection,
                              SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX |
                              SQLITE_OPEN_PRIVATECACHE,
@@ -2096,6 +2121,21 @@ int db_open_readonly_connection(sqlite3 **connection) {
 }
 
 void db_close_readonly_connection(sqlite3 *connection) {
+    if (!connection) return;
+    // End a snapshot the caller left open, or it would hold back checkpoints.
+    if (!sqlite3_next_stmt(connection, NULL) &&
+        (sqlite3_get_autocommit(connection) ||
+         sqlite3_exec(connection, "ROLLBACK;", NULL, NULL, NULL) == SQLITE_OK)) {
+        sqlite3_progress_handler(connection, 0, NULL, NULL);
+        sqlite3_set_authorizer(connection, NULL, NULL);
+        sqlite3_db_release_memory(connection);
+        pthread_mutex_lock(&readonly_pool_lock);
+        if (readonly_pool_open && readonly_pool_count < READONLY_POOL_SIZE) {
+            readonly_pool[readonly_pool_count++] = connection;
+            connection = NULL;
+        }
+        pthread_mutex_unlock(&readonly_pool_lock);
+    }
     if (connection) sqlite3_close_v2(connection);
 }
 
