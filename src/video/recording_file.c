@@ -14,7 +14,7 @@ typedef struct {
     int fd;
     recording_claim_t *claim;
     uint64_t admitted;
-    bool finishing, video;
+    bool finishing, video, order_header;
 } recording_file_t;
 
 void recording_file_video_packet(AVIOContext *io) {
@@ -38,6 +38,11 @@ int recording_file_admit_packet(AVIOContext *io, int size) {
 void recording_file_finish(AVIOContext *io) {
     recording_file_t *file = io->opaque;
     file->finishing = true;
+}
+
+void recording_file_order_header(AVIOContext *io) {
+    recording_file_t *file = io->opaque;
+    file->order_header = true;
 }
 
 #if LIBAVFORMAT_VERSION_MAJOR >= 61
@@ -73,6 +78,8 @@ static int64_t seek_file(void *opaque, int64_t offset, int whence) {
         struct stat st;
         return fstat(fd, &st) == 0 ? st.st_size : AVERROR(errno);
     }
+    if (file->order_header && file->finishing && whence == SEEK_SET &&
+        offset < lseek(fd, 0, SEEK_CUR) && fdatasync(fd)) return AVERROR(errno);
     off_t result = lseek(fd, offset, whence & ~AVSEEK_FORCE);
     return result < 0 ? AVERROR(errno) : result;
 }

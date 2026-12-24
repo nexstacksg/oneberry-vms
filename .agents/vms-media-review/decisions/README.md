@@ -10,7 +10,7 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 
 | Question | Evidence needed | Phase |
 |---|---|---|
-| Should fragmented MP4 become the default? | Boundary decode, crash recovery, compatibility, seek and export results | 3–6 |
+| Should fragmented MP4 become the default? | Power-cut test, real cameras and more browsers | 8 |
 | Which fragment, file and batch sizes, maximum age and sync policy? | HDD/SSD workload and durability comparisons across bitrates | 3–4 |
 | How should indexes be persisted? | Native metadata versus compact index size, query latency, reconstruction and migration | 5 |
 | Which recent playback delivery path works across clients? | RAM handoff tests, codec matrix, permission revocation and display timing | 6 |
@@ -41,6 +41,18 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 - **Safety** — A failed or oversized answer cannot trigger a repair. The answer is limited to 64 MiB.
 - **Rollback** — Revert the commit.
 - **Revisit** — If the relay offers a cheaper change feed.
+
+### 24 December 2026 — Offer fragmented recording, off by default
+
+**Status** — Adopted as an experimental setting.
+
+- **Options** — Keep normal MP4 only, write plain fragmented MP4, or use FFmpeg's hybrid format, which is fragmented while open and an ordinary MP4 once closed.
+- **Chosen** — The hybrid format. Fragments of about 1 s with limits of 4 s and 4 MiB, and a sync at least every 5 s.
+- **Evidence** — [Phase 3 results](../benchmarks/results/phase-3-2026-12-24.md). Disk writes fell by about 40% against faststart, with nothing read back. A crash kept the open file.
+- **Safety** — Recovery only shortens an interrupted file to its last whole fragment. It never touches a finished file or one that a recorder has open. A failed sync ends the file and starts another.
+- **Compatibility** — Finished files are ordinary MP4s with the index at the end. FFmpeg older than 7.1 keeps the normal format.
+- **Rollback** — Set `mp4_fragmented = false`.
+- **Revisit** — Make it the default after a power-cut test, a trial with real cameras and playback checks in the supported browsers.
 
 ## Recording a decision
 

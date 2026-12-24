@@ -100,6 +100,19 @@ void config_set_mp4_faststart(config_t *config, bool enabled) {
     pthread_mutex_unlock(&mp4_faststart_mutex);
 }
 
+bool config_get_mp4_fragmented(const config_t *config) {
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    bool enabled = config->mp4_fragmented;
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+    return enabled;
+}
+
+void config_set_mp4_fragmented(config_t *config, bool enabled) {
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    config->mp4_fragmented = enabled;
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+}
+
 static void init_stream_config_defaults(stream_config_t *stream);
 static int resize_stream_slots(config_t *config, int new_max);
 
@@ -575,6 +588,7 @@ void load_default_config(config_t *config) {
     config->retention_days = 30;
     config->auto_delete_oldest = true;
     config->mp4_faststart = true; // mp4_faststart_mutex is already held.
+    config->mp4_fragmented = false;
 
     config->storage_min_free_pct = 6;
     config->storage_pressure_warning_pct = 8.0;
@@ -1082,6 +1096,8 @@ static int config_ini_handler(void* user, const char* section, const char* name,
             config->auto_delete_oldest = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         } else if (strcmp(name, "mp4_faststart") == 0) {
             config_set_mp4_faststart(config, strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        } else if (strcmp(name, "mp4_fragmented") == 0) {
+            config_set_mp4_fragmented(config, strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         } else if (strcmp(name, "min_free_pct") == 0) {
             config->storage_min_free_pct = safe_atoi(value, 10);
         } else if (strcmp(name, "pressure_warning_pct") == 0) {
@@ -3080,6 +3096,7 @@ static int save_config_snapshot(const config_t *config, const char *path) {
     fprintf(file, "max_size = %llu  ; 0 means unlimited, otherwise bytes\n", (unsigned long long)config->max_storage_size);
     fprintf(file, "retention_days = %d\n", config->retention_days);
     fprintf(file, "auto_delete_oldest = %s\n", config->auto_delete_oldest ? "true" : "false");
+    fprintf(file, "mp4_fragmented = %s\n", config->mp4_fragmented ? "true" : "false");
     fprintf(file, "mp4_faststart = %s  ; false avoids the post-segment rewrite (less I/O on NAS/HDD)\n",
             config_get_mp4_faststart(config) ? "true" : "false");
     fprintf(file, "min_free_pct = %d  ; keep at least this %% of the volume free (0 disables capacity cap)\n",

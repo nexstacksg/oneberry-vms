@@ -22,6 +22,7 @@ API = 'http://127.0.0.1:18080'
 RELAY = 'http://127.0.0.1:11984/go2rtc'
 CAMERAS = {'cam01': True, 'cam02': True, 'cam03': False, 'cam04': True}
 VIEWERS = 64
+DECODE_ALL = bool(os.environ.get('DECODE_ALL'))
 opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
@@ -213,8 +214,10 @@ def frames(path, codec):
 
 
 def codec_of(path):
-    return subprocess.check_output(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                                    'stream=codec_name', '-of', 'csv=p=0', str(path)], text=True).strip()
+    """Empty when the file cannot be read, such as a normal MP4 after a crash."""
+    return subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                           'stream=codec_name', '-of', 'csv=p=0', str(path)],
+                          capture_output=True, text=True).stdout.strip()
 
 
 def continuity(name, paths):
@@ -257,14 +260,14 @@ def continuity(name, paths):
 def decode_errors(path):
     result = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-threads', '2', '-i', str(path),
                              '-map', '0:v:0', '-f', 'null', '-'], capture_output=True, text=True)
-    return len(result.stderr.splitlines()) + (result.returncode != 0)
+    return result.stderr.splitlines() + ([f'exit {result.returncode}'] if result.returncode else [])
 
 
 def recordings():
     db = sqlite3.connect(f'file:{DATA}/lightnvr.db?mode=ro', uri=True)
     db.row_factory = sqlite3.Row
     rows = [dict(r) for r in db.execute(
-        'SELECT stream_name, file_path, start_time, end_time, size_bytes, is_complete, codec,'
+        'SELECT id, stream_name, file_path, start_time, end_time, size_bytes, is_complete, codec,'
         ' width, height FROM recordings ORDER BY stream_name, start_time, id')]
     db.close()
     return rows
@@ -275,19 +278,25 @@ def verify(rows):
     for name in CAMERAS:
         mine = [r for r in rows if r['stream_name'] == name]
         paths = [r['file_path'] for r in mine if r['is_complete']]
-        entry = dict(files=len(mine), incomplete=sum(not r['is_complete'] for r in mine),
+        readable = [p for p in paths if codec_of(p)]
+        entry = dict(rows=[[r['id'], r['start_time'], r['end_time'], r['size_bytes']] for r in mine][:20],
+                     files=len(mine), incomplete=sum(not r['is_complete'] for r in mine),
                      bytes=sum(r['size_bytes'] or 0 for r in mine),
+                     unreadable=len(paths) - len(readable),
                      missing_codec=sum(not r['codec'] for r in mine),
                      missing_size=sum(not r['width'] for r in mine),
                      catalog_gaps=[b['start_time'] - a['end_time'] for a, b in zip(mine, mine[1:])
                                    if b['start_time'] != a['end_time']],
                      largest_file=max((r['size_bytes'] or 0 for r in mine), default=0))
+        paths = readable
         if paths:
             entry['continuity'] = continuity(name, paths)
             # Independent decode across the first and last sampled boundaries.
-            chosen = list(dict.fromkeys(paths[:2] + paths[-2:]))
+            chosen = paths if DECODE_ALL else list(dict.fromkeys(paths[:2] + paths[-2:]))
             entry['decoded_files'] = len(chosen)
-            entry['decode_errors'] = sum(map(decode_errors, chosen))
+            problems = {paths.index(p): decode_errors(p) for p in chosen}
+            entry['decode_errors'] = sum(map(len, problems.values()))
+            entry['decode_problems'] = {k: v[:10] for k, v in problems.items() if v}
         report[name] = entry
     return report
 
@@ -302,6 +311,8 @@ def main():
     parser.add_argument('--build', default='Release', help='directory under build/ to run')
     parser.add_argument('--fault', choices=['crash', 'relay'],
                         help='after measuring, kill the recorder and start it again, or kill the relay')
+    parser.add_argument('--start-at', type=float, help='add the cameras this many seconds past a minute')
+    parser.add_argument('--stop-at', type=float, help='stop this many seconds past a minute')
     parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
                         help='change a setting of the test configuration')
     parser.add_argument('--out', required=True)
@@ -313,6 +324,8 @@ def main():
                    seconds=args.seconds, warmup=args.warmup)
     players = []
     if args.condition != 'idle':
+        if args.start_at is not None:
+            time.sleep((args.start_at - time.time()) % 60)
         add_cameras(args.condition in ('record', 'viewer'))
         wait_for(profiles_flowing, 60, 'all profiles')
     if args.condition == 'viewer':
@@ -353,6 +366,8 @@ def main():
                                  for r in recordings()) for n in CAMERAS), 120, 'recording to resume')
         summary['restart_resumed_after'] = round(time.time() - restarted, 1)
         time.sleep(75)
+    if args.stop_at is not None:
+        time.sleep((args.stop_at - time.time()) % 60)  # Files begin on the minute.
     summary['stop'] = stop_server(server)
 
     first, last = rows[0], rows[-1]

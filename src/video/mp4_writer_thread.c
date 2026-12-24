@@ -362,6 +362,7 @@ static void release_profile(mp4_writer_thread_t *ctx) {
     avformat_free_context(ctx->input_ctx);
     ctx->input_ctx = NULL;
     av_packet_free(&ctx->segment_info.pending_video_keyframe);
+    fmp4_index_clear(&ctx->segment_info.index);
     cleanup_audio_transcoder(ctx->writer->stream_name);
 }
 

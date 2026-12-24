@@ -12,5 +12,8 @@ int recording_file_open_stream(AVIOContext **context, const char *path,
 void recording_file_video_packet(AVIOContext *io);
 int recording_file_admit_packet(AVIOContext *io, int size);
 void recording_file_finish(AVIOContext *io);
+/* Sync before the closing seek back to the header, so a power cut can never
+ * keep the new header without the index it relies on. */
+void recording_file_order_header(AVIOContext *io);
 int recording_file_close(AVIOContext **context);
 #endif

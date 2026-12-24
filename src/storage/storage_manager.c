@@ -33,6 +33,8 @@
 #include "database/db_lpr_reads.h"
 #include "database/db_system_settings.h"
 #include "web/api_handlers_recordings_thumbnail.h"
+#include "storage/recording_capacity.h"
+#include "video/fmp4_index.h"
 #include "video/recording_media_probe.h"
 #include "video/recording_path.h"
 #include "video/hls/hls_directory.h"
@@ -1442,7 +1444,9 @@ static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximu
             // Advance first: a row that cannot be resolved must not be revisited.
             after_id = batch[i].id;
 
-            if (!stale_media_target_is_available(&batch[i])) {
+            // Age alone is no proof: the clock can jump and files can be long.
+            if (recording_claim_exists(batch[i].file_path) ||
+                !stale_media_target_is_available(&batch[i])) {
                 retained++;
                 continue;
             }
@@ -1463,9 +1467,14 @@ static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximu
             if (have_file && st.st_size > 0) {
                 // A stopped writer and playable media are separate facts. Keep
                 // all surviving files visible and governed by normal retention.
+                // A fragmented file knows how much of it is whole.
+                int64_t recovered = fmp4_recover(batch[i].file_path);
+                if (recovered >= 0 && lstat(batch[i].file_path, &st)) recovered = -errno;
                 const char *issue = recording_media_probe_issue(batch[i].file_path);
                 // Keep an estimate for playback only. The catalog flags it as ineligible.
-                time_t end_time = batch[i].end_time > 0 ? batch[i].end_time : st.st_mtime;
+                time_t end_time = batch[i].end_time > 0 ? batch[i].end_time :
+                    recovered > 0 ? batch[i].start_time + (time_t)((recovered + 500000) / 1000000) :
+                    st.st_mtime;
                 if (end_time < batch[i].start_time) end_time = batch[i].start_time;
                 if (finalize_recording_reconciliation(batch[i].id, end_time,
                                                       (uint64_t)st.st_size, issue) == 0) {

@@ -245,6 +245,11 @@ typedef struct {
     // recording to a NAS may turn it off. Default true (historical behaviour).
     // Access through config_get/set_mp4_faststart(), including persistence.
     bool mp4_faststart;
+    // Write recordings as sealed fragments that survive a crash and can be
+    // indexed while they grow. Closing turns the file into an ordinary MP4
+    // without the faststart rewrite. Default false. Access through
+    // config_get/set_mp4_fragmented().
+    bool mp4_fragmented;
 
     int storage_min_free_pct;          // Target free-space headroom to maintain (default 10). 0 disables.
     // Configurable disk-pressure thresholds (percent of free space remaining).
@@ -452,6 +457,8 @@ void load_default_config(config_t *config);
  *  when opening an output; an open output keeps its original muxer flags. */
 bool config_get_mp4_faststart(const config_t *config);
 void config_set_mp4_faststart(config_t *config, bool enabled);
+bool config_get_mp4_fragmented(const config_t *config);
+void config_set_mp4_fragmented(config_t *config, bool enabled);
 
 /** Deep-copy configuration from source into an initialized (or zero-initialized)
  *  destination. The destination receives an independent streams allocation and

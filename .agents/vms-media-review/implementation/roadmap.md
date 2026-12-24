@@ -2,7 +2,7 @@
 
 [Review home](../README.md) · [Architecture](../architecture/overview.md)
 
-Phases 0 to 2 are complete and Phase 3 is in progress. The rest are pending. The review README tracks completion. Each phase links to its dependencies, existing source, proposed work, memory checks, acceptance evidence and rollback.
+Phases 0 to 3 are complete and Phase 4 is in progress. The rest are pending. The review README tracks completion. Each phase links to its dependencies, existing source, proposed work, memory checks, acceptance evidence and rollback.
 
 - [0 · Establish the baseline](phase-0-baseline.md)
 - [1 · Bound memory and define ownership](phase-1-memory.md)

@@ -954,6 +954,14 @@ void recording_claim_written(recording_claim_t *claim, uint64_t end, bool video)
     capacity_unlock();
 }
 
+bool recording_claim_exists(const char *path) {
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OPEN);
+    recording_claim_t *p = claims;
+    while (p && strcmp(p->path, path)) p = p->next;
+    capacity_unlock();
+    return p != NULL;
+}
+
 void recording_claim_close(recording_claim_t *claim, int error) {
     if (!claim) return;
     capacity_lock(MEDIA_DIAG_LOCK_WAIT_CLOSE);

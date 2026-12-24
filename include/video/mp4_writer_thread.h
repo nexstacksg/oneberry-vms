@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include "video/fmp4_index.h"
 #include "core/config.h"
 #include "video/stream_frame_rate.h"
 #include "video/recording_input.h"
@@ -53,6 +54,9 @@ typedef struct {
     time_t last_keyframe_wall_time;
     int64_t first_keyframe_pts;
     int64_t last_keyframe_pts;
+
+    // Sealed fragments of the current file, when recording is fragmented.
+    fmp4_index_t index;
 
     // Video track of the current file, for its catalog row.
     int width, height, fps;

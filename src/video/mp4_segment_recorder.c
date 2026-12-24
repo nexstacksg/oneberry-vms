@@ -35,6 +35,7 @@
 
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/opt.h>
 #include <libavutil/avutil.h>
 #include <libavutil/time.h>
 #include <libavutil/mathematics.h>
@@ -94,6 +95,7 @@
  * gigabytes of page cache to a memory-limited container. Flush and evict in
  * bounded increments instead. */
 #define RECORDING_CACHE_RELEASE_INTERVAL_BYTES (32LL * 1024LL * 1024LL)
+#define FRAGMENT_SYNC_INTERVAL_US (5LL * 1000 * 1000)
 
 // Small fixed offset used to maintain timestamp continuity between segments.
 // Expressed in stream time_base units; currently set to 1 (minimum positive
@@ -323,6 +325,58 @@ void mp4_segment_recorder_init(void) {
     log_info("MP4 segment recorder initialized");
 }
 
+// Fragments start at keyframes about a second apart. The time and size limits
+// bound what a camera with rare keyframes keeps in memory and can lose.
+static bool use_fragments(AVFormatContext *output, AVDictionary **options) {
+    if (!av_opt_find(output->priv_data, "hybrid_fragmented", "movflags", 0, 0)) {
+        log_warn("mp4_fragmented needs FFmpeg 7.1 or later; writing normal MP4");
+        return false;
+    }
+    av_dict_set(options, "movflags",
+                "+hybrid_fragmented+frag_keyframe+delay_moov+default_base_moof", 0);
+    av_dict_set_int(options, "min_frag_duration", 1000000, 0);
+    av_dict_set_int(options, "frag_duration", 4000000, 0);
+    av_dict_set_int(options, "frag_size", 4 * 1024 * 1024, 0);
+    return true;
+}
+
+// Closing a fragmented file before its first fragment is written loses all of
+// its media in FFmpeg 7.1, so write what the muxer still holds first.
+static int close_segment(AVFormatContext *output, bool fragmented) {
+    int result = fragmented ? av_interleaved_write_frame(output, NULL) : 0;
+    if (fragmented && result >= 0) result = av_write_frame(output, NULL);
+    int trailer = av_write_trailer(output);
+    return result < 0 ? result : trailer;
+}
+
+// The muxer writes only whole fragments, so the position moves once for each.
+// Sync on a deadline as well, because a power cut loses whatever the kernel has
+// not written, and the page-cache release alone may never run on a small file.
+static int seal_fragments(AVFormatContext *output, int *fd, int64_t *through,
+                          int64_t *synced_at, segment_info_t *segment) {
+    if (*fd < 0) return 0;
+    int64_t position = avio_tell(output->pb);
+    if (position == *through) return 0;
+    *through = position;
+    avio_flush(output->pb);
+    int result = fmp4_index_update(&segment->index, *fd);
+    if (result < 0) {
+        log_warn("Stopped indexing the open recording of %s: %s", segment->stream_name, strerror(-result));
+        close(*fd);
+        *fd = -1;
+        return 0;
+    }
+    int64_t now = av_gettime_relative();
+    if (now - *synced_at < FRAGMENT_SYNC_INTERVAL_US || segment->index.synced == segment->index.end) return 0;
+    int64_t begin = media_diag_now();
+    result = fdatasync(*fd) ? AVERROR(errno) : 0;
+    media_diag_elapsed(MEDIA_DIAG_SEGMENT_SYNC, begin);
+    if (result) return result;
+    *synced_at = now;
+    segment->index.synced = segment->index.end;
+    return 0;
+}
+
 // The muxer consumes the packet, so save its presentation end before writing.
 // Use the maximum across B-frames and exclude time blocked on storage.
 static int write_segment_video(AVFormatContext *output, AVPacket *packet,
@@ -398,6 +452,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     bool reuse_input_context = true;
     bool shutdown_detected = false;
     int recording_cache_fd = -1;
+    bool fragmented = false;
+    int index_fd = -1;
+    int64_t indexed_through = 0;
+    int64_t synced_at = av_gettime_relative();
     int64_t closing_since = 0;
     off_t recording_cache_released_through = 0;
     AVStream *out_video_stream = NULL;
@@ -926,7 +984,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // The + prefix adds to existing flags rather than replacing them.
     // [storage] mp4_faststart = false skips it: the rewrite re-reads and
     // re-writes the whole segment, which triples the I/O on a NAS.
-    if (config_get_mp4_faststart(&g_config)) {
+    fmp4_index_clear(&segment_info_ptr->index);
+    fragmented = config_get_mp4_fragmented(&g_config) && use_fragments(output_ctx, &out_opts);
+    if (!fragmented && config_get_mp4_faststart(&g_config)) {
         av_dict_set(&out_opts, "movflags", "+faststart", 0);
     }
 
@@ -981,6 +1041,12 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     if (recording_cache_fd < 0) {
         log_debug("Recording page-cache control unavailable for %s: %s",
                   output_file, strerror(errno));
+    }
+
+    if (fragmented) {
+        recording_file_order_header(output_ctx->pb);
+        index_fd = open(output_file, O_RDONLY | O_CLOEXEC);
+        if (index_fd < 0) log_warn("Cannot index %s while recording: %s", output_file, strerror(errno));
     }
 
     // Defensive: if we somehow reach here with 0x0 dimensions (should be caught
@@ -1902,6 +1968,19 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             }
         }
 
+        int sync_error = seal_fragments(output_ctx, &index_fd, &indexed_through, &synced_at,
+                                        segment_info_ptr);
+        if (sync_error < 0) {
+            // The kernel reports a lost write once. Later writes to this file
+            // would look healthy, so leave it for recovery and start another.
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_PACKET, sync_error);
+            log_error("Could not store recent footage of %s: %s", segment_info_ptr->stream_name,
+                      strerror(AVUNERROR(sync_error)));
+            ret = sync_error;
+            goto cleanup;
+        }
+
         // Unref packet
         av_packet_unref(pkt);
     }
@@ -1981,7 +2060,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // Write trailer
     if (output_ctx && output_ctx->pb) {
         int64_t trailer_since = media_diag_now();
-        ret = av_write_trailer(output_ctx);
+        ret = close_segment(output_ctx, fragmented);
         media_diag_elapsed(MEDIA_DIAG_SEGMENT_TRAILER, trailer_since);
         if (ret < 0) {
             recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
@@ -2014,6 +2093,8 @@ cleanup:
     av_dict_free(&opts);
     av_dict_free(&out_opts);
 
+    if (index_fd >= 0) close(index_fd);
+
     // Free packet if allocated
     if (pkt) {
         log_debug("Freeing packet during cleanup");
@@ -2038,7 +2119,7 @@ cleanup:
         // Only write trailer if we successfully wrote the header and it hasn't been written yet
         if (output_ctx->pb && ret >= 0 && !trailer_written) {
             log_debug("Writing trailer during cleanup");
-            int trailer_ret = av_write_trailer(output_ctx);
+            int trailer_ret = close_segment(output_ctx, fragmented);
             if (trailer_ret < 0) {
                 recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                             RECORDING_IO_OPERATION_TRAILER,

@@ -24,3 +24,5 @@ int recording_claim_open(recording_claim_t **claim, const char *stream,
 int recording_claim_check(recording_claim_t *claim, uint64_t end, bool finishing);
 void recording_claim_written(recording_claim_t *claim, uint64_t end, bool video);
 void recording_claim_close(recording_claim_t *claim, int error);
+// Whether a recorder has this file open right now.
+bool recording_claim_exists(const char *path);

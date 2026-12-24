@@ -8,6 +8,11 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <libavutil/mem.h>
+
 #include "unity.h"
 #include "core/config.h"
 #include "video/mp4_segment_recorder.h"
@@ -31,7 +36,26 @@ int __wrap_av_interleaved_write_frame(AVFormatContext *context, AVPacket *packet
     return __real_av_interleaved_write_frame(context, packet);
 }
 
+int64_t __real_av_gettime_relative(void);
+static int64_t clock_step, clock_ahead;
+int64_t __wrap_av_gettime_relative(void) {
+    clock_ahead += clock_step;
+    return __real_av_gettime_relative() + clock_ahead;
+}
+
+int __real_fdatasync(int fd);
+static int sync_calls, fail_sync_at;
+int __wrap_fdatasync(int fd) {
+    if (++sync_calls == fail_sync_at) {
+        errno = EIO;
+        return -1;
+    }
+    return __real_fdatasync(fd);
+}
+
 void setUp(void) {
+    clock_step = 0;
+    sync_calls = fail_sync_at = 0;
     saved_faststart = config_get_mp4_faststart(&g_config);
     config_set_mp4_faststart(&g_config, true);
     strcpy(test_dir, "/tmp/lightnvr_segment_boundaries_XXXXXX");
@@ -44,6 +68,8 @@ void setUp(void) {
 
 void tearDown(void) {
     config_set_mp4_faststart(&g_config, saved_faststart);
+    config_set_mp4_fragmented(&g_config, false);
+    fmp4_index_clear(&segment.index);
     avformat_close_input(&input);
     av_packet_free(&segment.pending_video_keyframe);
     unlink(source_path);
@@ -317,6 +343,205 @@ void test_both_writers_refuse_existing_footage(void) {
     assert_existing_footage();
 }
 
+// A byte-stream source keeps received data in its read buffer across segments.
+void test_boundary_keeps_buffered_input(void) {
+    open_fixture(10);
+    char stream_path[176];
+    snprintf(stream_path, sizeof(stream_path), "%s/source.mkv", test_dir);
+    AVFormatContext *output = NULL;
+    AVPacket *packet = av_packet_alloc();
+    TEST_ASSERT_EQUAL_INT(0, avformat_alloc_output_context2(&output, NULL, "matroska", stream_path));
+    AVStream *stream = avformat_new_stream(output, NULL);
+    TEST_ASSERT_EQUAL_INT(0, avcodec_parameters_copy(stream->codecpar, input->streams[0]->codecpar));
+    stream->codecpar->codec_tag = 0;
+    TEST_ASSERT_EQUAL_INT(0, avio_open(&output->pb, stream_path, AVIO_FLAG_WRITE));
+    TEST_ASSERT_EQUAL_INT(0, avformat_write_header(output, NULL));
+    while (av_read_frame(input, packet) >= 0) {
+        av_packet_rescale_ts(packet, input->streams[0]->time_base, stream->time_base);
+        TEST_ASSERT_EQUAL_INT(0, av_interleaved_write_frame(output, packet));
+    }
+    TEST_ASSERT_EQUAL_INT(0, av_write_trailer(output));
+    avio_closep(&output->pb);
+    avformat_free_context(output);
+    av_packet_free(&packet);
+    avformat_close_input(&input);
+    TEST_ASSERT_EQUAL_INT(0, avformat_open_input(&input, stream_path, NULL, NULL));
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, avformat_find_stream_info(input, NULL));
+    unlink(stream_path);
+    record_and_check_boundary(30, 30, 30);
+    record_and_check_boundary(30, 60, 30);
+    record_and_check_boundary(30, 90, 30);
+}
+
+static fmp4_index_t scan(const char *path, int *result) {
+    fmp4_index_t index = {0};
+    int fd = open(path, O_RDONLY);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, fd);
+    *result = fmp4_index_update(&index, fd);
+    close(fd);
+    return index;
+}
+
+static void copy_prefix(const char *to, int64_t size) {
+    FILE *in = fopen(output_path, "rb"), *out = fopen(to, "wb");
+    TEST_ASSERT_NOT_NULL(in);
+    TEST_ASSERT_NOT_NULL(out);
+    for (int byte; size-- > 0 && (byte = fgetc(in)) != EOF;) fputc(byte, out);
+    fclose(in);
+    TEST_ASSERT_EQUAL_INT(0, fclose(out));
+}
+
+static int count_packets(const char *path) {
+    AVFormatContext *recorded = NULL;
+    AVPacket *packet = av_packet_alloc();
+    TEST_ASSERT_EQUAL_INT(0, avformat_open_input(&recorded, path, NULL, NULL));
+    int packets = 0;
+    while (av_read_frame(recorded, packet) >= 0) {
+        packets++;
+        av_packet_unref(packet);
+    }
+    av_packet_free(&packet);
+    avformat_close_input(&recorded);
+    return packets;
+}
+
+// Closing gives an ordinary file with the same boundaries as the normal writer.
+void test_fragmented_segments_keep_boundaries(void) {
+    config_set_mp4_fragmented(&g_config, true);
+    open_fixture(10);
+    record_and_check_boundary(30, 30, 30);
+    check_faststart_layout(false);
+    record_and_check_boundary(30, 60, 30);
+    int result;
+    fmp4_index_t index = scan(output_path, &result);
+    TEST_ASSERT_EQUAL_INT(-EINVAL, result);
+    TEST_ASSERT_EQUAL_INT64(-EINVAL, fmp4_recover(output_path));
+    fmp4_index_clear(&index);
+}
+
+static char open_path[176];
+static fmp4_index_t open_index;
+
+// Keep a copy of the growing file, as a crash would leave it.
+static void snapshot_growing_file(void *context) {
+    (void)context;
+    if (segment.index.count == open_index.count || segment.index.count > 6) return;
+    av_freep(&open_index.fragments);
+    open_index = segment.index;
+    open_index.fragments = av_memdup(segment.index.fragments,
+                                     segment.index.count * sizeof(*segment.index.fragments));
+    struct stat st;
+    TEST_ASSERT_EQUAL_INT(0, stat(output_path, &st));
+    copy_prefix(open_path, st.st_size);
+}
+
+/* A stop or reconnect can end a file before its first fragment is complete. */
+void test_file_closed_before_its_first_fragment_keeps_its_pictures(void) {
+    open_fixture(1);
+    for (int fragmented = 0; fragmented < 2; fragmented++) {
+        config_set_mp4_fragmented(&g_config, fragmented);
+        TEST_ASSERT_GREATER_OR_EQUAL(0, av_seek_frame(input, 0,
+            av_rescale_q(159, (AVRational){1, 1}, input->streams[0]->time_base), AVSEEK_FLAG_BACKWARD));
+        unlink(output_path);
+        (void)record_segment(source_path, output_path, 30, 0, &input, &segment, NULL, NULL, NULL, NULL);
+        TEST_ASSERT_EQUAL_INT(24, count_packets(output_path));
+        av_packet_free(&segment.pending_video_keyframe);
+        if (!input) {
+            TEST_ASSERT_EQUAL_INT(0, avformat_open_input(&input, source_path, NULL, NULL));
+            TEST_ASSERT_GREATER_OR_EQUAL(0, avformat_find_stream_info(input, NULL));
+        }
+    }
+}
+
+void test_growing_file_is_indexed_and_recovers(void) {
+    config_set_mp4_fragmented(&g_config, true);
+    open_fixture(5);
+    snprintf(open_path, sizeof(open_path), "%s/open.mp4", test_dir);
+    TEST_ASSERT_EQUAL_INT(0, record_segment(source_path, output_path, 60, 0, &input, &segment,
+                                            NULL, snapshot_growing_file, NULL, NULL));
+    // Fragments cover the time without holes and none exceeds the limit.
+    TEST_ASSERT_EQUAL_UINT(6, open_index.count);
+    int64_t expected = 0;
+    int keyframes = 0;
+    for (size_t i = 0; i < open_index.count; i++) {
+        const fmp4_fragment_t *fragment = &open_index.fragments[i];
+        TEST_ASSERT_INT64_WITHIN(2000, expected, fragment->start_us);
+        TEST_ASSERT_TRUE(fragment->duration_us <= 4100000);
+        expected += fragment->duration_us;
+        if (fragment->keyframe_us >= 0) keyframes++;
+    }
+    TEST_ASSERT_INT_WITHIN(1, (int)(expected / 5000000) + 1, keyframes);
+    int64_t found = fmp4_index_seek(&open_index, 11000000);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT64(0, found);
+    TEST_ASSERT_INT64_WITHIN(2000, 10000000, open_index.fragments[found].keyframe_us);
+    TEST_ASSERT_EQUAL_INT64(-1, fmp4_index_seek(&open_index, -1));
+
+    // The live entries match a rebuild from the file alone.
+    int result;
+    fmp4_index_t rebuilt = scan(open_path, &result);
+    TEST_ASSERT_EQUAL_INT((int)open_index.count, result);
+    TEST_ASSERT_EQUAL_INT64(open_index.end, rebuilt.end);
+    TEST_ASSERT_EQUAL_MEMORY(open_index.fragments, rebuilt.fragments,
+                             rebuilt.count * sizeof(*rebuilt.fragments));
+
+    // Cut the file everywhere that matters: only whole fragments survive.
+    const fmp4_fragment_t *last = &rebuilt.fragments[rebuilt.count - 1];
+    struct stat st;
+    copy_prefix(output_path, 0);
+    rename(open_path, output_path);
+    int64_t cuts[] = {last->offset + last->size - 1, last->offset + 100, last->offset + 4, last->offset};
+    for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+        copy_prefix(open_path, cuts[i]);
+        TEST_ASSERT_INT64_WITHIN(1, last->start_us, fmp4_recover(open_path));
+        TEST_ASSERT_EQUAL_INT(0, stat(open_path, &st));
+        TEST_ASSERT_EQUAL_INT64(last->offset, st.st_size);
+        TEST_ASSERT_INT_WITHIN(1, (int)(last->start_us * 24 / 1000000), count_packets(open_path));
+    }
+    copy_prefix(open_path, rebuilt.init_offset + 10);
+    TEST_ASSERT_LESS_THAN_INT64(0, fmp4_recover(open_path));
+
+    // Every damaged length must end the index, never read past it.
+    copy_prefix(open_path, last->offset + last->size);
+    for (int64_t at = 0; at < rebuilt.fragments[1].offset + 400; at += 3) {
+        int fd = open(open_path, O_RDWR);
+        unsigned char old[4], bad[4] = {0xff, 0xff, 0xff, 0xf0};
+        TEST_ASSERT_EQUAL_INT(4, pread(fd, old, 4, at));
+        TEST_ASSERT_EQUAL_INT(4, pwrite(fd, bad, 4, at));
+        fmp4_index_t damaged = {0};
+        (void)fmp4_index_update(&damaged, fd);
+        TEST_ASSERT_TRUE(damaged.end <= last->offset + last->size);
+        fmp4_index_clear(&damaged);
+        TEST_ASSERT_EQUAL_INT(4, pwrite(fd, old, 4, at));
+        close(fd);
+    }
+    fmp4_index_clear(&rebuilt);
+    av_freep(&open_index.fragments);
+    memset(&open_index, 0, sizeof(open_index));
+    unlink(open_path);
+}
+
+// Unsynced footage has an age limit, and a failed sync ends the file.
+void test_fragments_are_synced_on_a_deadline(void) {
+    config_set_mp4_fragmented(&g_config, true);
+    open_fixture(5);
+    clock_step = 1000000;
+    TEST_ASSERT_EQUAL_INT(0, record_segment(source_path, output_path, 60, 0, &input, &segment,
+                                            NULL, NULL, NULL, NULL));
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(8, sync_calls);
+    TEST_ASSERT_TRUE(segment.index.synced > 0);
+    unlink(output_path);
+
+    sync_calls = 0;
+    fail_sync_at = 4;
+    TEST_ASSERT_EQUAL_INT(AVERROR(EIO), record_segment(source_path, output_path, 60, 0, &input, &segment,
+                                                       NULL, NULL, NULL, NULL));
+    clock_step = 0;
+    int64_t sealed = segment.index.end, synced = segment.index.synced;
+    TEST_ASSERT_TRUE(synced > 0 && synced < sealed);
+    TEST_ASSERT_GREATER_THAN_INT64(0, fmp4_recover(output_path));
+    TEST_ASSERT_GREATER_THAN_INT(0, count_packets(output_path));
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_both_writers_refuse_existing_footage);
@@ -327,5 +552,10 @@ int main(void) {
     RUN_TEST(test_writer_preserves_reordered_timing);
     RUN_TEST(test_writer_keeps_faststart_snapshot_after_live_update);
     RUN_TEST(test_read_only_storage_write_stops_the_segment);
+    RUN_TEST(test_boundary_keeps_buffered_input);
+    RUN_TEST(test_fragmented_segments_keep_boundaries);
+    RUN_TEST(test_file_closed_before_its_first_fragment_keeps_its_pictures);
+    RUN_TEST(test_growing_file_is_indexed_and_recovers);
+    RUN_TEST(test_fragments_are_synced_on_a_deadline);
     return UNITY_END();
 }

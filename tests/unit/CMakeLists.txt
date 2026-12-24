@@ -610,7 +610,8 @@ add_layer3_test(test_mp4_writer_watchdog CI_UNIT CI_SANITIZER)
 add_layer3_test(test_mp4_segment_timestamps)
 add_layer3_test(test_mp4_segment_boundaries CI_UNIT CI_SANITIZER)
 target_link_options(test_mp4_segment_boundaries PRIVATE
-    "-Wl,--wrap=av_interleaved_write_frame")
+    "-Wl,--wrap=av_interleaved_write_frame"
+    "-Wl,--wrap=av_gettime_relative" "-Wl,--wrap=fdatasync")
 add_layer3_test(test_mp4_segment_retry_pairing CI_UNIT)
 target_link_options(test_mp4_segment_retry_pairing PRIVATE
     "-Wl,--wrap=time"

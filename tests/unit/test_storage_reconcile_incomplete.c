@@ -26,7 +26,9 @@
 #include "core/config.h"
 #include "database/db_core.h"
 #include "database/db_recordings.h"
+#include "database/db_streams.h"
 #include "database/db_storage_targets.h"
+#include "storage/recording_capacity.h"
 #include "storage/storage_deletion.h"
 #include "storage/storage_manager.h"
 #include "utils/strings.h"
@@ -43,6 +45,7 @@ static char g_target_uuid[LIGHTNVR_UUID_STRING_SIZE];
 static char g_playable[PATH_MAX];
 static long g_playable_size;
 static bool g_missing_decoder;
+static bool g_fragmented;
 static bool g_probe_expired;
 static int g_clock_calls;
 
@@ -146,6 +149,10 @@ static void write_mp4(const char *path, bool faststart, bool trailer) {
     TEST_ASSERT_TRUE(avio_open(&output->pb, path, AVIO_FLAG_WRITE) >= 0);
     AVDictionary *options = NULL;
     if (faststart) av_dict_set(&options, "movflags", "+faststart", 0);
+    if (g_fragmented) {
+        av_dict_set(&options, "movflags", "+hybrid_fragmented+delay_moov+default_base_moof", 0);
+        av_dict_set(&options, "frag_duration", "300000", 0);
+    }
     TEST_ASSERT_TRUE(avformat_write_header(output, &options) >= 0);
     av_dict_free(&options);
 
@@ -225,7 +232,7 @@ static void assert_visible_with_issue(const char *path) {
 
 void setUp(void) {
     g_failed_stat_path = NULL;
-    g_missing_decoder = g_probe_expired = false;
+    g_missing_decoder = g_probe_expired = g_fragmented = false;
     g_clock_calls = 0;
     exec_sql("DELETE FROM recordings;");
 }
@@ -519,6 +526,65 @@ static void test_damaged_recordings_keep_protection_and_can_be_deleted(void) {
     TEST_ASSERT_EQUAL_INT(-1, access(path, F_OK));
 }
 
+static void test_interrupted_fragmented_file_keeps_its_whole_fragments(void) {
+    char path[PATH_MAX];
+    next_path(path, sizeof(path), g_present_dir);
+    g_fragmented = true;
+    write_mp4(path, false, false);
+    struct stat whole, st;
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &whole));
+    int fd = open(path, O_WRONLY | O_APPEND);
+    TEST_ASSERT_EQUAL_INT(12, (int)write(fd, "\0\1\0\0moofhalf", 12));
+    close(fd);
+    add_row(path, false, false, NULL);
+    TEST_ASSERT_EQUAL_INT(1, storage_reconcile_incomplete_recordings());
+    TEST_ASSERT_EQUAL_INT(1, query_count(
+        "SELECT COUNT(*) FROM recordings WHERE is_complete=1 AND playback_issue='';"));
+    // The end follows from the media, not from when the file was last touched
+    TEST_ASSERT_EQUAL_INT(1, query_count("SELECT end_time-start_time FROM recordings;"));
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &st));
+    TEST_ASSERT_EQUAL_INT64(whole.st_size, st.st_size);
+    unlink(path);
+}
+
+static void test_open_recording_is_never_touched_however_old_it_looks(void) {
+    char path[PATH_MAX];
+    next_path(path, sizeof(path), g_present_dir);
+    g_fragmented = true;
+    write_mp4(path, false, false);
+    struct stat before, after;
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &before));
+    char side[PATH_MAX];
+    next_path(side, sizeof(side), g_present_dir);
+    TEST_ASSERT_EQUAL_INT(0, rename(path, side));
+    stream_config_t camera = {.enabled = true, .record = true};
+    strcpy(camera.name, "cam");
+    strcpy(camera.url, "rtsp://fixture/live");
+    TEST_ASSERT_NOT_EQUAL(0, add_stream_config(&camera));
+    recording_capacity_start(g_root);
+    recording_claim_t *claim = NULL;
+    int fd = recording_claim_open(&claim, "cam", path, 60);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_TRUE(recording_claim_exists(path));
+    // A fragment is only half written
+    TEST_ASSERT_EQUAL_INT(0, rename(side, path));
+    int media = open(path, O_WRONLY | O_APPEND);
+    TEST_ASSERT_EQUAL_INT(12, (int)write(media, "\0\1\0\0moofhalf", 12));
+    close(media);
+    add_row(path, false, false, NULL);
+    TEST_ASSERT_EQUAL_INT(0, storage_reconcile_incomplete_recordings());
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &after));
+    TEST_ASSERT_EQUAL_INT64(before.st_size + 12, after.st_size);
+    TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0;"));
+    close(fd);
+    recording_claim_close(claim, 0);
+    TEST_ASSERT_FALSE(recording_claim_exists(path));
+    TEST_ASSERT_EQUAL_INT(1, storage_reconcile_incomplete_recordings());
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &after));
+    TEST_ASSERT_EQUAL_INT64(before.st_size, after.st_size);
+    unlink(path);
+}
+
 static uint64_t startup_boundary(void) {
     uint64_t boundary = UINT64_MAX;
     TEST_ASSERT_EQUAL_INT(0, db_recordings_capture_startup_boundary(&boundary));
@@ -685,6 +751,8 @@ int main(void) {
     RUN_TEST(test_available_target_media_is_reconciled);
     RUN_TEST(test_inconsistent_target_identity_cannot_delete_other_footage);
     RUN_TEST(test_empty_file_on_unmounted_target_is_retained);
+    RUN_TEST(test_interrupted_fragmented_file_keeps_its_whole_fragments);
+    RUN_TEST(test_open_recording_is_never_touched_however_old_it_looks);
     RUN_TEST(test_startup_recovers_recent_playable_and_protected_damaged_rows);
     RUN_TEST(test_startup_never_touches_post_boundary_writers_even_with_old_timestamps);
     RUN_TEST(test_empty_startup_boundary_cannot_capture_later_rows);
