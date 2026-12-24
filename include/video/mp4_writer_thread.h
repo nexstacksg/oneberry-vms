@@ -54,6 +54,10 @@ typedef struct {
     int64_t first_keyframe_pts;
     int64_t last_keyframe_pts;
 
+    // Video track of the current file, for its catalog row.
+    int width, height, fps;
+    char codec[16];
+
     // Stream name for telemetry instrumentation
     char stream_name[MAX_STREAM_NAME];
     stream_frame_rate_measurement_t fps_measurement;

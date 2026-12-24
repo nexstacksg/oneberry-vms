@@ -252,6 +252,11 @@ static void on_segment_started_cb(void *user_ctx, time_t keyframe_time, int64_t 
         metadata.end_time = 0;
         metadata.size_bytes = 0;
         metadata.is_complete = false;
+        const segment_info_t *segment = &thread_ctx->segment_info;
+        metadata.width = segment->width;
+        metadata.height = segment->height;
+        metadata.fps = segment->fps;
+        safe_strcpy(metadata.codec, segment->codec, sizeof(metadata.codec), 0);
         // Archive segment metadata for timeline lookup and playback
         safe_strcpy(metadata.container, "mp4", sizeof(metadata.container), 0);
         metadata.first_keyframe_time = actual_keyframe_time > 0 ? actual_keyframe_time : start_time;

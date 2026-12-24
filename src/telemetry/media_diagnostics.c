@@ -27,7 +27,6 @@ static const struct {
     [MEDIA_DIAG_ADMIT_FILESYSTEM] = {"admission_seconds", "part=\"filesystem\"", SECONDS},
     [MEDIA_DIAG_ADMIT_POLICY] = {"admission_seconds", "part=\"policy\"", SECONDS},
     [MEDIA_DIAG_ADMIT_USAGE] = {"admission_seconds", "part=\"usage\"", SECONDS},
-    [MEDIA_DIAG_ADMIT_CLAIMS] = {"admission_claims_visited", "", PLAIN},
     [MEDIA_DIAG_QUEUE_AGE] = {"recorder_queue_age_seconds", "", SECONDS},
     [MEDIA_DIAG_QUEUE_BYTES] = {"recorder_queue_bytes", "", PLAIN},
     [MEDIA_DIAG_QUEUE_OVERFLOW] = {"recorder_queue_overflow", "", PLAIN},

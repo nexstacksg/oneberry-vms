@@ -73,7 +73,7 @@ static void test_bucket_bounds(void) {
 
 static void *observe(void *arg) {
     (void)arg;
-    for (int i = 1; i <= SAMPLES; i++) media_diag_observe(MEDIA_DIAG_ADMIT_CLAIMS, (uint64_t)i);
+    for (int i = 1; i <= SAMPLES; i++) media_diag_observe(MEDIA_DIAG_RELAY_BYTES, (uint64_t)i);
     return NULL;
 }
 
@@ -83,11 +83,11 @@ static void test_concurrent_totals(void) {
     for (int i = 0; i < THREADS; i++) TEST_ASSERT_EQUAL_INT(0, pthread_create(&threads[i], NULL, observe, NULL));
     for (int i = 0; i < THREADS; i++) pthread_join(threads[i], NULL);
     char *text = media_diagnostics_render();
-    TEST_ASSERT_EQUAL_INT64(THREADS * SAMPLES, field(text, "lightnvr_media_admission_claims_visited_count"));
-    TEST_ASSERT_EQUAL_INT64(SAMPLES, field(text, "lightnvr_media_admission_claims_visited_max"));
+    TEST_ASSERT_EQUAL_INT64(THREADS * SAMPLES, field(text, "lightnvr_media_relay_inventory_bytes_count"));
+    TEST_ASSERT_EQUAL_INT64(SAMPLES, field(text, "lightnvr_media_relay_inventory_bytes_max"));
     // Printed with nine digits, so allow for rounding.
     TEST_ASSERT_INT64_WITHIN(10, (int64_t)THREADS * SAMPLES * (SAMPLES + 1) / 2,
-                             field(text, "lightnvr_media_admission_claims_visited_sum"));
+                             field(text, "lightnvr_media_relay_inventory_bytes_sum"));
     free(text);
 }
 

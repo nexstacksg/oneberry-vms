@@ -1251,6 +1251,12 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                         segment_info_ptr->first_keyframe_pts = keyframe_pts;
                         segment_info_ptr->last_keyframe_wall_time = keyframe_time;
                         segment_info_ptr->last_keyframe_pts = keyframe_pts;
+                        const AVCodecParameters *video = out_video_stream->codecpar;
+                        segment_info_ptr->width = video->width;
+                        segment_info_ptr->height = video->height;
+                        segment_info_ptr->fps = segment_info_ptr->fps_measurement.fps;
+                        safe_strcpy(segment_info_ptr->codec, avcodec_get_name(video->codec_id),
+                                    sizeof(segment_info_ptr->codec), 0);
                         started_cb(cb_ctx, keyframe_time, keyframe_pts);
                         started_cb_called = true;
                     }

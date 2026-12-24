@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Load the recording capacity lock without cameras, muxing or payload writes.
-// Usage: admission WRITERS CHECKS_PER_SECOND SECONDS [BYTE_QUOTA]
+// Usage: admission WRITERS CHECKS_PER_SECOND SECONDS [BYTE_QUOTA [BYTES_PER_CHECK]]
+// With BYTES_PER_CHECK, each check is followed by reporting that much written.
 // A rate of 0 runs one thread flat out and reports the cost of a single check.
 #define _GNU_SOURCE
 #include "core/config.h"
@@ -21,6 +22,7 @@ static recording_claim_t **claims;
 static int writers, rate, seconds;
 static atomic_ulong checks, late;
 static int64_t deadline;
+static uint64_t growth;
 
 static int64_t now(void) {
     struct timespec ts;
@@ -36,7 +38,9 @@ static void *writer(void *arg) {
     while (next < deadline) {
         struct timespec ts = {next / 1000000000, next % 1000000000};
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
-        if (recording_claim_check(claims[index], 1000, false)) abort();
+        uint64_t end = growth ? growth * (done + 1) : 1000;
+        if (recording_claim_check(claims[index], end, false)) abort();
+        if (growth) recording_claim_written(claims[index], end, true);
         done++;
         missed += now() > next + step;
         next += step;
@@ -56,6 +60,7 @@ int main(int argc, char **argv) {
     load_default_config(&g_config);
     g_config.storage_min_free_pct = 0;
     if (argc > 4) g_config.max_storage_size = strtoull(argv[4], NULL, 10);
+    if (argc > 5) growth = strtoull(argv[5], NULL, 10);
     snprintf(path, sizeof(path), "%s/db", root);
     if (init_database_ex(path, DB_INIT_NO_BACKUP | DB_INIT_NO_CHECK) ||
         db_storage_target_bootstrap_default(root, uuid)) return 3;

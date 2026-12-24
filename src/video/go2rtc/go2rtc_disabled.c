@@ -31,6 +31,7 @@ bool go2rtc_api_add_stream_multi(const char *stream_id, const char **sources, in
     UNUSED(stream_id); UNUSED(sources); UNUSED(num_sources); return false;
 }
 bool go2rtc_api_remove_stream(const char *stream_id) { UNUSED(stream_id); return true; }
+cJSON *go2rtc_api_get_inventory(void) { return NULL; }
 bool go2rtc_api_stream_exists(const char *stream_id) { UNUSED(stream_id); return false; }
 bool go2rtc_api_delete_preload(const char *stream_id) { UNUSED(stream_id); return false; }
 bool go2rtc_api_parse_stream_activity_json(

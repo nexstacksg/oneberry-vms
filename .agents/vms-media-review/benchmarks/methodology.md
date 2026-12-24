@@ -16,7 +16,8 @@ The local standalone close harness (`tools/media-review/run.sh`, when present) m
 
 - `LIGHTNVR_MEDIA_DIAGNOSTICS=1` adds `lightnvr_media_*` timings to `/api/metrics` for the capacity lock, recorder queue, segment close and relay inventory. It is off by default and read at startup.
 - [baseline.sh](../../../tools/media-review/baseline.sh) runs each condition in an isolated Compose project with no published ports and checks recorded pictures against the source.
-- [admission.c](../../../tools/media-review/admission.c) loads only the capacity lock.
+- [admission.sh](../../../tools/media-review/admission.sh) loads only the capacity lock.
+- [race.sh](../../../tools/media-review/race.sh) runs the recording tests under ThreadSanitizer.
 
 ## Capture
 

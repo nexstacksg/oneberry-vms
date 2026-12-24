@@ -17,7 +17,7 @@ typedef enum {
     MEDIA_DIAG_LOCK_WAIT_OTHER, MEDIA_DIAG_LOCK_HOLD_OTHER,
     // Parts of an admission check.
     MEDIA_DIAG_ADMIT_FILESYSTEM, MEDIA_DIAG_ADMIT_POLICY,
-    MEDIA_DIAG_ADMIT_USAGE, MEDIA_DIAG_ADMIT_CLAIMS,
+    MEDIA_DIAG_ADMIT_USAGE,
     // Recorder input queue.
     MEDIA_DIAG_QUEUE_AGE, MEDIA_DIAG_QUEUE_BYTES, MEDIA_DIAG_QUEUE_OVERFLOW,
     // Segment completion, and the full close as the recorder experiences it.

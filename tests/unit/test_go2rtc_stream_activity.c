@@ -53,6 +53,22 @@ void test_parser_recognizes_video_packets_and_substreams(void) {
     TEST_ASSERT_FALSE(activity[5].video_active);
 }
 
+// A missing stream and an unanswered query must stay distinct, or a relay
+// hiccup would re-register every camera.
+void test_inventory_separates_missing_from_unknown(void) {
+    cJSON *inventory = cJSON_Parse("{\"Front Gate\":{\"producers\":[{\"bytes_recv\":10},{\"bytes_recv\":5}],"
+                                   "\"consumers\":[{\"bytes_send\":7}]},\"idle\":{\"producers\":null}}");
+    int64_t received = 0, sent = 0;
+    TEST_ASSERT_TRUE(go2rtc_inventory_bytes(inventory, "Front Gate", &received, &sent));
+    TEST_ASSERT_EQUAL_INT64(15, received);
+    TEST_ASSERT_EQUAL_INT64(7, sent);
+    TEST_ASSERT_TRUE(go2rtc_inventory_bytes(inventory, "idle", &received, &sent));
+    TEST_ASSERT_EQUAL_INT64(0, received + sent);
+    TEST_ASSERT_FALSE(go2rtc_inventory_bytes(inventory, "front gate", &received, &sent));
+    cJSON_Delete(inventory);
+    TEST_ASSERT_NULL(go2rtc_api_get_inventory());
+}
+
 void test_parser_rejects_invalid_json_and_clears_results(void) {
     go2rtc_stream_activity_t activity = {
         .stream_name = "camera-a",
@@ -197,6 +213,7 @@ void test_activity_read_recognizes_video_without_dialing_camera(void) {
 
 int main(void) {
     UNITY_BEGIN();
+    RUN_TEST(test_inventory_separates_missing_from_unknown);
     RUN_TEST(test_parser_recognizes_video_packets_and_substreams);
     RUN_TEST(test_parser_rejects_invalid_json_and_clears_results);
     RUN_TEST(test_merge_promotes_only_unknown_active_cameras);

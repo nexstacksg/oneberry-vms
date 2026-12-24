@@ -420,6 +420,66 @@ static void test_missing_and_replaced_directory(void) {
     TEST_ASSERT_TRUE(recording_volume_valid(root, true));
 }
 
+// The smallest server limit that admits one more segment, with nothing recorded.
+// It moves if any reservation or closed file is left in the totals.
+static void expect_empty_totals(void) {
+    const uint64_t next = 256 * 1024 + 60ULL * 128 * 1024;
+    offset += 6;
+    TEST_ASSERT_NULL(recording_quota_pause_estimate("none", 0, next, 0, 0, 60));
+    TEST_ASSERT_EQUAL_STRING("server_limit",
+        recording_quota_pause_estimate("none", 0, next - 1, 0, 0, 60));
+}
+
+// Growth past the first reservation is taken in steps. The last step must not
+// cost footage that still fits the limit.
+static void test_growth_stops_at_the_exact_limit(void) {
+    const uint64_t limit = 3 * 1024 * 1024;
+    AVIOContext *io = NULL;
+    g_config.max_storage_size = limit;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "b", 1));
+    recording_file_video_packet(io);
+    int packets = 0;
+    while (recording_file_admit_packet(io, sizeof(media)) == 0) {
+        avio_write(io, media, sizeof(media));
+        avio_flush(io);
+        packets++;
+    }
+    TEST_ASSERT_EQUAL_INT((limit - 256 * 1024) / sizeof(media), packets);
+    expect_status("b", "server_limit");
+    recording_file_finish(io);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    expect_empty_totals();
+}
+
+static void *churn(void *arg) {
+    contender_t *writer = arg;
+    for (int i = 0; i < 40; i++) {
+        AVIOContext *io = NULL;
+        if (recording_file_open_stream(&io, writer->path, writer->name, 1)) continue;
+        recording_file_video_packet(io);
+        for (int j = 0; j < 50 && !recording_file_admit_packet(io, sizeof(media)); j++)
+            avio_write(io, media, sizeof(media));
+        recording_file_finish(io);
+        if (recording_file_close(&io)) writer->result = 1;
+        unlink(writer->path);
+    }
+    return NULL;
+}
+
+// Extension, usage scans and closes from two cameras at once.
+static void test_concurrent_growth_keeps_totals(void) {
+    contender_t writers[] = {{.name="a", .path=first}, {.name="b", .path=second}};
+    pthread_t threads[2];
+    g_config.max_storage_size = 1ULL << 40;
+    for (int i = 0; i < 2; i++)
+        TEST_ASSERT_EQUAL_INT(0, pthread_create(&threads[i], NULL, churn, &writers[i]));
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT_EQUAL_INT(0, pthread_join(threads[i], NULL));
+        TEST_ASSERT_EQUAL_INT(0, writers[i].result);
+    }
+    expect_empty_totals();
+}
+
 // SQLite unixepoch() uses its own clock. Age the rows alongside the wrapped writer clock.
 static void advance_archive(int seconds) {
     offset += seconds;
@@ -515,6 +575,8 @@ int main(void) {
     RUN_TEST(test_history_is_counted_once);
     RUN_TEST(test_write_failure_and_recovery_events);
     RUN_TEST(test_concurrent_admission);
+    RUN_TEST(test_growth_stops_at_the_exact_limit);
+    RUN_TEST(test_concurrent_growth_keeps_totals);
     RUN_TEST(test_missing_and_replaced_directory);
     RUN_TEST(test_remounted_volume_is_recognised);
     RUN_TEST(test_volume_saved_before_markers);

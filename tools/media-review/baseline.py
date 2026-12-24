@@ -47,22 +47,27 @@ def wait_for(check, seconds, what):
     raise SystemExit(f'Timed out waiting for {what}')
 
 
-def write_config():
+def write_config(overrides):
     ini = Path('config/lightnvr-test.ini').read_text()
     ini = ini.replace('/tmp/lightnvr-test/go2rtc', '/etc/lightnvr/go2rtc')
     ini = ini.replace('/tmp/lightnvr-test', str(DATA))
     ini = re.sub(r'(?m)^binary_path = .*', 'binary_path = /usr/local/bin/go2rtc', ini)
     ini = re.sub(r'(?m)^root = .*', 'root = /workspace/web/dist', ini)
     ini = re.sub(r'(?m)^log_level = .*', 'log_level = 2', ini)
+    for item in overrides:
+        section, key, value = re.fullmatch(r'(\w+)\.(\w+)=(.*)', item).groups()
+        head, body = re.search(rf'(?ms)^\[{section}\]\n(.*?)(?=^\[|\Z)', ini).span()
+        block = re.sub(rf'(?m)^{key} *=.*\n', '', ini[head:body])
+        ini = ini[:head] + block.replace(']\n', f']\n{key} = {value}\n', 1) + ini[body:]
     for path in ('recordings/mp4', 'recordings/hls', 'models'):
         (DATA / path).mkdir(parents=True, exist_ok=True)
     Path('/etc/lightnvr/go2rtc').mkdir(parents=True, exist_ok=True)
     Path('/etc/lightnvr/lightnvr.ini').write_text(ini)
 
 
-def start_server(diagnostics):
+def start_server(diagnostics, build='Release'):
     env = dict(os.environ, LIGHTNVR_MEDIA_DIAGNOSTICS='1' if diagnostics else '0')
-    server = subprocess.Popen(['build/Release/bin/lightnvr', '-c', '/etc/lightnvr/lightnvr.ini'],
+    server = subprocess.Popen([f'build/{build}/bin/lightnvr', '-c', '/etc/lightnvr/lightnvr.ini'],
                               env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for(lambda: call('/api/auth/login', {'username': 'admin', 'password': 'admin'}), 25, 'login')
     wait_for(lambda: opener.open(RELAY + '/api/streams', timeout=3), 25, 'relay')
@@ -153,6 +158,8 @@ def summarise(before, after):
     groups = {}
     for key, value in after.items():
         match = re.match(r'lightnvr_media_(\w+)_(bucket|count|sum|max)\{(.*)\}$', key)
+        if not match:
+            continue  # A gauge, reported by itself.
         name, kind, labels = match.groups()
         labels = re.sub(r',?le="[^"]*"', '', labels)
         group = groups.setdefault(f'{name}{{{labels}}}', {'buckets': []})
@@ -292,11 +299,16 @@ def main():
     parser.add_argument('--warmup', type=int, default=60)
     parser.add_argument('--no-diagnostics', action='store_true')
     parser.add_argument('--restart', action='store_true', help='restart the recorder halfway')
+    parser.add_argument('--build', default='Release', help='directory under build/ to run')
+    parser.add_argument('--fault', choices=['crash', 'relay'],
+                        help='after measuring, kill the recorder and start it again, or kill the relay')
+    parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
+                        help='change a setting of the test configuration')
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
 
-    write_config()
-    server = start_server(not args.no_diagnostics)
+    write_config(args.set)
+    server = start_server(not args.no_diagnostics, args.build)
     summary = dict(condition=args.condition, diagnostics=not args.no_diagnostics,
                    seconds=args.seconds, warmup=args.warmup)
     players = []
@@ -322,10 +334,21 @@ def main():
         summary['viewers_alive_at_end'] = sum(p.poll() is None for p in players)
         for player in players:
             player.kill()
-    if args.restart:
-        summary['restart_stop'] = stop_server(server)
+    if args.fault == 'relay':
+        old = processes()['go2rtc']
+        os.kill(int(old.name), signal.SIGKILL)
+        killed = time.time()
+        wait_for(lambda: processes().get('go2rtc', old) != old and profiles_flowing(), 90, 'the relay')
+        summary['relay_back_after'] = round(time.time() - killed, 1)
+        time.sleep(30)
+    if args.restart or args.fault == 'crash':
+        if args.restart:
+            summary['restart_stop'] = stop_server(server)
+        else:
+            server.kill()
+            server.wait()
         restarted = time.time()
-        server = start_server(not args.no_diagnostics)
+        server = start_server(not args.no_diagnostics, args.build)
         wait_for(lambda: all(any(r['stream_name'] == n and r['start_time'] >= int(restarted)
                                  for r in recordings()) for n in CAMERAS), 120, 'recording to resume')
         summary['restart_resumed_after'] = round(time.time() - restarted, 1)
@@ -347,16 +370,18 @@ def main():
             device_write_mb_per_s=round((b['write_bytes'] - a['write_bytes']) / span / 1e6, 3),
             device_read_mb_per_s=round((b['read_bytes'] - a['read_bytes']) / span / 1e6, 3))
     summary['cgroup_mb'] = {k: round(last[k] / 2**20, 1) for k in ('memory.current', 'memory.peak') if k in last}
+    # Keep the raw data first, so a reporting fault cannot cost a whole run.
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'samples.json').write_text(json.dumps(rows))
+    summary['gauges'] = {k: v for k, v in after.items() if not re.search(r'_(bucket|count|sum|max)\{', k)}
     summary['diagnostics_values'] = summarise(before, after)
     if args.condition in ('record', 'viewer'):
         summary['recordings'] = verify(recordings())
     log = (DATA / 'lightnvr.log').read_text(errors='replace').splitlines()
     summary['log_errors'] = sum('[ERROR]' in line for line in log)
     summary['log_gap_lines'] = sum('Recording gap' in line for line in log)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     (out / 'summary.json').write_text(json.dumps(summary, indent=1))
-    (out / 'samples.json').write_text(json.dumps(rows))
     (out / 'errors.log').write_text('\n'.join(l for l in log if '[ERROR]' in l or '[WARN]' in l))
     print(json.dumps(summary, indent=1))
 

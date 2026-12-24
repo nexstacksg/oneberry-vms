@@ -13,6 +13,8 @@
 #ifndef GO2RTC_API_H
 #define GO2RTC_API_H
 
+#include <cjson/cJSON.h>
+#include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -127,6 +129,21 @@ bool go2rtc_api_parse_stream_activity_json(
  */
 bool go2rtc_api_get_stream_activity(go2rtc_stream_activity_t *streams,
                                     size_t stream_count);
+
+/**
+ * Download every go2rtc stream once, for callers that check many cameras.
+ * Returns NULL when go2rtc did not answer with a valid map. A failed query never
+ * means that a stream is missing. Free the result with cJSON_Delete().
+ */
+cJSON *go2rtc_api_get_inventory(void);
+
+/**
+ * Read one stream's byte counters from an inventory.
+ *
+ * @return true when the stream is listed, false when it is missing
+ */
+bool go2rtc_inventory_bytes(const cJSON *inventory, const char *stream_name,
+                            int64_t *received, int64_t *sent);
 
 /**
  * @brief Get the WebRTC URL for a stream

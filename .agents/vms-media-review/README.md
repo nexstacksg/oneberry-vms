@@ -1,11 +1,11 @@
 # Oneberry recording and playback engine
 
-**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) and [Phase 1](benchmarks/results/phase-1-2026-12-24.md) are done. Phase 2 is in progress.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
+**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) and [Phase 1](benchmarks/results/phase-1-2026-12-24.md) are done, and so is [Phase 2](benchmarks/results/phase-2-2026-12-24.md). Phase 3 is in progress.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
 
 ## Start here
 
 1. Read the [architecture](architecture/overview.md), [memory contract](architecture/memory-management.md) and [phase gates](implementation/roadmap.md). Check the working revision against the audited paths.
-2. Continue with [Phase 2](implementation/phase-2-contention.md). Buffer owners and limits are in the [ownership map](implementation/phase-1-ownership.md). For new measurements use the [environment checklist](benchmarks/environment.md) and [measurement plan](benchmarks/methodology.md). Compare against the Phase 0 baseline.
+2. Continue with [Phase 3](implementation/phase-3-recording.md). Buffer owners and limits are in the [ownership map](implementation/phase-1-ownership.md). For new measurements use the [environment checklist](benchmarks/environment.md) and [measurement plan](benchmarks/methodology.md). Compare against the Phase 0 baseline.
 3. Save sanitized [results](benchmarks/results/README.md), record [decisions](decisions/README.md) and update the phase status here. Leave rollback instructions for each change.
 
 ## Progress

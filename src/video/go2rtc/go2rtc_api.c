@@ -103,6 +103,8 @@ bool go2rtc_api_init(const char *api_host, int api_port) {
 }
 
 // CURL response callback
+#define GO2RTC_API_MAX_RESPONSE ((size_t)64 * 1024 * 1024)
+
 struct MemoryStruct {
     char *memory;
     size_t size;
@@ -111,7 +113,11 @@ struct MemoryStruct {
 static size_t WriteMemoryCallback(void *contents, size_t size, size_t nmemb, void *userp) {
     size_t realsize = size * nmemb;
     struct MemoryStruct *mem = (struct MemoryStruct *)userp;
-    
+
+    if (realsize > GO2RTC_API_MAX_RESPONSE - mem->size) {
+        log_error("go2rtc response is larger than %zu bytes", (size_t)GO2RTC_API_MAX_RESPONSE);
+        return 0;
+    }
     char *ptr = realloc(mem->memory, mem->size + realsize + 1);
     if (!ptr) {
         log_error("Not enough memory for CURL response");
@@ -919,6 +925,65 @@ bool go2rtc_api_get_stream_activity(go2rtc_stream_activity_t *streams,
     free(response.memory);
     curl_easy_cleanup(curl);
     return success;
+}
+
+cJSON *go2rtc_api_get_inventory(void) {
+    if (!g_initialized) return NULL;
+    CURL *curl = curl_easy_init();
+    if (!curl) return NULL;
+    char url[URL_BUFFER_SIZE];
+    struct MemoryStruct response = {0};
+    snprintf(url, sizeof(url), "http://%s:%d%s/api/streams", // codeql[cpp/non-https-url] - localhost-only internal API
+             g_api_host, g_api_port, go2rtc_api_get_base_path());
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    configure_curl_timeouts(curl, GO2RTC_API_READ_TIMEOUT_SECONDS);
+
+    int64_t begin = media_diag_now();
+    CURLcode result = curl_easy_perform(curl);
+    media_diag_elapsed(MEDIA_DIAG_RELAY_REQUEST, begin);
+    media_diag_observe(MEDIA_DIAG_RELAY_BYTES, response.size);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_easy_cleanup(curl);
+
+    cJSON *inventory = NULL;
+    if (result == CURLE_OK && status == 200 && response.memory) {
+        begin = media_diag_now();
+        inventory = cJSON_Parse(response.memory);
+        media_diag_elapsed(MEDIA_DIAG_RELAY_PARSE, begin);
+    }
+    free(response.memory);
+    if (!cJSON_IsObject(inventory)) {
+        log_warn("go2rtc stream inventory failed (curl=%d, status=%ld)", (int)result, status);
+        cJSON_Delete(inventory);
+        return NULL;
+    }
+    return inventory;
+}
+
+static int64_t sum_bytes(const cJSON *stream, const char *list, const char *field) {
+    int64_t total = 0;
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItem(stream, list)) {
+        const cJSON *bytes = cJSON_GetObjectItem(item, field);
+        if (cJSON_IsNumber(bytes)) total += (int64_t)bytes->valuedouble;
+    }
+    return total;
+}
+
+bool go2rtc_inventory_bytes(const cJSON *inventory, const char *stream_name,
+                            int64_t *received, int64_t *sent) {
+    const cJSON *stream = cJSON_GetObjectItemCaseSensitive(inventory, stream_name);
+    // Tolerate a single-stream object too, for compatibility with proxies that
+    // still rewrite the endpoint into a filtered request.
+    if (!stream && (cJSON_HasObjectItem(inventory, "producers") ||
+                    cJSON_HasObjectItem(inventory, "consumers"))) stream = inventory;
+    if (!stream) return false;
+    *received = sum_bytes(stream, "producers", "bytes_recv");
+    *sent = sum_bytes(stream, "consumers", "bytes_send");
+    return true;
 }
 
 bool go2rtc_api_get_webrtc_url(const char *stream_id, char *buffer, size_t buffer_size) {

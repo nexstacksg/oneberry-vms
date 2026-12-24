@@ -423,27 +423,6 @@ static bool go2rtc_integration_full_start_locked(void);
 // Stuck Stream Detection Functions
 // ============================================================================
 
-// CURL write callback for fetching stream info
-static size_t stuck_stream_write_callback(void *contents, size_t size, size_t nmemb, void *userp) {
-    size_t realsize = size * nmemb;
-    char **buffer = (char **)userp;
-
-    if (*buffer == NULL) {
-        *buffer = malloc(realsize + 1);
-        if (*buffer == NULL) return 0;
-        memcpy(*buffer, contents, realsize);
-        (*buffer)[realsize] = '\0';
-    } else {
-        size_t old_len = strlen(*buffer);
-        char *new_buffer = realloc(*buffer, old_len + realsize + 1);
-        if (new_buffer == NULL) return 0;
-        *buffer = new_buffer;
-        memcpy(*buffer + old_len, contents, realsize);
-        (*buffer)[old_len + realsize] = '\0';
-    }
-    return realsize;
-}
-
 /**
  * @brief Get stuck stream tracker for a stream, or create one
  */
@@ -501,7 +480,7 @@ static void reset_stuck_tracker(const char *stream_name) {
  *
  * Returns true if the stream appears to be stuck (no data flow)
  */
-static stream_flow_t check_stream_data_flow(const char *stream_name) {
+static stream_flow_t check_stream_data_flow(const char *stream_name, const cJSON *inventory) {
     // Warmup guard: skip stuck detection for STUCK_STREAM_WARMUP_SEC after
     // connect or reconnect.  During this window go2rtc is still draining its
     // replay buffer and byte counters are legitimately stagnant — triggering
@@ -525,104 +504,23 @@ static stream_flow_t check_stream_data_flow(const char *stream_name) {
         }
     }
 
-    // Fetch stream info from go2rtc API
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        log_error("Failed to init CURL for stuck stream check");
-        return STREAM_FLOW_UNKNOWN;
-    }
-
-    char url[512];
-    int api_port_val = go2rtc_stream_get_api_port();
-    if (api_port_val == 0) api_port_val = 1984;
-
-    // Fetch the complete map. go2rtc's filtered ?src response is a single
-    // stream object on some releases and a keyed map on others; treating it as
-    // a map caused healthy streams to be logged as missing and repeatedly
-    // reloaded (#457).
-    snprintf(url, sizeof(url), "http://localhost:%d%s/api/streams",
-             api_port_val, go2rtc_api_get_base_path());
-
-    char *response = NULL;
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stuck_stream_write_callback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
-
-    int64_t begin = media_diag_now();
-    CURLcode res = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-    media_diag_elapsed(MEDIA_DIAG_RELAY_REQUEST, begin);
-    if (begin && response) media_diag_observe(MEDIA_DIAG_RELAY_BYTES, strlen(response));
-
-    if (res != CURLE_OK || !response) {
-        if (response) free(response);
-        log_debug("Failed to fetch stream info for %s: %s", stream_name,
-                  curl_easy_strerror(res));
-        return STREAM_FLOW_UNKNOWN;
-    }
-
-    // Parse the JSON response
-    begin = media_diag_now();
-    cJSON *root = cJSON_Parse(response);
-    media_diag_elapsed(MEDIA_DIAG_RELAY_PARSE, begin);
-    free(response);
-
-    if (!root) {
-        log_debug("Failed to parse stream info JSON for %s", stream_name);
-        return STREAM_FLOW_UNKNOWN;
-    }
-
     // Get or create tracker
     stuck_stream_tracker_t *tracker = get_or_create_stuck_tracker(stream_name);
     if (!tracker) {
-        cJSON_Delete(root);
         return STREAM_FLOW_UNKNOWN;
     }
+    if (!inventory) return STREAM_FLOW_UNKNOWN;
 
-    // Find the stream in the response
-    // go2rtc returns: { "stream_name": { "producers": [...], "consumers": [...] } }
-    cJSON *stream_obj = cJSON_GetObjectItemCaseSensitive(root, stream_name);
-    // Tolerate a single-stream object too, for compatibility with proxies that
-    // still rewrite the endpoint into a filtered request.
-    if (!stream_obj && (cJSON_HasObjectItem(root, "producers") ||
-                        cJSON_HasObjectItem(root, "consumers"))) {
-        stream_obj = root;
-    }
-    if (!stream_obj) {
-        cJSON_Delete(root);
+    // The complete map, not go2rtc's filtered ?src response: that is a single
+    // stream object on some releases and a keyed map on others, and treating it
+    // as a map caused healthy streams to be logged as missing and repeatedly
+    // reloaded (#457).
+    int64_t total_bytes_recv = 0;
+    int64_t total_bytes_send = 0;
+    if (!go2rtc_inventory_bytes(inventory, stream_name, &total_bytes_recv, &total_bytes_send)) {
         log_debug("Stream %s not found in go2rtc response", stream_name);
         return STREAM_FLOW_MISSING;
     }
-
-    // Get total bytes from producers and consumers
-    int64_t total_bytes_recv = 0;
-    int64_t total_bytes_send = 0;
-
-    cJSON *producers = cJSON_GetObjectItem(stream_obj, "producers");
-    if (cJSON_IsArray(producers)) {
-        cJSON *producer;
-        cJSON_ArrayForEach(producer, producers) {
-            cJSON *bytes = cJSON_GetObjectItem(producer, "bytes_recv");
-            if (cJSON_IsNumber(bytes)) {
-                total_bytes_recv += (int64_t)bytes->valuedouble;
-            }
-        }
-    }
-
-    cJSON *consumers = cJSON_GetObjectItem(stream_obj, "consumers");
-    if (cJSON_IsArray(consumers)) {
-        cJSON *consumer;
-        cJSON_ArrayForEach(consumer, consumers) {
-            cJSON *bytes = cJSON_GetObjectItem(consumer, "bytes_send");
-            if (cJSON_IsNumber(bytes)) {
-                total_bytes_send += (int64_t)bytes->valuedouble;
-            }
-        }
-    }
-
-    cJSON_Delete(root);
 
     // Check if bytes have increased since last check
     stream_flow_t flow = STREAM_FLOW_UNKNOWN;
@@ -1362,9 +1260,12 @@ static void *unified_health_monitor_thread(void *arg) {
             log_debug("go2rtc stream module not initialized, skipping health check");
             continue;
         }
-        bool api_healthy = go2rtc_stream_is_ready();
+        // One download answers the health check and every camera below.
+        cJSON *inventory = go2rtc_api_get_inventory();
+        time_t inventory_time = time(NULL);
 
-        if (!api_healthy) {
+        // An unusable inventory alone does not mean that go2rtc is down.
+        if (!inventory && !go2rtc_stream_is_ready()) {
             g_consecutive_api_failures++;
             log_warn("go2rtc API health check failed (consecutive failures: %d/%d)",
                      g_consecutive_api_failures, PROCESS_MAX_API_FAILURES);
@@ -1419,6 +1320,7 @@ static void *unified_health_monitor_thread(void *arg) {
         if (process_restarted) {
             // Skip stream checks right after restart - give streams time to reconnect
             process_restarted = false;
+            cJSON_Delete(inventory);
             continue;
         }
 
@@ -1458,7 +1360,19 @@ static void *unified_health_monitor_thread(void *arg) {
                 // catches streams go2rtc believes are fine but that deliver no
                 // data (e.g. doorbells that stop sending without disconnecting),
                 // and streams that vanished from go2rtc altogether.
-                stream_flow_t flow = check_stream_data_flow(config.name);
+                stream_flow_t flow = check_stream_data_flow(config.name, inventory);
+
+                // Repairs earlier in the sweep take time. Confirm a fault
+                // against current data before acting on it.
+                if ((flow == STREAM_FLOW_MISSING || flow == STREAM_FLOW_STUCK) &&
+                    time(NULL) - inventory_time > 1) {
+                    cJSON *current = go2rtc_api_get_inventory();
+                    if (!current) continue;
+                    cJSON_Delete(inventory);
+                    inventory = current;
+                    inventory_time = time(NULL);
+                    flow = check_stream_data_flow(config.name, inventory);
+                }
 
                 if (flow == STREAM_FLOW_FLOWING) {
                     note_stream_progress(config.name);
@@ -1539,6 +1453,7 @@ static void *unified_health_monitor_thread(void *arg) {
             }
         }
         media_diag_elapsed(MEDIA_DIAG_RELAY_SWEEP, sweep);
+        cJSON_Delete(inventory);
     }
 
     log_info("Unified go2rtc health monitor thread exiting");
