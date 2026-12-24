@@ -249,6 +249,7 @@ static void on_segment_started_cb(void *user_ctx, time_t keyframe_time, int64_t 
             thread_ctx->writer->placement.policy_version;
         thread_ctx->writer->recorded_end_time = 0;
         metadata.start_time = start_time;
+        thread_ctx->recorded_start_time = start_time;
         metadata.end_time = 0;
         metadata.size_bytes = 0;
         metadata.is_complete = false;
@@ -632,7 +633,9 @@ static void *mp4_writer_rtsp_thread(void *arg) {
                 // follows at once: both recordings meet at the planned boundary
                 // time, so the timeline shows no artificial gap. After a
                 // failure, a pause or a segment cut short, real times are used.
+                // So they are when its first picture came after the boundary.
                 bool continuous = last_segment_ok &&
+                    thread_ctx->recorded_start_time < scheduled_boundary &&
                     (!thread_ctx->writer->shared_input || thread_ctx->segment_info.pending_video_keyframe) &&
                     current_time >= scheduled_boundary - ROTATION_EARLY_TOLERANCE_S &&
                     current_time < scheduled_boundary + slot_duration;

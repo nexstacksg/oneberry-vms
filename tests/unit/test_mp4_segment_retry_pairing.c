@@ -10,6 +10,7 @@
 
 typedef struct {
     char path[MAX_PATH_LENGTH];
+    time_t start, end;
     uint64_t size;
     bool complete;
     bool deleted;
@@ -19,7 +20,7 @@ static mp4_writer_t writer;
 static mp4_writer_thread_t reader;
 static char test_dir[64];
 static row_t rows[MAX_ROWS];
-static bool rollback;
+static bool rollback, late_start;
 static time_t clock_value = 1700000000;
 time_t __wrap_time(time_t *value) {
     if (value) *value = clock_value;
@@ -38,12 +39,13 @@ static void write_file(const char *path, size_t size) {
 uint64_t __wrap_add_recording_metadata(const recording_metadata_t *metadata) {
     TEST_ASSERT_LESS_THAN_INT(MAX_ROWS, row_count);
     safe_strcpy(rows[row_count].path, metadata->file_path, MAX_PATH_LENGTH, 0);
+    rows[row_count].start = metadata->start_time;
     return (uint64_t)++row_count;
 }
 
 int __wrap_update_recording_metadata(uint64_t id, time_t end_time, uint64_t size, bool complete) {
-    (void)end_time;
     TEST_ASSERT_TRUE(id >= 1 && id <= (uint64_t)row_count);
+    rows[id - 1].end = end_time;
     rows[id - 1].size = size;
     rows[id - 1].complete = complete;
     return 0;
@@ -112,7 +114,13 @@ int __wrap_record_segment(const char *url, const char *path, int duration, int a
     (void)activity; (void)shutdown_flag;
     segment_calls++;
     TEST_ASSERT_LESS_OR_EQUAL_INT(2, segment_calls);
+    if (late_start && segment_calls == 1) clock_value += 2;
     started(opaque, clock_value, 1234);
+    if (late_start && segment_calls == 1) {
+        clock_value += 3;
+        write_file(path, 10);
+        return 0;
+    }
     if (segment_calls == 1) {
         write_file(path, 10);
         return AVERROR(ENOSPC);
@@ -123,7 +131,7 @@ int __wrap_record_segment(const char *url, const char *path, int duration, int a
 }
 
 void setUp(void) {
-    rollback = false;
+    rollback = late_start = false;
     clock_value = 1700000000;
     g_config.max_streams = MAX_STREAMS;
     strcpy(test_dir, "/tmp/lightnvr_retry_pairing_XXXXXX");
@@ -194,10 +202,22 @@ static void test_clock_rollback_keeps_new_file_and_row_pairing(void) {
     assert_each_file_kept_its_own_row();
 }
 
+/* The camera connects just before a boundary and its first picture comes after. */
+static void test_file_that_starts_after_its_boundary_stays_in_order(void) {
+    late_start = true;
+    clock_value = 1700000009; /* One second before a 30 second boundary */
+    mp4_writer_rtsp_thread(&reader);
+    TEST_ASSERT_EQUAL_INT(2, row_count);
+    TEST_ASSERT_EQUAL_INT64(1700000011, rows[0].start);
+    TEST_ASSERT_EQUAL_INT64(1700000014, rows[0].end);
+    TEST_ASSERT_EQUAL_INT64(1700000014, rows[1].start);
+}
+
 int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_clock_rollback_keeps_new_file_and_row_pairing);
     RUN_TEST(test_failed_segment_finalizes_its_row_before_the_retry_file);
+    RUN_TEST(test_file_that_starts_after_its_boundary_stays_in_order);
     RUN_TEST(test_blocked_placement_waits_and_keeps_the_rows_paired);
     return UNITY_END();
 }
