@@ -22,6 +22,7 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
+#define TOTALS_USABLE_SECONDS 900
 #define TRAILER_BYTES (256ULL * 1024)
 #define INITIAL_BYTES_PER_SECOND (128ULL * 1024)
 #define EXTENSION_BYTES (1024ULL * 1024)
@@ -543,16 +544,18 @@ static bool usage_fresh(time_t now) {
 // Refresh after catalog changes and while paused. The scan can be slow with a
 // large archive, so it runs outside the capacity lock and one at a time. Open
 // files are charged through their reservations instead.
+static pthread_mutex_t scan_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool measure(void) {
-    static pthread_mutex_t scan_lock = PTHREAD_MUTEX_INITIALIZER;
     time_t now = time(NULL);
     capacity_lock(MEDIA_DIAG_LOCK_WAIT_OTHER);
     bool fresh = usage_fresh(now);
-    bool usable = measured && now >= measured && now - measured < 30;
+    bool usable = measured && now >= measured && now - measured < TOTALS_USABLE_SECONDS;
     capacity_unlock();
     if (fresh) return true;
-    // While another camera refreshes the totals, recent ones are good enough:
-    // closes and reservations keep them current in between.
+    // While another camera refreshes the totals, the last ones are good enough:
+    // closes and reservations keep them current, and a deletion they miss only
+    // makes them too high. Files of all cameras begin together, so without this
+    // every camera would wait for one scan.
     if (usable) {
         if (pthread_mutex_trylock(&scan_lock)) return true;
     } else {

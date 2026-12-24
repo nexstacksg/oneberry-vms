@@ -87,18 +87,28 @@ static int closest_timeline_segment(const timeline_segment_t *segments, int coun
     return selected;
 }
 
-static int get_timeline_segments_for_identity(
-    const char *identity, bool by_camera_uuid, time_t start_time,
+/* The recordings that overlap ?3 to ?2, found from an index that holds every
+ * column named here. CROSS JOIN reads them first: left to itself SQLite prefers
+ * the index on is_complete and walks the recordings of all cameras. */
+#define OVERLAPPING_SQL(whose) \
+    "SELECT c.id FROM recordings c WHERE " whose " AND c.start_time < ?2" \
+    " AND (COALESCE(c.end_time, 0) = 0 OR c.end_time > ?3)"
+#define FROM_STREAM_RECORDINGS_SQL \
+    "FROM (" OVERLAPPING_SQL("c.stream_name = ?1") ") found " \
+    "CROSS JOIN recordings r ON r.id = found.id "
+/* Rows from before cameras had a UUID belong to the stream's current camera */
+#define FROM_CAMERA_RECORDINGS_SQL \
+    "FROM (" OVERLAPPING_SQL("c.camera_uuid = ?1") " UNION ALL " \
+    OVERLAPPING_SQL("c.stream_name IN (SELECT name FROM streams WHERE camera_uuid = ?1)" \
+                    " AND (c.camera_uuid IS NULL OR c.camera_uuid = '')") ") found " \
+    "CROSS JOIN recordings r ON r.id = found.id "
+
+static int query_timeline_segments(
+    sqlite3 *db, const char *identity, bool by_camera_uuid, time_t start_time,
     time_t end_time, timeline_segment_t *segments, int max_segments,
     int has_detection) {
-    if (!identity || identity[0] == '\0' || !segments || max_segments <= 0) {
+    if (!db || !identity || identity[0] == '\0' || !segments || max_segments <= 0) {
         log_error("Invalid parameters for get_timeline_segments");
-        return -1;
-    }
-
-    sqlite3 *db = NULL;
-    if (db_open_readonly_connection(&db) != 0) {
-        log_error("Database not initialized");
         return -1;
     }
 
@@ -147,17 +157,17 @@ static int get_timeline_segments_for_identity(
         "     ELSE 0 END AS has_detection, "
         "r.trigger_type, r.schedule_restricted, r.protected, r.is_complete, "
         "r.duration_ms, r.first_keyframe_time, r.last_keyframe_time "
-        "FROM recordings r "
+        FROM_STREAM_RECORDINGS_SQL
         "LEFT JOIN streams s ON s.name = r.stream_name "
         "WHERE ((r.is_complete = 1 AND r.end_time IS NOT NULL) "
         "  OR (r.is_complete = 0 AND COALESCE(r.end_time, 0) = 0 "
         "      AND r.start_time >= CAST(strftime('%s','now') AS INTEGER)"
         "          - (2 * recording_segment_seconds())))"
-        "  AND r.stream_name = ? "
-        "  AND r.start_time < ? "
-        "  AND COALESCE(NULLIF(r.end_time, 0), CAST(strftime('%s','now') AS INTEGER)) > ? "
+        "  AND r.stream_name = ?1 "
+        "  AND r.start_time < ?2 "
+        "  AND COALESCE(NULLIF(r.end_time, 0), CAST(strftime('%s','now') AS INTEGER)) > ?3 "
         "ORDER BY r.start_time ASC "
-        "LIMIT ?;";
+        "LIMIT ?4;";
 
     const char *camera_sql =
         "SELECT r.id, r.stream_name, r.camera_uuid, r.file_path, "
@@ -178,17 +188,17 @@ static int get_timeline_segments_for_identity(
         "     ELSE 0 END AS has_detection, "
         "r.trigger_type, r.schedule_restricted, r.protected, r.is_complete, "
         "r.duration_ms, r.first_keyframe_time, r.last_keyframe_time "
-        "FROM recordings r "
+        FROM_CAMERA_RECORDINGS_SQL
         "LEFT JOIN streams s ON s.name = r.stream_name "
         "WHERE ((r.is_complete = 1 AND r.end_time IS NOT NULL) "
         "  OR (r.is_complete = 0 AND COALESCE(r.end_time, 0) = 0 "
         "      AND r.start_time >= CAST(strftime('%s','now') AS INTEGER)"
         "          - (2 * recording_segment_seconds())))"
         "  AND " DB_CAPTURE_CAMERA_FILTER_SQL("r", "?1") " "
-        "  AND r.start_time < ? "
-        "  AND COALESCE(NULLIF(r.end_time, 0), CAST(strftime('%s','now') AS INTEGER)) > ? "
+        "  AND r.start_time < ?2 "
+        "  AND COALESCE(NULLIF(r.end_time, 0), CAST(strftime('%s','now') AS INTEGER)) > ?3 "
         "ORDER BY r.start_time ASC "
-        "LIMIT ?;";
+        "LIMIT ?4;";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(
@@ -197,7 +207,6 @@ static int get_timeline_segments_for_identity(
         log_error("Failed to prepare timeline segments query: %s "
                   "(code=%d, extended_code=%d)",
                   sqlite3_errmsg(db), rc, sqlite3_extended_errcode(db));
-        db_close_readonly_connection(db);
         return -1;
     }
 
@@ -262,13 +271,27 @@ static int get_timeline_segments_for_identity(
     }
 
     sqlite3_finalize(stmt);
-    db_close_readonly_connection(db);
 
     if (step_result != SQLITE_DONE && step_result != SQLITE_ROW) return -1;
 
     log_info("get_timeline_segments: found %d segments for %s '%s' in range [%ld, %ld]",
              count, by_camera_uuid ? "camera" : "stream", identity,
              (long)start_time, (long)end_time);
+    return count;
+}
+
+static int get_timeline_segments_for_identity(
+    const char *identity, bool by_camera_uuid, time_t start_time,
+    time_t end_time, timeline_segment_t *segments, int max_segments,
+    int has_detection) {
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db) != 0) {
+        log_error("Database not initialized");
+        return -1;
+    }
+    int count = query_timeline_segments(db, identity, by_camera_uuid, start_time, end_time,
+                                        segments, max_segments, has_detection);
+    db_close_readonly_connection(db);
     return count;
 }
 
@@ -280,6 +303,13 @@ int get_timeline_segments(const char *stream_name, time_t start_time,
                           int max_segments) {
     return get_timeline_segments_for_identity(
         stream_name, false, start_time, end_time, segments, max_segments, 0);
+}
+
+int get_timeline_segments_on(
+    sqlite3 *db, const char *camera_uuid, time_t start_time, time_t end_time,
+    timeline_segment_t *segments, int max_segments) {
+    return query_timeline_segments(
+        db, camera_uuid, true, start_time, end_time, segments, max_segments, 0);
 }
 
 int get_timeline_segments_by_camera_uuid(
@@ -300,11 +330,11 @@ typedef struct {
     bool protected;
 } timeline_coverage_bucket_t;
 
-int get_timeline_coverage_by_camera_uuid(
-    const char *camera_uuid, time_t start_time, time_t end_time,
+int get_timeline_coverage_on(
+    sqlite3 *db, const char *camera_uuid, time_t start_time, time_t end_time,
     timeline_coverage_interval_t *intervals, int max_intervals,
     int *source_segment_count, int *bucket_seconds) {
-    if (!camera_uuid || camera_uuid[0] == '\0' || end_time <= start_time ||
+    if (!db || !camera_uuid || camera_uuid[0] == '\0' || end_time <= start_time ||
         !intervals || max_intervals <= 0 || !source_segment_count ||
         !bucket_seconds) {
         return -1;
@@ -321,11 +351,6 @@ int get_timeline_coverage_by_camera_uuid(
     timeline_coverage_bucket_t *buckets =
         calloc((size_t)bucket_count, sizeof(*buckets));
     if (!buckets) return -1;
-    sqlite3 *db = NULL;
-    if (db_open_readonly_connection(&db) != 0) {
-        free(buckets);
-        return -1;
-    }
     /* Include the segment that is still being recorded (#482) so the
      * coverage bar extends to "now" instead of showing a false gap.  See
      * get_timeline_segments for the freshness/self-expiry rationale. */
@@ -345,21 +370,20 @@ int get_timeline_coverage_by_camera_uuid(
         "                    AND COALESCE(d.event_end_time, CAST(strftime('%s','now') AS INTEGER)) >= r.start_time) THEN 1 "
         "     ELSE 0 END AS has_detection, "
         "r.protected, r.is_complete "
-        "FROM recordings r "
+        FROM_CAMERA_RECORDINGS_SQL
         "LEFT JOIN streams s ON s.name = r.stream_name "
         "WHERE ((r.is_complete = 1 AND r.end_time IS NOT NULL) "
         "  OR (r.is_complete = 0 AND COALESCE(r.end_time, 0) = 0 "
         "      AND r.start_time >= CAST(strftime('%s','now') AS INTEGER)"
         "          - (2 * recording_segment_seconds())))"
-        "  AND " DB_CAPTURE_CAMERA_FILTER_SQL("r", "?1") " AND r.start_time < ? "
-        "  AND COALESCE(NULLIF(r.end_time, 0), CAST(strftime('%s','now') AS INTEGER)) > ? "
+        "  AND " DB_CAPTURE_CAMERA_FILTER_SQL("r", "?1") " AND r.start_time < ?2 "
+        "  AND COALESCE(NULLIF(r.end_time, 0), CAST(strftime('%s','now') AS INTEGER)) > ?3 "
         "ORDER BY r.start_time ASC;";
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         log_error("Failed to prepare timeline coverage query: %s",
                   sqlite3_errmsg(db));
-        db_close_readonly_connection(db);
         free(buckets);
         return -1;
     }
@@ -419,7 +443,6 @@ int get_timeline_coverage_by_camera_uuid(
         }
     }
     sqlite3_finalize(stmt);
-    db_close_readonly_connection(db);
     if (rc != SQLITE_DONE) {
         free(buckets);
         return -1;
@@ -452,6 +475,27 @@ int get_timeline_coverage_by_camera_uuid(
     }
     free(buckets);
     return interval_count;
+}
+
+int get_timeline_coverage_by_camera_uuid(
+    const char *camera_uuid, time_t start_time, time_t end_time,
+    timeline_coverage_interval_t *intervals, int max_intervals,
+    int *source_segment_count, int *bucket_seconds) {
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db) != 0) return -1;
+    int count = get_timeline_coverage_on(db, camera_uuid, start_time, end_time, intervals,
+                                         max_intervals, source_segment_count, bucket_seconds);
+    db_close_readonly_connection(db);
+    return count;
+}
+
+int get_timeline_segment_at_on(
+    sqlite3 *db, const char *camera_uuid, time_t timestamp,
+    timeline_segment_t *segment) {
+    if (!segment) return -1;
+    memset(segment, 0, sizeof(*segment));
+    return get_timeline_segments_on(
+        db, camera_uuid, timestamp, timestamp + 1, segment, 1);
 }
 
 int get_timeline_segment_at_by_camera_uuid(

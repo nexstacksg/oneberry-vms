@@ -67,6 +67,21 @@ int get_timeline_segments_by_camera_uuid(
     timeline_segment_t *segments, int max_segments);
 
 /**
+ * The same three queries on a connection from db_open_readonly_connection(), for
+ * requests that ask about many cameras: opening one costs more than most queries.
+ */
+int get_timeline_segments_on(
+    struct sqlite3 *db, const char *camera_uuid, time_t start_time,
+    time_t end_time, timeline_segment_t *segments, int max_segments);
+int get_timeline_coverage_on(
+    struct sqlite3 *db, const char *camera_uuid, time_t start_time,
+    time_t end_time, timeline_coverage_interval_t *intervals, int max_intervals,
+    int *source_segment_count, int *bucket_seconds);
+int get_timeline_segment_at_on(
+    struct sqlite3 *db, const char *camera_uuid, time_t timestamp,
+    timeline_segment_t *segment);
+
+/**
  * Aggregate all recording rows into zoom-sized coverage buckets. The returned
  * interval count is bounded while source_segment_count reports the complete
  * number of rows scanned.

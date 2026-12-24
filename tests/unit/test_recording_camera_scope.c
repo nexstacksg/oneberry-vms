@@ -158,6 +158,7 @@ static void test_step_errors_never_return_partial_rows_or_successful_empty(void)
     successful_steps = 1;
     TEST_ASSERT_EQUAL_INT(-1, page(scope, 1, rows, 8));
     timeline_segment_t segments[8];
+    step_sql_match = "JOIN recordings r";
     successful_steps = 1;
     TEST_ASSERT_EQUAL_INT(-1, get_timeline_segments_by_camera_uuid(UUID_A,900,1200,segments,8));
     step_sql_match = "FROM detections d WHERE";

@@ -27,6 +27,7 @@
 #include "core/config.h"
 #define LOG_COMPONENT "InvestigationsAPI"
 #include "core/logger.h"
+#include "database/db_core.h"
 #include "database/db_fleet_query.h"
 #include "database/db_investigation_search.h"
 #include "database/db_streams.h"
@@ -370,6 +371,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
     cJSON_AddItemToObject(root, "tracks", tracks);
     if (unavailable) cJSON_AddItemToObject(root, "unavailable", unavailable);
 
+    sqlite3 *db = NULL;
     timeline_segment_t *segments = calloc(
         INVESTIGATION_MAX_SEGMENTS_PER_CAMERA + 1, sizeof(*segments));
     timeline_coverage_interval_t *intervals = calloc(
@@ -385,12 +387,15 @@ void handle_post_investigation_timeline(const http_request_t *request,
         return;
     }
 
+    /* One connection for the whole request. If it fails, so does the first query. */
+    (void)db_open_readonly_connection(&db);
     for (int i = 0; i < camera_count; i++) {
-        int segment_count = get_timeline_segments_by_camera_uuid(
-            cameras[i].camera_uuid, start_time, end_time, segments,
+        int segment_count = get_timeline_segments_on(
+            db, cameras[i].camera_uuid, start_time, end_time, segments,
             INVESTIGATION_MAX_SEGMENTS_PER_CAMERA + 1);
         if (segment_count < 0) {
             free(cameras);
+            db_close_readonly_connection(db);
             free(segments);
             free(intervals);
             cJSON_Delete(root);
@@ -405,12 +410,13 @@ void handle_post_investigation_timeline(const http_request_t *request,
         int source_segment_count = segment_count;
         int aggregation_bucket_seconds = 1;
         if (aggregated) {
-            returned_count = get_timeline_coverage_by_camera_uuid(
-                cameras[i].camera_uuid, start_time, end_time, intervals,
+            returned_count = get_timeline_coverage_on(
+                db, cameras[i].camera_uuid, start_time, end_time, intervals,
                 INVESTIGATION_MAX_SEGMENTS_PER_CAMERA,
                 &source_segment_count, &aggregation_bucket_seconds);
             if (returned_count < 0) {
                 free(cameras);
+                db_close_readonly_connection(db);
                 free(segments);
                 free(intervals);
                 cJSON_Delete(root);
@@ -430,6 +436,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
             cJSON_Delete(track_segments);
             cJSON_Delete(coverage);
             free(cameras);
+            db_close_readonly_connection(db);
             free(segments);
             free(intervals);
             cJSON_Delete(root);
@@ -492,6 +499,7 @@ void handle_post_investigation_timeline(const http_request_t *request,
     }
 
     free(cameras);
+    db_close_readonly_connection(db);
     free(segments);
     free(intervals);
     set_json_response(response, root);
@@ -595,6 +603,7 @@ void handle_post_investigation_recording_preview(
     }
 
     authorization_context_t *auth_context = authorization_context_create();
+    sqlite3 *db = NULL;
     timeline_segment_t *segments = calloc(
         INVESTIGATION_MAX_ACTION_RECORDINGS + 1, sizeof(*segments));
     cJSON *root = cJSON_CreateObject();
@@ -610,6 +619,8 @@ void handle_post_investigation_recording_preview(
         return;
     }
 
+    /* One connection for the whole request. If it fails, so does the first query. */
+    (void)db_open_readonly_connection(&db);
     int recording_count = 0;
     int protected_count = 0;
     int protect_allowed_count = 0;
@@ -629,6 +640,7 @@ void handle_post_investigation_recording_preview(
                 auth_context, &user, AUTHZ_RECORDINGS_EXPORT,
                 &fleet_cameras[i], &export_evaluation) != 0) {
             authorization_context_free(auth_context);
+            db_close_readonly_connection(db);
             free(segments);
             cJSON_Delete(root);
             cJSON_Delete(body);
@@ -640,11 +652,12 @@ void handle_post_investigation_recording_preview(
             protect_evaluation.decision == AUTHZ_DECISION_ALLOW;
         bool can_export = export_evaluation.decision == AUTHZ_DECISION_ALLOW;
 
-        int segment_count = get_timeline_segments_by_camera_uuid(
-            cameras[i].camera_uuid, start_time, end_time, segments,
+        int segment_count = get_timeline_segments_on(
+            db, cameras[i].camera_uuid, start_time, end_time, segments,
             INVESTIGATION_MAX_ACTION_RECORDINGS + 1);
         if (segment_count < 0) {
             authorization_context_free(auth_context);
+            db_close_readonly_connection(db);
             free(segments);
             cJSON_Delete(root);
             cJSON_Delete(body);
@@ -655,6 +668,7 @@ void handle_post_investigation_recording_preview(
         if (segment_count > INVESTIGATION_MAX_ACTION_RECORDINGS -
                                 recording_count) {
             authorization_context_free(auth_context);
+            db_close_readonly_connection(db);
             free(segments);
             cJSON_Delete(root);
             cJSON_Delete(body);
@@ -669,6 +683,7 @@ void handle_post_investigation_recording_preview(
             cJSON *item = cJSON_CreateObject();
             if (!item) {
                 authorization_context_free(auth_context);
+                db_close_readonly_connection(db);
                 free(segments);
                 cJSON_Delete(root);
                 cJSON_Delete(body);
@@ -743,6 +758,7 @@ void handle_post_investigation_recording_preview(
 
     set_json_response(response, root);
     authorization_context_free(auth_context);
+    db_close_readonly_connection(db);
     free(segments);
     cJSON_Delete(root);
     cJSON_Delete(body);
@@ -808,6 +824,7 @@ void handle_post_investigation_thumbnail_samples(
         return;
     }
 
+    sqlite3 *db = NULL;
     timeline_segment_t *segments = calloc(1, sizeof(*segments));
     if (!segments) {
         cJSON_Delete(body);
@@ -845,6 +862,8 @@ void handle_post_investigation_thumbnail_samples(
     cJSON_AddItemToObject(root, "samples", samples);
     cJSON_AddItemToObject(root, "coverage", coverage);
 
+    /* One connection for the whole request. If it fails, so does the first query. */
+    (void)db_open_readonly_connection(&db);
     int available_count = 0;
     for (int i = 0; i < actual_count; i++) {
         time_t timestamp = start_time;
@@ -852,10 +871,11 @@ void handle_post_investigation_thumbnail_samples(
             timestamp += (time_t)(((int64_t)range_seconds * i) /
                                   (actual_count - 1));
         }
-        int match_count = get_timeline_segment_at_by_camera_uuid(
-            cameras[0].camera_uuid, timestamp, segments);
+        int match_count = get_timeline_segment_at_on(
+            db, cameras[0].camera_uuid, timestamp, segments);
         if (match_count < 0) {
             cJSON_Delete(root);
+            db_close_readonly_connection(db);
             free(segments);
             cJSON_Delete(body);
             http_response_set_json_error(
@@ -870,6 +890,7 @@ void handle_post_investigation_thumbnail_samples(
             cJSON_Delete(sample);
             cJSON_Delete(thumbnail);
             cJSON_Delete(root);
+            db_close_readonly_connection(db);
             free(segments);
             cJSON_Delete(body);
             http_response_set_json_error(
@@ -919,6 +940,7 @@ void handle_post_investigation_thumbnail_samples(
 
     set_json_response(response, root);
     cJSON_Delete(root);
+    db_close_readonly_connection(db);
     free(segments);
     cJSON_Delete(body);
 }

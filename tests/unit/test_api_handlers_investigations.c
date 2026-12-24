@@ -35,6 +35,13 @@
  * the search window instead of walking camera history. */
 static bool count_vm_steps;
 static long long vm_steps;
+static int connections_opened;
+int __real_db_open_readonly_connection(sqlite3 **connection);
+int __wrap_db_open_readonly_connection(sqlite3 **connection) {
+    connections_opened++;
+    return __real_db_open_readonly_connection(connection);
+}
+
 int __real_sqlite3_finalize(sqlite3_stmt *statement);
 int __wrap_sqlite3_finalize(sqlite3_stmt *statement) {
     if (count_vm_steps && statement) {
@@ -558,7 +565,10 @@ void test_timeline_serves_64_cameras_compact(void) {
              "],\"compact\":true,\"start_time\":%lld,\"end_time\":%lld}",
              (long long)now - 3600, (long long)now + 1);
 
+    connections_opened = 0;
     cJSON *json = call_timeline(body, 200);
+    /* One finds the cameras, one reads all their recordings. */
+    TEST_ASSERT_LESS_OR_EQUAL_INT(2, connections_opened);
     const cJSON *tracks = cJSON_GetObjectItemCaseSensitive(json, "tracks");
     TEST_ASSERT_EQUAL_INT(INVESTIGATION_TIMELINE_MAX_CAMERAS,
                           cJSON_GetArraySize(tracks));

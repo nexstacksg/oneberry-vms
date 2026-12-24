@@ -325,7 +325,7 @@ set_tests_properties(test_put_stream_launch_failure PROPERTIES TIMEOUT 15)
 add_layer2_test(test_api_handlers_investigations)
 # Counts SQLite VM steps to keep investigation search bounded by its window.
 target_link_options(test_api_handlers_investigations PRIVATE
-    "-Wl,--wrap=sqlite3_finalize")
+    "-Wl,--wrap=sqlite3_finalize" "-Wl,--wrap=db_open_readonly_connection")
 add_layer2_test(test_db_investigation_bookmarks)
 add_layer2_test(test_api_handlers_investigation_bookmarks)
 add_layer2_test(test_db_camera_collections)
@@ -739,7 +739,7 @@ target_link_libraries(test_media_diagnostics pthread)
 add_layer2_test(test_thread_utils CI_UNIT CI_SANITIZER)
 set_tests_properties(test_thread_utils PROPERTIES TIMEOUT 20)
 add_layer3_test(test_recording_capacity CI_UNIT CI_SANITIZER)
-target_link_options(test_recording_capacity PRIVATE "-Wl,--wrap=write" "-Wl,--wrap=statvfs" "-Wl,--wrap=time")
+target_link_options(test_recording_capacity PRIVATE "-Wl,--wrap=db_open_readonly_connection" "-Wl,--wrap=write" "-Wl,--wrap=statvfs" "-Wl,--wrap=time")
 add_layer3_test(test_recording_file CI_UNIT CI_SANITIZER)
 target_link_options(test_recording_file PRIVATE "-Wl,--wrap=write" "-Wl,--wrap=close"
     "-Wl,--wrap=lightnvr_uuid_generate_v4")

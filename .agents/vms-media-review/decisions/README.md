@@ -11,8 +11,7 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 | Question | Evidence needed | Phase |
 |---|---|---|
 | Should fragmented MP4 become the default? | Power-cut test, real cameras and more browsers | 8 |
-| Which fragment, file and batch sizes, maximum age and sync policy? | HDD/SSD workload and durability comparisons across bitrates | 3–4 |
-| How should indexes be persisted? | Native metadata versus compact index size, query latency, reconstruction and migration | 5 |
+| Do real hard disks need a write queue or other sync settings? | The Phase 4 comparison on real HDDs and SSDs | 8 |
 | Which recent playback delivery path works across clients? | RAM handoff tests, codec matrix, permission revocation and display timing | 6 |
 | Should we consolidate writers or adopt asynchronous I/O? | Measured contention, fairness, memory and error handling versus independent writers | 7 |
 | What can one server sustain? | Repeatable release endurance and failure results per hardware and workload | 8 |
@@ -53,6 +52,27 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 - **Compatibility** — Finished files are ordinary MP4s with the index at the end. FFmpeg older than 7.1 keeps the normal format.
 - **Rollback** — Set `mp4_fragmented = false`.
 - **Revisit** — Make it the default after a power-cut test, a trial with real cameras and playback checks in the supported browsers.
+
+### 24 December 2026 — Keep direct writes
+
+**Status** — Adopted. No code change.
+
+- **Options** — Each recorder writes and syncs its own file, a limit on simultaneous syncs, or a shared queue per disk.
+- **Chosen** — Direct writes.
+- **Evidence** — [Phase 4 results](../benchmarks/results/phase-4-2026-12-24.md). All three were equal at normal load. On a slowed disk the queue nearly tripled the slowest writes.
+- **Rollback** — None needed.
+- **Revisit** — A real hard disk that cannot keep up.
+
+### 24 December 2026 — Find recordings through the existing camera and time index
+
+**Status** — Adopted.
+
+- **Options** — Rewrite the query, add an index, or store a separate seek index.
+- **Chosen** — Rewrite the query, and share one connection per request. Finished files keep their own MP4 index. Open files are indexed in memory.
+- **Evidence** — [Phase 5 results](../benchmarks/results/phase-5-2026-12-24.md). The last hour of one camera went from 236 ms to 8 ms in a 30-day archive, with the same rows returned.
+- **Migration** — None.
+- **Rollback** — Revert the commit.
+- **Revisit** — Archives far beyond 30 days, or lookups that are slow on a cold hard disk.
 
 ## Recording a decision
 

@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <libavutil/error.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -480,6 +481,51 @@ static void test_concurrent_growth_keeps_totals(void) {
     expect_empty_totals();
 }
 
+static _Thread_local bool stall_scan;
+static sem_t scanning, resume;
+int __real_db_open_readonly_connection(sqlite3 **db);
+int __wrap_db_open_readonly_connection(sqlite3 **db) {
+    if (stall_scan) {
+        stall_scan = false;
+        sem_post(&scanning);
+        sem_wait(&resume);
+    }
+    return __real_db_open_readonly_connection(db);
+}
+
+static void *open_with_slow_scan(void *unused) {
+    (void)unused;
+    AVIOContext *file = NULL;
+    stall_scan = true;
+    int result = recording_file_open_stream(&file, first, "a", 60);
+    stall_scan = false;
+    return (void *)(intptr_t)(result ? result : recording_file_close(&file));
+}
+
+// All files begin on the same minute, and counting a large archive takes seconds.
+static void test_slow_scan_holds_up_only_one_camera(void) {
+    AVIOContext *file = NULL;
+    g_config.max_storage_size = 1ULL << 40;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&file, second, "b", 60));
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&file));
+    unlink(second);
+    offset += 60;
+    sem_init(&scanning, 0, 0);
+    sem_init(&resume, 0, 0);
+    pthread_t thread;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, open_with_slow_scan, NULL));
+    sem_wait(&scanning);
+    alarm(10); // Waiting for the other camera's scan would never end.
+    int result = recording_file_open_stream(&file, second, "b", 60);
+    alarm(0);
+    sem_post(&resume);
+    void *other = NULL;
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(thread, &other));
+    TEST_ASSERT_EQUAL_INT(0, result);
+    TEST_ASSERT_NULL(other);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&file));
+}
+
 // SQLite unixepoch() uses its own clock. Age the rows alongside the wrapped writer clock.
 static void advance_archive(int seconds) {
     offset += seconds;
@@ -494,6 +540,15 @@ static void test_full_archive_waits_for_expiry(void) {
     const int day = 86400;
     const int bytes = 1024 * 1024;
     stream_retention_config_t policy = {.retention_days = 30, .max_storage_bytes = 20ULL * bytes};
+    // Earlier tests leave a write rate that depends on timing. Start from about 128 KB/s.
+    AVIOContext *io = NULL;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    recording_file_video_packet(io);
+    for (int i = 0; i < 60; i++) avio_write(io, media, sizeof(media));
+    offset += 15;
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    unlink(first);
+    offset += 6;
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
     int pauses = events("paused");
     int recoveries = events("recovered");
@@ -517,7 +572,6 @@ static void test_full_archive_waits_for_expiry(void) {
         TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
     }
 
-    AVIOContext *io = NULL;
     TEST_ASSERT_LESS_THAN(0, recording_file_open_stream(&io, first, "a", 60));
     expect_status("a", "camera_limit");
     advance_archive(10 * day - 600);
@@ -577,6 +631,7 @@ int main(void) {
     RUN_TEST(test_concurrent_admission);
     RUN_TEST(test_growth_stops_at_the_exact_limit);
     RUN_TEST(test_concurrent_growth_keeps_totals);
+    RUN_TEST(test_slow_scan_holds_up_only_one_camera);
     RUN_TEST(test_missing_and_replaced_directory);
     RUN_TEST(test_remounted_volume_is_recognised);
     RUN_TEST(test_volume_saved_before_markers);

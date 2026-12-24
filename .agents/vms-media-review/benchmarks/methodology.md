@@ -18,6 +18,8 @@ The local standalone close harness (`tools/media-review/run.sh`, when present) m
 - [baseline.sh](../../../tools/media-review/baseline.sh) runs each condition in an isolated Compose project with no published ports and checks recorded pictures against the source.
 - [admission.sh](../../../tools/media-review/admission.sh) loads only the capacity lock.
 - [race.sh](../../../tools/media-review/race.sh) runs the recording tests under ThreadSanitizer.
+- [storage.sh](../../../tools/media-review/storage.sh) compares ways to write many recordings to one disk.
+- [catalog.sh](../../../tools/media-review/catalog.sh) times recording lookups in a large synthetic archive.
 - [format.sh](../../../tools/media-review/format.sh) compares both MP4 writers with their source, including recovery after a crash.
 
 ## Capture

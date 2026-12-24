@@ -6,6 +6,8 @@
 - [Phase 1, 24 December 2026](phase-1-2026-12-24.md) — memory limits and ownership fixes.
 - [Phase 2, 24 December 2026](phase-2-2026-12-24.md) — capacity lock, relay inventory and track metadata.
 - [Phase 3, 24 December 2026](phase-3-2026-12-24.md) — fragmented recording, crash recovery and format comparison.
+- [Phase 4, 24 December 2026](phase-4-2026-12-24.md) — direct writes compared with a shared queue.
+- [Phase 5, 24 December 2026](phase-5-2026-12-24.md) — recording lookup in a 30-day archive.
 
 The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
 
