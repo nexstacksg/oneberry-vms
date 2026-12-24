@@ -2,16 +2,16 @@
 
 [Roadmap](roadmap.md) · [Design](../architecture/storage-scheduler.md) · [Measurement plan](../benchmarks/methodology.md)
 
-**Pending.** Depends on [3 · Prototype progressive MP4](phase-3-recording.md). Validate ordered synchronous fragmented output before queueing device operations.
+**Done, 24 December 2026.** [Results](../benchmarks/results/phase-4-2026-12-24.md). Depended on [3 · Prototype progressive MP4](phase-3-recording.md). Validate ordered synchronous fragmented output before queueing device operations.
 
 **Starting points** — [Write adapter](../../../src/video/recording_file.c), [cache release](../../../src/utils/memory.c), [placement](../../../src/storage/storage_placement.c).
 
 ## Implementation and verification
 
-- [ ] Introduce bounded per-device work, size and age submission, fairness, ordered acknowledgements, explicit sync and isolated finalisation. Benchmark different HDD and SSD settings.
-- [ ] Inject short writes, slow and failing disks, quota reduction, late cancellation, full queues and interruption before sync. Verify no early close or out-of-order publication.
-- [ ] Track per-device queued and in-flight bytes plus reader pins. Drain or confirm cancellation before releasing buffers.
-- [ ] Record build, workload, regression results and unresolved risks in the [results log](../benchmarks/results/README.md).
+- [x] *Compared and not adopted.* Introduce bounded per-device work, size and age submission, fairness, ordered acknowledgements, explicit sync and isolated finalisation. Benchmark different HDD and SSD settings. *Real disks remain open.*
+- [x] Inject short writes, slow and failing disks, quota reduction, late cancellation, full queues and interruption before sync. Verify no early close or out-of-order publication.
+- [x] *Not needed without a queue.* Track per-device queued and in-flight bytes plus reader pins. Drain or confirm cancellation before releasing buffers.
+- [x] Record build, workload, regression results and unresolved risks in the [results log](../benchmarks/results/README.md).
 
 ## Acceptance
 
