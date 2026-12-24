@@ -399,7 +399,8 @@ void test_recording_growth_forecast_is_bounded_by_target(void) {
     double rate = 0.0;
     TEST_ASSERT_EQUAL_INT(
         0, db_storage_target_recording_growth_bps(default_uuid, &rate));
-    TEST_ASSERT_TRUE(rate > 19.9 && rate < 20.1);
+    /* The clock may tick on between the insert and the query. */
+    TEST_ASSERT_TRUE(rate > 19.0 && rate < 20.1);
     TEST_ASSERT_EQUAL_INT(
         -1, db_storage_target_recording_growth_bps(
                 "not-a-valid-uuid", &rate));
