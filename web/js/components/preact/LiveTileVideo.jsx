@@ -14,9 +14,12 @@ import {
   findLoadedClip,
   getFootage,
   loadFootage,
+  recordingNow,
   resolveFootage,
   subscribeFootage,
 } from '../../utils/recorded-footage.js';
+import { loadOpenClip, needsFinishedClip, rejectOpenClip } from '../../utils/open-recording.js';
+import { playOpenClip } from '../../utils/open-clip-player.js';
 import {
   getPlayback,
   getPlaybackTime,
@@ -48,6 +51,9 @@ export function dayAndClock(time) {
 // pieces: many videos share the few connections a browser opens to one server
 const clipUrl = (clip) => `/api/recordings/play/${clip.id}?pieces=1&v=${clip.id}-${clip.start_timestamp}-${clip.end_timestamp}`;
 
+// sealed: the clip is still being recorded. Its finished file is loaded anew
+const isSameClip = (a, b) => Boolean(a && b) && a.id === b.id && Boolean(a.sealed) === Boolean(b.sealed);
+
 function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundBlocked }) {
   const playback = usePlayback();
   const camera = stream.name;
@@ -65,6 +71,9 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
   const isLocatingRef = useRef(false);
   const jumpRef = useRef({ at: 0, seconds: 0 });
   const slowSinceRef = useRef(0);
+  const isExtendingRef = useRef(false);
+  // What feeds a slot whose clip is still being recorded
+  const feedsRef = useRef([null, null]);
   const [activeSlot, setActiveSlot] = useState(0);
   const [hasPicture, setHasPicture] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -102,9 +111,22 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     return Number.isFinite(video.duration) ? Math.min(offset, Math.max(0, video.duration - 0.05)) : offset;
   };
 
+  const stopFeed = (slot) => {
+    feedsRef.current[slot]?.close();
+    feedsRef.current[slot] = null;
+  };
+
   const loadClip = (slot, clip, converted = false) => {
     const next = { ...clip, converted };
+    stopFeed(slot);
     clipsRef.current[slot] = next;
+    Object.assign(videoRefs[slot].current.dataset, { recording: clip.id, start: clip.start_timestamp, open: Boolean(clip.sealed) });
+    if (clip.sealed) {
+      const seconds = Math.max(0, (getPlaybackTime() ?? clip.start_timestamp) - clip.start_timestamp);
+      feedsRef.current[slot] = playOpenClip(videoRefs[slot].current, clip, seconds,
+        (isUnsupported) => openClipFailed(slot, isUnsupported));
+      return;
+    }
     if (!converted && camerasToConvert.has(camera)) {
       convertClip(slot, next);
       return;
@@ -140,13 +162,60 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     if (clip && place?.type === 'clip' && place.clip.id === clip.id) fail("This recording can't be played.", place.until);
   };
 
+  // It has just finished, or this browser needs a converted copy of the finished clip
+  const openClipFailed = (slot, isUnsupported) => {
+    const clip = clipsRef.current[slot];
+    stopFeed(slot);
+    clipsRef.current[slot] = null;
+    if (!clip) return;
+    rejectOpenClip(clip.id, isUnsupported);
+    if (isSameClip(placeRef.current?.clip, clip)) locate();
+  };
+
   const handleVideoError = (slot) => {
     const clip = clipsRef.current[slot];
     if (!clip || !videoRefs[slot].current?.getAttribute('src')) return;
+    if (clip.sealed) {
+      openClipFailed(slot, false);
+      return;
+    }
     // 3: can't decode, 4: not supported (not a lost connection)
     clip.isUnsupported = videoRefs[slot].current.error?.code >= 3;
     if (clip.converted) clipFailed(slot);
     else convertClip(slot, clip);
+  };
+
+  // A clip still being recorded grows while it plays. Once it is finished, its
+  // file takes over where the last known piece ends: load that in time.
+  const extendOpenClip = async (clip) => {
+    if (isExtendingRef.current) return;
+    isExtendingRef.current = true;
+    const { segments } = getFootage(camera, clip.start_timestamp, clip.end_timestamp);
+    const finished = segments.find((segment) => segment.id === clip.id && !segment.in_progress);
+    const longer = finished || await loadOpenClip(camera, clip.start_timestamp);
+    isExtendingRef.current = false;
+    if (pendingRef.current !== null || !isSameClip(placeRef.current?.clip, clip)) return;
+    if (!longer) loadFootage(camera, recordingNow() - 60, recordingNow(), 1000); // It has just finished
+    if (longer?.id !== clip.id || longer.end_timestamp <= clip.end_timestamp) return;
+    if (finished) {
+      const slot = 1 - activeRef.current;
+      if (!isSameClip(clipsRef.current[slot], finished)) loadClip(slot, { ...finished, startAt: clip.end_timestamp - clip.start_timestamp });
+      return;
+    }
+    feedsRef.current[activeRef.current]?.extend(longer.sealed);
+    clipsRef.current[activeRef.current] = { ...clipsRef.current[activeRef.current], ...longer };
+    placeRef.current = { type: 'clip', clip: longer, until: longer.end_timestamp };
+  };
+
+  // The clip being recorded comes next: have it waiting
+  const preloadOpenClip = async (clip) => {
+    const slot = 1 - activeRef.current;
+    if (isExtendingRef.current || clipsRef.current[slot]?.sealed) return;
+    isExtendingRef.current = true;
+    const next = await loadOpenClip(camera, clip.end_timestamp);
+    isExtendingRef.current = false;
+    if (!next || pendingRef.current !== null || !isSameClip(placeRef.current?.clip, clip)) return;
+    if (next.start_timestamp >= clip.end_timestamp - 1) loadClip(slot, next);
   };
 
   // The waiting clip has its picture: show it
@@ -164,6 +233,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
 
   // Footage goes on over the clip that follows, also after a short gap
   const endOfClip = (clip) => {
+    if (clip.sealed) return { next: null, until: clip.end_timestamp };
     const { segments } = getFootage(camera, clip.start_timestamp, clip.end_timestamp + SHORT_GAP_SECONDS);
     const next = findNextClip(segments, clip);
     const follows = next && !next.in_progress && next.start_timestamp - clip.end_timestamp <= SHORT_GAP_SECONDS;
@@ -177,7 +247,9 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     placeRef.current = { type: 'clip', clip, until };
     const active = activeRef.current;
     const activeVideo = videoRefs[active].current;
-    if (clipsRef.current[active]?.id === clip.id && activeVideo.readyState >= 1) {
+    if (clip.sealed && isSameClip(clipsRef.current[active], clip)) feedsRef.current[active]?.extend(clip.sealed);
+    const isLoaded = !clip.sealed || feedsRef.current[active]?.covers(getPlaybackTime() - clip.start_timestamp);
+    if (isSameClip(clipsRef.current[active], clip) && activeVideo.readyState >= 1 && isLoaded) {
       pendingRef.current = active;
       const target = targetOf(clip, activeVideo);
       if (Math.abs(activeVideo.currentTime - target) > 0.05) activeVideo.currentTime = target;
@@ -188,7 +260,9 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     const video = videoRefs[slot].current;
     pendingRef.current = slot;
     activeVideo.pause();
-    if (clipsRef.current[slot]?.id !== clip.id) {
+    const isWaiting = isSameClip(clipsRef.current[slot], clip)
+      && (!clip.sealed || feedsRef.current[slot]?.covers(getPlaybackTime() - clip.start_timestamp));
+    if (!isWaiting) {
       loadClip(slot, clip);
     } else if (video.readyState >= 1) {
       const target = targetOf(clip, video);
@@ -205,7 +279,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     placeRef.current = { type: 'gap', until: end ?? Infinity };
     pauseAll();
     setError('');
-    setGap({ start, end, time, isRecording });
+    setGap({ start, end, time, isRecording, needsFinish: isRecording && needsFinishedClip(camera, time) });
     report('empty');
   };
 
@@ -215,7 +289,11 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     const request = requestRef.current;
     const time = getPlaybackTime();
     if (time === null) return;
-    const known = findLoadedClip(camera, time);
+    // The finished file of a clip that was being recorded was loaded for this
+    const waiting = clipsRef.current[1 - activeRef.current];
+    const isExtension = waiting?.startAt && waiting.id === placeRef.current?.clip?.id
+      && waiting.start_timestamp + waiting.startAt <= time + 0.1 && time < waiting.end_timestamp - 0.1;
+    const known = isExtension ? waiting : findLoadedClip(camera, time);
     if (known) {
       isLocatingRef.current = false;
       showClip(known);
@@ -228,6 +306,11 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
       if (request !== requestRef.current) return;
       if (!segment && found.start !== null && found.end !== null && found.end - found.start <= SHORT_GAP_SECONDS) {
         segment = findLoadedClip(camera, found.end);
+      }
+      if (!segment && found.end === null) {
+        const open = await loadOpenClip(camera, time);
+        if (request !== requestRef.current) return;
+        if (open && time < open.end_timestamp - 0.1) segment = open;
       }
       isLocatingRef.current = false;
       if (segment) showClip(segment);
@@ -312,6 +395,8 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
       const { next } = endOfClip(place.clip);
       const slot = 1 - activeRef.current;
       if (next && clipsRef.current[slot]?.id !== next.id) loadClip(slot, next);
+      if (place.clip.sealed) extendOpenClip(place.clip);
+      else if (!next) preloadOpenClip(place.clip);
     }
   };
   const tickRef = useRef(tick);
@@ -334,6 +419,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
       unsubscribe();
       setTileState(tileKey, null);
       videoRefs.forEach(({ current: video }, slot) => {
+        stopFeed(slot);
         clipsRef.current[slot] = null;
         if (!video) return;
         video.pause();
@@ -388,7 +474,11 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
           style={{ ...forcedStyle, visibility: slot === activeSlot && hasPicture && !gap && !error ? 'visible' : 'hidden' }}
           onLoadedMetadata={(event) => {
             const video = event.currentTarget;
-            if (pendingRef.current !== slot) return;
+            const { startAt } = clipsRef.current[slot] || {};
+            if (pendingRef.current !== slot) {
+              if (startAt) video.currentTime = Math.min(startAt, Math.max(0, video.duration - 0.05));
+              return;
+            }
             const target = targetOf(clipsRef.current[slot], video);
             if (target > 0.05) video.currentTime = target;
           }}
@@ -408,7 +498,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
       ) : gap?.isRecording ? (
         <div className="live-recording-message" role="status" data-testid="tile-no-recording">
           <strong>Still recording</strong>
-          <span>This part can be played in a moment</span>
+          <span>{gap.needsFinish ? 'This browser can play this part once its recording is finished' : 'This part can be played in a moment'}</span>
         </div>
       ) : gap ? (
         <div className="live-recording-message" role="status" data-testid="tile-no-recording">

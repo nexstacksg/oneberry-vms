@@ -347,6 +347,7 @@ target_link_options(test_api_handlers_recordings_playback PRIVATE
     "-Wl,--wrap=recording_needs_hevc_transcode"
     "-Wl,--wrap=request_recording_transcode_cache"
     "-Wl,--wrap=http_serve_file"
+    "-Wl,--wrap=http_serve_file_prefix"
 )
 add_layer2_test(test_storage_manager_retention CI_UNIT)
 target_link_options(test_storage_manager_retention PRIVATE "-Wl,--wrap=statvfs")

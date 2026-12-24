@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,7 @@ static int probe_calls, prepare_calls, serve_calls;
 static recording_transcode_status_t transcode_status;
 static char served_path[MAX_PATH_LENGTH];
 static int source_status;
+static size_t served_limit;
 
 int __wrap_storage_source_remote(uint64_t id, storage_remote_source_t *source) {
     (void)source;
@@ -80,6 +82,18 @@ int __wrap_http_serve_file(const http_request_t *req, const http_response_t *res
     return 0;
 }
 
+int __wrap_http_serve_file_prefix(const http_request_t *req, const http_response_t *res,
+                                  const char *path, size_t size, const char *type,
+                                  const char *headers) {
+    (void)req; (void)res;
+    TEST_ASSERT_EQUAL_STRING("video/mp4", type);
+    TEST_ASSERT_NOT_NULL(strstr(headers, "no-store"));
+    snprintf(served_path, sizeof(served_path), "%s", path);
+    served_limit = size;
+    serve_calls++;
+    return 0;
+}
+
 void setUp(void) {
     recording.playback_issue[0] = '\0';
     http_request_init(&request);
@@ -93,6 +107,7 @@ void setUp(void) {
     probe_calls = prepare_calls = serve_calls = 0;
     transcode_status = RECORDING_TRANSCODE_PENDING;
     source_status = STORAGE_SOURCE_READY;
+    served_limit = 0;
 }
 
 void tearDown(void) { http_response_free(&response); }
@@ -236,6 +251,159 @@ void test_in_progress_recording_is_rejected_with_conflict(void) {
     TEST_ASSERT_EQUAL_INT(0, prepare_calls);
 }
 
+/* The smallest fragmented recording the index accepts: 1 s fragments. */
+typedef struct {
+    uint8_t data[4096];
+    size_t size;
+} bytes_t;
+
+static void put32(bytes_t *out, uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8) out->data[out->size++] = (uint8_t)(value >> shift);
+}
+
+static size_t begin(bytes_t *out, const char *type) {
+    size_t at = out->size;
+    put32(out, 0);
+    memcpy(out->data + out->size, type, 4);
+    out->size += 4;
+    return at;
+}
+
+static void end(bytes_t *out, size_t at) {
+    size_t size = out->size;
+    out->size = at;
+    put32(out, (uint32_t)(size - at));
+    out->size = size;
+}
+
+static void full_box(bytes_t *out, const char *type, const uint32_t *values, size_t count) {
+    size_t at = begin(out, type);
+    for (size_t i = 0; i < count; i++) put32(out, values[i]);
+    end(out, at);
+}
+
+#define FULL_BOX(out, type, ...) \
+    full_box(out, type, (const uint32_t[]){__VA_ARGS__}, sizeof((const uint32_t[]){__VA_ARGS__}) / 4)
+
+static size_t fragment(bytes_t *out, uint32_t number) {
+    size_t moof = begin(out, "moof"), traf = begin(out, "traf");
+    FULL_BOX(out, "tfhd", 0, 1);
+    FULL_BOX(out, "tfdt", 0, number * 1000);
+    FULL_BOX(out, "trun", 0x104, 1, 0, 1000); // One keyframe lasting a second
+    end(out, traf);
+    end(out, moof);
+    FULL_BOX(out, "mdat", 1, 2, 3, 4);
+    return out->size;
+}
+
+static size_t init_end, sealed_ends[2];
+
+static void write_open_recording(void) {
+    bytes_t out = {0};
+    FULL_BOX(&out, "free", 0, 0);
+    FULL_BOX(&out, "ftyp", 0x69736f6d, 0);
+    size_t moov = begin(&out, "moov"), trak = begin(&out, "trak");
+    FULL_BOX(&out, "tkhd", 0, 0, 0, 1);
+    size_t mdia = begin(&out, "mdia");
+    FULL_BOX(&out, "mdhd", 0, 0, 0, 1000);
+    FULL_BOX(&out, "hdlr", 0, 0, 0x76696465);
+    end(&out, mdia);
+    end(&out, trak);
+    size_t mvex = begin(&out, "mvex");
+    FULL_BOX(&out, "trex", 0, 1, 1, 0, 0, 0);
+    end(&out, mvex);
+    end(&out, moov);
+    init_end = out.size;
+    sealed_ends[0] = fragment(&out, 0);
+    sealed_ends[1] = fragment(&out, 1);
+    // The fragment being written has no media yet
+    size_t torn = fragment(&out, 2) - 10;
+    FILE *file = fopen(recording.file_path, "w");
+    TEST_ASSERT_NOT_NULL(file);
+    TEST_ASSERT_EQUAL_size_t(torn, fwrite(out.data, 1, torn, file));
+    fclose(file);
+}
+
+static void restore_recording(void) {
+    FILE *file = fopen(recording.file_path, "w");
+    fputs("source video", file);
+    fclose(file);
+    recording.is_complete = true;
+}
+
+static int ask(const char *query, const char *range) {
+    http_response_free(&response);
+    http_response_init(&response);
+    serve_calls = 0;
+    served_limit = 0;
+    strcpy(request.query_string, query);
+    strcpy(request.headers[0].value, range);
+    handle_recordings_playback(&request, &response);
+    return response.status_code;
+}
+
+void test_open_recording_plays_up_to_its_last_whole_fragment(void) {
+    char query[64], expected[192];
+    recording.is_complete = false;
+    write_open_recording();
+    int status = ask("open=1", "bytes=0-");
+    snprintf(expected, sizeof(expected), "{\"sealed_bytes\":%zu,\"duration_ms\":2000,\"init_bytes\":%zu,"
+             "\"from_byte\":%zu}", sealed_ends[1], init_end, init_end);
+    TEST_ASSERT_EQUAL_INT(200, status);
+    TEST_ASSERT_EQUAL_STRING(expected, response.body);
+    TEST_ASSERT_NOT_NULL(strstr(response_header("Cache-Control"), "no-store"));
+    TEST_ASSERT_EQUAL_INT(0, serve_calls);
+
+    // Where to begin reading for a time inside the second fragment
+    ask("open=1&from=1500", "bytes=0-");
+    snprintf(expected, sizeof(expected), "\"from_byte\":%zu}", sealed_ends[0]);
+    TEST_ASSERT_NOT_NULL(strstr(response.body, expected));
+
+    // An older, shorter answer stays valid while the file grows
+    for (int i = 0; i < 2; i++) {
+        snprintf(query, sizeof(query), "pieces=1&sealed=%zu", sealed_ends[i]);
+        ask(query, "bytes=0-");
+        TEST_ASSERT_EQUAL_INT(1, serve_calls);
+        TEST_ASSERT_EQUAL_size_t(sealed_ends[i], served_limit);
+    }
+    // Only a fragment boundary is accepted
+    const char *bad[] = {"sealed=1", "sealed=0", "sealed=-5", "sealed=99999999", "sealed=12x", "", "prepare=1"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+        TEST_ASSERT_EQUAL_INT(409, ask(bad[i], "bytes=0-"));
+        TEST_ASSERT_EQUAL_INT(0, serve_calls);
+    }
+    restore_recording();
+}
+
+void test_open_recording_requires_authorization_for_every_request(void) {
+    recording.is_complete = false;
+    write_open_recording();
+    char query[64];
+    snprintf(query, sizeof(query), "sealed=%zu", sealed_ends[1]);
+    allowed = false;
+    TEST_ASSERT_EQUAL_INT(403, ask("open=1", "bytes=0-"));
+    TEST_ASSERT_EQUAL_INT(403, ask(query, "bytes=100-"));
+    TEST_ASSERT_EQUAL_INT(0, serve_calls);
+    restore_recording();
+}
+
+void test_recording_closed_while_playing_keeps_serving_media_only(void) {
+    // Bytes from 16 on are the same after closing; the header is not
+    write_open_recording();
+    char query[64];
+    snprintf(query, sizeof(query), "sealed=%zu", sealed_ends[1]);
+    ask(query, "bytes=16-");
+    TEST_ASSERT_EQUAL_INT(1, serve_calls);
+    TEST_ASSERT_EQUAL_size_t(sealed_ends[1], served_limit);
+    TEST_ASSERT_EQUAL_INT(410, ask(query, "bytes=0-"));
+    TEST_ASSERT_EQUAL_INT(410, ask(query, "bytes=15-"));
+    TEST_ASSERT_EQUAL_INT(410, ask("sealed=99999999", "bytes=16-"));
+    // Asking how much is ready must not send the whole finished file
+    TEST_ASSERT_EQUAL_INT(410, ask("open=1", ""));
+    TEST_ASSERT_EQUAL_INT(0, serve_calls);
+    restore_recording();
+}
+
 void test_damaged_recording_reports_recovery_without_transcoding(void) {
     strcpy(recording.playback_issue, "invalid_media");
     handle_recordings_playback(&request, &response);
@@ -278,6 +446,9 @@ int main(void) {
     RUN_TEST(test_damaged_recording_reports_recovery_without_transcoding);
     RUN_TEST(test_inconclusive_probe_still_allows_playback);
     RUN_TEST(test_in_progress_recording_is_rejected_with_conflict);
+    RUN_TEST(test_open_recording_plays_up_to_its_last_whole_fragment);
+    RUN_TEST(test_open_recording_requires_authorization_for_every_request);
+    RUN_TEST(test_recording_closed_while_playing_keeps_serving_media_only);
     int result = UNITY_END();
     unlink(recording.file_path);
     rmdir(directory);

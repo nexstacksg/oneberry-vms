@@ -8,6 +8,7 @@
 - [Phase 3, 24 December 2026](phase-3-2026-12-24.md) — fragmented recording, crash recovery and format comparison.
 - [Phase 4, 24 December 2026](phase-4-2026-12-24.md) — direct writes compared with a shared queue.
 - [Phase 5, 24 December 2026](phase-5-2026-12-24.md) — recording lookup in a 30-day archive.
+- [Phase 6, 24 December 2026](phase-6-2026-12-24.md) — playing a file while it is recorded.
 
 The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
 

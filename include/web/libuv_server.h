@@ -116,6 +116,7 @@ typedef struct libuv_connection {
     struct thumbnail_work *deferred_thumbnail; // Prepared by handler, started on loop
     bool deferred_file_serve;           // File serving deferred until back on loop thread
     char deferred_file_path[MAX_PATH_LENGTH]; // Deferred file path to serve
+    size_t file_serve_limit;            // Serve only this many leading bytes (0 = all)
     char deferred_content_type[128];    // Deferred content type (empty = auto-detect)
     char deferred_extra_headers[512];   // Deferred extra headers (empty = none)
     write_complete_action_t deferred_action; // Action to take after async response completes

@@ -1025,12 +1025,25 @@ GET /api/recordings/play/{id}
 Streams the original recording immediately with byte-range support. Normal
 playback does not probe or convert the video, including HEVC recordings.
 
-If a browser rejects the original with a decode or unsupported-format error,
-it can request a compatible H.264 copy by polling
 With `?pieces=1` an open-ended range request (`Range: bytes=N-`) is answered with
 at most 512 KB. Use it for pages with many videos: it frees the few connections a
 browser opens to one server. Players ask for the rest by themselves.
 
+A recording that is still being written returns `409`, unless it is recorded in
+fragments (`mp4_fragmented`). Then `?open=1` answers how much of it can be played:
+
+```json
+{"sealed_bytes": 5242880, "duration_ms": 24000, "init_bytes": 1184, "from_byte": 1184}
+```
+
+- `?sealed=BYTES` serves the file as if it ended there. Use the `sealed_bytes` of
+  this or an earlier answer; other sizes return `409`.
+- `init_bytes` is the length of the header. With `&from=MILLISECONDS`, `from_byte`
+  is where to begin reading for that time.
+- `410` means the recording has finished: load it again without `sealed`.
+
+If a browser rejects the original with a decode or unsupported-format error,
+it can request a compatible H.264 copy by polling
 `GET /api/recordings/play/{id}?prepare=1`:
 
 - `200` with `{"status":"ready"}`: load `/api/recordings/play/{id}?transcode=1`.

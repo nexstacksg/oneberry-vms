@@ -309,6 +309,7 @@ void libuv_connection_reset(libuv_connection_t *conn) {
     // Reset thread pool offloading state
     conn->handler_on_worker = false;
     conn->deferred_file_serve = false;
+    conn->file_serve_limit = 0;
 
     // Reset async response state — stale true values here silently drop the
     // response for the next request in handler_after_work_cb.

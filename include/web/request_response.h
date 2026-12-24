@@ -211,4 +211,9 @@ int http_serve_file(const http_request_t *req, const http_response_t *res,
                     const char *file_path, const char *content_type,
                     const char *extra_headers);
 
+/** Serve only the first bytes of a file, as if it ended there. */
+int http_serve_file_prefix(const http_request_t *req, const http_response_t *res,
+                           const char *file_path, size_t size, const char *content_type,
+                           const char *extra_headers);
+
 #endif /* REQUEST_RESPONSE_H */

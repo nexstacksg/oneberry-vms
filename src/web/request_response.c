@@ -377,3 +377,12 @@ int http_serve_file(const http_request_t *req, const http_response_t *res,
 
     return libuv_serve_file(conn, file_path, content_type, extra_headers);
 }
+
+int http_serve_file_prefix(const http_request_t *req, const http_response_t *res,
+                           const char *file_path, size_t size, const char *content_type,
+                           const char *extra_headers) {
+    libuv_connection_t *conn = req ? (libuv_connection_t *)req->user_data : NULL;
+    if (!conn || !size) return -1;
+    conn->file_serve_limit = size;
+    return http_serve_file(req, res, file_path, content_type, extra_headers);
+}

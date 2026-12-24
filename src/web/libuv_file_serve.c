@@ -361,6 +361,8 @@ static void on_file_stat(uv_fs_t *req) {
     }
 
     ctx->file_size = req->statbuf.st_size;
+    if (conn->file_serve_limit && conn->file_serve_limit < ctx->file_size)
+        ctx->file_size = conn->file_serve_limit;
     uv_fs_req_cleanup(req);
 
     // Handle Range header

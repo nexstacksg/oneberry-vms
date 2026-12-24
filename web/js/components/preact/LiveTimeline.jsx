@@ -28,6 +28,7 @@ import {
   recordingNow,
   subscribeFootage,
 } from '../../utils/recorded-footage.js';
+import { loadOpenClip } from '../../utils/open-recording.js';
 import {
   getPlayback,
   getPlaybackTime,
@@ -69,6 +70,7 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
   // The user looks at another part of the timeline: it no longer follows the marker
   const awayRef = useRef(false);
   const shownSeekRef = useRef(0);
+  const pickRef = useRef(0);
 
   useEffect(() => {
     if (!isMoving) return undefined;
@@ -157,9 +159,19 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
   const ticks = useMemo(() => timelineTicks(left, span, width), [Math.floor(left), span, width]);
   const markerX = (time - left) * scale;
 
-  // Move all tiles to a time; at or past the newest finished clip it is live
-  const goTo = (target) => {
-    if (target < edge) {
+  // The clips being recorded may be playable already: ask only when it matters
+  const openPlayableEdge = async () => {
+    const at = recordingNow();
+    await Promise.all(shownCameras.map((camera) => loadOpenClip(camera, at)));
+    return getPlayableEdge(shownCameras);
+  };
+  // Move all tiles to a time; at or past what can be played it is live
+  const goTo = async (target) => {
+    pickRef.current += 1;
+    const pick = pickRef.current;
+    const isPlayable = target < edge || (target < recordingNow() && target < await openPlayableEdge());
+    if (pick !== pickRef.current) return; // Another time was picked meanwhile
+    if (isPlayable) {
       seekPlayback(target);
       return;
     }
@@ -168,16 +180,17 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
     redraw({});
   };
   const goLive = () => {
+    pickRef.current += 1;
     awayRef.current = false;
     returnToLive();
     setSpan(DEFAULT_TIMELINE_SPAN);
     redraw({});
   };
-  const step = (seconds) => {
+  const step = async (seconds) => {
     if (!hasCameras) return;
     const current = getPlaybackTime();
     if (current !== null) goTo(current + seconds);
-    else if (seconds < 0) goTo(edge + seconds);
+    else if (seconds < 0) goTo(await openPlayableEdge() + seconds);
   };
   const togglePlay = () => {
     const current = getPlayback();

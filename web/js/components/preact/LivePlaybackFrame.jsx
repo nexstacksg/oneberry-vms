@@ -7,14 +7,20 @@ import { useEffect, useState } from 'preact/hooks';
 import { playableEdge } from '../../utils/live-timeline.js';
 import { getPlayback, getPlaybackTime, returnToLive, usePlayback } from '../../utils/live-playback.js';
 import { getFootageSpans, loadFootage, recordingNow } from '../../utils/recorded-footage.js';
+import { loadOpenClip, openEdge } from '../../utils/open-recording.js';
 import { dayAndClock } from './LiveTileVideo.jsx';
 
 const LOAD_AHEAD_MS = 5000;
 
+function finishedEdge(cameras, now) {
+  return playableEdge(cameras.map((camera) => getFootageSpans(camera, now - 600, now).spans), now);
+}
+
 /** Up to where these cameras can be played; anything newer is live */
 export function getPlayableEdge(cameras) {
   const now = recordingNow();
-  return playableEdge(cameras.map((camera) => getFootageSpans(camera, now - 600, now).spans), now);
+  const finished = finishedEdge(cameras, now);
+  return Math.max(finished, Math.min(now, openEdge(cameras) ?? finished));
 }
 
 export function LivePlaybackFrame({ cameras }) {
@@ -39,6 +45,8 @@ export function LivePlaybackFrame({ cameras }) {
           loadFootage(camera, time, ahead);
           if (now - time < 7200) loadFootage(camera, now - 60, now);
         });
+        // Close to live: the clips being recorded come next
+        if (ahead >= finishedEdge(cameras, now)) cameras.forEach((camera) => loadOpenClip(camera, now));
       }
       if (time >= now) {
         returnToLive();
@@ -46,7 +54,7 @@ export function LivePlaybackFrame({ cameras }) {
         // Playback caught up with live. The list can be a few seconds old: ask again
         isChecking = true;
         const { seekId } = getPlayback();
-        await Promise.all(cameras.map((camera) => loadFootage(camera, now - 60, now, 1000)));
+        await Promise.all(cameras.map((camera) => loadFootage(camera, now - 60, now, 1000).then(() => loadOpenClip(camera, now))));
         isChecking = false;
         if (getPlayback()?.seekId === seekId && isPastEdge()) returnToLive();
       }

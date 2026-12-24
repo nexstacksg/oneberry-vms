@@ -74,6 +74,17 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 - **Rollback** — Revert the commit.
 - **Revisit** — Archives far beyond 30 days, or lookups that are slow on a cold hard disk.
 
+### 24 December 2026 — Play open recordings from the file
+
+**Status** — Adopted. Has an effect only with `mp4_fragmented = true`.
+
+- **Options** — Reload a longer version of the file, feed new pieces to the browser, or serve recent media from memory.
+- **Chosen** — Feed new pieces, read from the file.
+- **Evidence** — [Phase 6 results](../benchmarks/results/phase-6-2026-12-24.md). No pauses over two file changes, against up to 9.5 s with reloading.
+- **Safety** — Only complete fragments are served, and permission is checked on every request.
+- **Rollback** — Set `mp4_fragmented = false`.
+- **Revisit** — After tests in Safari, Firefox and on slow networks.
+
 ## Recording a decision
 
 Use one dated entry per decision. Capture status, options, assumptions, evidence links, safety implications, compatibility, selected approach, rollback and conditions for revisiting it. Mark superseded decisions and link replacements. Never silently convert an experimental value into a production default.

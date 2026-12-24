@@ -21,6 +21,7 @@ The local standalone close harness (`tools/media-review/run.sh`, when present) m
 - [storage.sh](../../../tools/media-review/storage.sh) compares ways to write many recordings to one disk.
 - [catalog.sh](../../../tools/media-review/catalog.sh) times recording lookups in a large synthetic archive.
 - [format.sh](../../../tools/media-review/format.sh) compares both MP4 writers with their source, including recovery after a crash.
+- [playback.sh](../../../tools/media-review/playback.sh) plays open recordings in Chromium and measures pauses, missing pictures and drift.
 
 ## Capture
 
