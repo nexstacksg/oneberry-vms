@@ -516,6 +516,8 @@ def main():
     summary['log_gap_lines'] = sum('Recording gap' in line for line in log)
     (out / 'summary.json').write_text(json.dumps(summary, indent=1))
     (out / 'errors.log').write_text('\n'.join(l for l in log if '[ERROR]' in l or '[WARN]' in l))
+    relay = (DATA / 'go2rtc.log').read_text(errors='replace').splitlines() if (DATA / 'go2rtc.log').exists() else []
+    (out / 'relay.log').write_text('\n'.join(relay[-2000:]))
     print(json.dumps(summary, indent=1))
 
 

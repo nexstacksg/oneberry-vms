@@ -10,6 +10,7 @@
 - [Phase 5, 24 December 2026](phase-5-2026-12-24.md) — recording lookup in a 30-day archive.
 - [Phase 6, 24 December 2026](phase-6-2026-12-24.md) — playing a file while it is recorded.
 - [Phase 7, 24 December 2026](phase-7-2026-12-24.md) — recovery after camera, relay and recorder faults.
+- [Phase 8, 24 December 2026](phase-8-2026-12-24.md) — how many cameras one server can record.
 
 The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
 

@@ -2,7 +2,7 @@
 
 [Review home](../README.md) · [Architecture](../architecture/overview.md)
 
-Phases 0 to 7 are complete and Phase 8 is in progress. The review README tracks completion. Each phase links to its dependencies, existing source, proposed work, memory checks, acceptance evidence and rollback.
+Phases 0 to 8 are complete. Limits that still need other hardware are listed in the [Phase 8 results](../benchmarks/results/phase-8-2026-12-24.md). The review README tracks completion. Each phase links to its dependencies, existing source, proposed work, memory checks, acceptance evidence and rollback.
 
 - [0 · Establish the baseline](phase-0-baseline.md)
 - [1 · Bound memory and define ownership](phase-1-memory.md)

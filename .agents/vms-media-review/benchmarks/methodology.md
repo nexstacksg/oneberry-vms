@@ -22,6 +22,7 @@ The local standalone close harness (`tools/media-review/run.sh`, when present) m
 - [catalog.sh](../../../tools/media-review/catalog.sh) times recording lookups in a large synthetic archive.
 - [format.sh](../../../tools/media-review/format.sh) compares both MP4 writers with their source, including recovery after a crash.
 - [playback.sh](../../../tools/media-review/playback.sh) plays open recordings in Chromium and measures pauses, missing pictures and drift.
+- [capacity.sh](../../../tools/media-review/capacity.sh) raises the number of cameras until footage is lost, or runs one load with viewers, look-backs and faults.
 
 ## Capture
 

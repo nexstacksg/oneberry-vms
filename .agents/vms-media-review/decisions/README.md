@@ -96,6 +96,17 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 - **Rollback** — Revert the commit. `#timeout=30` in a camera URL restores the old relay wait for that camera.
 - **Revisit** — If a real camera that sends few pictures reconnects without need.
 
+### 24 December 2026 — Single-server capacity
+
+**Status** — Adopted as a planning figure for this test machine only.
+
+- **Options** — Quote the highest load that ever passed, 192 cameras, or the highest that passed every time.
+- **Chosen** — 128 cameras at 7.2 Mbit/s with fragmented files, and half of that for planning.
+- **Evidence** — [Phase 8 results](../benchmarks/results/phase-8-2026-12-24.md). The disk gives out first, not the CPU.
+- **Default format** — Fragmented files stay opt-in until they are tried with real cameras, a real disk, a power cut, Safari and Firefox. The results favour making them the default after that.
+- **Rollback** — Set `mp4_fragmented = false`.
+- **Revisit** — After a run on the disk that will be used.
+
 ## Recording a decision
 
 Use one dated entry per decision. Capture status, options, assumptions, evidence links, safety implications, compatibility, selected approach, rollback and conditions for revisiting it. Mark superseded decisions and link replacements. Never silently convert an experimental value into a production default.
