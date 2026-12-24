@@ -2,7 +2,7 @@
 
 [Roadmap](roadmap.md) · [Design](../architecture/memory-management.md) · [Measurement plan](../benchmarks/methodology.md)
 
-**Pending.** Depends on [0 · Establish the baseline](phase-0-baseline.md). The [ownership map](phase-1-ownership.md) covers existing allocations, references and suspected defects.
+**In progress.** Depends on [0 · Establish the baseline](phase-0-baseline.md). The [ownership map](phase-1-ownership.md) covers existing allocations, references and suspected defects.
 
 **Starting points** — [Subscriptions](../../../src/video/profile_subscription.c), [recording input](../../../src/video/recording_input.c), [reader registry](../../../src/video/profile_reader.c).
 

@@ -2,7 +2,7 @@
 
 [Phase 1](phase-1-memory.md) · [Memory contract](../architecture/memory-management.md)
 
-Source reading at `6beaaddc` plus the uncommitted Phase 0 diagnostics. Nothing here has been reproduced at run time. Line numbers refer to that tree.
+Source reading at `6beaaddc` plus the uncommitted Phase 0 diagnostics. Defect 1 has been reproduced and fixed. The others come from reading only. Line numbers refer to that tree.
 
 ## Packet path
 
@@ -31,7 +31,7 @@ Generations already exist for input sessions: every description, packet and gap 
 
 ## Defects to fix or disprove first
 
-1. **A late exit is reported as a timeout.** In [thread_utils.c](../../../src/video/thread_utils.c#L118), if the thread exits during the extra one-second wait, the helper has already joined it but the function still returns `ETIMEDOUT`. The stop and cleanup paths then detach a joined thread, which is undefined. The [restart path](../../../src/video/mp4_recording_core.c#L218) joins it again on the next check, so that camera may never record again until the process restarts. The window is an exit between 15 and 16 s, for example behind a slow disk close.
+1. **Fixed: a late exit was reported as a timeout.** If a recorder exited during the timed join's extra one-second wait, `pthread_join_with_timeout` had already joined it but still returned `ETIMEDOUT`. The stop and cleanup paths then detached a joined thread, and the restart path joined it again, both undefined. [test_thread_utils](../../../tests/unit/test_thread_utils.c) reproduced this under AddressSanitizer. The function now uses `pthread_timedjoin_np`, so a reported timeout always leaves the thread joinable. The limit is now exactly 15 s rather than up to 16 s.
 2. **The writer can be read while it is being freed.** The recorder thread clears `ctx->mp4_writer` and closes the writer [without the contexts lock](../../../src/video/mp4_recording_core.c#L668). `get_mp4_recording_runtime_info` and `claim_start_for_stream` read that pointer under the lock and call into it. `running` is also a plain `int` shared between threads.
 3. **The prebuffer pool limit is not enforced.** `total_memory_limit` is only ever assigned. The pool's `current_memory_usage` is subtracted from when a buffer is destroyed but never added to, so it can wrap below zero.
 
@@ -39,11 +39,11 @@ Also worth covering: `stop_mp4_recording` empties the slot before joining, so af
 
 ## Existing coverage and gaps
 
-[test_profile_reader](../../../tests/unit/test_profile_reader.c) covers subscriptions, format change, queue limits, cancel during backoff, relay outage, shutdown and missing timestamps. Not covered: unsubscribe racing publish, allocation failure, repeated start and stop of recording contexts, the timed join, privacy changes while recording, and a global byte limit. There is no ThreadSanitizer build option.
+[test_profile_reader](../../../tests/unit/test_profile_reader.c) covers subscriptions, format change, queue limits, cancel during backoff, relay outage, shutdown and missing timestamps. Not covered: unsubscribe racing publish, allocation failure, repeated start and stop of recording contexts, privacy changes while recording, and a global byte limit. There is no ThreadSanitizer build option.
 
 ## Proposed order
 
-1. Reproduce defect 1 with a unit test, then fix it. It needs no design decision.
+1. Done: defect 1.
 2. Close defects 2 and 3 with focused tests, and add a separate race-checking build.
 3. Add counters for live packets, queue bytes and contexts, then a process-wide queue budget. Set the budget from Phase 0 measurements.
 4. Consider pooled blocks only if those measurements show allocation cost matters.

@@ -1,6 +1,6 @@
 # Oneberry recording and playback engine
 
-**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) are in. Phase 1 is next.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
+**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) are in. Phase 1 is in progress.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
 
 ## Start here
 

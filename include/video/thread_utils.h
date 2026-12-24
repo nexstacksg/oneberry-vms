@@ -10,7 +10,9 @@
 
 #include <pthread.h>
 
-// Join a thread with timeout
+// Join a thread, waiting at most timeout_sec seconds. Returns 0 once joined.
+// After ETIMEDOUT the thread has not been joined, so the caller still has to
+// join or detach it.
 int pthread_join_with_timeout(pthread_t thread, void **retval, int timeout_sec);
 
 #endif // THREAD_UTILS_H
