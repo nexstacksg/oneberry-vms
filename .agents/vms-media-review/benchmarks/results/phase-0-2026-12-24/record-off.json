@@ -1,0 +1,147 @@
+{
+ "condition": "record",
+ "diagnostics": false,
+ "seconds": 600,
+ "warmup": 150,
+ "relay_inventory_bytes_now": 13347,
+ "health": [
+  {
+   "name": "cam01",
+   "recording_state": "recording",
+   "last_write_at": 1798098442
+  },
+  {
+   "name": "cam02",
+   "recording_state": "recording",
+   "last_write_at": 1798098442
+  },
+  {
+   "name": "cam03",
+   "recording_state": "recording",
+   "last_write_at": 1798098442
+  },
+  {
+   "name": "cam04",
+   "recording_state": "recording",
+   "last_write_at": 1798098442
+  }
+ ],
+ "checked_at": 1798098442.2726612,
+ "stop": {
+  "exit_code": 0,
+  "seconds": 3.88
+ },
+ "processes": {
+  "lightnvr": {
+   "cpu_percent": 5.17,
+   "system_percent": 2.3,
+   "rss_mb_first": 212.8,
+   "rss_mb_last": 213.2,
+   "rss_mb_peak": 213.2,
+   "virtual_mb": 3111,
+   "threads": 44,
+   "fds": 33,
+   "wchar_mb_per_s": 7.239,
+   "device_write_mb_per_s": 6.406,
+   "device_read_mb_per_s": 2.242
+  },
+  "go2rtc": {
+   "cpu_percent": 3.99,
+   "system_percent": 2.09,
+   "rss_mb_first": 28.6,
+   "rss_mb_last": 27.9,
+   "rss_mb_peak": 28.9,
+   "virtual_mb": 1251,
+   "threads": 12,
+   "fds": 25,
+   "wchar_mb_per_s": 4.359,
+   "device_write_mb_per_s": 0.0,
+   "device_read_mb_per_s": 0.0
+  }
+ },
+ "cgroup_mb": {
+  "memory.current": 259.8,
+  "memory.peak": 426.0
+ },
+ "diagnostics_values": {},
+ "recordings": {
+  "cam01": {
+   "files": 14,
+   "incomplete": 0,
+   "bytes": 1983057619,
+   "missing_codec": 14,
+   "missing_size": 14,
+   "catalog_gaps": [],
+   "largest_file": 160172842,
+   "continuity": {
+    "source_frames": 1464,
+    "repeated_in_source": 0,
+    "recorded_frames": 18743,
+    "unknown": 0,
+    "breaks": [],
+    "break_count": 0
+   },
+   "decoded_files": 4,
+   "decode_errors": 0
+  },
+  "cam02": {
+   "files": 14,
+   "incomplete": 0,
+   "bytes": 110882682,
+   "missing_codec": 14,
+   "missing_size": 14,
+   "catalog_gaps": [],
+   "largest_file": 9073274,
+   "continuity": {
+    "source_frames": 608,
+    "repeated_in_source": 0,
+    "recorded_frames": 11244,
+    "unknown": 0,
+    "breaks": [],
+    "break_count": 0
+   },
+   "decoded_files": 4,
+   "decode_errors": 0
+  },
+  "cam03": {
+   "files": 14,
+   "incomplete": 0,
+   "bytes": 339649097,
+   "missing_codec": 14,
+   "missing_size": 14,
+   "catalog_gaps": [],
+   "largest_file": 27822526,
+   "continuity": {
+    "source_frames": 79,
+    "repeated_in_source": 0,
+    "recorded_frames": 3741,
+    "unknown": 0,
+    "breaks": [],
+    "break_count": 0
+   },
+   "decoded_files": 4,
+   "decode_errors": 0
+  },
+  "cam04": {
+   "files": 14,
+   "incomplete": 0,
+   "bytes": 274709239,
+   "missing_codec": 14,
+   "missing_size": 14,
+   "catalog_gaps": [],
+   "largest_file": 22744748,
+   "continuity": {
+    "source_frames": 658,
+    "repeated_in_source": 0,
+    "recorded_frames": 11232,
+    "unknown": 0,
+    "breaks": [],
+    "break_count": 0
+   },
+   "decoded_files": 4,
+   "decode_errors": 0
+  }
+ },
+ "log_errors": 0,
+ "log_gap_lines": 0
+}

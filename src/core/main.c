@@ -69,6 +69,7 @@
 #include "video/onvif_discovery.h"
 #include "video/ffmpeg_leak_detector.h"
 #include "video/cross_stream_motion_trigger.h"
+#include "telemetry/media_diagnostics.h"
 #include "telemetry/stream_metrics.h"
 #include "telemetry/player_telemetry.h"
 #include "telemetry/system_health.h"
@@ -1060,6 +1061,7 @@ int main(int argc, char *argv[]) {
     if (set_max_storage_size(config.max_storage_size) != 0) {
         log_warn("Failed to apply max storage size to storage manager");
     }
+    media_diagnostics_init();
     recording_capacity_start(default_recording_root);
     (void)storage_target_refresh_health_and_publish();
     log_info("Storage manager initialized");

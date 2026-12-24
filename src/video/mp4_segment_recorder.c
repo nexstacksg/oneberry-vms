@@ -44,6 +44,7 @@
 #include "core/url_utils.h"
 #include "core/shutdown_coordinator.h"
 #include "utils/memory.h"
+#include "telemetry/media_diagnostics.h"
 #include "utils/strings.h"
 #include "video/mp4_writer.h"
 #include "video/mp4_writer_internal.h"
@@ -179,7 +180,9 @@ static void release_all_recording_file_cache(int *cache_fd,
 
     /* The MP4 faststart trailer can revisit earlier pages, so release the
      * entire file after recording_file_close(), not only the last incremental range. */
+    int64_t begin = media_diag_now();
     int release_rc = file_cache_flush_and_release(*cache_fd, 0, 0);
+    media_diag_elapsed(MEDIA_DIAG_SEGMENT_SYNC, begin);
     if (release_rc != 0) {
         log_warn("Failed to release recording page cache for %s: %s",
                  output_file ? output_file : "[unknown-file]",
@@ -395,6 +398,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     bool reuse_input_context = true;
     bool shutdown_detected = false;
     int recording_cache_fd = -1;
+    int64_t closing_since = 0;
     off_t recording_cache_released_through = 0;
     AVStream *out_video_stream = NULL;
     AVStream *out_audio_stream = NULL;
@@ -1926,6 +1930,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     // A shared writer can change roles on the next boundary. Drain delayed
     // samples into their own segment before it becomes impossible to flush.
     if (output_ctx && output_ctx->pb) recording_file_finish(output_ctx->pb);
+    closing_since = media_diag_now();
     int final_audio_error = 0;
     if ((source->subscription || shutdown_detected || !reuse_input_context) && needs_audio_transcoding &&
         out_audio_stream && output_ctx) {
@@ -1969,7 +1974,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
     // Write trailer
     if (output_ctx && output_ctx->pb) {
+        int64_t trailer_since = media_diag_now();
         ret = av_write_trailer(output_ctx);
+        media_diag_elapsed(MEDIA_DIAG_SEGMENT_TRAILER, trailer_since);
         if (ret < 0) {
             recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
                                         RECORDING_IO_OPERATION_TRAILER, ret);
@@ -2048,6 +2055,7 @@ cleanup:
         }
 
         release_all_recording_file_cache(&recording_cache_fd, output_file);
+        media_diag_elapsed(MEDIA_DIAG_SEGMENT_CLOSE, closing_since);
 
         // Free output context — avformat_free_context() owns all streams and their
         // codecpar; do NOT call avcodec_parameters_free() on them beforehand.

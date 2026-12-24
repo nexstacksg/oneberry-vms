@@ -8,6 +8,7 @@
 #include "database/db_storage_targets.h"
 #include "database/db_streams.h"
 #include "storage/nas_storage.h"
+#include "telemetry/media_diagnostics.h"
 #include "utils/uuid.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -52,6 +53,25 @@ static camera_t cameras[MAX_STREAMS];
 static uint64_t server_used, ticket;
 static time_t measured;
 static bool started;
+
+// Every use of the lock is timed when media diagnostics are on.
+static int64_t held_since;
+static media_diag_metric_t held_metric;
+
+static void capacity_lock(media_diag_metric_t wait) {
+    int64_t start = media_diag_now();
+    pthread_mutex_lock(&lock);
+    media_diag_elapsed(wait, start);
+    held_since = media_diag_now();
+    held_metric = wait + 1;
+}
+
+static void capacity_unlock(void) {
+    int64_t since = held_since;
+    media_diag_metric_t metric = held_metric;
+    pthread_mutex_unlock(&lock);
+    media_diag_elapsed(metric, since);
+}
 
 static bool same_directory(const struct stat *a, const struct stat *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
@@ -311,9 +331,9 @@ static void pause_camera(camera_t *camera, const char *reason) {
 void recording_unavailable(const char *stream) {
     stream_config_t config;
     if (!started || get_stream_config_by_name(stream, &config)) return;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OTHER);
     pause_camera(camera_for(config.camera_uuid), "storage_unavailable");
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
 }
 
 static bool scheduled(const stream_config_t *config) {
@@ -326,7 +346,7 @@ void recording_schedule_idle(const stream_config_t *config) {
         (config->enabled && config->detection_based_recording &&
          recording_schedule_allows(config->detection_record_on_schedule,
                                    config->detection_recording_schedule, time(NULL)))) return;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OTHER);
     camera_t *camera = camera_for(config->camera_uuid);
     if (camera && camera->reason[0] && !camera->active) {
         camera->gap_end = time(NULL);
@@ -334,12 +354,12 @@ void recording_schedule_idle(const stream_config_t *config) {
         camera->ticket = 0;
         event(camera, "idle");
     }
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
 }
 
 void recording_status_json(cJSON *item, const stream_config_t *config) {
     if (!started) return;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OTHER);
     camera_t *camera = camera_for(config->camera_uuid);
     if (camera) {
         const char *state = camera->reason[0] ? "paused" :
@@ -353,7 +373,7 @@ void recording_status_json(cJSON *item, const stream_config_t *config) {
         cJSON_AddNumberToObject(item, "gap_started_at", (double)camera->gap_start);
         cJSON_AddNumberToObject(item, "gap_ended_at", (double)camera->gap_end);
     }
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
 }
 
 // One row per interruption. The pause row holds the cause because the closing
@@ -465,7 +485,7 @@ const char *recording_quota_pause_estimate(const char *uuid, uint64_t camera_lim
     // measurement hide a quota that the catalog already exceeds.
     if (camera_limit && camera_bytes >= camera_limit) return "camera_limit";
     if (server_limit && server_bytes >= server_limit) return "server_limit";
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OTHER);
     const camera_t *camera = NULL;
     for (int i = 0; i < MAX_STREAMS && cameras[i].uuid[0]; i++) {
         if (!strcmp(cameras[i].uuid, uuid)) {
@@ -493,7 +513,7 @@ const char *recording_quota_pause_estimate(const char *uuid, uint64_t camera_lim
     uint64_t next = segment_reservation(camera ? camera->rate : INITIAL_BYTES_PER_SECOND, seconds);
     if (!reason && camera_limit && !charge(&local, next)) reason = "camera_limit";
     if (!reason && server_limit && !charge(&server, next)) reason = "server_limit";
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
     return reason;
 }
 
@@ -501,14 +521,18 @@ static const char *capacity(recording_claim_t *claim, uint64_t proposed, bool op
     camera_t *camera = claim->camera;
     struct stat current;
     struct statvfs fs;
+    int64_t begin = media_diag_now();
     if (stat(claim->root, &current) || !same_directory(&current, &claim->identity) ||
         statvfs(claim->root, &fs) || !fs.f_blocks || !fs.f_frsize ||
         (fs.f_flag & ST_RDONLY) || access(claim->root, W_OK | X_OK))
         return "storage_unavailable";
+    media_diag_elapsed(MEDIA_DIAG_ADMIT_FILESYSTEM, begin);
     time_t now = time(NULL);
     if (now != claim->checked) {
+        begin = media_diag_now();
         stream_retention_config_t policy;
         if (get_stream_retention_config(claim->stream, &policy)) return "storage_unavailable";
+        media_diag_elapsed(MEDIA_DIAG_ADMIT_POLICY, begin);
         camera->limit = policy.max_storage_bytes;
         claim->checked = now;
     }
@@ -516,16 +540,23 @@ static const char *capacity(recording_claim_t *claim, uint64_t proposed, bool op
     uint64_t free_bytes = fs.f_bavail * fs.f_frsize;
     uint64_t server = g_config.max_storage_size ? g_config.max_storage_size : UINT64_MAX;
     uint64_t local = camera->limit ? camera->limit : UINT64_MAX;
-    if ((camera->limit || g_config.max_storage_size) && !measure()) return "storage_unavailable";
+    if (camera->limit || g_config.max_storage_size) {
+        begin = media_diag_now();
+        if (!measure()) return "storage_unavailable";
+        media_diag_elapsed(MEDIA_DIAG_ADMIT_USAGE, begin);
+    }
     if (camera->limit && !charge(&local, camera->used)) return "camera_limit";
     if (!charge(&server, server_used)) return "server_limit";
+    unsigned visited = 0;
     for (recording_claim_t *p = claims; p; p = p->next) {
         if (p == claim) continue;
+        visited++;
         if (p->camera == camera && !charge(&local, p->reserved)) return "camera_limit";
         if (!charge(&server, p->reserved)) return "server_limit";
         if (p->identity.st_dev == current.st_dev &&
             !charge(&free_bytes, p->reserved - p->size)) return "disk_full";
     }
+    media_diag_observe(MEDIA_DIAG_ADMIT_CLAIMS, visited);
     if (!charge(&local, proposed)) return "camera_limit";
     if (!charge(&server, proposed)) return "server_limit";
     if (!charge(&free_bytes, proposed - claim->size)) return "disk_full";
@@ -563,7 +594,7 @@ int recording_claim_open(recording_claim_t **out, const char *stream,
         return -1;
     }
     int fd = -1, error = EAGAIN;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OPEN);
     camera_t *camera = camera_for(config.camera_uuid);
     time_t now = time(NULL);
     if (!camera || now < camera->retry_at) goto done;
@@ -647,14 +678,14 @@ int recording_claim_open(recording_claim_t **out, const char *stream,
 failed:
     free(claim);
 done:
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
     if (fd < 0) errno = error;
     return fd;
 }
 
 int recording_claim_check(recording_claim_t *claim, uint64_t end, bool finishing) {
     if (!claim) return 0;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_ADMIT);
     uint64_t proposed = end > claim->size ? end : claim->size;
     if (!finishing) proposed += TRAILER_BYTES;
     if (proposed < claim->reserved) proposed = claim->reserved;
@@ -664,13 +695,13 @@ int recording_claim_check(recording_claim_t *claim, uint64_t end, bool finishing
         if (reason) deny(claim, reason);
     }
     if (!reason) claim->reserved = proposed;
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
     return reason ? -ENOSPC : 0;
 }
 
 void recording_claim_written(recording_claim_t *claim, uint64_t end, bool video) {
     if (!claim || end <= claim->size) return;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_WRITTEN);
     camera_t *camera = claim->camera;
     claim->size = end;
     if (!claim->failed && video) {
@@ -685,12 +716,12 @@ void recording_claim_written(recording_claim_t *claim, uint64_t end, bool video)
             event(camera, "recovered");
         }
     }
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
 }
 
 void recording_claim_close(recording_claim_t *claim, int error) {
     if (!claim) return;
-    pthread_mutex_lock(&lock);
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_CLOSE);
     recording_claim_t **link = &claims;
     while (*link != claim) link = &(*link)->next;
     *link = claim->next;
@@ -702,6 +733,6 @@ void recording_claim_close(recording_claim_t *claim, int error) {
         camera->rate = claim->size / elapsed + 1;
     server_used += claim->size;
     camera->used += claim->size;
-    pthread_mutex_unlock(&lock);
+    capacity_unlock();
     free(claim);
 }

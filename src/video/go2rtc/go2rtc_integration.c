@@ -32,6 +32,7 @@
 #include "video/go2rtc/go2rtc_lifecycle.h"
 #include "video/go2rtc/go2rtc_api.h"
 #include "core/logger.h"
+#include "telemetry/media_diagnostics.h"
 #include "core/config.h"
 #include "video/profile_reader.h"
 #include "core/url_utils.h"
@@ -549,8 +550,11 @@ static stream_flow_t check_stream_data_flow(const char *stream_name) {
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 3L);
 
+    int64_t begin = media_diag_now();
     CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
+    media_diag_elapsed(MEDIA_DIAG_RELAY_REQUEST, begin);
+    if (begin && response) media_diag_observe(MEDIA_DIAG_RELAY_BYTES, strlen(response));
 
     if (res != CURLE_OK || !response) {
         if (response) free(response);
@@ -560,7 +564,9 @@ static stream_flow_t check_stream_data_flow(const char *stream_name) {
     }
 
     // Parse the JSON response
+    begin = media_diag_now();
     cJSON *root = cJSON_Parse(response);
+    media_diag_elapsed(MEDIA_DIAG_RELAY_PARSE, begin);
     free(response);
 
     if (!root) {
@@ -1418,6 +1424,7 @@ static void *unified_health_monitor_thread(void *arg) {
 
         int stream_count = get_total_stream_count();
         log_debug("Health monitor checking %d streams", stream_count);
+        int64_t sweep = media_diag_now();
 
         for (int i = 0; i < stream_count; i++) {
             if (!g_monitor_running || is_shutdown_initiated()) {
@@ -1531,6 +1538,7 @@ static void *unified_health_monitor_thread(void *arg) {
                 log_error("Failed stream-scoped recovery for %s (%s)", config.name, reason);
             }
         }
+        media_diag_elapsed(MEDIA_DIAG_RELAY_SWEEP, sweep);
     }
 
     log_info("Unified go2rtc health monitor thread exiting");

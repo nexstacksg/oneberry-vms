@@ -1,0 +1,53 @@
+# Isolated release measurements. Nothing is published to the host.
+# See .agents/vms-media-review/benchmarks for the method.
+#
+# First use, from the repository root, with the dev image already built:
+#   docker volume create oneberry-bench_build
+#   docker volume create oneberry-bench_clips
+#   docker run --rm --user root -v oneberry-bench_build:/b -v oneberry-bench_clips:/c \
+#     oneberry-dev-dev chown vscode:vscode /b /c
+#   docker run --rm -v "$PWD":/workspace:ro -v oneberry-bench_build:/workspace/build \
+#     oneberry-dev-dev bash -c 'cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release \
+#       -DBUILD_TESTS=OFF -DENABLE_LITERT=OFF && cmake --build build/Release --parallel 8 --target lightnvr'
+#   docker compose -f tools/media-review/compose.yml up -d camera-simulator
+# Wait for the simulator to encode its clips, then run tools/media-review/baseline.sh.
+# Rebuild after changing C code.
+name: oneberry-bench
+services:
+  camera-simulator:
+    image: oneberry-dev-dev
+    pull_policy: never
+    init: true
+    cpuset: "6-11"
+    working_dir: /simulator
+    command: ["bash", "run.sh"]
+    networks: [bench]
+    volumes:
+      - ../camera-simulator:/simulator:ro
+      - clips:/workspace/build
+
+  # Started per run with `docker compose run`. The data volume is anonymous,
+  # so every run begins with an empty catalog and disk.
+  recorder:
+    image: oneberry-dev-dev
+    pull_policy: never
+    init: true
+    cpuset: "0-5"
+    profiles: [run]
+    networks: [bench]
+    environment:
+      TZ: UTC
+      LIGHTNVR_GO2RTC_STUN_ENABLED: "false"
+    volumes:
+      - ../..:/workspace:ro
+      - build:/workspace/build
+      - clips:/clips:ro
+      - /var/lib/lightnvr/data
+
+networks:
+  bench:
+    internal: true
+
+volumes:
+  build: {external: true, name: oneberry-bench_build}
+  clips: {external: true, name: oneberry-bench_clips}

@@ -28,6 +28,8 @@ typedef struct {
     uint64_t generation;
     profile_description_t *description;
     AVPacket *packet;
+    int64_t queued_us;   // Time a packet spent queued.
+    size_t queued_bytes; // Queue size before this packet left.
 } profile_event_t;
 
 // Single consumer. Limits cover compressed bytes and monotonic queue age.

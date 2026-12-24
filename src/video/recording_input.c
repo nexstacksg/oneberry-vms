@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "video/recording_input.h"
 #include "core/logger.h"
+#include "telemetry/media_diagnostics.h"
 #include <libavutil/common.h>
 
 void recording_input_close(recording_input_t *source) {
@@ -49,6 +50,12 @@ int recording_input_read(recording_input_t *source, AVFormatContext *tracks, AVP
     if (!source->subscription) return av_read_frame(tracks, packet);
     profile_event_t event = profile_next_timeout(source->subscription, 250);
     int result = AVERROR_EOF;
+    if (event.type == PROFILE_PACKET) {
+        media_diag_observe(MEDIA_DIAG_QUEUE_AGE, (uint64_t)FFMAX(event.queued_us, 0) * 1000);
+        media_diag_observe(MEDIA_DIAG_QUEUE_BYTES, event.queued_bytes);
+    } else if (event.type == PROFILE_OVERFLOW) {
+        media_diag_observe(MEDIA_DIAG_QUEUE_OVERFLOW, 1);
+    }
     if (event.type == PROFILE_TIMEOUT) {
         result = AVERROR(EAGAIN);
     } else if (event.type == PROFILE_PACKET && event.generation == source->generation) {

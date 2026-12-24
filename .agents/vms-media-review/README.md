@@ -1,18 +1,18 @@
 # Oneberry recording and playback engine
 
-**Design direction agreed. Phase 0 is next.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
+**Design direction agreed. [Phase 0 results](benchmarks/results/phase-0-2026-12-24/README.md) are in. Phase 1 is next.** The [source review](findings.md) and [single-server audit](audit.md) describe the existing system at `a8b7f627`. The design below describes proposed changes. The four-camera dev sample and isolated mux tests cannot establish capacity.
 
 ## Start here
 
 1. Read the [architecture](architecture/overview.md), [memory contract](architecture/memory-management.md) and [phase gates](implementation/roadmap.md). Check the working revision against the audited paths.
-2. Start [Phase 0](implementation/phase-0-baseline.md) using the [environment checklist](benchmarks/environment.md) and [measurement plan](benchmarks/methodology.md). Measure storage lock time, relay inventory traffic, recording continuity and resource use with current defaults first.
+2. Start [Phase 1](implementation/phase-1-memory.md) from its [ownership map](implementation/phase-1-ownership.md). For new measurements use the [environment checklist](benchmarks/environment.md) and [measurement plan](benchmarks/methodology.md). Compare against the Phase 0 baseline.
 3. Save sanitized [results](benchmarks/results/README.md), record [decisions](decisions/README.md) and update the phase status here. Leave rollback instructions for each change.
 
 ## Progress
 
 - [x] Trace existing media paths and audit single-server risks.
 - [x] Agree on the design direction and implementation sequence.
-- [ ] [0 · Establish the baseline](implementation/phase-0-baseline.md)
+- [x] [0 · Establish the baseline](implementation/phase-0-baseline.md)
 - [ ] [1 · Bound memory and define ownership](implementation/phase-1-memory.md)
 - [ ] [2 · Reduce recording contention](implementation/phase-2-contention.md)
 - [ ] [3 · Prototype progressive recording](implementation/phase-3-recording.md)

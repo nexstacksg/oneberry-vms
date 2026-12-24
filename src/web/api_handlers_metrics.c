@@ -27,6 +27,7 @@
 #include "web/httpd_utils.h"
 #include "telemetry/stream_metrics.h"
 #include "telemetry/player_telemetry.h"
+#include "telemetry/media_diagnostics.h"
 #include "telemetry/recording_io_metrics.h"
 #include "telemetry/system_health.h"
 #include "telemetry/system_health_evaluator.h"
@@ -1466,6 +1467,12 @@ void handle_get_metrics(const http_request_t *req, http_response_t *res) {
     if (self_metrics) {
         prom_buf_append(&buf, "%s", self_metrics);
         free(self_metrics);
+    }
+
+    char *media_metrics = media_diagnostics_render();
+    if (media_metrics) {
+        prom_buf_append(&buf, "%s", media_metrics);
+        free(media_metrics);
     }
 
     /* Send response */

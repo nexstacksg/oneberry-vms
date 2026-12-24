@@ -35,6 +35,7 @@
 #include "core/config.h"
 #include "video/stream_profile.h"
 #include "core/logger.h"
+#include "telemetry/media_diagnostics.h"
 #include "core/url_utils.h"
 #include "utils/strings.h"
 #include "database/db_streams.h"
@@ -1060,7 +1061,12 @@ bool go2rtc_stream_is_ready(void) {
     curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L); // Fail on HTTP errors
 
     // Perform the request
+    int64_t begin = media_diag_now();
     res = curl_easy_perform(curl);
+    media_diag_elapsed(MEDIA_DIAG_RELAY_REQUEST, begin);
+    curl_off_t received = 0;
+    if (begin && curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD_T, &received) == CURLE_OK)
+        media_diag_observe(MEDIA_DIAG_RELAY_BYTES, (uint64_t)received);
 
     // Check for errors with safety checks
     if (res != CURLE_OK) {

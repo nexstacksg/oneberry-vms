@@ -243,6 +243,8 @@ static profile_event_t next_event(profile_subscription_t *sub, const struct time
         if (!sub->head) sub->tail = NULL;
         event.type = PROFILE_PACKET;
         event.packet = node->packet;
+        event.queued_us = av_gettime_relative() - node->queued_us;
+        event.queued_bytes = sub->bytes;
         sub->bytes -= event.packet->size;
         free(node);
     }

@@ -2,7 +2,9 @@
 
 [Methodology](../methodology.md) · [Decisions](../../decisions/README.md)
 
-The integrated Phase 0 baseline is pending. The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
+- [Phase 0 baseline, 24 December 2026](phase-0-2026-12-24/README.md) — four cameras, no lost frames, capacity lock scaling.
+
+The [audit](../../audit.md) contains earlier post-recording observations. No standalone mux result establishes end-to-end throughput.
 
 Create a directory per run with a short summary and sanitized samples. Record the following.
 

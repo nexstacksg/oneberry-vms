@@ -21,6 +21,7 @@
 #include "video/go2rtc/go2rtc_api.h"
 #include "core/config.h"
 #include "core/logger.h"
+#include "telemetry/media_diagnostics.h"
 #include "core/url_utils.h"
 #include "utils/strings.h"
 
@@ -676,7 +677,10 @@ static int stream_listed_in_go2rtc(const char *stream_id) {
     configure_curl_timeouts(curl, GO2RTC_API_READ_TIMEOUT_SECONDS);
 
     // Perform the request
+    int64_t begin = media_diag_now();
     res = curl_easy_perform(curl);
+    media_diag_elapsed(MEDIA_DIAG_RELAY_REQUEST, begin);
+    media_diag_observe(MEDIA_DIAG_RELAY_BYTES, chunk.size);
 
     if (res != CURLE_OK) {
         log_error("CURL request failed for stream_exists: %s", curl_easy_strerror(res));
@@ -897,7 +901,10 @@ bool go2rtc_api_get_stream_activity(go2rtc_stream_activity_t *streams,
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS,
                      GO2RTC_API_ACTIVITY_TIMEOUT_MS);
 
+    int64_t begin = media_diag_now();
     CURLcode result = curl_easy_perform(curl);
+    media_diag_elapsed(MEDIA_DIAG_RELAY_REQUEST, begin);
+    media_diag_observe(MEDIA_DIAG_RELAY_BYTES, response.size);
     long http_code = 0;
     if (result == CURLE_OK) {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
