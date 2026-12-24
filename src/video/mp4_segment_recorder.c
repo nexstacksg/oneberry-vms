@@ -2022,11 +2022,8 @@ cleanup:
         pkt = NULL;
     }
 
-    // Safely flush input context if it exists
-    if (input_ctx && input_ctx->pb) {
-        log_debug("Flushing input context");
-        avio_flush(input_ctx->pb);
-    }
+    // Never flush the input. On a source being read that discards what has been
+    // received but not yet recorded, and the next segment continues from it.
 
     // Safely flush output context if it exists
     if (output_ctx && output_ctx->pb) {
