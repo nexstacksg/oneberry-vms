@@ -77,6 +77,18 @@ static void flush_writer_audio(mp4_writer_t *writer)
     }
 }
 
+mp4_writer_t *mp4_writer_borrow(mp4_writer_t *writer) {
+    if (writer) atomic_fetch_add(&writer->borrows, 1);
+    return writer;
+}
+
+void mp4_writer_release(mp4_writer_t *writer) {
+    // The owner is not counted, so whoever releases at zero is the last user.
+    if (!writer || atomic_fetch_sub(&writer->borrows, 1) > 0) return;
+    pthread_mutex_destroy(&writer->thread_mutex);
+    free(writer);
+}
+
 /**
  * Create a new MP4 writer
  */
@@ -329,9 +341,8 @@ int mp4_writer_close(mp4_writer_t *writer) {
         writer->pending_audio_codecpar = NULL;
     }
 
-    pthread_mutex_destroy(&writer->thread_mutex);
-    free(writer);
+    mp4_writer_release(writer); // the owner's reference
 
-    log_info("MP4 writer closed and resources freed");
+    log_info("MP4 writer closed");
     return error;
 }

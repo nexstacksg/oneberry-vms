@@ -50,6 +50,7 @@
 #include "video/mp4_segment_recorder.h"
 #include "video/stream_packet_processor.h"
 #include "video/thread_utils.h"
+#include "database/db_events.h"
 #include "video/go2rtc/go2rtc_stream.h"
 
 
@@ -57,7 +58,8 @@
 mp4_recording_ctx_t *recording_contexts[MAX_STREAMS];
 
 // Mutex protecting recording_contexts[] from concurrent access.
-// Must NOT be held across blocking operations such as pthread_join_with_timeout().
+// Must NOT be held across blocking operations such as pthread_join_with_timeout()
+// or mp4_writer_is_recording(), which waits for a reader that is being stopped.
 static pthread_mutex_t recording_contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Slots claimed by a starter that has not published its context yet. Held
@@ -95,6 +97,16 @@ static void publish_recording_slot(int slot, mp4_recording_ctx_t *ctx) {
     if (ctx) recording_contexts[slot] = ctx;
     recording_slot_reserved[slot] = false;
     pthread_mutex_unlock(&recording_contexts_mutex);
+}
+
+// Publish or detach the writer a context owns. Returns the previous one, which
+// the caller may close: no new reader can borrow it through the context.
+static mp4_writer_t *set_context_writer(mp4_recording_ctx_t *ctx, mp4_writer_t *writer) {
+    pthread_mutex_lock(&recording_contexts_mutex);
+    mp4_writer_t *previous = ctx->mp4_writer;
+    ctx->mp4_writer = writer;
+    pthread_mutex_unlock(&recording_contexts_mutex);
+    return previous;
 }
 
 // Flag to indicate if shutdown is in progress
@@ -184,9 +196,10 @@ static int claim_start_for_stream(const char *stream_name) {
             continue;
         }
         if (ctx->running) {
-            mp4_writer_t *writer = ctx->mp4_writer;
-            bool healthy = writer && mp4_writer_is_recording(writer);
+            mp4_writer_t *writer = mp4_writer_borrow(ctx->mp4_writer);
             pthread_mutex_unlock(&recording_contexts_mutex);
+            bool healthy = writer && mp4_writer_is_recording(writer);
+            mp4_writer_release(writer);
             if (healthy) {
                 log_info("MP4 recording for stream %s already running and healthy", stream_name);
             } else if (!writer) {
@@ -295,16 +308,19 @@ int get_mp4_recording_runtime_info(const char *stream_name,
             continue;
         }
 
-        info->initializing = ctx->running && ctx->mp4_writer == NULL;
-        info->active = ctx->running && ctx->mp4_writer != NULL &&
-                       mp4_writer_is_recording(ctx->mp4_writer);
+        bool running = ctx->running;
+        mp4_writer_t *writer = mp4_writer_borrow(ctx->mp4_writer);
         safe_strcpy(info->trigger_type,
                     ctx->trigger_type[0] ? ctx->trigger_type : "scheduled",
                     sizeof(info->trigger_type), 0);
-        if (ctx->mp4_writer) {
-            info->recording_id = ctx->mp4_writer->current_recording_id;
-        }
         pthread_mutex_unlock(&recording_contexts_mutex);
+
+        info->initializing = running && !writer;
+        info->active = running && writer && mp4_writer_is_recording(writer);
+        if (writer) {
+            info->recording_id = writer->current_recording_id;
+        }
+        mp4_writer_release(writer);
         return (info->active || info->initializing) ? 0 : 1;
     }
     pthread_mutex_unlock(&recording_contexts_mutex);
@@ -392,28 +408,30 @@ static void *mp4_recording_thread(void *arg) {
     }
 
     // Create MP4 writer
-    ctx->mp4_writer = mp4_writer_create(ctx->output_path, stream_name);
-    if (!ctx->mp4_writer) {
+    mp4_writer_t *writer = mp4_writer_create(ctx->output_path, stream_name);
+    if (!writer) {
         log_error("Failed to create MP4 writer for %s", stream_name);
         ctx->running = 0;
         return NULL;
     }
-    ctx->mp4_writer->placement = ctx->placement;
-    safe_strcpy(ctx->mp4_writer->camera_uuid, ctx->config.camera_uuid,
-                sizeof(ctx->mp4_writer->camera_uuid), 0);
+    writer->placement = ctx->placement;
+    safe_strcpy(writer->camera_uuid, ctx->config.camera_uuid,
+                sizeof(writer->camera_uuid), 0);
 
     // Configure audio recording based on stream config BEFORE anything else uses the writer
-    mp4_writer_set_audio(ctx->mp4_writer, ctx->config.record_audio ? 1 : 0);
+    mp4_writer_set_audio(writer, ctx->config.record_audio ? 1 : 0);
 
     // Set trigger type on the writer
     if (ctx->trigger_type[0] != '\0') {
-        safe_strcpy(ctx->mp4_writer->trigger_type, ctx->trigger_type, sizeof(ctx->mp4_writer->trigger_type), 0);
+        safe_strcpy(writer->trigger_type, ctx->trigger_type, sizeof(writer->trigger_type), 0);
     }
-    ctx->mp4_writer->schedule_restricted =
-        strcmp(ctx->mp4_writer->trigger_type, "scheduled") == 0 &&
+    writer->schedule_restricted =
+        strcmp(writer->trigger_type, "scheduled") == 0 &&
         ctx->config.record_on_schedule;
 
-    log_info("Created MP4 writer for %s at %s (trigger_type: %s)", stream_name, ctx->output_path, ctx->mp4_writer->trigger_type);
+    log_info("Created MP4 writer for %s at %s (trigger_type: %s)", stream_name, ctx->output_path, writer->trigger_type);
+
+    set_context_writer(ctx, writer);
 
     // Register the MP4 writer for this stream so get_recording_state() can find it
     if (register_mp4_writer_for_stream(stream_name, ctx->mp4_writer) != 0) {
@@ -423,9 +441,7 @@ static void *mp4_recording_thread(void *arg) {
         // off; the next service check starts again once it is gone.
         log_warn("Not starting MP4 recording for %s: its previous writer is still registered",
                  stream_name);
-        mp4_writer_t *unregistered = ctx->mp4_writer;
-        ctx->mp4_writer = NULL;
-        mp4_writer_close(unregistered);
+        mp4_writer_close(set_context_writer(ctx, NULL));
         ctx->running = 0;
         return NULL;
     }
@@ -509,11 +525,9 @@ static void *mp4_recording_thread(void *arg) {
     int ret = mp4_writer_start_recording_thread(ctx->mp4_writer, actual_url);
     if (ret < 0) {
         log_error("Failed to start RTSP recording thread for %s", stream_name);
-        // Unregister BEFORE closing: prevents close_all_mp4_writers() from
-        // holding a dangling pointer and attempting a second free (double-free).
+        // Unregister before closing so nobody can borrow a closing writer.
         unregister_mp4_writer_for_stream(stream_name);
-        mp4_writer_close(ctx->mp4_writer);
-        ctx->mp4_writer = NULL;
+        mp4_writer_close(set_context_writer(ctx, NULL));
         ctx->running = 0;
         return NULL;
     }
@@ -667,18 +681,12 @@ static void *mp4_recording_thread(void *arg) {
     }
 
     // When done, stop the RTSP recording thread and close the writer
-    if (ctx->mp4_writer) {
-        // Make a local copy of the mp4_writer pointer
-        mp4_writer_t *writer = ctx->mp4_writer;
-
-        // Set the pointer to NULL in the context to prevent double-free
-        ctx->mp4_writer = NULL;
-
+    writer = set_context_writer(ctx, NULL);
+    if (writer) {
         log_info("Stopping RTSP recording thread for stream %s", stream_name);
         mp4_writer_stop_recording_thread(writer);
 
-        // Unregister the writer from the global array BEFORE closing it
-        // This prevents close_all_mp4_writers() from trying to access freed memory
+        // Unregister before closing so nobody can borrow a closing writer.
         unregister_mp4_writer_for_stream(stream_name);
 
         log_info("Closing MP4 writer for stream %s during thread exit", stream_name);
@@ -1050,6 +1058,45 @@ int stop_mp4_recording(const char *stream_name) {
 }
 
 /**
+ * Stop every recorder and finalize its file during shutdown.
+ *
+ * Each writer is closed by the recorder thread that owns it. Closing one from
+ * here could free it while that thread was still using or closing it.
+ */
+void close_all_mp4_writers(void) {
+    log_info("Finalizing all MP4 recordings...");
+
+    // Signal all of them first so they wind down in parallel.
+    pthread_mutex_lock(&recording_contexts_mutex);
+    for (int i = 0; i < g_config.max_streams; i++) {
+        if (recording_contexts[i]) recording_contexts[i]->running = 0;
+    }
+    pthread_mutex_unlock(&recording_contexts_mutex);
+
+    int stopped = 0;
+    for (int i = 0; i < g_config.max_streams; i++) {
+        char stream_name[MAX_STREAM_NAME] = "";
+        mp4_writer_t *writer = NULL;
+        pthread_mutex_lock(&recording_contexts_mutex);
+        if (recording_contexts[i]) {
+            safe_strcpy(stream_name, recording_contexts[i]->config.name, sizeof(stream_name), 0);
+            writer = mp4_writer_borrow(recording_contexts[i]->mp4_writer);
+        }
+        pthread_mutex_unlock(&recording_contexts_mutex);
+
+        if (stream_name[0] && stop_mp4_recording(stream_name) == 0) {
+            stopped++;
+            if (writer && writer->output_path[0]) {
+                add_event(EVENT_RECORDING_STOP, stream_name,
+                          "Recording stopped during shutdown", writer->output_path);
+            }
+        }
+        mp4_writer_release(writer);
+    }
+    log_info("All MP4 recordings finalized (%d recorders stopped)", stopped);
+}
+
+/**
  * Start MP4 recording for a stream with a specific trigger type
  */
 int start_mp4_recording_with_trigger(const char *stream_name, const char *trigger_type) {
@@ -1270,19 +1317,18 @@ void signal_all_mp4_recordings_reconnect(void) {
 
     int signaled_count = 0;
 
-    pthread_mutex_lock(&recording_contexts_mutex);
     for (int i = 0; i < g_config.max_streams; i++) {
-        if (recording_contexts[i] && recording_contexts[i]->running) {
-            mp4_writer_t *writer = recording_contexts[i]->mp4_writer;
-            if (writer) {
-                log_info("Signaling reconnect for recording: %s",
-                         recording_contexts[i]->config.name);
-                mp4_writer_signal_reconnect(writer);
-                signaled_count++;
-            }
+        pthread_mutex_lock(&recording_contexts_mutex);
+        mp4_recording_ctx_t *ctx = recording_contexts[i];
+        mp4_writer_t *writer = ctx && ctx->running ? mp4_writer_borrow(ctx->mp4_writer) : NULL;
+        pthread_mutex_unlock(&recording_contexts_mutex);
+        if (writer) {
+            log_info("Signaling reconnect for recording: %s", writer->stream_name);
+            mp4_writer_signal_reconnect(writer);
+            mp4_writer_release(writer);
+            signaled_count++;
         }
     }
-    pthread_mutex_unlock(&recording_contexts_mutex);
 
     log_info("Signaled %d active MP4 recordings to reconnect", signaled_count);
 }
@@ -1301,17 +1347,19 @@ void signal_mp4_recording_reconnect(const char *stream_name) {
 
     log_info("Signaling reconnect for MP4 recording of stream: %s", stream_name);
 
+    mp4_writer_t *writer = NULL;
     pthread_mutex_lock(&recording_contexts_mutex);
     for (int i = 0; i < g_config.max_streams; i++) {
         if (recording_contexts[i] && recording_contexts[i]->running &&
             strcmp(recording_contexts[i]->config.name, stream_name) == 0) {
-            mp4_writer_t *writer = recording_contexts[i]->mp4_writer;
-            if (writer) {
-                mp4_writer_signal_reconnect(writer);
-                log_info("Signaled reconnect for recording: %s", stream_name);
-            }
+            writer = mp4_writer_borrow(recording_contexts[i]->mp4_writer);
             break;
         }
     }
     pthread_mutex_unlock(&recording_contexts_mutex);
+    if (writer) {
+        mp4_writer_signal_reconnect(writer);
+        mp4_writer_release(writer);
+        log_info("Signaled reconnect for recording: %s", stream_name);
+    }
 }

@@ -100,7 +100,7 @@ static void run_script(const int *script, size_t count) {
     TEST_ASSERT_EQUAL_UINT(count, checks);
     TEST_ASSERT_FALSE(ctx.running);
     TEST_ASSERT_NULL(ctx.mp4_writer);
-    TEST_ASSERT_NULL(get_mp4_writer_for_stream(ctx.config.name));
+    TEST_ASSERT_NULL(borrow_mp4_writer_for_stream(ctx.config.name));
 }
 
 static void test_brief_inactivity_reports_responsive_without_restart(void) {

@@ -18,6 +18,7 @@
 #define MP4_RECORDING_H
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include "core/config.h"
 #include "video/mp4_writer.h"
@@ -32,12 +33,14 @@
 typedef struct {
     stream_config_t config;    // Stream configuration
     bool explicit_url;
-    int running;               // Flag indicating if the thread is running
+    atomic_int running;        // Flag indicating if the thread is running
     int reaping;               // A starter is joining this stopped thread
     pthread_t thread;          // Recording thread
     char output_path[MAX_PATH_LENGTH]; // Path to the output MP4 file
     storage_placement_t placement; // Initial target identity and policy audit
-    mp4_writer_t *mp4_writer;  // MP4 writer instance
+    // Owned and closed by the recording thread. It changes this pointer only
+    // under the contexts lock; other threads borrow the writer under it.
+    mp4_writer_t *mp4_writer;
     char trigger_type[16];     // Type of trigger ('continuous', 'scheduled', 'detection', 'motion', 'manual')
 } mp4_recording_ctx_t;
 
@@ -128,7 +131,7 @@ int stop_mp4_recording(const char *stream_name);
  * @param stream_name Name of the stream
  * @return MP4 writer instance or NULL if not found
  */
-mp4_writer_t *get_mp4_writer_for_stream(const char *stream_name);
+mp4_writer_t *borrow_mp4_writer_for_stream(const char *stream_name);
 
 /**
  * Get the current recording ID for a stream's continuous recording

@@ -55,7 +55,6 @@ void init_recordings_system(void) {
 // These functions are now defined in mp4_recording.c
 // Forward declarations to use them here
 extern int register_mp4_writer_for_stream(const char *stream_name, mp4_writer_t *writer);
-extern mp4_writer_t *get_mp4_writer_for_stream(const char *stream_name);
 extern void unregister_mp4_writer_for_stream(const char *stream_name);
 
 /**
@@ -129,7 +128,7 @@ uint64_t start_recording(const char *stream_name, const char *output_path) {
     char mp4_path[MAX_PATH_LENGTH];
     
     // Get the MP4 writer for this stream to get the actual path
-    const mp4_writer_t *mp4_writer = get_mp4_writer_for_stream(stream_name);
+    mp4_writer_t *mp4_writer = borrow_mp4_writer_for_stream(stream_name);
     if (mp4_writer && mp4_writer->output_path) {
         // Use the actual MP4 file path from the writer
         safe_strcpy(mp4_path, mp4_writer->output_path, sizeof(mp4_path), 0);
@@ -145,6 +144,7 @@ uint64_t start_recording(const char *stream_name, const char *output_path) {
         
         log_warn("No MP4 writer found for stream %s, using default path: %s", stream_name, mp4_path);
     }
+    mp4_writer_release(mp4_writer);
 
     metadata.start_time = time(NULL);
     metadata.end_time = 0; // Will be updated when recording ends
@@ -271,7 +271,7 @@ void stop_recording(const char *stream_name) {
             update_recording_metadata(recording_id, end_time, total_size, true);
             
             // Get the MP4 writer for this stream
-            const mp4_writer_t *mp4_writer = get_mp4_writer_for_stream(stream_name);
+            mp4_writer_t *mp4_writer = borrow_mp4_writer_for_stream(stream_name);
             if (mp4_writer) {
                 // Update the file path in the database with the actual MP4 path
                 recording_metadata_t metadata;
@@ -287,6 +287,7 @@ void stop_recording(const char *stream_name) {
                 // Note: We don't unregister the MP4 writer here as that's handled by stop_mp4_recording
                 // which should be called separately
             }
+            mp4_writer_release(mp4_writer);
 
             log_info("Completed recording %llu for stream %s, duration: %ld seconds, size: %llu bytes", 
                     (unsigned long long)recording_id, stream_name, 
@@ -313,11 +314,13 @@ int get_recording_state(const char *stream_name) {
 
     // Check if there's an active MP4 writer with a running recording thread
     // This is the more reliable check as it verifies the thread is actually running
-    mp4_writer_t *writer = get_mp4_writer_for_stream(stream_name);
+    mp4_writer_t *writer = borrow_mp4_writer_for_stream(stream_name);
     if (writer) {
         // Check if the recording thread is actually running
         // A writer object can exist but have a stopped/dead thread
-        if (mp4_writer_is_recording(writer)) {
+        bool recording = mp4_writer_is_recording(writer);
+        mp4_writer_release(writer);
+        if (recording) {
             return 1; // Recording thread is actively running
         }
         // The reader is down, but while the outer recording thread is alive

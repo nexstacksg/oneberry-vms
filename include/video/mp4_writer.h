@@ -40,6 +40,7 @@ typedef struct {
 } mp4_audio_state_t;
 
 struct mp4_writer {
+    atomic_int borrows;       // Borrowed references, not counting the owner
     char output_path[MAX_PATH_LENGTH];
     char stream_name[MAX_STREAM_NAME];
     char camera_uuid[CAMERA_UUID_STRING_SIZE];
@@ -60,7 +61,7 @@ struct mp4_writer {
     atomic_int_fast64_t last_packet_time;  // Cross-thread packet/activity heartbeat
     mp4_audio_state_t audio;  // Audio state - completely separate from video
     pthread_mutex_t mutex;    // Mutex to protect video state
-    uint64_t current_recording_id; // ID of the current recording in the database
+    _Atomic uint64_t current_recording_id; // ID of the current recording in the database
     storage_placement_t placement; // Target identity chosen for this segment
 
     // Segment-related fields
@@ -152,6 +153,14 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
 // The caller must own the writer and prevent new API calls once close begins.
 // A concurrent stop already in progress is joined before resources are freed.
 int mp4_writer_close(mp4_writer_t *writer);
+
+/**
+ * Borrow a writer owned by another thread, so that closing it cannot free the
+ * struct. Call it while holding the lock that publishes the pointer. A closed
+ * writer reports itself as not recording. Pair with mp4_writer_release().
+ */
+mp4_writer_t *mp4_writer_borrow(mp4_writer_t *writer);
+void mp4_writer_release(mp4_writer_t *writer);
 
 /**
  * Return the actual encoded duration of an MP4 file in seconds by reading

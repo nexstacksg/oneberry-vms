@@ -569,6 +569,11 @@ target_link_options(test_mp4_recovery_watchdog PRIVATE
     "-Wl,--wrap=mp4_writer_stop_recording_thread" "-Wl,--wrap=mp4_writer_is_recording"
     "-Wl,--wrap=go2rtc_integration_is_using_go2rtc_for_recording" "-Wl,--wrap=_log_message_ctx")
 set_tests_properties(test_mp4_forced_reconnect test_mp4_recovery_watchdog PROPERTIES TIMEOUT 10)
+add_layer3_test(test_recording_writer_lifetime CI_UNIT CI_SANITIZER)
+target_link_options(test_recording_writer_lifetime PRIVATE
+    "-Wl,--wrap=sleep" "-Wl,--wrap=mp4_writer_start_recording_thread"
+    "-Wl,--wrap=mp4_writer_stop_recording_thread" "-Wl,--wrap=mp4_writer_is_recording")
+set_tests_properties(test_recording_writer_lifetime PROPERTIES TIMEOUT 20)
 add_layer3_test(test_mp4_audio_recovery CI_UNIT)
 target_link_options(test_mp4_audio_recovery PRIVATE
     "-Wl,--wrap=av_read_frame" "-Wl,--wrap=cleanup_audio_transcoder")

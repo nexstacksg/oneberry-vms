@@ -17,7 +17,7 @@ static atomic_int worker_exited;
 
 extern int register_mp4_writer_for_stream(const char *stream_name, mp4_writer_t *writer);
 extern void unregister_mp4_writer_for_stream(const char *stream_name);
-extern mp4_writer_t *get_mp4_writer_for_stream(const char *stream_name);
+extern mp4_writer_t *borrow_mp4_writer_for_stream(const char *stream_name);
 
 static void *exit_immediately(void *arg) {
     (void)arg;
@@ -165,14 +165,14 @@ static void test_registry_refuses_a_second_writer_for_a_live_stream(void) {
 
     TEST_ASSERT_EQUAL_INT(0, register_mp4_writer_for_stream("registry-test", &first));
     TEST_ASSERT_EQUAL_INT(-1, register_mp4_writer_for_stream("registry-test", &second));
-    TEST_ASSERT_EQUAL_PTR(&first, get_mp4_writer_for_stream("registry-test"));
+    TEST_ASSERT_EQUAL_PTR(&first, borrow_mp4_writer_for_stream("registry-test"));
     // Re-registering the same writer is harmless.
     TEST_ASSERT_EQUAL_INT(0, register_mp4_writer_for_stream("registry-test", &first));
 
     unregister_mp4_writer_for_stream("registry-test");
-    TEST_ASSERT_NULL(get_mp4_writer_for_stream("registry-test"));
+    TEST_ASSERT_NULL(borrow_mp4_writer_for_stream("registry-test"));
     TEST_ASSERT_EQUAL_INT(0, register_mp4_writer_for_stream("registry-test", &second));
-    TEST_ASSERT_EQUAL_PTR(&second, get_mp4_writer_for_stream("registry-test"));
+    TEST_ASSERT_EQUAL_PTR(&second, borrow_mp4_writer_for_stream("registry-test"));
     unregister_mp4_writer_for_stream("registry-test");
 }
 
