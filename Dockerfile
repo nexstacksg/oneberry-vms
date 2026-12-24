@@ -282,7 +282,7 @@ RUN mkdir -p /bin /etc/lightnvr/go2rtc && \
     # repair): see patches/go2rtc/README.md
     sh /opt/patches/go2rtc/apply.sh /opt/go2rtc && \
     GOTOOLCHAIN=auto go mod tidy && \
-    GOTOOLCHAIN=auto go test ./pkg/rtsp/ -run TimeFix && \
+    GOTOOLCHAIN=auto go test ./pkg/rtsp/ ./internal/streams/ -run 'TimeFix|Snapshot' && \
     case "$TARGETARCH/$TARGETVARIANT" in \
       amd64/) GOARCH=amd64; GOARM= ;; \
       arm64/*) GOARCH=arm64; GOARM= ;; \

@@ -19,7 +19,7 @@ COPY patches/go2rtc/ /tmp/patches/
 ENV GOTOOLCHAIN=auto
 RUN sh /tmp/patches/apply.sh /tmp/go2rtc \
     && go mod tidy \
-    && go test ./pkg/rtsp/ -run TimeFix \
+    && go test ./pkg/rtsp/ ./internal/streams/ -run 'TimeFix|Snapshot' \
     && CGO_ENABLED=0 go build -buildvcs=false -trimpath -o /usr/local/bin/go2rtc .
 
 FROM toolchain

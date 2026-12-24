@@ -9,6 +9,7 @@ changed so that a change no longer fits.
 |--------|-------|-----|
 | RTSP status in errors | `pkg/rtsp/client.go` (edited in place) | "wrong response on SETUP: 453 Not Enough Bandwidth" lets the live view say the camera is full, the path is wrong, ... |
 | Camera clock repair | `pkg/rtsp/timefix.go` (added), hooks in `pkg/rtsp/conn.go` and `pkg/core/track.go` | Cameras whose RTP timestamps drift and jump froze the live view for the length of the jump |
+| Safe stream list | `internal/streams/snapshot.go` (added), `internal/streams/api.go` (edited in place) | Listing the streams while one was added ended the whole process. More cameras made it more likely |
 
 ## Camera clock repair
 
@@ -44,12 +45,12 @@ container) to turn the repair off.
 
 ## Tests
 
-`pkg/rtsp/timefix_test.go` is copied next to the code, and the Docker build
-runs it. To run it by hand:
+The tests are copied next to the code, and the Docker build runs them. To run
+them by hand:
 
 ```bash
 cp -r go2rtc /tmp/go2rtc-patched && rm -f /tmp/go2rtc-patched/.git
 sh patches/go2rtc/apply.sh /tmp/go2rtc-patched
 docker run --rm -v /tmp/go2rtc-patched:/src -w /src -e GOFLAGS=-buildvcs=false golang:1.26 \
-    go test ./pkg/rtsp/ -run TimeFix -v
+    go test ./pkg/rtsp/ ./internal/streams/ -run 'TimeFix|Snapshot' -v
 ```

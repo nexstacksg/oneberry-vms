@@ -39,4 +39,15 @@ grep -q 'ClockFixes: r.ClockFixes,' pkg/core/track.go ||
 [ "$(grep -c 'clock_bad,omitempty' pkg/core/track.go)" = 2 ]
 [ "$(grep -c 'packets_lost,omitempty' pkg/core/track.go)" = 2 ]
 
+# 3. List streams from a copy (internal/streams/snapshot.go). Listing them while
+#    one is added ended the whole process.
+cp "$HERE/internal/streams/snapshot.go" "$HERE/internal/streams/snapshot_test.go" internal/streams/
+sed -i -e 's/api\.ResponseJSON(w, streams)$/api.ResponseJSON(w, snapshot())/' \
+    -e 's/api\.ResponsePrettyJSON(w, streams\[src\])$/api.ResponsePrettyJSON(w, stream)/' \
+    -e 's/stream := streams\[name\]; stream != nil/stream := Get(name); stream != nil/' \
+    -e 's/for _, stream := range streams {$/for _, stream := range snapshot() {/' internal/streams/api.go
+[ "$(grep -c 'snapshot()' internal/streams/api.go)" = 2 ]
+# Only DELETE still uses the registry itself, under its lock.
+[ "$(grep -cE 'streams\[|range streams|, streams\)' internal/streams/api.go)" = 1 ]
+
 echo "go2rtc: LightNVR changes applied"
