@@ -455,7 +455,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     bool fragmented = false;
     int index_fd = -1;
     int64_t indexed_through = 0;
-    int64_t synced_at = av_gettime_relative();
+    // The duration runs from here. Waiting for the camera is part of it.
+    int64_t requested_at = av_gettime_relative();
+    int64_t synced_at = requested_at;
     int64_t closing_since = 0;
     off_t recording_cache_released_through = 0;
     AVStream *out_video_stream = NULL;
@@ -471,7 +473,7 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     int64_t next_transcoded_audio_pts = AV_NOPTS_VALUE;
     int audio_packet_count = 0;
     int video_packet_count = 0;
-    int64_t start_time = 0;  // CRITICAL FIX: Initialize to 0 to prevent using uninitialized value
+    int64_t start_time = av_gettime();
     int segment_index = 0;
     // DTS-based segment end threshold (preferred over wall-clock for accuracy).
     // Set once when the first video DTS is known; compared against un-rebased
@@ -1139,7 +1141,6 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     pkt->stream_index = -1;
 
     // Start recording
-    start_time = av_gettime();
     log_info("Recording started...");
 
     // Initialize timestamp tracking variables
@@ -1354,8 +1355,11 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
                     AVStream *vs = input_ctx->streams[video_stream_idx];
                     // av_rescale_q(duration [seconds], {1,1} [s/s], time_base)
                     // gives duration expressed in time_base units.
+                    // A camera that took a while to answer leaves less of it, so
+                    // that the file still ends at its planned time.
+                    int64_t remaining = duration * INT64_C(1000000) - (av_gettime_relative() - requested_at);
                     segment_end_dts = first_video_dts +
-                        av_rescale_q((int64_t)duration, (AVRational){1, 1}, vs->time_base);
+                        av_rescale_q(FFMAX(remaining, 0), AV_TIME_BASE_Q, vs->time_base);
                     log_debug("Segment end DTS threshold: %lld (%ds in timebase {%d/%d})",
                               (long long)segment_end_dts, duration,
                               vs->time_base.num, vs->time_base.den);

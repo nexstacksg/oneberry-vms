@@ -37,10 +37,13 @@ int __wrap_av_interleaved_write_frame(AVFormatContext *context, AVPacket *packet
 }
 
 int64_t __real_av_gettime_relative(void);
-static int64_t clock_step, clock_ahead;
+static int64_t clock_step, clock_ahead, late_start;
 int64_t __wrap_av_gettime_relative(void) {
     clock_ahead += clock_step;
-    return __real_av_gettime_relative() + clock_ahead;
+    int64_t now = __real_av_gettime_relative() + clock_ahead;
+    clock_ahead += late_start;  // From the second call on
+    late_start = 0;
+    return now;
 }
 
 int __real_fdatasync(int fd);
@@ -54,7 +57,7 @@ int __wrap_fdatasync(int fd) {
 }
 
 void setUp(void) {
-    clock_step = 0;
+    clock_step = late_start = 0;
     sync_calls = fail_sync_at = 0;
     saved_faststart = config_get_mp4_faststart(&g_config);
     config_set_mp4_faststart(&g_config, true);
@@ -219,6 +222,14 @@ void test_segments_snapshot_live_faststart_setting_at_open(void) {
     config_set_mp4_faststart(&g_config, false);
     record_and_check_boundary(30, 60, 30);
     check_faststart_layout(false);
+}
+
+void test_waiting_for_the_camera_does_not_move_the_end(void) {
+    open_fixture(2);
+    late_start = 4000000;
+    record_and_check_boundary(30, 26, 26);
+    // The next file opens with the picture that ended this one
+    record_and_check_boundary(30, 56, 30);
 }
 
 void test_writer_keeps_faststart_snapshot_after_live_update(void) {
@@ -548,6 +559,7 @@ int main(void) {
     RUN_TEST(test_keyframe_at_duration_closes_current_segment_and_starts_next);
     RUN_TEST(test_live_duration_change_preserves_boundary_keyframe);
     RUN_TEST(test_non_keyframe_at_duration_waits_for_next_keyframe);
+    RUN_TEST(test_waiting_for_the_camera_does_not_move_the_end);
     RUN_TEST(test_segments_snapshot_live_faststart_setting_at_open);
     RUN_TEST(test_writer_preserves_reordered_timing);
     RUN_TEST(test_writer_keeps_faststart_snapshot_after_live_update);
