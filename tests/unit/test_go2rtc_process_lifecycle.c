@@ -162,6 +162,26 @@ void test_concurrent_starts_launch_one_verified_serving_child(void) {
     TEST_ASSERT_EQUAL_INT(-1, go2rtc_process_get_pid());
 }
 
+void test_dead_child_is_reported_once(void) {
+    initialize_manager();
+    TEST_ASSERT_TRUE(go2rtc_process_start(api_port));
+    pid_t pid = (pid_t)go2rtc_process_get_pid();
+    TEST_ASSERT_GREATER_THAN_INT(0, pid);
+    TEST_ASSERT_FALSE(go2rtc_process_child_died());
+    kill(pid, SIGKILL);
+    bool died = false;
+    for (int i = 0; i < 100 && !died; i++) {
+        nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
+        died = go2rtc_process_child_died();
+    }
+    TEST_ASSERT_TRUE(died);
+    TEST_ASSERT_FALSE(go2rtc_process_child_died());
+    // A planned stop is not a death
+    TEST_ASSERT_TRUE(go2rtc_process_start(api_port));
+    TEST_ASSERT_TRUE(go2rtc_process_stop());
+    TEST_ASSERT_FALSE(go2rtc_process_child_died());
+}
+
 void test_failed_candidate_is_reaped_and_never_tracked(void) {
     initialize_manager();
     setenv("FAKE_GO2RTC_FAIL_START", "1", 1);
@@ -209,6 +229,7 @@ int main(void) {
     init_logger();
     UNITY_BEGIN();
     RUN_TEST(test_concurrent_starts_launch_one_verified_serving_child);
+    RUN_TEST(test_dead_child_is_reported_once);
     RUN_TEST(test_failed_candidate_is_reaped_and_never_tracked);
     RUN_TEST(test_unsafe_log_paths_never_launch_or_modify_link_targets);
     int result = UNITY_END();

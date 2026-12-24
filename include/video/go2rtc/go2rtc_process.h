@@ -198,6 +198,14 @@ int go2rtc_process_get_pid(void);
 bool go2rtc_process_try_get_pid(int *pid);
 
 /**
+ * @brief Whether the go2rtc started here has exited since the last call.
+ *
+ * One waitpid() without waiting, so it can run every second. An exit is
+ * reported once. False for an external go2rtc and during a planned restart.
+ */
+bool go2rtc_process_child_died(void);
+
+/**
  * @brief Probe a candidate go2rtc binary by running `<path> --version`.
  *
  * Spawns @p path with argument "--version" and reads up to 4 KB of its

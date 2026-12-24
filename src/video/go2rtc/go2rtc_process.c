@@ -3096,6 +3096,27 @@ int go2rtc_process_get_pid(void) {
     return pid;
 }
 
+bool go2rtc_process_child_died(void) {
+    go2rtc_lifecycle_guard_t guard;
+    if (!go2rtc_lifecycle_try_begin(GO2RTC_LIFECYCLE_CHECK, false, &guard)) {
+        return false;
+    }
+    int status = 0;
+    pid_t pid = g_using_external_service ? -1 : g_process_pid;
+    bool died = pid > 0 && waitpid(pid, &status, WNOHANG) == pid;
+    if (died) {
+        if (WIFSIGNALED(status)) {
+            log_error("go2rtc (PID %d) was killed by signal %d", pid, WTERMSIG(status));
+        } else {
+            log_error("go2rtc (PID %d) exited with status %d", pid, WEXITSTATUS(status));
+        }
+        g_process_pid = -1;
+        g_process_start_ticks = 0;
+    }
+    go2rtc_lifecycle_end(&guard, !died);
+    return died;
+}
+
 bool go2rtc_process_try_get_pid(int *pid) {
     if (!pid) {
         return false;

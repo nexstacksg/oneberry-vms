@@ -1231,8 +1231,10 @@ static void *unified_health_monitor_thread(void *arg) {
 
     while (g_monitor_running && !is_shutdown_initiated()) {
         // Sleep for the check interval (1 second at a time for responsiveness)
-        for (int i = 0; i < HEALTH_CHECK_INTERVAL_SEC && g_monitor_running && !is_shutdown_initiated(); i++) {
+        bool died = false;
+        for (int i = 0; i < HEALTH_CHECK_INTERVAL_SEC && !died && g_monitor_running && !is_shutdown_initiated(); i++) {
             sleep(1);
+            died = go2rtc_process_child_died();
         }
 
         if (!g_monitor_running || is_shutdown_initiated()) {
@@ -1245,6 +1247,12 @@ static void *unified_health_monitor_thread(void *arg) {
         if (go2rtc_lifecycle_intentional_restart_active()) {
             g_consecutive_api_failures = 0;
             log_debug("Skipping go2rtc health check during intentional lifecycle restart");
+            continue;
+        }
+
+        // Every camera is down until it runs again: do not wait for the checks below.
+        if (died && !go2rtc_lifecycle_intentional_restart_active() && can_restart_go2rtc()) {
+            process_restarted = restart_go2rtc_process(false);
             continue;
         }
 

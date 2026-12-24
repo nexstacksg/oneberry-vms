@@ -85,6 +85,17 @@ Preserve shared compressed ingest, isolate per-camera media state, budget memory
 - **Rollback** — Set `mp4_fragmented = false`.
 - **Revisit** — After tests in Safari, Firefox and on slow networks.
 
+### 24 December 2026 — Shorter waits after a fault
+
+**Status** — Adopted.
+
+- **Options** — Tune the existing waits, or replace the per-camera supervisors with a shared one.
+- **Chosen** — Tune the waits. Reconnect to a silent TCP camera after 8 s, start 48 recordings at once, and restart a dead relay within a second.
+- **Evidence** — [Phase 7 results](../benchmarks/results/phase-7-2026-12-24.md). A 5 s camera dropout now costs 10 to 13 s of footage instead of 33 to 35 s.
+- **Safety** — A camera clock that jumps by more than 2 s now ends the file. Limits on repeated relay restarts are unchanged.
+- **Rollback** — Revert the commit. `#timeout=30` in a camera URL restores the old relay wait for that camera.
+- **Revisit** — If a real camera that sends few pictures reconnects without need.
+
 ## Recording a decision
 
 Use one dated entry per decision. Capture status, options, assumptions, evidence links, safety implications, compatibility, selected approach, rollback and conditions for revisiting it. Mark superseded decisions and link replacements. Never silently convert an experimental value into a production default.

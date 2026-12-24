@@ -11,14 +11,18 @@
 #include <string.h>
 
 static stream_config_t camera;
-static atomic_bool fail_low, stall, blocked, disconnect, wrong_url, resize;
+static atomic_bool fail_low, stall, blocked, disconnect, wrong_url, resize, late_picture;
 static atomic_int opens[2], open_error;
+// Milliseconds the camera pauses, and how far its clock then moves
+static atomic_int pause_ms, clock_step_ms;
+static atomic_llong clock_ms;
 
 void setUp(void) {
     camera = (stream_config_t){.camera_uuid = "test-camera", .name = "front gate",
         .url = "main", .enabled = true, .streaming_enabled = true};
-    fail_low = stall = blocked = disconnect = wrong_url = resize = false;
-    opens[0] = opens[1] = open_error = 0;
+    fail_low = stall = blocked = disconnect = wrong_url = resize = late_picture = false;
+    opens[0] = opens[1] = open_error = pause_ms = clock_step_ms = 0;
+    clock_ms = 100000;
 }
 
 void tearDown(void) {
@@ -67,12 +71,22 @@ int __wrap_av_read_frame(AVFormatContext *input, AVPacket *pkt) {
     if (stall) {
         blocked = true;
         while (!input->interrupt_callback.callback(input->interrupt_callback.opaque)) av_usleep(1000);
-        return AVERROR_EXIT;
+        // FFmpeg first hands out the picture its parser was still holding
+        if (!atomic_exchange(&late_picture, false)) return AVERROR_EXIT;
+        av_new_packet(pkt, 4);
+        pkt->stream_index = 0;
+        return 0;
     }
     if (atomic_exchange(&disconnect, false)) return AVERROR_EOF;
     if (resize) input->streams[0]->codecpar->width = 1280;
     av_new_packet(pkt, 4);
     pkt->stream_index = input->streams[0]->nb_frames++ % 2;
+    if (!pkt->stream_index) {
+        int pause = atomic_exchange(&pause_ms, 0);
+        av_usleep(pause * 1000);
+        clock_ms += pause ? clock_step_ms : 4;
+        pkt->dts = pkt->pts = clock_ms;
+    }
     return 0;
 }
 
@@ -252,6 +266,38 @@ static void test_relay_outage(void) {
     wait_failures(1);
     profile_failure_t failure = snapshot(PROFILE_MAIN).failure;
     TEST_ASSERT_TRUE(failure == PROFILE_FAILURE_INTERRUPTED || failure == PROFILE_FAILURE_RELAY_UNAVAILABLE);
+}
+
+// Opens after a pause of the camera: 1 when the session went on
+static int opens_after_pause(int milliseconds, int step) {
+    setUp();
+    apply();
+    for (int i = 0; i < 500 && !snapshot(PROFILE_MAIN).first_video_us; i++) av_usleep(2000);
+    clock_step_ms = step;
+    pause_ms = milliseconds;
+    av_usleep((milliseconds + 1500) * 1000);
+    int count = opens[0];
+    profile_shutdown();
+    return count;
+}
+
+static void test_restarted_camera_clock_starts_a_new_session(void) {
+    TEST_ASSERT_EQUAL(1, opens_after_pause(1300, 4));      // Held up, then all of it arrives
+    TEST_ASSERT_EQUAL(1, opens_after_pause(1300, 1300));   // Pictures lost, same clock
+    TEST_ASSERT_EQUAL(2, opens_after_pause(1300, -50000));
+    TEST_ASSERT_EQUAL(2, opens_after_pause(1300, 9000000));
+    TEST_ASSERT_EQUAL(2, opens_after_pause(1, 9000000));
+    TEST_ASSERT_EQUAL(1, opens_after_pause(1, -500));      // Jitter
+}
+
+static void test_late_picture_does_not_extend_the_timeout(void) {
+    apply();
+    for (int i = 0; i < 500 && !snapshot(PROFILE_MAIN).first_video_us; i++) av_usleep(2000);
+    late_picture = stall = true;
+    int64_t start = av_gettime_relative();
+    while (snapshot(PROFILE_MAIN).first_video_us && av_gettime_relative() - start < 15000000) av_usleep(20000);
+    TEST_ASSERT_FALSE(late_picture);
+    TEST_ASSERT_TRUE(av_gettime_relative() - start < 12000000);
 }
 
 static void test_shutdown(void) {
@@ -482,6 +528,8 @@ int main(void) {
     RUN_TEST(test_limits);
     RUN_TEST(test_cancel_and_remove_in_backoff);
     RUN_TEST(test_relay_outage);
+    RUN_TEST(test_restarted_camera_clock_starts_a_new_session);
+    RUN_TEST(test_late_picture_does_not_extend_the_timeout);
     RUN_TEST(test_shutdown);
     RUN_TEST(test_shared_queue_ceiling);
     RUN_TEST(test_churn_with_privacy_changes);

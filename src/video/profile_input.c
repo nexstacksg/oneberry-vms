@@ -9,6 +9,7 @@
 #include <string.h>
 
 #define VIDEO_TIMEOUT_US 10000000
+#define CLOCK_TOLERANCE_US 2000000
 static atomic_uint_fast64_t generations;
 
 static int interrupted(void *opaque) {
@@ -44,6 +45,22 @@ static bool compatible(const profile_description_t *desc, const AVStream *s, con
     return false;
 }
 
+// go2rtc can reconnect to a camera within one session. Its clock then starts
+// somewhere else, often hours away, and a file must not run on over that. Video
+// that was only held up goes on where it stopped. There need not be a pause before
+// the jump: FFmpeg first hands out the old picture it was still holding.
+static bool clock_restarted(int64_t *last_dts_us, int64_t last_seen_us, int64_t now_us,
+                            const AVStream *s, const AVPacket *pkt) {
+    int64_t dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+    if (dts == AV_NOPTS_VALUE) return false;
+    dts = av_rescale_q(dts, s->time_base, AV_TIME_BASE_Q);
+    int64_t last = *last_dts_us;
+    *last_dts_us = dts;
+    if (last == AV_NOPTS_VALUE) return false;
+    int64_t step = dts - last;
+    return step < -CLOCK_TOLERANCE_US || step > now_us - last_seen_us + CLOCK_TOLERANCE_US;
+}
+
 static void note_failure(profile_reader_t *reader, int error, bool advanced) {
     if (atomic_load(&reader->stop)) return;
     profile_failure_t failure = advanced ? PROFILE_FAILURE_INTERRUPTED :
@@ -66,6 +83,7 @@ static void note_failure(profile_reader_t *reader, int error, bool advanced) {
 
 static bool read_session(profile_reader_t *reader, const char *url, int *error) {
     bool advancing = false, recovered = false;
+    int64_t last_dts_us = AV_NOPTS_VALUE;
     profile_failure_t failure = PROFILE_FAILURE_NONE;
     stream_frame_rate_measurement_t measurement = {0};
     AVPacket *packet = av_packet_alloc();
@@ -93,6 +111,8 @@ static bool read_session(profile_reader_t *reader, const char *url, int *error) 
         bool audio = s->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
         if (packet->size > 0 && (audio || s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)) {
             if (!compatible(desc, s, packet)) break;
+            if (!audio && clock_restarted(&last_dts_us, reader->stats.last_video_us,
+                                          av_gettime_relative(), s, packet)) break;
             pthread_mutex_lock(&reader->mutex);
             if (!audio) {
                 int64_t now = av_gettime_relative();
@@ -115,7 +135,9 @@ static bool read_session(profile_reader_t *reader, const char *url, int *error) 
                     reader->stats.failure = PROFILE_FAILURE_NONE;
                     reader->stats.failures = 0;
                 }
-                reader->deadline_us = now + VIDEO_TIMEOUT_US;
+                // FFmpeg hands out the picture it was still holding after a
+                // timeout. That is not a sign of life.
+                if (now < reader->deadline_us) reader->deadline_us = now + VIDEO_TIMEOUT_US;
                 reader->stats.last_video_us = now;
                 reader->stats.last_video_at = time(NULL);
                 profile_metadata_t *meta = &reader->stats.metadata;

@@ -340,9 +340,11 @@ static bool go2rtc_stream_register_locked(const char *stream_id, const char *str
          * A fixed 30-second read timeout can therefore expire before go2rtc's
          * keepalive (55 seconds for a 60-second session) and reconnect an
          * otherwise healthy stream every 30 seconds. TCP-interleaved RTP keeps
-         * the control socket active, so retain the shorter fault timeout there. */
+         * the control socket active, so a silent camera there has failed. Reconnect
+         * before the profile reader gives up (VIDEO_TIMEOUT_US, 10 s), so a short
+         * outage costs little more than its own length. */
         if (!udp_transport && strstr(modified_url, "#timeout=") == NULL) {
-            offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#timeout=30");
+            offset += snprintf(fragment_params + offset, sizeof(fragment_params) - offset, "#timeout=8");
         }
 
         if (g_config.audio_disabled) {

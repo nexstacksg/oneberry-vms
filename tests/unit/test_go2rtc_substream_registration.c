@@ -126,7 +126,7 @@ void test_substream_keeps_video_fallback_after_h264_main_registration(void) {
     TEST_ASSERT_EQUAL_STRING("Front Gate_sub", registered_name);
     TEST_ASSERT_EQUAL_INT(2, source_count);
     TEST_ASSERT_EQUAL_STRING(
-        "rtsp://viewer:secret@camera/stream8#transport=tcp#timeout=30",
+        "rtsp://viewer:secret@camera/stream8#transport=tcp#timeout=8",
         registered_sources[0]);
     TEST_ASSERT_EQUAL_STRING("ffmpeg:Front Gate_sub#video=h264", registered_sources[1]);
 }
@@ -151,7 +151,7 @@ void test_hardware_preview_keeps_original_and_software_fallback(void) {
     /* A camera's own stream gets no in-stream H.264 source, hardware or not:
      * live tiles ask for the on-demand "<id>__h264" stream instead. */
     TEST_ASSERT_EQUAL_INT(2, source_count);
-    TEST_ASSERT_EQUAL_STRING("rtsp://camera/main#transport=tcp#timeout=30", registered_sources[0]);
+    TEST_ASSERT_EQUAL_STRING("rtsp://camera/main#transport=tcp#timeout=8", registered_sources[0]);
     TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#audio=aac#audio=opus", registered_sources[1]);
     /* A substream has independent geometry; do not stretch it to the main. */
     TEST_ASSERT_TRUE(go2rtc_stream_register_substream("camera_sub",
@@ -180,7 +180,7 @@ void test_substream_fallback_preserves_instance_audio_policy(void) {
     TEST_ASSERT_TRUE(go2rtc_stream_register_substream("camera_sub",
         "rtsp://camera/sub#media=audio", NULL, NULL, STREAM_PROTOCOL_TCP));
     TEST_ASSERT_EQUAL_INT(2, source_count);
-    TEST_ASSERT_EQUAL_STRING("rtsp://camera/sub#transport=tcp#timeout=30#media=video",
+    TEST_ASSERT_EQUAL_STRING("rtsp://camera/sub#transport=tcp#timeout=8#media=video",
                              registered_sources[0]);
     TEST_ASSERT_EQUAL_STRING("ffmpeg:camera_sub#video=h264", registered_sources[1]);
 }
@@ -189,7 +189,7 @@ void test_main_stream_audio_and_video_fallbacks_are_preserved(void) {
     TEST_ASSERT_TRUE(go2rtc_stream_register("camera", "rtsp://camera/main",
         NULL, NULL, NULL, true, STREAM_PROTOCOL_TCP, true, "hevc"));
     TEST_ASSERT_EQUAL_INT(2, source_count);
-    TEST_ASSERT_EQUAL_STRING("rtsp://camera/main#transport=tcp#timeout=30#backchannel=1",
+    TEST_ASSERT_EQUAL_STRING("rtsp://camera/main#transport=tcp#timeout=8#backchannel=1",
                              registered_sources[0]);
     TEST_ASSERT_EQUAL_STRING("ffmpeg:camera#audio=aac#audio=opus", registered_sources[1]);
 }

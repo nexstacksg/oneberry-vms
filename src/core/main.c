@@ -385,7 +385,7 @@ static void init_signals() {
     log_info("Signal handlers initialized with improved handling");
 }
 // Recordings started at once by the service check, and the pause between batches
-#define RECORDING_START_BATCH 8
+#define RECORDING_START_BATCH 48
 #define RECORDING_START_BATCH_DELAY_MS 1000
 
 /**
@@ -2261,11 +2261,10 @@ static void check_and_ensure_services(void) {
                 log_info("Recording state for stream %s: %d (1=active, 0=inactive)", current_config->streams[i].name, recording_state);
 
                 if (recording_state == 0) {
-                    // Stagger recording starts in small batches so go2rtc is not
-                    // flooded with simultaneous RTSP sessions. go2rtc is already
-                    // connected to each camera (preload at registration); these are
-                    // local connections. One camera every 3 s took 26 minutes for
-                    // 520 cameras after a restart, with no recording meanwhile.
+                    // Recordings take their video from the shared reader of the
+                    // camera, which paces its own connections (start_reader), so a
+                    // start here only costs a thread. Each second of waiting is a
+                    // second not recorded. 48 at once were measured without harm.
                     if (recordings_started > 0 && recordings_started % RECORDING_START_BATCH == 0) {
                         log_info("Staggering recording starts: %d started, next batch in %d ms",
                                  recordings_started, RECORDING_START_BATCH_DELAY_MS);
