@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <inttypes.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -10,10 +11,14 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <sys/stat.h>
+#include <libavutil/common.h>
+#include <libavutil/intreadwrite.h>
 #include <libavutil/mem.h>
 
 #include "unity.h"
+#include "pread_fault.h"
 #include "core/config.h"
 #include "video/mp4_segment_recorder.h"
 #include "video/mp4_writer.h"
@@ -46,19 +51,92 @@ int64_t __wrap_av_gettime_relative(void) {
     return now;
 }
 
+/* A camera on a clock the test controls, and how long footage in the file has
+ * waited for a sync. Packets come at 24 per second. When stalled, each read
+ * times out after 250 ms as an idle recorder queue does. */
+static struct {
+    bool on, hold;            // Stall at the first footage written after a sync
+    bool blocking;            // Stall inside one read, as FFmpeg's own network input does
+    int stall_reads;          // How many reads the stall lasts
+    int stalled, syncs_before_stall, syncs_in_stall;
+    int64_t synced_size, dirty_since;
+    int64_t oldest_attempt_us, oldest_completion_us;
+} camera;
+
+static int64_t slow_sync_us;
+static bool blocking_input;
+
+static int64_t file_size(int fd) {
+    struct stat st;
+    return fstat(fd, &st) ? -1 : st.st_size;
+}
+
 int __real_fdatasync(int fd);
 static int sync_calls, fail_sync_at;
 int __wrap_fdatasync(int fd) {
+    if (camera.dirty_since >= 0) {
+        int64_t age = clock_ahead - camera.dirty_since;
+        camera.oldest_attempt_us = FFMAX(camera.oldest_attempt_us, age);
+        camera.oldest_completion_us = FFMAX(camera.oldest_completion_us, age + slow_sync_us);
+    }
+    clock_ahead += slow_sync_us;
     if (++sync_calls == fail_sync_at) {
         errno = EIO;
         return -1;
     }
+    camera.synced_size = file_size(fd);
+    camera.dirty_since = -1;
     return __real_fdatasync(fd);
+}
+
+int __real_recording_input_read(recording_input_t *source, AVFormatContext *tracks, AVPacket *packet);
+int __wrap_recording_input_read(recording_input_t *source, AVFormatContext *tracks, AVPacket *packet) {
+    if (!camera.on) return __real_recording_input_read(source, tracks, packet);
+    struct stat st;
+    bool dirty = !stat(output_path, &st) && st.st_size > camera.synced_size;
+    if (dirty && camera.dirty_since < 0) camera.dirty_since = clock_ahead;
+    if (dirty) camera.oldest_attempt_us = FFMAX(camera.oldest_attempt_us, clock_ahead - camera.dirty_since);
+    if (camera.hold && (camera.stalled || (dirty && sync_calls > 1)) && camera.stalled < camera.stall_reads) {
+        if (!camera.stalled++) camera.syncs_before_stall = sync_calls;
+        camera.syncs_in_stall = sync_calls - camera.syncs_before_stall;
+        clock_ahead += 250000;
+        if (!camera.blocking) return AVERROR(EAGAIN);
+        // FFmpeg polls this callback on the reading thread while it waits.
+        for (; camera.stalled < camera.stall_reads; camera.stalled++) {
+            if (tracks->interrupt_callback.callback(tracks->interrupt_callback.opaque)) return AVERROR_EXIT;
+            if (camera.dirty_since >= 0)
+                camera.oldest_attempt_us = FFMAX(camera.oldest_attempt_us, clock_ahead - camera.dirty_since);
+            clock_ahead += 250000;
+        }
+    }
+    clock_ahead += 1000000 / 24;
+    return __real_recording_input_read(source, tracks, packet);
+}
+
+int __real_open(const char *path, int flags, ...);
+static bool fail_index_open;
+int __wrap_open(const char *path, int flags, ...) {
+    if (fail_index_open && (flags & O_ACCMODE) == O_RDONLY && !strcmp(path, output_path)) {
+        errno = EMFILE;
+        return -1;
+    }
+    va_list list;
+    va_start(list, flags);
+    mode_t mode = flags & O_CREAT ? va_arg(list, mode_t) : 0;
+    va_end(list);
+    return __real_open(path, flags, mode);
 }
 
 void setUp(void) {
     clock_step = late_start = 0;
     sync_calls = fail_sync_at = 0;
+    pread_fault_set(PREAD_OK, 0, 0);
+    file_fault_set(NULL);
+    memset(&camera, 0, sizeof(camera));
+    camera.dirty_since = -1;
+    fail_index_open = false;
+    slow_sync_us = 0;
+    blocking_input = false;
     saved_faststart = config_get_mp4_faststart(&g_config);
     config_set_mp4_faststart(&g_config, true);
     strcpy(test_dir, "/tmp/lightnvr_segment_boundaries_XXXXXX");
@@ -402,6 +480,11 @@ static void copy_prefix(const char *to, int64_t size) {
     TEST_ASSERT_EQUAL_INT(0, fclose(out));
 }
 
+static bool unsaved; // What the last recovery said about the disk
+static int64_t recover(const char *path) {
+    return fmp4_recover(path, &unsaved);
+}
+
 static int count_packets(const char *path) {
     AVFormatContext *recorded = NULL;
     AVPacket *packet = av_packet_alloc();
@@ -426,7 +509,7 @@ void test_fragmented_segments_keep_boundaries(void) {
     int result;
     fmp4_index_t index = scan(output_path, &result);
     TEST_ASSERT_EQUAL_INT(-EINVAL, result);
-    TEST_ASSERT_EQUAL_INT64(-EINVAL, fmp4_recover(output_path));
+    TEST_ASSERT_EQUAL_INT64(-EINVAL, recover(output_path));
     fmp4_index_clear(&index);
 }
 
@@ -503,13 +586,13 @@ void test_growing_file_is_indexed_and_recovers(void) {
     int64_t cuts[] = {last->offset + last->size - 1, last->offset + 100, last->offset + 4, last->offset};
     for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
         copy_prefix(open_path, cuts[i]);
-        TEST_ASSERT_INT64_WITHIN(1, last->start_us, fmp4_recover(open_path));
+        TEST_ASSERT_INT64_WITHIN(1, last->start_us, recover(open_path));
         TEST_ASSERT_EQUAL_INT(0, stat(open_path, &st));
         TEST_ASSERT_EQUAL_INT64(last->offset, st.st_size);
         TEST_ASSERT_INT_WITHIN(1, (int)(last->start_us * 24 / 1000000), count_packets(open_path));
     }
     copy_prefix(open_path, rebuilt.init_offset + 10);
-    TEST_ASSERT_LESS_THAN_INT64(0, fmp4_recover(open_path));
+    TEST_ASSERT_LESS_THAN_INT64(0, recover(open_path));
 
     // Every damaged length must end the index, never read past it.
     copy_prefix(open_path, last->offset + last->size);
@@ -531,6 +614,365 @@ void test_growing_file_is_indexed_and_recovers(void) {
     unlink(open_path);
 }
 
+typedef struct {
+    unsigned char *data;
+    size_t size;
+} contents_t;
+
+static contents_t read_all(const char *path) {
+    struct stat st;
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &st));
+    contents_t file = {malloc((size_t)st.st_size + 1), (size_t)st.st_size};
+    FILE *in = fopen(path, "rb");
+    TEST_ASSERT_NOT_NULL(in);
+    TEST_ASSERT_EQUAL_size_t(file.size, fread(file.data, 1, file.size, in));
+    fclose(in);
+    return file;
+}
+
+static void write_all(const char *path, const unsigned char *data, size_t size) {
+    FILE *out = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(out);
+    TEST_ASSERT_EQUAL_size_t(size, fwrite(data, 1, size, out));
+    TEST_ASSERT_EQUAL_INT(0, fclose(out));
+}
+
+static void assert_unchanged(const char *path, const unsigned char *data, size_t size) {
+    contents_t now = read_all(path);
+    TEST_ASSERT_EQUAL_size_t(size, now.size);
+    TEST_ASSERT_EQUAL_MEMORY(data, now.data, size);
+    free(now.data);
+}
+
+// Leaves output_path as a crash would: whole fragments and no closing index.
+static contents_t interrupted_recording(fmp4_index_t *index) {
+    config_set_mp4_fragmented(&g_config, true);
+    open_fixture(5);
+    snprintf(open_path, sizeof(open_path), "%s/open.mp4", test_dir);
+    TEST_ASSERT_EQUAL_INT(0, record_segment(source_path, output_path, 60, 0, &input, &segment,
+                                            NULL, snapshot_growing_file, NULL, NULL));
+    av_freep(&open_index.fragments);
+    memset(&open_index, 0, sizeof(open_index));
+    TEST_ASSERT_EQUAL_INT(0, rename(open_path, output_path));
+    int result;
+    *index = scan(output_path, &result);
+    TEST_ASSERT_EQUAL_INT(6, result);
+    return read_all(output_path);
+}
+
+// A read that fails says nothing about the footage behind it.
+void test_failed_read_never_shortens_a_recording(void) {
+    fmp4_index_t index;
+    contents_t whole = interrupted_recording(&index);
+    // A torn last fragment gives recovery something to cut once reads work.
+    const fmp4_fragment_t *last = &index.fragments[index.count - 1];
+    size_t torn = (size_t)(last->offset + last->size) - 10;
+    int64_t third = index.fragments[2].offset;
+    int64_t third_media = third + AV_RB32(whole.data + third);
+    const struct { int64_t offset; size_t min_size; int skip; } reads[] = {
+        {0, 0, 0}, {index.init_offset, 9, 0}, {third, 0, 0}, {third, 9, 0}, {third_media, 0, 0},
+        {last->offset, 0, 0}, {last->offset, 9, 0},
+        // The tables are read again before anything is cut
+        {index.init_offset, 9, 1}, {last->offset, 9, 1},
+    };
+    const struct { pread_fault_kind_t kind; bool harmless; } faults[] = {
+        {PREAD_EIO, false}, {PREAD_EOF, false}, {PREAD_SHORT_THEN_EIO, false},
+        {PREAD_EINTR_ONCE, true}, {PREAD_SHORT_ONCE, true},
+    };
+    char where[64];
+    for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+        for (size_t j = 0; j < sizeof(faults) / sizeof(faults[0]); j++) {
+            snprintf(where, sizeof(where), "read %zu, fault %zu", i, j);
+            write_all(output_path, whole.data, torn);
+            pread_fault_set(faults[j].kind, reads[i].offset, reads[i].min_size);
+            pread_fault.skip = reads[i].skip;
+            int64_t result = recover(output_path);
+            TEST_ASSERT_GREATER_THAN_INT_MESSAGE(0, pread_fault.fired, where);
+            if (!faults[j].harmless) {
+                TEST_ASSERT_EQUAL_INT64_MESSAGE(-EIO, result, where);
+                assert_unchanged(output_path, whole.data, torn);
+                TEST_ASSERT_EQUAL_INT64(-EIO, recover(output_path));
+                assert_unchanged(output_path, whole.data, torn);
+                pread_fault_set(PREAD_OK, 0, 0);
+                result = recover(output_path);
+            }
+            pread_fault_set(PREAD_OK, 0, 0);
+            TEST_ASSERT_INT64_WITHIN_MESSAGE(1, last->start_us, result, where);
+            assert_unchanged(output_path, whole.data, (size_t)last->offset);
+            // Recovering again changes nothing.
+            TEST_ASSERT_EQUAL_INT64(result, recover(output_path));
+            assert_unchanged(output_path, whole.data, (size_t)last->offset);
+        }
+    }
+    free(whole.data);
+    fmp4_index_clear(&index);
+}
+
+// Only a last piece that was clearly being written may be cut.
+void test_recovery_keeps_whatever_it_cannot_explain(void) {
+    fmp4_index_t index;
+    contents_t whole = interrupted_recording(&index);
+    const fmp4_fragment_t *last = &index.fragments[index.count - 1];
+    size_t size = (size_t)(last->offset + last->size);
+    unsigned char *data = malloc(size + 4096);
+    memcpy(data, whole.data, size);
+
+    // A power cut can leave zeros where data was never written.
+    memset(data + size, 0, 4096);
+    write_all(output_path, data, size + 4096);
+    TEST_ASSERT_EQUAL_INT64(-EBADMSG, recover(output_path));
+    assert_unchanged(output_path, data, size + 4096);
+
+    // Damaged lengths in the middle must not take the later fragments along.
+    int64_t moof = index.fragments[2].offset, mdat = moof + AV_RB32(data + moof);
+    const struct { int64_t at; uint32_t length; } damage[] = {
+        {moof, 0xfffffff0}, {moof, 0}, {moof, 4}, {moof, 1000000},
+        {mdat, 0xfffffff0}, {mdat, 0}, {mdat, 1000000},
+    };
+    for (size_t i = 0; i < sizeof(damage) / sizeof(damage[0]); i++) {
+        memcpy(data, whole.data, size);
+        AV_WB32(data + damage[i].at, damage[i].length);
+        write_all(output_path, data, size);
+        TEST_ASSERT_EQUAL_INT64(-EBADMSG, recover(output_path));
+        assert_unchanged(output_path, data, size);
+    }
+    memcpy(data, whole.data, size);
+
+    // A crash while closing: a whole closing index is kept, a torn one is cut.
+    size_t closing = AV_RB32(data + index.init_offset);
+    memcpy(data + size, data + index.init_offset, FFMIN(closing, 4096));
+    TEST_ASSERT_LESS_THAN_size_t(4096, closing);
+    write_all(output_path, data, size + closing);
+    int64_t duration = last->start_us + last->duration_us;
+    TEST_ASSERT_EQUAL_INT64(duration, recover(output_path));
+    assert_unchanged(output_path, data, size + closing);
+    write_all(output_path, data, size + closing - 1);
+    TEST_ASSERT_EQUAL_INT64(duration, recover(output_path));
+    assert_unchanged(output_path, data, size);
+
+    // Without a whole fragment there is nothing to cut back to.
+    size_t early = (size_t)(index.fragments[0].offset + index.fragments[0].size) - 1;
+    write_all(output_path, data, early);
+    TEST_ASSERT_EQUAL_INT64(-ENODATA, recover(output_path));
+    assert_unchanged(output_path, data, early);
+
+    free(data);
+    free(whole.data);
+    fmp4_index_clear(&index);
+}
+
+/* One wrong length near the end looks like a crash while writing, although all
+ * the pictures are there. There is no later fragment to give it away. */
+void test_wrong_length_in_the_last_fragment_costs_no_pictures(void) {
+    fmp4_index_t index;
+    contents_t whole = interrupted_recording(&index);
+    const fmp4_fragment_t *last = &index.fragments[index.count - 1];
+    size_t moof = (size_t)last->offset, size = moof + last->size;
+    uint32_t moof_size = AV_RB32(whole.data + moof), mdat_size = AV_RB32(whole.data + moof + moof_size);
+    size_t mdat = moof + moof_size;
+    TEST_ASSERT_EQUAL_MEMORY("mdat", whole.data + mdat + 4, 4);
+    TEST_ASSERT_EQUAL_size_t(size, mdat + mdat_size);
+    const struct { size_t at; uint32_t length; } damage[] = {
+        {mdat, mdat_size + 1}, {mdat, mdat_size + 1000000}, {mdat, 0xfffffff0},
+        {mdat, mdat_size - 1}, {mdat, mdat_size - 7}, {mdat, mdat_size - 8},
+        {moof, moof_size + 1}, {moof, last->size - 4}, {moof, last->size},
+        {moof, last->size + 1}, {moof, 1000000}, {moof, moof_size - 1},
+    };
+    unsigned char *data = malloc(size);
+    char where[64];
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(damage) / sizeof(damage[0]); i++) {
+        memcpy(data, whole.data, size);
+        AV_WB32(data + damage[i].at, damage[i].length);
+        write_all(output_path, data, size);
+        int pictures = count_packets(output_path);
+        for (int pass = 0; pass < 2; pass++) {
+            int64_t result = recover(output_path);
+            struct stat st;
+            TEST_ASSERT_EQUAL_INT(0, stat(output_path, &st));
+            if (result != -EBADMSG || (size_t)st.st_size != size || count_packets(output_path) != pictures) {
+                printf("damage %zu: returned %" PRId64 ", %zu to %zu bytes, %d to %d pictures\n", i, result,
+                       size, (size_t)st.st_size, pictures, count_packets(output_path));
+                failed++;
+                break;
+            }
+            assert_unchanged(output_path, data, size);
+        }
+    }
+    free(data);
+    snprintf(where, sizeof(where), "%d damaged files were changed", failed);
+    free(whole.data);
+    fmp4_index_clear(&index);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, failed, where);
+}
+
+// A crash can stop the writer after any byte.
+void test_every_torn_end_is_cut(void) {
+    fmp4_index_t index;
+    contents_t whole = interrupted_recording(&index);
+    const fmp4_fragment_t *last = &index.fragments[index.count - 1];
+    size_t moof = (size_t)last->offset, media = moof + AV_RB32(whole.data + moof);
+    for (size_t size = moof + 1; size < moof + last->size; size++) {
+        write_all(output_path, whole.data, size);
+        int64_t result = recover(output_path);
+        // Ending exactly between two parts of the header could also be a wrong length
+        if (size == moof + 8 + AV_RB32(whole.data + moof + 8)) {
+            TEST_ASSERT_EQUAL_INT64(-EBADMSG, result);
+            assert_unchanged(output_path, whole.data, size);
+            continue;
+        }
+        char where[48];
+        snprintf(where, sizeof(where), "%zu bytes, media from %zu", size - moof, media - moof);
+        TEST_ASSERT_INT64_WITHIN_MESSAGE(1, last->start_us, result, where);
+        assert_unchanged(output_path, whole.data, moof);
+    }
+    free(whole.data);
+    fmp4_index_clear(&index);
+}
+
+static int open_descriptors(void) {
+    int count = 0;
+    for (int fd = 0; fd < 256; fd++) count += fcntl(fd, F_GETFD) >= 0;
+    return count;
+}
+
+// The name can come to stand for another file at any moment during recovery.
+void test_replaced_file_is_left_alone(void) {
+    fmp4_index_t index;
+    contents_t whole = interrupted_recording(&index);
+    const fmp4_fragment_t *last = &index.fragments[index.count - 1];
+    size_t size = (size_t)last->offset + last->size;
+    unsigned char *other = malloc(size);
+    memset(other, 'B', size);
+    int descriptors = open_descriptors();
+    const struct { size_t size; file_event_t event; bool grow; } cases[] = {
+        {size - 1, ON_WRITABLE_OPEN, false}, // The review's case
+        {size - 1, ON_WRITABLE_OPEN, true},  // Same file, but someone added to it
+        {size - 1, ON_SYNC, false},          // After the right file was cut
+        {size, ON_SYNC, false},              // Nothing to cut
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char where[24];
+        snprintf(where, sizeof(where), "case %zu", i);
+        write_all(output_path, whole.data, cases[i].size);
+        write_all(open_path, other, cases[i].size);
+        file_fault_set(output_path);
+        file_fault.event = cases[i].event;
+        if (cases[i].grow) file_fault.append = true;
+        else file_fault.replacement = open_path;
+        int64_t result = recover(output_path);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(NO_EVENT, file_fault.event, where);
+        file_fault_set(NULL);
+        TEST_ASSERT_EQUAL_INT64_MESSAGE(-EAGAIN, result, where);
+        TEST_ASSERT_TRUE(fmp4_error_is_temporary(result));
+        TEST_ASSERT_FALSE(unsaved);
+        if (cases[i].grow) {
+            contents_t now = read_all(output_path);
+            TEST_ASSERT_EQUAL_size_t(size, now.size);
+            TEST_ASSERT_EQUAL_MEMORY(whole.data, now.data, size - 1);
+            free(now.data);
+        } else {
+            assert_unchanged(output_path, other, cases[i].size);
+        }
+        TEST_ASSERT_EQUAL_INT_MESSAGE(descriptors, open_descriptors(), where);
+    }
+    free(other);
+    free(whole.data);
+    fmp4_index_clear(&index);
+}
+
+// A shorter file is visible before it is safe on the disk.
+void test_failed_sync_is_never_a_success(void) {
+    fmp4_index_t index;
+    contents_t whole = interrupted_recording(&index);
+    const fmp4_fragment_t *last = &index.fragments[index.count - 1];
+    size_t size = (size_t)last->offset + last->size;
+    int descriptors = open_descriptors();
+    for (int torn = 0; torn < 2; torn++) {
+        size_t kept = torn ? (size_t)last->offset : size;
+        int64_t duration = last->start_us + (torn ? 0 : last->duration_us);
+        write_all(output_path, whole.data, size - torn);
+        file_fault_set(output_path);
+        file_fault.sync_error = EIO;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            TEST_ASSERT_EQUAL_INT64(-EIO, recover(output_path));
+            TEST_ASSERT_TRUE(unsaved);
+            TEST_ASSERT_EQUAL_INT(attempt, file_fault.syncs);
+            assert_unchanged(output_path, whole.data, kept);
+        }
+        // Healthy again, but interrupted once
+        file_fault.sync_error = EINTR;
+        file_fault.sync_once = true;
+        TEST_ASSERT_INT64_WITHIN(1, duration, recover(output_path));
+        TEST_ASSERT_FALSE(unsaved);
+        TEST_ASSERT_EQUAL_INT(5, file_fault.syncs);
+        assert_unchanged(output_path, whole.data, kept);
+
+        // What the disk gives back is read again before it counts
+        pread_fault_set(PREAD_EIO, index.fragments[1].offset, 0);
+        pread_fault.skip = 1;
+        TEST_ASSERT_EQUAL_INT64(-EIO, recover(output_path));
+        TEST_ASSERT_EQUAL_INT(1, pread_fault.fired);
+        TEST_ASSERT_FALSE(unsaved);
+        pread_fault_set(PREAD_OK, 0, 0);
+        file_fault_set(NULL);
+        TEST_ASSERT_EQUAL_INT(descriptors, open_descriptors());
+    }
+
+    // An ordinary file is not ours to sync, and a kept one still is
+    file_fault_set(source_path);
+    TEST_ASSERT_EQUAL_INT64(-EINVAL, recover(source_path));
+    TEST_ASSERT_EQUAL_INT(0, file_fault.syncs);
+    unsigned char *data = calloc(1, size + 64);
+    memcpy(data, whole.data, size);
+    write_all(output_path, data, size + 64);
+    file_fault_set(output_path);
+    file_fault.sync_error = EIO;
+    TEST_ASSERT_EQUAL_INT64(-EIO, recover(output_path));
+    TEST_ASSERT_TRUE(unsaved);
+    file_fault.sync_error = 0;
+    TEST_ASSERT_EQUAL_INT64(-EBADMSG, recover(output_path));
+    assert_unchanged(output_path, data, size + 64);
+    file_fault_set(NULL);
+    TEST_ASSERT_EQUAL_INT(descriptors, open_descriptors());
+    free(data);
+    free(whole.data);
+    fmp4_index_clear(&index);
+}
+
+// Other tools write fragmented files that end in an index of their own.
+void test_complete_files_are_left_alone(void) {
+    open_fixture(1);
+    contents_t ordinary = read_all(source_path);
+    TEST_ASSERT_EQUAL_INT64(-EINVAL, recover(source_path));
+    assert_unchanged(source_path, ordinary.data, ordinary.size);
+    free(ordinary.data);
+
+    AVFormatContext *output = NULL;
+    AVPacket *packet = av_packet_alloc();
+    AVDictionary *options = NULL;
+    TEST_ASSERT_EQUAL_INT(0, avformat_alloc_output_context2(&output, NULL, "mp4", output_path));
+    AVStream *stream = avformat_new_stream(output, NULL);
+    TEST_ASSERT_EQUAL_INT(0, avcodec_parameters_copy(stream->codecpar, input->streams[0]->codecpar));
+    TEST_ASSERT_EQUAL_INT(0, avio_open(&output->pb, output_path, AVIO_FLAG_WRITE));
+    av_dict_set(&options, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, avformat_write_header(output, &options));
+    av_dict_free(&options);
+    while (av_read_frame(input, packet) >= 0) {
+        av_packet_rescale_ts(packet, input->streams[0]->time_base, stream->time_base);
+        TEST_ASSERT_EQUAL_INT(0, av_interleaved_write_frame(output, packet));
+    }
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, av_write_trailer(output));
+    avio_closep(&output->pb);
+    avformat_free_context(output);
+    av_packet_free(&packet);
+    contents_t fragmented = read_all(output_path);
+    TEST_ASSERT_EQUAL_MEMORY("mfro", fragmented.data + fragmented.size - 12, 4);
+    TEST_ASSERT_INT64_WITHIN(100000, 160000000, recover(output_path));
+    assert_unchanged(output_path, fragmented.data, fragmented.size);
+    free(fragmented.data);
+}
+
 // Unsynced footage has an age limit, and a failed sync ends the file.
 void test_fragments_are_synced_on_a_deadline(void) {
     config_set_mp4_fragmented(&g_config, true);
@@ -549,8 +991,94 @@ void test_fragments_are_synced_on_a_deadline(void) {
     clock_step = 0;
     int64_t sealed = segment.index.end, synced = segment.index.synced;
     TEST_ASSERT_TRUE(synced > 0 && synced < sealed);
-    TEST_ASSERT_GREATER_THAN_INT64(0, fmp4_recover(output_path));
+    TEST_ASSERT_GREATER_THAN_INT64(0, recover(output_path));
     TEST_ASSERT_GREATER_THAN_INT(0, count_packets(output_path));
+}
+
+#define SYNC_DEADLINE_US 5000000
+#define READ_WAIT_US 250000
+
+static int record_live(int stall_reads) {
+    config_set_mp4_fragmented(&g_config, true);
+    if (!input) open_fixture(5);
+    unlink(output_path);
+    sync_calls = 0;
+    memset(&camera, 0, sizeof(camera));
+    camera.on = true;
+    camera.dirty_since = -1;
+    camera.hold = stall_reads > 0;
+    camera.stall_reads = stall_reads;
+    camera.blocking = blocking_input;
+    int result = record_segment(source_path, output_path, 60, 0, &input, &segment, NULL, NULL, NULL, NULL);
+    camera.on = false;
+    return result;
+}
+
+// The last footage before a camera goes quiet is synced on time as well.
+void test_stalled_camera_does_not_delay_the_sync(void) {
+    TEST_ASSERT_EQUAL_INT(0, record_live(0));
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(8, sync_calls);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US, camera.oldest_attempt_us);
+
+    TEST_ASSERT_EQUAL_INT(0, record_live(40));
+    TEST_ASSERT_EQUAL_INT(40, camera.stalled);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US, camera.oldest_attempt_us);
+    TEST_ASSERT_TRUE(segment.index.synced > 0);
+}
+
+// Without go2rtc the recorder waits inside FFmpeg, not in its own loop.
+void test_blocked_input_does_not_delay_the_sync(void) {
+    blocking_input = true;
+    TEST_ASSERT_EQUAL_INT(0, record_live(40));
+    TEST_ASSERT_EQUAL_INT(40, camera.stalled);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US, camera.oldest_attempt_us);
+
+    // A failure during the wait ends the file as it would between packets.
+    fail_sync_at = 3;
+    TEST_ASSERT_EQUAL_INT(AVERROR(EIO), record_live(40));
+    TEST_ASSERT_LESS_THAN_INT(40, camera.stalled);
+    TEST_ASSERT_TRUE(segment.index.synced < segment.index.end);
+}
+
+// A quiet camera has nothing new to save, so the disk stays idle.
+void test_idle_file_is_synced_once(void) {
+    TEST_ASSERT_EQUAL_INT(0, record_live(240));
+    TEST_ASSERT_EQUAL_INT(240, camera.stalled);
+    TEST_ASSERT_EQUAL_INT(1, camera.syncs_in_stall);
+}
+
+// Playing back the open file needs the index. Keeping it safe does not.
+void test_sync_deadline_does_not_depend_on_the_index(void) {
+    fail_index_open = true;
+    TEST_ASSERT_EQUAL_INT(0, record_live(40));
+    fail_index_open = false;
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(8, sync_calls);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US, camera.oldest_attempt_us);
+
+    pread_fault_set(PREAD_EIO, 0, 0);
+    TEST_ASSERT_EQUAL_INT(0, record_live(40));
+    TEST_ASSERT_GREATER_THAN_INT(0, pread_fault.fired);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(8, sync_calls);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US, camera.oldest_attempt_us);
+}
+
+// A slow disk delays the end of a sync, not the start of the next one.
+void test_failed_or_slow_sync_is_not_counted_as_saved(void) {
+    config_set_mp4_fragmented(&g_config, true);
+    open_fixture(5);
+    fail_sync_at = 3;
+    TEST_ASSERT_EQUAL_INT(AVERROR(EIO), record_live(40));
+    // It ended during the wait, at the deadline
+    TEST_ASSERT_EQUAL_INT(2, camera.syncs_before_stall);
+    TEST_ASSERT_INT_WITHIN(1, SYNC_DEADLINE_US / READ_WAIT_US, camera.stalled);
+    TEST_ASSERT_TRUE(segment.index.synced > 0 && segment.index.synced < segment.index.end);
+    fail_sync_at = 0;
+
+    slow_sync_us = 2000000;
+    TEST_ASSERT_EQUAL_INT(0, record_live(0));
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US, camera.oldest_attempt_us);
+    TEST_ASSERT_LESS_OR_EQUAL_INT64(SYNC_DEADLINE_US + READ_WAIT_US + slow_sync_us, camera.oldest_completion_us);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT64(slow_sync_us, camera.oldest_completion_us);
 }
 
 int main(void) {
@@ -568,6 +1096,18 @@ int main(void) {
     RUN_TEST(test_fragmented_segments_keep_boundaries);
     RUN_TEST(test_file_closed_before_its_first_fragment_keeps_its_pictures);
     RUN_TEST(test_growing_file_is_indexed_and_recovers);
+    RUN_TEST(test_failed_read_never_shortens_a_recording);
+    RUN_TEST(test_recovery_keeps_whatever_it_cannot_explain);
+    RUN_TEST(test_wrong_length_in_the_last_fragment_costs_no_pictures);
+    RUN_TEST(test_every_torn_end_is_cut);
+    RUN_TEST(test_replaced_file_is_left_alone);
+    RUN_TEST(test_failed_sync_is_never_a_success);
+    RUN_TEST(test_complete_files_are_left_alone);
     RUN_TEST(test_fragments_are_synced_on_a_deadline);
+    RUN_TEST(test_stalled_camera_does_not_delay_the_sync);
+    RUN_TEST(test_blocked_input_does_not_delay_the_sync);
+    RUN_TEST(test_idle_file_is_synced_once);
+    RUN_TEST(test_sync_deadline_does_not_depend_on_the_index);
+    RUN_TEST(test_failed_or_slow_sync_is_not_counted_as_saved);
     return UNITY_END();
 }

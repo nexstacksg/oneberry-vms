@@ -15,5 +15,7 @@ void recording_file_finish(AVIOContext *io);
 /* Sync before the closing seek back to the header, so a power cut can never
  * keep the new header without the index it relies on. */
 void recording_file_order_header(AVIOContext *io);
+/* Write out what FFmpeg buffered, then wait until the disk has it. */
+int recording_file_sync(AVIOContext *io);
 int recording_file_close(AVIOContext **context);
 #endif

@@ -11,6 +11,10 @@ const BEHIND_SECONDS = 15;
 const NEAR_SECONDS = 5;
 const MAX_GAP_SECONDS = 2;
 const TICK_MS = 250;
+// How long the clip may be unavailable, as when the file is just being closed
+const RETRY_MS = 5000;
+const START_MS = 5000;
+const RETRY_DELAY_MS = 1000;
 
 const hex = (value) => value.toString(16).padStart(2, '0').toUpperCase();
 
@@ -77,15 +81,20 @@ export function playOpenClip(video, clip, seconds, onFail) {
   let position = 0;
   let source = null;
   let buffer = null;
-  let isReading = false;
+  let isReading = true; // Until the header is in
   let hasStarted = false;
+  let waitingSince = 0;
   let isClosed = false;
   let timer = 0;
+  let startTimer = 0; // Runs until the header is in, whatever the start waits for
+  let retryTimer = 0;
 
   const close = () => {
     if (isClosed) return;
     isClosed = true;
     window.clearInterval(timer);
+    clearTimeout(startTimer);
+    clearTimeout(retryTimer);
     abort.abort();
     if (video.src?.startsWith('blob:')) URL.revokeObjectURL(video.src);
   };
@@ -98,14 +107,31 @@ export function playOpenClip(video, clip, seconds, onFail) {
     const response = await fetch(`/api/recordings/play/${clip.id}?pieces=1&sealed=${sealed}`, {
       headers: { Range: `bytes=${from}-${to - 1}` }, credentials: 'same-origin', signal: abort.signal,
     });
-    if (response.status !== 206) throw new Error(`Recording piece: ${response.status}`);
+    if (response.status !== 206) {
+      throw Object.assign(new Error(`Recording piece: ${response.status}`),
+        { status: response.status, retryAfter: response.headers?.get('Retry-After') });
+    }
     return new Uint8Array(await response.arrayBuffer());
+  };
+  // Nothing plays before the start succeeds, so wait as long as the server asks
+  const untilAvailable = async (request) => {
+    while (true) {
+      try {
+        return await request();
+      } catch (error) {
+        if (isClosed || error?.status !== 503) throw error;
+        const asked = parseInt(error.retryAfter, 10) * 1000;
+        await new Promise((resolve) => {
+          retryTimer = setTimeout(resolve, Number.isNaN(asked) ? RETRY_DELAY_MS : Math.max(TICK_MS, asked));
+        });
+      }
+    }
   };
   const change = (action) => new Promise((resolve, reject) => {
     const done = () => { buffer.removeEventListener('error', failed); resolve(); };
     const failed = () => { buffer.removeEventListener('updateend', done); reject(new Error('Recording piece refused')); };
-    buffer.addEventListener('updateend', done, { once: true });
-    buffer.addEventListener('error', failed, { once: true });
+    buffer.addEventListener('updateend', done, { once: true, signal: abort.signal });
+    buffer.addEventListener('error', failed, { once: true, signal: abort.signal });
     try {
       action();
     } catch (error) {
@@ -131,6 +157,7 @@ export function playOpenClip(video, clip, seconds, onFail) {
       while (!isClosed && position < sealed && bufferedTo() < now + AHEAD_SECONDS) {
         const piece = await read(position, Math.min(sealed, position + PIECE_BYTES));
         if (isClosed) return;
+        waitingSince = 0;
         await change(() => buffer.appendBuffer(piece));
         position += piece.length;
         // Browsers ignore a jump made while nothing is loaded yet
@@ -139,33 +166,40 @@ export function playOpenClip(video, clip, seconds, onFail) {
           if (video.currentTime < video.buffered.start(0)) video.currentTime = Math.max(seconds, video.buffered.start(0) + 0.001);
         }
       }
-    } catch {
-      fail(false);
+    } catch (error) {
+      // The next tick asks again
+      if (error?.status === 503) waitingSince ||= Date.now();
+      if (error?.status !== 503 || Date.now() - waitingSince >= RETRY_MS) fail(false);
     } finally {
       isReading = false;
     }
   };
 
+  startTimer = setTimeout(() => fail(false), START_MS);
   (async () => {
     try {
       if (!MediaSourceClass) { fail(true); return; }
-      const start = await fetchJSON(`/api/recordings/play/${clip.id}?open=1&from=${Math.floor(seconds * 1000)}`,
-        { retries: 0, timeout: 5000 });
+      const start = await untilAvailable(() => fetchJSON(
+        `/api/recordings/play/${clip.id}?open=1&from=${Math.floor(seconds * 1000)}`,
+        { retries: 0, timeout: 0, signal: abort.signal }));
       if (isClosed) return;
       sealed = Math.max(sealed, start.sealed_bytes);
-      const header = await read(0, start.init_bytes);
+      const header = await untilAvailable(() => read(0, start.init_bytes));
       if (isClosed) return;
       const type = clipType(header);
       if (!type || !MediaSourceClass.isTypeSupported(type)) { fail(true); return; }
       source = new MediaSourceClass();
       if (window.ManagedMediaSource && source instanceof window.ManagedMediaSource) video.disableRemotePlayback = true;
-      const opened = new Promise((resolve) => { source.addEventListener('sourceopen', resolve, { once: true }); });
+      const opened = new Promise((resolve) => { source.addEventListener('sourceopen', resolve, { once: true, signal: abort.signal }); });
       video.src = URL.createObjectURL(source);
       await opened;
       if (isClosed) return;
       buffer = source.addSourceBuffer(type);
       await change(() => buffer.appendBuffer(header));
+      if (isClosed) return;
+      clearTimeout(startTimer);
       position = start.from_byte;
+      isReading = false;
       timer = window.setInterval(feed, TICK_MS);
       feed();
     } catch {

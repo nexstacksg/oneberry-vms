@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "unity.h"
+#include "pread_fault.h"
 #include "database/db_recordings.h"
 #include "video/recording_path.h"
 #include "video/recording_transcode.h"
@@ -40,7 +41,10 @@ int __wrap_storage_source_resolve(uint64_t id, char path[MAX_PATH_LENGTH], char 
     return source_status;
 }
 
+static int lookups, closes_at_lookup;
+
 int __wrap_get_recording_metadata_by_id(uint64_t id, recording_metadata_t *out) {
+    if (++lookups == closes_at_lookup) recording.is_complete = true;
     *out = recording;
     return id == 42 ? 0 : -1;
 }
@@ -108,6 +112,8 @@ void setUp(void) {
     transcode_status = RECORDING_TRANSCODE_PENDING;
     source_status = STORAGE_SOURCE_READY;
     served_limit = 0;
+    lookups = closes_at_lookup = 0;
+    pread_fault_set(PREAD_OK, 0, 0);
 }
 
 void tearDown(void) { http_response_free(&response); }
@@ -404,6 +410,91 @@ void test_recording_closed_while_playing_keeps_serving_media_only(void) {
     restore_recording();
 }
 
+static void write_file(const void *data, size_t size) {
+    FILE *file = fopen(recording.file_path, "w");
+    TEST_ASSERT_NOT_NULL(file);
+    TEST_ASSERT_EQUAL_size_t(size, fwrite(data, 1, size, file));
+    fclose(file);
+}
+
+static void expect_retry(const char *query) {
+    TEST_ASSERT_EQUAL_INT_MESSAGE(503, ask(query, "bytes=16-"), query);
+    TEST_ASSERT_EQUAL_STRING("1", response_header("Retry-After"));
+    TEST_ASSERT_EQUAL_INT(0, serve_calls);
+}
+
+// Nothing in an open file may be sent before its fragments were read and found
+// whole, however plausible the request is.
+void test_open_file_without_a_known_boundary_is_never_served(void) {
+    char query[64];
+    recording.is_complete = false;
+
+    // A normal MP4 is being written: a placeholder length, then media
+    unsigned char normal[256] = {0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
+                                 0, 0, 0, 0, 'm', 'd', 'a', 't'};
+    write_file(normal, sizeof(normal));
+    expect_retry("sealed=200");
+    TEST_ASSERT_EQUAL_INT(409, ask("open=1", "bytes=0-"));
+    TEST_ASSERT_EQUAL_INT(409, ask("", "bytes=0-"));
+    TEST_ASSERT_EQUAL_INT(0, serve_calls);
+
+    // A fragmented file holds only its header, then part of a first fragment
+    write_open_recording();
+    TEST_ASSERT_EQUAL_INT(0, truncate(recording.file_path, (off_t)init_end));
+    snprintf(query, sizeof(query), "sealed=%zu", init_end);
+    expect_retry(query);
+    expect_retry("open=1");
+    write_open_recording();
+    TEST_ASSERT_EQUAL_INT(0, truncate(recording.file_path, (off_t)sealed_ends[0] - 1));
+    snprintf(query, sizeof(query), "sealed=%zu", sealed_ends[0] - 1);
+    expect_retry(query);
+    expect_retry("open=1");
+
+    // The file can't be read, or only as far as its first fragment
+    write_open_recording();
+    snprintf(query, sizeof(query), "sealed=%zu", sealed_ends[1]);
+    for (int i = 0; i < 2; i++) {
+        pread_fault_set(PREAD_EIO, i ? (int64_t)sealed_ends[0] : 0, 0);
+        expect_retry(query);
+        expect_retry("open=1");
+        TEST_ASSERT_EQUAL_INT(2, pread_fault.fired);
+    }
+    pread_fault_set(PREAD_OK, 0, 0);
+    ask(query, "bytes=16-");
+    TEST_ASSERT_EQUAL_INT(1, serve_calls);
+    restore_recording();
+}
+
+// The file can close between the catalog lookup and the read.
+void test_file_closing_during_the_request_continues(void) {
+    char query[64];
+    write_open_recording();
+    snprintf(query, sizeof(query), "sealed=%zu", sealed_ends[1]);
+    // Closing turns everything before the final index into one media box
+    FILE *file = fopen(recording.file_path, "r+");
+    unsigned char closed[24] = {0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0,
+                                0, 0, 0, 100, 'm', 'd', 'a', 't'};
+    TEST_ASSERT_EQUAL_size_t(1, fwrite(closed, sizeof(closed), 1, file));
+    fclose(file);
+
+    recording.is_complete = false;
+    expect_retry(query); // The catalog does not say so yet
+    recording.is_complete = false;
+    lookups = 0;
+    closes_at_lookup = 2;
+    ask(query, "bytes=16-");
+    TEST_ASSERT_EQUAL_INT(1, serve_calls);
+    TEST_ASSERT_EQUAL_size_t(sealed_ends[1], served_limit);
+    recording.is_complete = false;
+    lookups = 0;
+    TEST_ASSERT_EQUAL_INT(410, ask(query, "bytes=0-"));
+    recording.is_complete = false;
+    lookups = 0;
+    TEST_ASSERT_EQUAL_INT(410, ask("open=1", "bytes=0-"));
+    TEST_ASSERT_EQUAL_INT(0, serve_calls);
+    restore_recording();
+}
+
 void test_damaged_recording_reports_recovery_without_transcoding(void) {
     strcpy(recording.playback_issue, "invalid_media");
     handle_recordings_playback(&request, &response);
@@ -431,6 +522,7 @@ int main(void) {
     fclose(file);
     /* The fixtures below all represent completed, playable recordings. */
     recording.is_complete = true;
+    recording.id = 42;
     UNITY_BEGIN();
     RUN_TEST(test_hevc_preparation_returns_retryable_json_without_serving_media);
     RUN_TEST(test_uncached_media_request_returns_prompt_retry_instead_of_waiting);
@@ -449,6 +541,8 @@ int main(void) {
     RUN_TEST(test_open_recording_plays_up_to_its_last_whole_fragment);
     RUN_TEST(test_open_recording_requires_authorization_for_every_request);
     RUN_TEST(test_recording_closed_while_playing_keeps_serving_media_only);
+    RUN_TEST(test_open_file_without_a_known_boundary_is_never_served);
+    RUN_TEST(test_file_closing_during_the_request_continues);
     int result = UNITY_END();
     unlink(recording.file_path);
     rmdir(directory);

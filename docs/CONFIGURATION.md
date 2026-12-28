@@ -508,6 +508,9 @@ swap_size = 134217728  ; 128MB in bytes
 - `swap_file`: Path to the swap file
 - `swap_size`: Size of the swap file in bytes
 
+Memory for video waiting to be written is not set here. It follows the memory of the host or
+container; see [Memory in practice](INSTALLATION.md#memory-in-practice).
+
 ### Hardware Acceleration
 
 ```ini

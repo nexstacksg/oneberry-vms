@@ -2,9 +2,13 @@
 
 Conditions: idle (no cameras), ingest, record, viewer (record plus 64 relay
 consumers). Run from the repository root inside the recorder service.
+
+Exit status 0 means that the run passed, 1 that it failed its criteria (see
+verdict.py) and 2 that it could not be completed.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import configparser
 import hashlib
 import http.cookiejar
 import json
@@ -15,10 +19,14 @@ import re
 import signal
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+from verdict import decoder_report, judge, shorten
 
 DATA = Path('/var/lib/lightnvr/data')
 API = 'http://127.0.0.1:18080'
@@ -79,6 +87,64 @@ def write_config(overrides):
         (DATA / path).mkdir(parents=True, exist_ok=True)
     Path('/etc/lightnvr/go2rtc').mkdir(parents=True, exist_ok=True)
     Path('/etc/lightnvr/lightnvr.ini').write_text(ini)
+    return ini
+
+
+FORMATS = {'faststart': ('false', 'true'), 'plain': ('false', 'false'), 'hybrid': ('true', 'true')}
+
+
+def settings(ini):
+    """What the server was told, without addresses, paths or credentials."""
+    parser = configparser.ConfigParser(inline_comment_prefixes=(';', '#'), strict=False, interpolation=None)
+    parser.read_string(ini)
+    private = re.compile(r'pass|secret|token|key|user|url|path|file|dir|host|ip|address|root|network')
+    return {section: {k: v for k, v in parser[section].items() if not private.search(k)}
+            for section in ('storage', 'streams', 'memory', 'hardware') if section in parser}
+
+
+def output_of(*command):
+    result = subprocess.run(command, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def environment(build):
+    binary = Path(f'build/{build}/bin/lightnvr')
+    git = ('git', '-c', 'safe.directory=*')
+    changed = output_of(*git, 'status', '--porcelain', '--untracked-files=no')
+    return dict(revision=output_of(*git, 'rev-parse', 'HEAD'),
+                uncommitted_changes=None if changed is None else len(changed.splitlines()),
+                build=build, built_at=round(binary.stat().st_mtime),
+                binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                ffmpeg=(output_of('ffmpeg', '-version') or '').partition(' Copyright')[0],
+                kernel=os.uname().release, cpus=len(os.sched_getaffinity(0)))
+
+
+def format_of(path):
+    """How a file was written, from its own boxes. The setting alone proves
+    nothing: the recorder falls back when FFmpeg lacks the hybrid muxer."""
+    order = []
+    try:
+        with open(path, 'rb') as file:
+            head = file.read(4096)
+            # The hybrid muxer reserves 8 bytes and starts with a header that
+            # closing turns into part of the media.
+            if head[4:8] == b'free' and head[:4] == b'\0\0\0\x08' and head[12:16] in (b'mdat', b'ftyp') \
+                    and b'moov' in head[16:]:
+                return 'hybrid'
+            at, size = 0, os.fstat(file.fileno()).st_size
+            while at + 8 <= size:
+                file.seek(at)
+                box = file.read(16)
+                length = int.from_bytes(box[8:16] if box[:4] == b'\0\0\0\x01' else box[:4])
+                order.append(box[4:8])
+                if length < 8:
+                    break
+                at += length
+    except OSError:
+        return 'unreadable'
+    if b'moov' not in order or b'mdat' not in order:
+        return 'unreadable'
+    return 'faststart' if order.index(b'moov') < order.index(b'mdat') else 'plain'
 
 
 def start_server(diagnostics, build='Release'):
@@ -334,7 +400,6 @@ def continuity(name, paths):
             else:
                 position = expected
     report['break_count'] = len(report['breaks'])
-    report['breaks'] = report['breaks'][:20]
     return report
 
 
@@ -362,26 +427,42 @@ def verify(rows, limit=1000):
 
 def verify_camera(rows, name, read):
     mine = [r for r in rows if r['stream_name'] == name]
-    paths = [r['file_path'] for r in mine if r['is_complete']]
-    readable = [p for p in paths if codec_of(p)] if read else paths
+    done = [r for r in mine if r['is_complete']]
+    kinds = [format_of(r['file_path']) for r in done]
+    readable = [r for r, kind in zip(done, kinds)
+                if kind != 'unreadable' and (not read or codec_of(r['file_path']))]
+    span = lambda r: {'from': r['start_time'], 'to': r['end_time']}
+    pairs = [{'from': a['end_time'], 'to': b['start_time']} for a, b in zip(done, done[1:])]
+    formats = {}
+    for kind in kinds:
+        formats[kind] = formats.get(kind, 0) + 1
+    seconds = done[-1]['end_time'] - done[0]['start_time'] if done else 0
+    size = sum(r['size_bytes'] or 0 for r in mine)
     entry = dict(rows=[[r['id'], r['start_time'], r['end_time'], r['size_bytes']] for r in mine][:20],
-                 files=len(mine), incomplete=sum(not r['is_complete'] for r in mine),
-                 bytes=sum(r['size_bytes'] or 0 for r in mine),
-                 unreadable=len(paths) - len(readable),
+                 files=len(done), incomplete=len(mine) - len(done), bytes=size,
+                 mbit_per_s=round(size * 8 / seconds / 1e6, 2) if seconds else None,
+                 first=mine[0]['start_time'] if mine else None, last=done[-1]['end_time'] if done else None,
+                 formats=formats, checked=read,
+                 unreadable=[span(r) for r in done if r not in readable],
                  missing_codec=sum(not r['codec'] for r in mine),
                  missing_size=sum(not r['width'] for r in mine),
-                 catalog_gaps=[b['start_time'] - a['end_time'] for a, b in zip(mine, mine[1:])
-                               if b['start_time'] != a['end_time']],
+                 catalog_gaps=[p for p in pairs if p['to'] > p['from']],
+                 catalog_overlaps=[p for p in pairs if p['to'] < p['from']],
                  largest_file=max((r['size_bytes'] or 0 for r in mine), default=0))
-    paths = readable
-    if paths and read:
+    if readable and read:
+        paths = [r['file_path'] for r in readable]
         entry['continuity'] = continuity(name, paths)
+        for item in entry['continuity']['breaks']:
+            row, number = readable[item['file']], item['file']
+            # Between files the loss lies in between, otherwise somewhere in the file
+            item.update({'from': readable[number - 1]['end_time'], 'to': row['start_time']}
+                        if item['at_boundary'] else span(row))
         # Independent decode across the first and last sampled boundaries.
         chosen = paths if DECODE_ALL else list(dict.fromkeys(paths[:2] + paths[-2:]))
         entry['decoded_files'] = len(chosen)
-        problems = {paths.index(p): decode_errors(p) for p in chosen}
-        entry['decode_errors'] = sum(map(len, problems.values()))
-        entry['decode_problems'] = {k: v[:10] for k, v in problems.items() if v}
+        reports = {paths.index(p): decoder_report(decode_errors(p)) for p in chosen}
+        entry['decode_errors'] = sum(report['errors'] for report in reports.values())
+        entry['decode_problems'] = {k: v for k, v in reports.items() if v['errors'] or v['warnings']}
     return entry
 
 
@@ -402,21 +483,63 @@ def main():
     parser.add_argument('--check', type=int, default=1000, help='read the footage of at most this many cameras')
     parser.add_argument('--start-at', type=float, help='add the cameras this many seconds past a minute')
     parser.add_argument('--stop-at', type=float, help='stop this many seconds past a minute')
+    parser.add_argument('--format', choices=list(FORMATS), default='faststart',
+                        help='MP4 format to record. Files in any other format fail the run')
     parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
                         help='change a setting of the test configuration')
     parser.add_argument('--out', required=True)
     args = parser.parse_args()
+    out = Path(args.out)
+    if (out / 'summary.json').exists():
+        parser.error(f'{out} already holds a run')
+    if any(item.startswith(('storage.mp4_fragmented=', 'storage.mp4_faststart=')) for item in args.set):
+        parser.error('choose the format with --format')
+    out.mkdir(parents=True, exist_ok=True)
+    summary = dict(condition=args.condition, diagnostics=not args.no_diagnostics,
+                   seconds=args.seconds, warmup=args.warmup)
+    try:
+        passed = measure(args, out, summary)
+    except BaseException as error:
+        summary.update(result='error', failures=[f'{type(error).__name__}: {error}'])
+        traceback.print_exc()
+        passed = None
+        for path in processes().values():
+            os.kill(int(path.name), signal.SIGKILL)
+    save_logs(out, summary)
+    shorten(summary)
+    (out / 'summary.json').write_text(json.dumps(summary, indent=1))
+    print(json.dumps(summary, indent=1))
+    return 2 if passed is None else 0 if passed else 1
 
+
+def save_logs(out, summary):
+    log = DATA / 'lightnvr.log'
+    log = log.read_text(errors='replace').splitlines() if log.exists() else []
+    summary['log_errors'] = sum('[ERROR]' in line for line in log)
+    summary['log_gap_lines'] = sum('Recording gap' in line for line in log)
+    (out / 'errors.log').write_text('\n'.join(l for l in log if '[ERROR]' in l or '[WARN]' in l))
+    relay = (DATA / 'go2rtc.log').read_text(errors='replace').splitlines() if (DATA / 'go2rtc.log').exists() else []
+    (out / 'relay.log').write_text('\n'.join(relay[-2000:]))
+
+
+def measure(args, out, summary):
     if args.source:
         for name in set(SOURCES) - {args.source}:
             del SOURCES[name]
     use_cameras(args.cameras)
     if args.cameras > 16:
         args.set.insert(0, f'streams.max_streams={args.cameras}')
-    write_config(args.set)
+    fragmented, faststart = FORMATS[args.format]
+    ini = write_config([f'storage.mp4_fragmented={fragmented}', f'storage.mp4_faststart={faststart}', *args.set])
+    outages = []  # What this run breaks on purpose, so that its cost is counted apart
+    summary['environment'] = environment(args.build)
+    summary['settings'] = settings(ini)
+    summary['run'] = dict(format=args.format, records=args.condition in ('record', 'viewer'),
+                          file_seconds=int(summary['settings']['storage']['mp4_segment_duration']),
+                          cameras=list(CAMERAS) if args.condition != 'idle' else [], sources=list(SOURCES),
+                          viewers=VIEWERS if args.condition == 'viewer' else 0,
+                          playback_clients=args.load, outages=outages)
     server = start_server(not args.no_diagnostics, args.build)
-    summary = dict(condition=args.condition, diagnostics=not args.no_diagnostics,
-                   seconds=args.seconds, warmup=args.warmup)
     players = []
     if args.condition != 'idle':
         if args.start_at is not None:
@@ -429,6 +552,7 @@ def main():
 
     before = parse_metrics(call('/api/metrics'))
     rows = [sample()]
+    summary['run']['measured_from'] = rows[0]['time']
     load = Load(args.load) if args.load else None
     end = time.monotonic() + args.seconds
     while time.monotonic() < end:
@@ -451,10 +575,13 @@ def main():
         killed = time.time()
         wait_for(lambda: processes().get('go2rtc', old) != old and profiles_flowing(), 90, 'the relay')
         summary['relay_back_after'] = round(time.time() - killed, 1)
+        # Recorders wait for a keyframe after the relay is back
+        outages.append({'kind': 'relay', 'from': killed, 'to': time.time() + 20})
         time.sleep(30)
     if args.fault == 'camera':
         summary['outages'] = []
         for seconds in args.off:
+            began = time.time()
             switch_camera('cam03', 'stop')
             time.sleep(seconds)
             switch_camera('cam03', 'start')
@@ -465,10 +592,12 @@ def main():
                 resumed = min(r['start_time'] for r in recordings()
                               if r['stream_name'] == 'cam03' and r['start_time'] >= int(back))
                 summary['outages'].append(dict(off=seconds, recording_after=round(resumed - back, 1)))
+                outages.append({'kind': 'camera', 'cameras': ['cam03'], 'from': began, 'to': resumed})
             except SystemExit:
                 summary['outages'].append(dict(off=seconds, recording_after=None))
             time.sleep(15)
     if args.restart or args.fault == 'crash':
+        began = time.time()
         if args.restart:
             summary['restart_stop'] = stop_server(server)
         else:
@@ -483,9 +612,11 @@ def main():
                  for n in CAMERAS}
         delays = sorted(round(t - restarted, 1) for t in first.values())
         summary['restart_first_picture_after'] = dict(first=delays[0], median=delays[len(delays) // 2], last=delays[-1])
+        outages.append({'kind': 'restart' if args.restart else 'crash', 'from': began, 'to': max(first.values())})
         time.sleep(75)
     if args.stop_at is not None:
         time.sleep((args.stop_at - time.time()) % 60)  # Files begin on the minute.
+    summary['run']['recorded_until'] = time.time()
     summary['stop'] = stop_server(server)
 
     first, last = rows[0], rows[-1]
@@ -504,22 +635,13 @@ def main():
             device_read_mb_per_s=round((b['read_bytes'] - a['read_bytes']) / span / 1e6, 3))
     summary['cgroup_mb'] = {k: round(last[k] / 2**20, 1) for k in ('memory.current', 'memory.peak') if k in last}
     # Keep the raw data first, so a reporting fault cannot cost a whole run.
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     (out / 'samples.json').write_text(json.dumps(rows))
     summary['gauges'] = {k: v for k, v in after.items() if not re.search(r'_(bucket|count|sum|max)\{', k)}
     summary['diagnostics_values'] = summarise(before, after)
     if args.condition in ('record', 'viewer'):
         summary['recordings'] = verify(recordings(), args.check)
-    log = (DATA / 'lightnvr.log').read_text(errors='replace').splitlines()
-    summary['log_errors'] = sum('[ERROR]' in line for line in log)
-    summary['log_gap_lines'] = sum('Recording gap' in line for line in log)
-    (out / 'summary.json').write_text(json.dumps(summary, indent=1))
-    (out / 'errors.log').write_text('\n'.join(l for l in log if '[ERROR]' in l or '[WARN]' in l))
-    relay = (DATA / 'go2rtc.log').read_text(errors='replace').splitlines() if (DATA / 'go2rtc.log').exists() else []
-    (out / 'relay.log').write_text('\n'.join(relay[-2000:]))
-    print(json.dumps(summary, indent=1))
+    return judge(summary)
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

@@ -137,7 +137,10 @@ export async function enhancedFetch(url, options = {}) {
           // If we can't parse the response, just use the status text
           console.debug('Could not parse error response body:', parseError);
         }
-        throw new HTTPError(response.status, response.statusText, errorMessage);
+        const httpError = new HTTPError(response.status, response.statusText, errorMessage);
+        // When the server says so: seconds to wait before asking again
+        httpError.retryAfter = response.headers?.get?.('Retry-After') ?? null;
+        throw httpError;
       }
 
       return response;

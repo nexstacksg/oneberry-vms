@@ -1052,6 +1052,9 @@ static void run_cleanup_cycle(bool aggressive) {
 
 // ---- Deep Maintenance Cycle (6h) ----
 
+// The last recovery pass failed or left recordings. Only the controller uses this.
+static bool recovery_pending;
+
 /**
  * Deep maintenance: session cleanup, full analytics
  * Memory budget: <1MB
@@ -1082,7 +1085,13 @@ static void deep_maintenance_cycle(void) {
     // 3. Run a standard cleanup as part of deep maintenance
     run_cleanup_cycle(false);
 
-    // 4. Update deep maintenance timestamp
+    // 4. Look again at interrupted recordings that could not be resolved so far.
+    //    Until then they are neither listed nor subject to retention.
+    if (storage_manager.startup_recording_boundary_valid) {
+        (void)storage_recover_startup_recordings(storage_manager.startup_recording_id, false);
+    }
+
+    // 5. Update deep maintenance timestamp
     pthread_mutex_lock(&unified_ctrl.mutex);
     unified_ctrl.health.last_deep_time = time(NULL);
     pthread_mutex_unlock(&unified_ctrl.mutex);
@@ -1132,9 +1141,7 @@ static void* unified_storage_controller_func(void *arg) {
     // Reconcile recordings interrupted by an unclean shutdown (finalize survivors,
     // prune phantom rows). Done once on startup, off the main init path.
     if (storage_manager.startup_recording_boundary_valid) {
-        if (storage_reconcile_startup_recordings(storage_manager.startup_recording_id) < 0) {
-            log_error("Startup recording reconciliation failed");
-        }
+        (void)storage_recover_startup_recordings(storage_manager.startup_recording_id, true);
     }
 
     if (unified_ctrl.running) run_cleanup_cycle(false);
@@ -1405,7 +1412,9 @@ static bool stale_media_absence_is_authoritative(const recording_metadata_t *rec
 }
 
 // Reconcile recordings interrupted by an unclean shutdown (is_complete = 0).
-static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximum_id) {
+// left counts rows that were kept for another look.
+static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximum_id, int *left) {
+    *left = 0;
     if (startup && startup_maximum_id > INT64_MAX) return -1;
     if (startup && startup_maximum_id == 0) return 0;
     // Only touch rows old enough to be certain they are not actively recording.
@@ -1468,9 +1477,29 @@ static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximu
                 // A stopped writer and playable media are separate facts. Keep
                 // all surviving files visible and governed by normal retention.
                 // A fragmented file knows how much of it is whole.
-                int64_t recovered = fmp4_recover(batch[i].file_path);
-                if (recovered >= 0 && lstat(batch[i].file_path, &st)) recovered = -errno;
+                bool unsaved;
+                int64_t recovered = fmp4_recover(batch[i].file_path, &unsaved);
+                if (recovered >= 0 && lstat(batch[i].file_path, &st)) recovered = -EIO;
+                if (fmp4_error_is_temporary(recovered)) {
+                    // Finalizing now would record a wrong end or playback issue.
+                    log_warn("Could not %s interrupted recording %llu: %s. It will be checked again",
+                             unsaved ? "save" : "check", (unsigned long long)batch[i].id,
+                             strerror((int)-recovered));
+                    // Remember it across restarts: the next sync may succeed
+                    // without the data the disk lost in this one.
+                    if (unsaved && !recording_playback_unavailable(&batch[i]))
+                        (void)set_recording_playback_issue(batch[i].id, RECORDING_ISSUE_SYNC_FAILED);
+                    retained++;
+                    continue;
+                }
+                if (recovered == -EBADMSG) {
+                    log_warn("Interrupted recording %llu ends in unrecognised data; kept as it is",
+                             (unsigned long long)batch[i].id);
+                }
+                bool lost_sync = strcmp(batch[i].playback_issue, RECORDING_ISSUE_SYNC_FAILED) == 0;
                 const char *issue = recording_media_probe_issue(batch[i].file_path);
+                safe_strcpy(batch[i].playback_issue, issue, sizeof(batch[i].playback_issue), 0);
+                if (lost_sync && !recording_playback_unavailable(&batch[i])) issue = RECORDING_ISSUE_SYNC_FAILED;
                 // Keep an estimate for playback only. The catalog flags it as ineligible.
                 time_t end_time = batch[i].end_time > 0 ? batch[i].end_time :
                     recovered > 0 ? batch[i].start_time + (time_t)((recovered + 500000) / 1000000) :
@@ -1512,13 +1541,26 @@ static int reconcile_incomplete_recordings(bool startup, uint64_t startup_maximu
         log_warn("Listed %d interrupted recordings with playback-check warnings; "
                  "normal retention and protection rules still apply", unplayable);
     }
+    *left = retained;
     return startup && count < 0 ? -1 : reconciled;
 }
 
 int storage_reconcile_incomplete_recordings(void) {
-    return reconcile_incomplete_recordings(false, 0);
+    int left;
+    return reconcile_incomplete_recordings(false, 0, &left);
 }
 
 int storage_reconcile_startup_recordings(uint64_t maximum_id) {
-    return reconcile_incomplete_recordings(true, maximum_id);
+    int left;
+    return reconcile_incomplete_recordings(true, maximum_id, &left);
+}
+
+bool storage_recover_startup_recordings(uint64_t maximum_id, bool first) {
+    if (!first && !recovery_pending) return false;
+    int left;
+    int result = reconcile_incomplete_recordings(true, maximum_id, &left);
+    if (result < 0) log_error("Reconciliation of interrupted recordings failed and will be repeated");
+    // Any row left behind is hidden from listings and retention until resolved.
+    recovery_pending = result < 0 || left > 0;
+    return recovery_pending;
 }

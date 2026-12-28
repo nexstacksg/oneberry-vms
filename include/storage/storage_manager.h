@@ -307,6 +307,12 @@ int storage_reconcile_incomplete_recordings(void);
  * Zero means no preexisting rows. Returns -1 on allocation/query failure. */
 int storage_reconcile_startup_recordings(uint64_t maximum_id);
 
+/* The scheduled form of the above. The storage controller calls it once with
+ * first=true and then on every deep maintenance pass, where it does nothing
+ * unless the previous pass failed or left a row for later. Returns whether work
+ * remains. Only the controller thread may call it. */
+bool storage_recover_startup_recordings(uint64_t maximum_id, bool first);
+
 /**
  * Whether the recorder should pause writing new segments due to disk pressure.
  * Returns true at EMERGENCY pressure so recorders can apply backpressure instead

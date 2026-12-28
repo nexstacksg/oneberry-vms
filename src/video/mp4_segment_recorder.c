@@ -272,6 +272,54 @@ static void clamp_dts_pts_for_mp4(AVPacket *pkt,
 #undef DO_DTS_RESET_IF_NEEDED
 }
 
+// Progress of a fragmented file, as positions of its muxer. The index and the
+// sync are separate: footage must reach the disk even when it cannot be indexed.
+typedef struct {
+    AVFormatContext *output;
+    segment_info_t *segment;
+    int index_fd; // -1 once indexing has stopped
+    int64_t indexed_through, synced_through;
+    int64_t synced_at;
+    int error; // A sync failed, so the file must end
+} fragment_progress_t;
+
+// The muxer writes only whole fragments, so the position moves once for each.
+// Sync on a deadline as well, because a power cut loses whatever the kernel has
+// not written, and the page-cache release alone may never run on a small file.
+// Call it while waiting for input too, or the last footage before a camera goes
+// quiet stays at risk until it returns.
+static int seal_fragments(fragment_progress_t *progress) {
+    if (progress->error) return progress->error;
+    AVIOContext *io = progress->output->pb;
+    segment_info_t *segment = progress->segment;
+    int64_t position = avio_tell(io);
+    if (progress->index_fd >= 0 && position != progress->indexed_through) {
+        progress->indexed_through = position;
+        avio_flush(io);
+        int indexed = fmp4_index_update(&segment->index, progress->index_fd);
+        if (indexed < 0) {
+            log_warn("Stopped indexing the open recording of %s: %s", segment->stream_name, strerror(-indexed));
+            close(progress->index_fd);
+            progress->index_fd = -1;
+        }
+    }
+    int64_t now = av_gettime_relative();
+    if (position == progress->synced_through || now - progress->synced_at < FRAGMENT_SYNC_INTERVAL_US) return 0;
+    int64_t begin = media_diag_now();
+    int result = recording_file_sync(io);
+    media_diag_elapsed(MEDIA_DIAG_SEGMENT_SYNC, begin);
+    if (result < 0) return progress->error = result;
+    // Count from the start: a slow disk must not push back the next deadline.
+    progress->synced_at = now;
+    progress->synced_through = position;
+    segment->index.synced = segment->index.end;
+    return 0;
+}
+
+// Set while this thread waits in a read of FFmpeg's own network input. That can
+// block for seconds, but it polls the interrupt callback on the same thread.
+static _Thread_local fragment_progress_t *waiting_progress;
+
 /**
  * Interrupt callback for FFmpeg operations
  * This allows us to interrupt blocking FFmpeg calls (like av_read_frame) during shutdown
@@ -297,7 +345,7 @@ static int interrupt_callback(void *ctx) {
         }
     }
 
-    return 0;
+    return waiting_progress && seal_fragments(waiting_progress) < 0;
 }
 
 /* Retrying these on the next packet cannot succeed, so end the segment now. */
@@ -347,34 +395,6 @@ static int close_segment(AVFormatContext *output, bool fragmented) {
     if (fragmented && result >= 0) result = av_write_frame(output, NULL);
     int trailer = av_write_trailer(output);
     return result < 0 ? result : trailer;
-}
-
-// The muxer writes only whole fragments, so the position moves once for each.
-// Sync on a deadline as well, because a power cut loses whatever the kernel has
-// not written, and the page-cache release alone may never run on a small file.
-static int seal_fragments(AVFormatContext *output, int *fd, int64_t *through,
-                          int64_t *synced_at, segment_info_t *segment) {
-    if (*fd < 0) return 0;
-    int64_t position = avio_tell(output->pb);
-    if (position == *through) return 0;
-    *through = position;
-    avio_flush(output->pb);
-    int result = fmp4_index_update(&segment->index, *fd);
-    if (result < 0) {
-        log_warn("Stopped indexing the open recording of %s: %s", segment->stream_name, strerror(-result));
-        close(*fd);
-        *fd = -1;
-        return 0;
-    }
-    int64_t now = av_gettime_relative();
-    if (now - *synced_at < FRAGMENT_SYNC_INTERVAL_US || segment->index.synced == segment->index.end) return 0;
-    int64_t begin = media_diag_now();
-    result = fdatasync(*fd) ? AVERROR(errno) : 0;
-    media_diag_elapsed(MEDIA_DIAG_SEGMENT_SYNC, begin);
-    if (result) return result;
-    *synced_at = now;
-    segment->index.synced = segment->index.end;
-    return 0;
 }
 
 // The muxer consumes the packet, so save its presentation end before writing.
@@ -453,11 +473,9 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     bool shutdown_detected = false;
     int recording_cache_fd = -1;
     bool fragmented = false;
-    int index_fd = -1;
-    int64_t indexed_through = 0;
     // The duration runs from here. Waiting for the camera is part of it.
     int64_t requested_at = av_gettime_relative();
-    int64_t synced_at = requested_at;
+    fragment_progress_t progress = {.index_fd = -1, .synced_at = requested_at};
     int64_t closing_since = 0;
     off_t recording_cache_released_through = 0;
     AVStream *out_video_stream = NULL;
@@ -1047,8 +1065,10 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
 
     if (fragmented) {
         recording_file_order_header(output_ctx->pb);
-        index_fd = open(output_file, O_RDONLY | O_CLOEXEC);
-        if (index_fd < 0) log_warn("Cannot index %s while recording: %s", output_file, strerror(errno));
+        progress.output = output_ctx;
+        progress.segment = segment_info_ptr;
+        progress.index_fd = open(output_file, O_RDONLY | O_CLOEXEC);
+        if (progress.index_fd < 0) log_warn("Cannot index %s while recording: %s", output_file, strerror(errno));
     }
 
     // Defensive: if we somehow reach here with 0x0 dimensions (should be caught
@@ -1160,6 +1180,20 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
     }
 
     while (1) {
+        // Before every read, so that a packet, a dropped packet and a timeout
+        // all keep the deadline. A queued input times out every 250 ms.
+        int sync_error = fragmented ? seal_fragments(&progress) : 0;
+        if (sync_error < 0) {
+            // The kernel reports a lost write once. Later writes to this file
+            // would look healthy, so leave it for recovery and start another.
+            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
+                                        RECORDING_IO_OPERATION_PACKET, sync_error);
+            log_error("Could not store recent footage of %s: %s", segment_info_ptr->stream_name,
+                      strerror(AVUNERROR(sync_error)));
+            ret = sync_error;
+            goto cleanup;
+        }
+
         if (source->subscription && interrupt_callback(shutdown_flag)) {
             shutdown_detected = true;
             reuse_input_context = false;
@@ -1199,7 +1233,13 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             av_packet_free(&segment_info_ptr->pending_video_keyframe);
             ret = 0;
         } else {
+            waiting_progress = fragmented && !source->subscription ? &progress : NULL;
             ret = recording_input_read(source, input_ctx, pkt);
+            waiting_progress = NULL;
+            if (progress.error) {
+                av_packet_unref(pkt);
+                continue; // Handled above
+            }
         }
 
 		if (ret < 0) {
@@ -1972,19 +2012,6 @@ int record_segment(const char *rtsp_url, const char *output_file, int duration, 
             }
         }
 
-        int sync_error = seal_fragments(output_ctx, &index_fd, &indexed_through, &synced_at,
-                                        segment_info_ptr);
-        if (sync_error < 0) {
-            // The kernel reports a lost write once. Later writes to this file
-            // would look healthy, so leave it for recovery and start another.
-            recording_io_report_failure(RECORDING_IO_RESOURCE_RECORDING,
-                                        RECORDING_IO_OPERATION_PACKET, sync_error);
-            log_error("Could not store recent footage of %s: %s", segment_info_ptr->stream_name,
-                      strerror(AVUNERROR(sync_error)));
-            ret = sync_error;
-            goto cleanup;
-        }
-
         // Unref packet
         av_packet_unref(pkt);
     }
@@ -2097,7 +2124,7 @@ cleanup:
     av_dict_free(&opts);
     av_dict_free(&out_opts);
 
-    if (index_fd >= 0) close(index_fd);
+    if (progress.index_fd >= 0) close(progress.index_fd);
 
     // Free packet if allocated
     if (pkt) {

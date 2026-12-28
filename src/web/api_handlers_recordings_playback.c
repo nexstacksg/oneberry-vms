@@ -52,35 +52,39 @@ static void serve_sealed(const http_request_t *req, http_response_t *res,
         http_response_set_json_error(res, 500, "Failed to serve file");
 }
 
+static void ask_to_retry(http_response_t *res, const char *message) {
+    http_response_set_json_error(res, 503, message);
+    http_response_add_header(res, "Retry-After", "1");
+}
+
 /* A fragmented recording can be played while it grows: everything up to its last
  * whole fragment is a valid file. The client asks how much is ready (?open=1)
  * and reads exactly that much (?sealed=BYTES), so the size it sees never
  * changes. With &from=MILLISECONDS it also learns where to begin reading for that
  * time. The file itself holds the answer, so there is no shared state.
+ * Only a finished recording is served without finding the end of a whole
+ * fragment first. 503 means that asking again soon can succeed.
  * Returns false when the request is for a finished recording. */
 static bool handle_open_recording(const http_request_t *req, http_response_t *res,
                                   const recording_metadata_t *recording) {
     uint64_t sealed, unused, from = 0;
     bool has_sealed = query_number(req, "sealed", &sealed);
-    if (recording->is_complete && !has_sealed) {
-        if (!query_number(req, "open", &unused)) return false;
-        http_response_set_json_error(res, 410, "Recording has finished. Load it again.");
-        return true;
-    }
+    bool has_open = query_number(req, "open", &unused);
+    if (recording->is_complete && !has_sealed && !has_open) return false;
 
     if (!recording->is_complete) {
         fmp4_index_t index = {0};
         int fd = open(recording->file_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         int result = fd < 0 ? -errno : fmp4_index_update(&index, fd);
         if (fd >= 0) close(fd);
-        if (result > 0) {
+        if (result > 0 && index.count) {
             const fmp4_fragment_t *last = &index.fragments[index.count - 1];
             bool whole = false;
             for (size_t i = index.count; i-- > 0 && !whole;)
                 whole = sealed == (uint64_t)index.fragments[i].offset + index.fragments[i].size;
             if (whole) {
                 serve_sealed(req, res, recording, sealed);
-            } else if (query_number(req, "open", &unused)) {
+            } else if (has_open) {
                 (void)query_number(req, "from", &from);
                 int64_t first = from < INT64_MAX / 1000 ? fmp4_index_seek(&index, (int64_t)from * 1000) : -1;
                 char json[192];
@@ -96,24 +100,40 @@ static bool handle_open_recording(const http_request_t *req, http_response_t *re
             return true;
         }
         fmp4_index_clear(&index);
+        if (!has_sealed && !has_open) {
+            // A normal MP4 has no index until it is closed, so browsers cannot
+            // play it. Fail fast with a clear, actionable error instead of
+            // serving an undecodable partial file (#482).
+            http_response_set_json_error(res, 409, "Recording is still in progress");
+            return true;
+        }
+        // It may have closed since the catalog was read. Closing hides the
+        // fragments, so the file alone cannot tell this from a normal MP4.
+        recording_metadata_t now = {0};
+        bool finished = get_recording_metadata_by_id(recording->id, &now) == 0 && now.is_complete &&
+                        !strcmp(now.file_path, recording->file_path);
+        if (!finished) {
+            if (fmp4_error_is_temporary(result)) {
+                log_warn("Could not read open recording %" PRIu64 ": %s", recording->id, strerror(-result));
+                ask_to_retry(res, "Recording could not be read. Try again.");
+            } else if (has_sealed || !result) {
+                ask_to_retry(res, "Recording has nothing to play yet. Try again.");
+            } else {
+                http_response_set_json_error(res, 409, "Recording is still in progress");
+            }
+            return true;
+        }
     }
-    if (has_sealed) {
-        // It was closed while playing. The rest of the media has not moved, but a
-        // new player needs the finished file.
-        const char *range = http_request_get_header(req, "Range");
-        struct stat st;
-        if (sealed && range && !strncmp(range, "bytes=", 6) &&
-            strtoull(range + 6, NULL, 10) >= FINALIZED_HEADER_BYTES &&
-            !stat(recording->file_path, &st) && (uint64_t)st.st_size >= sealed)
-            serve_sealed(req, res, recording, sealed);
-        else
-            http_response_set_json_error(res, 410, "Recording has finished. Load it again.");
-        return true;
-    }
-    // A normal MP4 has no index until it is closed, so browsers cannot play it.
-    // Fail fast with a clear, actionable error instead of serving an undecodable
-    // partial file (#482).
-    http_response_set_json_error(res, 409, "Recording is still in progress");
+    // It was closed while playing. The rest of the media has not moved, but a new
+    // player needs the finished file.
+    const char *range = has_sealed ? http_request_get_header(req, "Range") : NULL;
+    struct stat st;
+    if (sealed && range && !strncmp(range, "bytes=", 6) &&
+        strtoull(range + 6, NULL, 10) >= FINALIZED_HEADER_BYTES &&
+        !stat(recording->file_path, &st) && (uint64_t)st.st_size >= sealed)
+        serve_sealed(req, res, recording, sealed);
+    else
+        http_response_set_json_error(res, 410, "Recording has finished. Load it again.");
     return true;
 }
 

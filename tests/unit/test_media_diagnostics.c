@@ -37,6 +37,11 @@ static void test_off_by_default(void) {
     set_enabled("1");
     char *text = media_diagnostics_render();
     TEST_ASSERT_EQUAL_INT(0, field(text, "lightnvr_media_relay_inventory_bytes_count"));
+    // Enough to size the recorder queues: what they use, may use and exceed
+    TEST_ASSERT_EQUAL_INT(0, field(text, "lightnvr_media_memory_queues{pool=\"recorder\"}"));
+    TEST_ASSERT_EQUAL_INT(0, field(text, "lightnvr_media_memory_excess_bytes{pool=\"recorder\"}"));
+    TEST_ASSERT_TRUE(field(text, "lightnvr_media_memory_limit_bytes{pool=\"recorder\"}") ==
+                     field(text, "lightnvr_media_memory_ceiling_bytes{pool=\"recorder\"}"));
     free(text);
 }
 

@@ -1041,6 +1041,8 @@ fragments (`mp4_fragmented`). Then `?open=1` answers how much of it can be playe
 - `init_bytes` is the length of the header. With `&from=MILLISECONDS`, `from_byte`
   is where to begin reading for that time.
 - `410` means the recording has finished: load it again without `sealed`.
+- `503` with `Retry-After` means there is nothing to send yet: the recording has
+  only just begun, is being closed, or could not be read. Ask again shortly.
 
 If a browser rejects the original with a decode or unsupported-format error,
 it can request a compatible H.264 copy by polling

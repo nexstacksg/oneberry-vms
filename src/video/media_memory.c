@@ -6,11 +6,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-// A queue holding less than this is never refused because of other queues.
-#define FAIR_SHARE_BYTES ((size_t)1024 * 1024)
-
 static struct {
-    atomic_size_t bytes, peak, limit, packets;
+    atomic_size_t bytes, peak, limit, packets, queues;
 } pools[MEDIA_MEMORY_POOLS];
 
 static size_t read_limit(const char *path) {
@@ -63,7 +60,7 @@ bool media_memory_charge(media_memory_pool_t pool, size_t bytes) {
 }
 
 bool media_memory_charge_fair(media_memory_pool_t pool, size_t bytes, size_t held) {
-    bool small = held < FAIR_SHARE_BYTES && bytes <= FAIR_SHARE_BYTES - held;
+    bool small = held < MEDIA_MEMORY_ALLOWANCE && bytes <= MEDIA_MEMORY_ALLOWANCE - held;
     return charge(pool, bytes, small ? SIZE_MAX : pool_limit(pool));
 }
 
@@ -72,11 +69,24 @@ void media_memory_release(media_memory_pool_t pool, size_t bytes) {
     atomic_fetch_sub(&pools[pool].packets, 1);
 }
 
+void media_memory_add_queue(media_memory_pool_t pool) {
+    atomic_fetch_add(&pools[pool].queues, 1);
+}
+
+void media_memory_remove_queue(media_memory_pool_t pool) {
+    atomic_fetch_sub(&pools[pool].queues, 1);
+}
+
 media_memory_usage_t media_memory_usage(media_memory_pool_t pool) {
+    size_t bytes = atomic_load(&pools[pool].bytes), limit = pool_limit(pool);
+    size_t queues = atomic_load(&pools[pool].queues);
     return (media_memory_usage_t){
-        .bytes = atomic_load(&pools[pool].bytes),
+        .bytes = bytes,
         .peak_bytes = atomic_load(&pools[pool].peak),
-        .limit_bytes = pool_limit(pool),
+        .limit_bytes = limit,
         .packets = atomic_load(&pools[pool].packets),
+        .queues = queues,
+        .excess_bytes = bytes > limit ? bytes - limit : 0,
+        .ceiling_bytes = limit + queues * MEDIA_MEMORY_ALLOWANCE,
     };
 }

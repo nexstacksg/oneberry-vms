@@ -31,8 +31,10 @@ typedef struct {
 } fmp4_index_t;
 
 /* Add fragments completed since the last call. Returns how many were added, or
- * a negative errno: -EINVAL when the file is not a fragmented recording. A
- * damaged or unfinished tail is not an error; it ends the index. */
+ * a negative errno: -EINVAL when the file is not a fragmented recording, -EFBIG
+ * when it has too many fragments, anything else when it could not be read. A
+ * damaged or unfinished tail is not an error; it ends the index. Fragments
+ * found before an error stay listed, and a later call continues after them. */
 int fmp4_index_update(fmp4_index_t *index, int fd);
 void fmp4_index_clear(fmp4_index_t *index);
 
@@ -40,8 +42,30 @@ void fmp4_index_clear(fmp4_index_t *index);
 int64_t fmp4_index_seek(const fmp4_index_t *index, int64_t time_us);
 
 /* Cut an interrupted recording back to its last complete fragment. Returns the
- * playable duration in microseconds, or a negative errno. A file that is not an
- * unfinished fragmented recording is never changed. */
-int64_t fmp4_recover(const char *path);
+ * playable duration in microseconds, or a negative errno.
+ *
+ * Only an unfinished last piece is cut, and only when the file's own tables agree
+ * that it is unfinished: the media they describe must reach beyond the end of
+ * the file. A wrong length alone never costs footage. Until all of that was read
+ * any failure leaves the file as it was.
+ *
+ * A duration is returned only once the kept media was synced and its structure
+ * read back. Each call does this, also when there is nothing left to cut, so a
+ * failure is safe to repeat, even after a restart. unsaved is set when the sync
+ * itself failed: the file may be shorter already, and because a later sync cannot
+ * bring back what the disk lost, the caller should remember it. -EAGAIN means the
+ * file was changed or replaced meanwhile; a replacement is never modified.
+ *
+ * These results describe the content, so trying again gives the same answer:
+ *   -EINVAL   not a fragmented recording, or an ordinary finished file
+ *   -ENODATA  no complete fragment
+ *   -EBADMSG  something follows the last fragment that recovery cannot explain
+ *   -EFBIG    too many fragments
+ * Every other error is a failure to read or write the file. */
+int64_t fmp4_recover(const char *path, bool *unsaved);
+
+/* Whether an error of either call above came from reading the file, not from what
+ * it holds, so that trying again can give another answer. */
+bool fmp4_error_is_temporary(int64_t result);
 
 #endif

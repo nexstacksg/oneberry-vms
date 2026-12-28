@@ -53,6 +53,27 @@ If you are sizing a box rather than checking a floor: recording alone is cheap a
 I/O-bound, while detection is what will decide your RAM. A swap file is supported and
 helps small devices survive spikes, but do not plan to run detection out of swap.
 
+Video waiting to be written to disk has its own budget: a quarter of the memory
+available to the host or container, for all recorders together. It fills only when the
+disk cannot keep up. This is not a hard ceiling. So that one stalled recorder cannot stop
+the rest, each recorder may always hold up to 1 MiB, even when the budget is used up. Plan
+for **a quarter of memory plus 1 MiB per recording camera**, for example 2.0 GB + 128 MB for
+128 cameras on 8 GB. Detection pre-roll has a separate budget of the same quarter, without
+this allowance.
+
+To see the real figures, start with `LIGHTNVR_MEDIA_DIAGNOSTICS=1` and read `/api/metrics`:
+
+| Metric, with `pool="recorder"` | Meaning |
+|---|---|
+| `lightnvr_media_memory_bytes`, `_peak_bytes` | In use now, and the most since start |
+| `lightnvr_media_memory_limit_bytes` | The shared budget |
+| `lightnvr_media_memory_excess_bytes` | How far over the budget it is now |
+| `lightnvr_media_memory_queues` | Recorder queues, each with a 1 MiB allowance |
+| `lightnvr_media_memory_ceiling_bytes` | Budget plus every allowance |
+
+An excess above 0 means the disk is falling behind. A recorder that needs more than its
+allowance then drops video and logs a recording gap.
+
 ## Installation Methods
 
 Most installations should use the [container image](#docker-installation), a

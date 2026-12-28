@@ -340,6 +340,7 @@ add_layer2_test(test_api_handlers_recordings_list)
 add_layer2_test(test_recording_transcode)
 add_layer2_test(test_api_handlers_recordings_playback CI_UNIT)
 target_link_options(test_api_handlers_recordings_playback PRIVATE
+    "-Wl,--wrap=pread64" "-Wl,--wrap=__pread64_chk"
     "-Wl,--wrap=storage_source_resolve"
     "-Wl,--wrap=storage_source_remote"
     "-Wl,--wrap=get_recording_metadata_by_id"
@@ -354,7 +355,9 @@ target_link_options(test_storage_manager_retention PRIVATE "-Wl,--wrap=statvfs")
 add_layer2_test_with_ffmpeg(test_storage_reconcile_incomplete CI_UNIT CI_SANITIZER)
 target_link_options(test_storage_reconcile_incomplete PRIVATE
     "-Wl,--wrap=stat" "-Wl,--wrap=lstat"
-    "-Wl,--wrap=avcodec_find_decoder" "-Wl,--wrap=av_gettime_relative")
+    "-Wl,--wrap=avcodec_find_decoder" "-Wl,--wrap=av_gettime_relative"
+    "-Wl,--wrap=pread64" "-Wl,--wrap=__pread64_chk"
+    "-Wl,--wrap=open64" "-Wl,--wrap=fsync")
 set_tests_properties(test_storage_reconcile_incomplete PROPERTIES TIMEOUT 60)
 add_layer2_test(test_storage_target_pressure_cleanup CI_UNIT)
 add_layer2_test(test_storage_migration CI_UNIT)
@@ -612,7 +615,10 @@ add_layer3_test(test_mp4_segment_timestamps)
 add_layer3_test(test_mp4_segment_boundaries CI_UNIT CI_SANITIZER)
 target_link_options(test_mp4_segment_boundaries PRIVATE
     "-Wl,--wrap=av_interleaved_write_frame"
-    "-Wl,--wrap=av_gettime_relative" "-Wl,--wrap=fdatasync")
+    "-Wl,--wrap=av_gettime_relative" "-Wl,--wrap=fdatasync"
+    "-Wl,--wrap=recording_input_read" "-Wl,--wrap=open"
+    "-Wl,--wrap=pread64" "-Wl,--wrap=__pread64_chk"
+    "-Wl,--wrap=open64" "-Wl,--wrap=fsync")
 add_layer3_test(test_mp4_segment_retry_pairing CI_UNIT)
 target_link_options(test_mp4_segment_retry_pairing PRIVATE
     "-Wl,--wrap=time"
@@ -790,3 +796,11 @@ target_link_options(test_motion_pulse_sleep PRIVATE
     "-Wl,--wrap=unified_detection_notify_motion"
     "-Wl,--wrap=process_motion_event")
 set_tests_properties(test_motion_pulse_sleep PROPERTIES TIMEOUT 10)
+
+# The benchmark scripts in tools/media-review, with a stand-in for the runner.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_bench_verdict COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_bench_verdict.py)
+    set_tests_properties(test_bench_verdict PROPERTIES TIMEOUT 60)
+endif()

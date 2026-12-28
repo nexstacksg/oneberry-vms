@@ -92,6 +92,12 @@ static inline bool recording_playback_unavailable(const recording_metadata_t *re
          strcmp(recording->playback_issue, "decode_error") == 0);
 }
 
+// The disk once failed to save this recording. Playback is not blocked, but parts
+// may be missing. Kept until a conclusive problem replaces it.
+#define RECORDING_ISSUE_SYNC_FAILED "sync_failed"
+
+// Record a problem without finishing the recording. Returns 0 on success.
+int set_recording_playback_issue(uint64_t id, const char *playback_issue);
 int finalize_recording_reconciliation(uint64_t id, time_t end_time,
                                       uint64_t size_bytes, const char *playback_issue);
 

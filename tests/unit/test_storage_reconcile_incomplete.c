@@ -23,6 +23,8 @@
 #include <unistd.h>
 
 #include "unity.h"
+#include "pread_fault.h"
+#include "video/fmp4_index.h"
 #include "core/config.h"
 #include "database/db_core.h"
 #include "database/db_recordings.h"
@@ -234,6 +236,7 @@ void setUp(void) {
     g_failed_stat_path = NULL;
     g_missing_decoder = g_probe_expired = g_fragmented = false;
     g_clock_calls = 0;
+    pread_fault_set(PREAD_OK, 0, 0);
     exec_sql("DELETE FROM recordings;");
 }
 
@@ -591,6 +594,212 @@ static uint64_t startup_boundary(void) {
     return boundary;
 }
 
+static void test_failed_read_keeps_the_footage_and_retries_later(void) {
+    for (int startup = 0; startup < 2; startup++) {
+        exec_sql("DELETE FROM recordings;");
+        char path[PATH_MAX];
+        next_path(path, sizeof(path), g_present_dir);
+        g_fragmented = true;
+        write_mp4(path, false, false);
+        fmp4_index_t index = {0};
+        int fd = open(path, O_RDWR | O_APPEND);
+        TEST_ASSERT_GREATER_OR_EQUAL_INT(3, fmp4_index_update(&index, fd));
+        TEST_ASSERT_EQUAL_INT(12, (int)write(fd, "\0\1\0\0moofhalf", 12));
+        close(fd);
+        struct stat before, after;
+        TEST_ASSERT_EQUAL_INT(0, stat(path, &before));
+        add_row(path, false, false, NULL);
+        uint64_t boundary = startup_boundary();
+        pread_fault_set(PREAD_EIO, index.fragments[2].offset, 0);
+        for (int pass = 0; pass < 2; pass++) {
+            TEST_ASSERT_EQUAL_INT(0, startup ? storage_reconcile_startup_recordings(boundary)
+                                             : storage_reconcile_incomplete_recordings());
+            TEST_ASSERT_GREATER_THAN_INT(pass, pread_fault.fired);
+            TEST_ASSERT_EQUAL_INT(0, stat(path, &after));
+            TEST_ASSERT_EQUAL_INT64(before.st_size, after.st_size);
+            TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0 "
+                "AND end_time=0 AND deletion_pending=0 AND playback_issue='';"));
+        }
+        pread_fault_set(PREAD_OK, 0, 0);
+        TEST_ASSERT_EQUAL_INT(1, startup ? storage_reconcile_startup_recordings(boundary)
+                                         : storage_reconcile_incomplete_recordings());
+        TEST_ASSERT_EQUAL_INT(0, stat(path, &after));
+        TEST_ASSERT_EQUAL_INT64(index.end, after.st_size);
+        TEST_ASSERT_EQUAL_INT(1, query_count(
+            "SELECT COUNT(*) FROM recordings WHERE is_complete=1 AND playback_issue='';"));
+        fmp4_index_clear(&index);
+        unlink(path);
+    }
+}
+
+static int deny_page_query(void *opaque, int action, const char *table, const char *column,
+                           const char *database, const char *trigger) {
+    (void)opaque; (void)column; (void)database; (void)trigger;
+    return action == SQLITE_READ && table && !strcmp(table, "recordings") ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int deny_catalog_update(void *opaque, int action, const char *table, const char *column,
+                               const char *database, const char *trigger) {
+    (void)opaque; (void)column; (void)database; (void)trigger;
+    return action == SQLITE_UPDATE && table && !strcmp(table, "recordings") ? SQLITE_DENY : SQLITE_OK;
+}
+
+/* A scheduled pass can fail for another reason than the one before it. Whatever
+ * the reason, the next one must look again without a restart. */
+static void test_every_failed_pass_is_followed_by_another(void) {
+    enum { QUERY, TARGET, STAT, FINALIZE, FAILURES };
+    for (int failure = 0; failure < FAILURES; failure++) {
+        char where[32], path[PATH_MAX], newer[PATH_MAX];
+        snprintf(where, sizeof(where), "failure %d", failure);
+        exec_sql("DELETE FROM recordings;");
+        next_path(path, sizeof(path), g_present_dir);
+        next_path(newer, sizeof(newer), g_present_dir);
+        g_fragmented = true;
+        write_mp4(path, false, false);
+        add_row(path, false, false, g_target_uuid);
+        char *sql = sqlite3_mprintf(
+            "UPDATE recordings SET object_key=%Q;"
+            "UPDATE storage_targets SET mount_guard_path=%Q WHERE uuid=%Q;",
+            strrchr(path, '/') + 1, g_absent_dir, g_target_uuid);
+        exec_sql(sql);
+        sqlite3_free(sql);
+        uint64_t boundary = startup_boundary();
+        create_file(newer, "a camera is still writing this");
+        add_row(newer, false, false, NULL);
+
+        // At startup the file cannot be read
+        pread_fault_set(PREAD_EIO, 0, 0);
+        TEST_ASSERT_TRUE(storage_recover_startup_recordings(boundary, true));
+        TEST_ASSERT_GREATER_THAN_INT(0, pread_fault.fired);
+        pread_fault_set(PREAD_OK, 0, 0);
+
+        // Then the file is fine and something else is not, twice
+        for (int pass = 0; pass < 2; pass++) {
+            if (failure == QUERY) sqlite3_set_authorizer(get_db_handle(), deny_page_query, NULL);
+            if (failure == FINALIZE) sqlite3_set_authorizer(get_db_handle(), deny_catalog_update, NULL);
+            if (failure == TARGET) exec_sql("UPDATE storage_targets SET mount_required=1;");
+            if (failure == STAT) g_failed_stat_path = path;
+            bool pending = storage_recover_startup_recordings(boundary, false);
+            sqlite3_set_authorizer(get_db_handle(), NULL, NULL);
+            exec_sql("UPDATE storage_targets SET mount_required=0;");
+            g_failed_stat_path = NULL;
+            TEST_ASSERT_TRUE_MESSAGE(pending, where);
+            TEST_ASSERT_EQUAL_INT_MESSAGE(2, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0;"), where);
+        }
+
+        TEST_ASSERT_FALSE_MESSAGE(storage_recover_startup_recordings(boundary, false), where);
+        sql = sqlite3_mprintf("SELECT COUNT(*) FROM recordings WHERE is_complete=1 AND playback_issue='' AND id<=%lld;",
+                              (long long)boundary);
+        TEST_ASSERT_EQUAL_INT_MESSAGE(1, query_count(sql), where);
+        sqlite3_free(sql);
+        // The newer recording is none of its business
+        TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0 AND size_bytes=0;"));
+        struct stat st;
+        TEST_ASSERT_EQUAL_INT(0, stat(newer, &st));
+        TEST_ASSERT_EQUAL_INT(30, st.st_size);
+
+        // Done is done: later passes do not even open the file
+        pread_fault_set(PREAD_EIO, 0, 0);
+        exec_sql("UPDATE recordings SET is_complete=0;");
+        TEST_ASSERT_FALSE(storage_recover_startup_recordings(boundary, false));
+        TEST_ASSERT_EQUAL_INT(0, pread_fault.fired);
+        pread_fault_set(PREAD_OK, 0, 0);
+        unlink(path);
+        unlink(newer);
+    }
+}
+
+// An interrupted recording with half a header at its end. Returns the whole part.
+static int64_t add_torn_recording(char *path, size_t size) {
+    next_path(path, size, g_present_dir);
+    g_fragmented = true;
+    write_mp4(path, false, false);
+    struct stat st;
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &st));
+    int fd = open(path, O_WRONLY | O_APPEND);
+    TEST_ASSERT_EQUAL_INT(12, (int)write(fd, "\0\1\0\0moofhalf", 12));
+    close(fd);
+    add_row(path, false, false, NULL);
+    return st.st_size;
+}
+
+static int64_t size_of(const char *path) {
+    struct stat st;
+    TEST_ASSERT_EQUAL_INT(0, stat(path, &st));
+    return st.st_size;
+}
+
+static void test_inconsistent_readback_keeps_recovery_pending(void) {
+    char path[PATH_MAX];
+    int64_t whole = add_torn_recording(path, sizeof(path));
+    uint64_t boundary = startup_boundary();
+    pread_fault_set(PREAD_ZERO_FILL, 0, 8);
+    pread_fault.skip = 1; // Only the verification scan sees an invalid header.
+    TEST_ASSERT_TRUE(storage_recover_startup_recordings(boundary, true));
+    TEST_ASSERT_EQUAL_INT(1, pread_fault.fired);
+    TEST_ASSERT_EQUAL_INT64(whole, size_of(path));
+    TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0 AND end_time=0;"));
+
+    pread_fault_set(PREAD_OK, 0, 0);
+    TEST_ASSERT_FALSE(storage_recover_startup_recordings(boundary, false));
+    TEST_ASSERT_EQUAL_INT64(whole, size_of(path));
+    TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=1 AND end_time-start_time=1;"));
+    unlink(path);
+}
+
+static void test_unsaved_recovery_stays_pending_and_leaves_a_warning(void) {
+    char path[PATH_MAX];
+    int64_t whole = add_torn_recording(path, sizeof(path));
+    uint64_t boundary = startup_boundary();
+    file_fault_set(path);
+    file_fault.sync_error = EIO;
+    // The second pass is a scheduled one, the third follows a restart
+    for (int pass = 1; pass <= 3; pass++) {
+        TEST_ASSERT_TRUE(storage_recover_startup_recordings(boundary, pass != 2));
+        TEST_ASSERT_EQUAL_INT(pass, file_fault.syncs);
+        TEST_ASSERT_EQUAL_INT64(whole, size_of(path));
+        TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0 AND end_time=0 "
+                                             "AND playback_issue='sync_failed';"));
+    }
+    file_fault.sync_error = 0;
+    // The disk works again, yet nobody can tell what it lost meanwhile. That
+    // stays true at every later start.
+    for (int pass = 0; pass < 2; pass++) {
+        TEST_ASSERT_FALSE(storage_recover_startup_recordings(boundary, pass > 0));
+        TEST_ASSERT_EQUAL_INT64(whole, size_of(path));
+        TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=1 "
+                                             "AND end_time-start_time=1 AND playback_issue='sync_failed';"));
+    }
+    recording_metadata_t recording;
+    TEST_ASSERT_EQUAL_INT(0, get_recording_metadata_by_id(boundary, &recording));
+    TEST_ASSERT_FALSE(recording_playback_unavailable(&recording));
+    file_fault_set(NULL);
+    unlink(path);
+}
+
+static void test_file_replaced_during_recovery_is_looked_at_again(void) {
+    char path[PATH_MAX], other[PATH_MAX];
+    int64_t whole = add_torn_recording(path, sizeof(path));
+    next_path(other, sizeof(other), g_present_dir);
+    write_mp4(other, false, false);
+    int fd = open(other, O_WRONLY | O_APPEND);
+    TEST_ASSERT_EQUAL_INT(12, (int)write(fd, "somebody els", 12));
+    close(fd);
+    uint64_t boundary = startup_boundary();
+    file_fault_set(path);
+    file_fault.event = ON_WRITABLE_OPEN;
+    file_fault.replacement = other;
+    TEST_ASSERT_TRUE(storage_recover_startup_recordings(boundary, true));
+    TEST_ASSERT_EQUAL_INT64(whole + 12, size_of(path));
+    TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=0 AND playback_issue='';"));
+    file_fault_set(NULL);
+    // The next pass judges the file that is there now, and cannot explain its end
+    TEST_ASSERT_FALSE(storage_recover_startup_recordings(boundary, false));
+    TEST_ASSERT_EQUAL_INT64(whole + 12, size_of(path));
+    TEST_ASSERT_EQUAL_INT(1, query_count("SELECT COUNT(*) FROM recordings WHERE is_complete=1;"));
+    unlink(path);
+}
+
 static void test_startup_recovers_recent_playable_and_protected_damaged_rows(void) {
     char playable[PATH_MAX], damaged[PATH_MAX];
     next_path(playable, sizeof(playable), g_present_dir);
@@ -752,6 +961,11 @@ int main(void) {
     RUN_TEST(test_inconsistent_target_identity_cannot_delete_other_footage);
     RUN_TEST(test_empty_file_on_unmounted_target_is_retained);
     RUN_TEST(test_interrupted_fragmented_file_keeps_its_whole_fragments);
+    RUN_TEST(test_failed_read_keeps_the_footage_and_retries_later);
+    RUN_TEST(test_every_failed_pass_is_followed_by_another);
+    RUN_TEST(test_inconsistent_readback_keeps_recovery_pending);
+    RUN_TEST(test_unsaved_recovery_stays_pending_and_leaves_a_warning);
+    RUN_TEST(test_file_replaced_during_recovery_is_looked_at_again);
     RUN_TEST(test_open_recording_is_never_touched_however_old_it_looks);
     RUN_TEST(test_startup_recovers_recent_playable_and_protected_damaged_rows);
     RUN_TEST(test_startup_never_touches_post_boundary_writers_even_with_old_timestamps);

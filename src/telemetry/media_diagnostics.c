@@ -127,9 +127,13 @@ char *media_diagnostics_render(void) {
         fprintf(out, "lightnvr_media_memory_bytes{pool=\"%s\"} %zu\n"
                      "lightnvr_media_memory_peak_bytes{pool=\"%s\"} %zu\n"
                      "lightnvr_media_memory_limit_bytes{pool=\"%s\"} %zu\n"
-                     "lightnvr_media_memory_packets{pool=\"%s\"} %zu\n",
+                     "lightnvr_media_memory_packets{pool=\"%s\"} %zu\n"
+                     "lightnvr_media_memory_queues{pool=\"%s\"} %zu\n"
+                     "lightnvr_media_memory_excess_bytes{pool=\"%s\"} %zu\n"
+                     "lightnvr_media_memory_ceiling_bytes{pool=\"%s\"} %zu\n",
                 pools[p], use.bytes, pools[p], use.peak_bytes,
-                pools[p], use.limit_bytes, pools[p], use.packets);
+                pools[p], use.limit_bytes, pools[p], use.packets, pools[p], use.queues,
+                pools[p], use.excess_bytes, pools[p], use.ceiling_bytes);
     }
     if (fclose(out)) {
         free(text);

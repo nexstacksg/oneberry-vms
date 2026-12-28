@@ -443,6 +443,26 @@ int update_recording_metadata(uint64_t id, time_t end_time,
     return update_recording_metadata_with_issue(id, end_time, size_bytes, is_complete, NULL);
 }
 
+int set_recording_playback_issue(uint64_t id, const char *playback_issue) {
+    sqlite3 *db = get_db_handle();
+    pthread_mutex_t *db_mutex = get_db_mutex();
+    if (!db || !db_mutex || !playback_issue) return -1;
+
+    pthread_mutex_lock(db_mutex);
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "UPDATE recordings SET playback_issue = ?1 WHERE id = ?2;", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, playback_issue, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)id);
+        rc = sqlite3_step(stmt);
+    }
+    if (rc != SQLITE_DONE) log_error("Failed to record a playback issue: %s", sqlite3_errmsg(db));
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_DONE) bump_recordings_generation();
+    pthread_mutex_unlock(db_mutex);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
 int finalize_recording_reconciliation(uint64_t id, time_t end_time,
                                       uint64_t size_bytes, const char *playback_issue) {
     if (!playback_issue) return -1;
@@ -2961,7 +2981,7 @@ static int incomplete_recordings_page(recording_metadata_t *recordings,
     const char *sql =
         "SELECT id, stream_name, file_path, start_time, end_time, "
         "size_bytes, width, height, fps, codec, is_complete, trigger_type, "
-        "storage_target_uuid, object_key "
+        "storage_target_uuid, object_key, playback_issue "
         "FROM recordings "
         "WHERE (is_complete = 0 OR playback_issue != '') AND deletion_pending = 0 "
         "AND (?1 = 0 OR start_time < ?2) AND id > ?3 AND id <= ?4 "
@@ -3024,6 +3044,10 @@ static int incomplete_recordings_page(recording_metadata_t *recordings,
         const char *object_key = (const char *)sqlite3_column_text(stmt, 13);
         safe_strcpy(recordings[count].object_key, object_key ? object_key : "",
                     sizeof(recordings[count].object_key), 0);
+
+        const char *issue = (const char *)sqlite3_column_text(stmt, 14);
+        safe_strcpy(recordings[count].playback_issue, issue ? issue : "",
+                    sizeof(recordings[count].playback_issue), 0);
 
         count++;
     }

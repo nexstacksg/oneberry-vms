@@ -4,7 +4,9 @@
 #include "video/recording_input.h"
 #include "video/profile_subscription.h"
 #include "video/media_memory.h"
+#include "../../src/video/profile_internal.h"
 #include <libavformat/avformat.h>
+#include <libavutil/common.h>
 #include <libavutil/time.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -30,6 +32,7 @@ void tearDown(void) {
     TEST_ASSERT_FALSE(wrong_url);
     TEST_ASSERT_EQUAL_size_t(0, media_memory_usage(MEDIA_MEMORY_RECORDER).bytes);
     TEST_ASSERT_EQUAL_size_t(0, media_memory_usage(MEDIA_MEMORY_RECORDER).packets);
+    TEST_ASSERT_EQUAL_size_t(0, media_memory_usage(MEDIA_MEMORY_RECORDER).queues);
 }
 
 int __wrap_avformat_open_input(AVFormatContext **input, const char *url,
@@ -487,6 +490,76 @@ static void test_shared_queue_ceiling(void) {
     media_memory_set_limit(MEDIA_MEMORY_RECORDER, 0);
 }
 
+static void publish(profile_reader_t *reader, int size) {
+    AVPacket *packet = av_packet_alloc();
+    TEST_ASSERT_EQUAL_INT(0, av_new_packet(packet, size));
+    profile_publish(reader, packet, false);
+    av_packet_free(&packet);
+}
+
+/* One recorder stops reading and fills the shared budget. The others may still
+ * hold up to 1 MiB each, so the pool goes over its limit by a known amount. */
+static void test_stalled_queue_leaves_the_others_their_allowance(void) {
+    const size_t mib = 1024 * 1024;
+    enum { OTHERS = 3 };
+    media_memory_set_limit(MEDIA_MEMORY_RECORDER, 4 * mib);
+    profile_reader_t stalled = {0}, others[OTHERS] = {0};
+    TEST_ASSERT_NOT_NULL(profile_attach(&stalled, false, 16 * mib, 60000));
+    for (int i = 0; i < OTHERS; i++) TEST_ASSERT_NOT_NULL(profile_attach(&others[i], false, 16 * mib, 60000));
+    media_memory_usage_t use = media_memory_usage(MEDIA_MEMORY_RECORDER);
+    TEST_ASSERT_EQUAL_size_t(OTHERS + 1, use.queues);
+    TEST_ASSERT_EQUAL_size_t(0, use.excess_bytes);
+    TEST_ASSERT_EQUAL_size_t((4 + OTHERS + 1) * mib, use.ceiling_bytes);
+
+    const int piece = 100 * 1024;
+    while (media_memory_usage(MEDIA_MEMORY_RECORDER).bytes + 2 * (size_t)piece < 4 * mib) publish(&stalled, piece);
+    size_t before = media_memory_usage(MEDIA_MEMORY_RECORDER).bytes;
+    for (int i = 0; i < OTHERS; i++) {
+        for (int k = 0; k < 10; k++) publish(&others[i], piece);
+        TEST_ASSERT_TRUE_MESSAGE(profile_continuous(others[i].subs, 0), "an allowed packet was dropped");
+    }
+    use = media_memory_usage(MEDIA_MEMORY_RECORDER);
+    TEST_ASSERT_GREATER_OR_EQUAL_size_t(before + OTHERS * 10 * (size_t)piece, use.bytes);
+    TEST_ASSERT_EQUAL_size_t(use.bytes - 4 * mib, use.excess_bytes);
+    TEST_ASSERT_GREATER_THAN_size_t(0, use.excess_bytes);
+    TEST_ASSERT_LESS_OR_EQUAL_size_t(use.ceiling_bytes, use.bytes);
+
+    // Tiny packets cost more than their media and count in full.
+    profile_reader_t tiny = {0};
+    profile_subscription_t *sub = profile_attach(&tiny, false, 16 * mib, 60000);
+    TEST_ASSERT_NOT_NULL(sub);
+    before = media_memory_usage(MEDIA_MEMORY_RECORDER).bytes;
+    size_t most = 0;
+    for (int i = 0; i < 10000 && profile_continuous(sub, 0); i++) {
+        publish(&tiny, 64);
+        most = FFMAX(most, media_memory_usage(MEDIA_MEMORY_RECORDER).bytes - before);
+    }
+    TEST_ASSERT_FALSE(profile_continuous(sub, 0));
+    TEST_ASSERT_LESS_OR_EQUAL_size_t(mib, most);
+    profile_detach(&tiny, NULL);
+    profile_subscription_free(sub);
+
+    // More than the allowance is refused. That queue loses its video, no other does.
+    publish(&others[0], piece);
+    TEST_ASSERT_FALSE(profile_continuous(others[0].subs, 0));
+    for (int i = 1; i < OTHERS; i++) TEST_ASSERT_TRUE(profile_continuous(others[i].subs, 0));
+    TEST_ASSERT_TRUE(profile_continuous(stalled.subs, 0));
+    publish(&stalled, piece);
+    TEST_ASSERT_FALSE(profile_continuous(stalled.subs, 0));
+
+    profile_subscription_t *subs[] = {stalled.subs, others[0].subs, others[1].subs, others[2].subs};
+    profile_detach(&stalled, NULL);
+    for (int i = 0; i < OTHERS; i++) profile_detach(&others[i], NULL);
+    for (int i = 0; i < OTHERS + 1; i++) profile_subscription_free(subs[i]);
+    use = media_memory_usage(MEDIA_MEMORY_RECORDER);
+    TEST_ASSERT_EQUAL_size_t(0, use.bytes);
+    TEST_ASSERT_EQUAL_size_t(0, use.packets);
+    TEST_ASSERT_EQUAL_size_t(0, use.queues);
+    TEST_ASSERT_EQUAL_size_t(0, use.excess_bytes);
+    TEST_ASSERT_GREATER_THAN_size_t(4 * mib, use.peak_bytes);
+    media_memory_set_limit(MEDIA_MEMORY_RECORDER, 0);
+}
+
 static atomic_bool churning;
 static void *churn_subscriptions(void *arg) {
     (void)arg;
@@ -532,6 +605,7 @@ int main(void) {
     RUN_TEST(test_late_picture_does_not_extend_the_timeout);
     RUN_TEST(test_shutdown);
     RUN_TEST(test_shared_queue_ceiling);
+    RUN_TEST(test_stalled_queue_leaves_the_others_their_allowance);
     RUN_TEST(test_churn_with_privacy_changes);
     return UNITY_END();
 }

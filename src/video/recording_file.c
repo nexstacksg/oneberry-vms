@@ -117,6 +117,15 @@ int recording_file_open_stream(AVIOContext **context, const char *path,
     return 0;
 }
 
+int recording_file_sync(AVIOContext *io) {
+    avio_flush(io);
+    if (io->error < 0) return io->error;
+    recording_file_t *file = io->opaque;
+    int result;
+    do result = fdatasync(file->fd); while (result && errno == EINTR);
+    return result ? AVERROR(errno) : 0;
+}
+
 int recording_file_close(AVIOContext **context) {
     if (!context || !*context) return 0;
     AVIOContext *io = *context;

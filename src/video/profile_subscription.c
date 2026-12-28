@@ -23,6 +23,7 @@ struct profile_subscription {
     uint64_t generation, gap_generation, overflow_generation;
     profile_description_t *pending;
     size_t bytes, max_bytes;
+    size_t charged; // In the shared budget: bytes plus what keeps them queued
     int64_t max_age_us;
     packet_node_t *head, *tail;
 };
@@ -77,7 +78,7 @@ static void flush(profile_subscription_t *sub) {
         free(node);
     }
     sub->tail = NULL;
-    sub->bytes = 0;
+    sub->bytes = sub->charged = 0;
 }
 
 static void set_description(profile_subscription_t *sub, const profile_description_t *desc) {
@@ -130,6 +131,7 @@ profile_subscription_t *profile_attach(profile_reader_t *reader, bool audio,
     sub->audio = audio;
     sub->max_bytes = max_bytes;
     sub->max_age_us = (int64_t)max_ms * 1000;
+    media_memory_add_queue(MEDIA_MEMORY_RECORDER);
     if (reader->description) set_description(sub, reader->description);
     sub->next = reader->subs;
     reader->subs = sub;
@@ -164,6 +166,7 @@ void profile_detach(profile_reader_t *reader, profile_subscription_t *target) {
 }
 
 void profile_subscription_free(profile_subscription_t *sub) {
+    media_memory_remove_queue(MEDIA_MEMORY_RECORDER);
     pthread_cond_destroy(&sub->ready);
     pthread_mutex_destroy(&sub->mutex);
     free(sub);
@@ -193,7 +196,7 @@ void profile_publish(profile_reader_t *reader, const AVPacket *packet, bool audi
                 overflow(sub);
             }
             bool charged = (size_t)packet->size <= sub->max_bytes &&
-                media_memory_charge_fair(MEDIA_MEMORY_RECORDER, node_charge(packet), sub->bytes);
+                media_memory_charge_fair(MEDIA_MEMORY_RECORDER, node_charge(packet), sub->charged);
             packet_node_t *node = charged ? calloc(1, sizeof(*node)) : NULL;
             if (node) node->packet = av_packet_clone(packet);
             if (node && node->packet) {
@@ -202,6 +205,7 @@ void profile_publish(profile_reader_t *reader, const AVPacket *packet, bool audi
                 else sub->head = node;
                 sub->tail = node;
                 sub->bytes += packet->size;
+                sub->charged += node_charge(packet);
             } else {
                 if (charged) media_memory_release(MEDIA_MEMORY_RECORDER, node_charge(packet));
                 free(node);
@@ -256,6 +260,7 @@ static profile_event_t next_event(profile_subscription_t *sub, const struct time
         event.queued_us = av_gettime_relative() - node->queued_us;
         event.queued_bytes = sub->bytes;
         sub->bytes -= event.packet->size;
+        sub->charged -= node_charge(event.packet);
         media_memory_release(MEDIA_MEMORY_RECORDER, node_charge(event.packet));
         free(node);
     }
