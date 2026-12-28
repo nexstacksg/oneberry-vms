@@ -483,8 +483,8 @@ def main():
     parser.add_argument('--check', type=int, default=1000, help='read the footage of at most this many cameras')
     parser.add_argument('--start-at', type=float, help='add the cameras this many seconds past a minute')
     parser.add_argument('--stop-at', type=float, help='stop this many seconds past a minute')
-    parser.add_argument('--format', choices=list(FORMATS), default='faststart',
-                        help='MP4 format to record. Files in any other format fail the run')
+    parser.add_argument('--format', choices=list(FORMATS), default='hybrid',
+                        help='MP4 format to record (default: hybrid). Files in any other format fail the run')
     parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
                         help='change a setting of the test configuration')
     parser.add_argument('--out', required=True)

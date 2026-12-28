@@ -588,7 +588,7 @@ void load_default_config(config_t *config) {
     config->retention_days = 30;
     config->auto_delete_oldest = true;
     config->mp4_faststart = true; // mp4_faststart_mutex is already held.
-    config->mp4_fragmented = false;
+    config->mp4_fragmented = true;
 
     config->storage_min_free_pct = 6;
     config->storage_pressure_warning_pct = 8.0;

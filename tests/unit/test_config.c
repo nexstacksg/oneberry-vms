@@ -648,13 +648,14 @@ void test_daemon_status_validates_opened_pid_file(void) {
     pid_validation_cleanup_active = false;
 }
 
-void test_default_config_mp4_faststart_on(void) {
+void test_default_config_mp4_formats(void) {
     load_default_config(&cfg);
+    TEST_ASSERT_TRUE(config_get_mp4_fragmented(&cfg));
     TEST_ASSERT_TRUE(config_get_mp4_faststart(&cfg));
 }
 
 /* Settings saved through the web UI must survive a config reload. */
-void test_save_config_round_trips_web_cache_and_mp4_faststart(void) {
+void test_save_config_round_trips_web_cache_and_mp4_settings(void) {
     char temp_dir[] = "/tmp/lightnvr_faststart_XXXXXX";
     char *dir = mkdtemp(temp_dir);
     TEST_ASSERT_NOT_NULL(dir);
@@ -675,6 +676,7 @@ void test_save_config_round_trips_web_cache_and_mp4_faststart(void) {
     snprintf(cfg.web_root, sizeof(cfg.web_root), "%s/web", dir);
     TEST_ASSERT_EQUAL_INT(0, ensure_dir(cfg.web_root));
     config_set_mp4_faststart(&cfg, false);
+    config_set_mp4_fragmented(&cfg, false);
     cfg.web_compression_enabled = false;
     cfg.web_use_minified_assets = false;
     cfg.web_cache_max_age_html = 11;
@@ -695,6 +697,7 @@ void test_save_config_round_trips_web_cache_and_mp4_faststart(void) {
     TEST_ASSERT_EQUAL_INT(0, reloaded_cfg.retention_days);
     TEST_ASSERT_EQUAL_UINT64(UINT64_MAX, reloaded_cfg.max_storage_size);
     TEST_ASSERT_FALSE(config_get_mp4_faststart(&reloaded_cfg));
+    TEST_ASSERT_FALSE(config_get_mp4_fragmented(&reloaded_cfg));
     TEST_ASSERT_FALSE(reloaded_cfg.web_compression_enabled);
     TEST_ASSERT_FALSE(reloaded_cfg.web_use_minified_assets);
     TEST_ASSERT_EQUAL_INT(11, reloaded_cfg.web_cache_max_age_html);
@@ -2531,7 +2534,7 @@ int main(void) {
     RUN_TEST(test_default_data_paths_stay_inside_persistent_volume);
     RUN_TEST(test_default_config_log_level);
     RUN_TEST(test_default_config_retention_days);
-    RUN_TEST(test_default_config_mp4_faststart_on);
+    RUN_TEST(test_default_config_mp4_formats);
     RUN_TEST(test_config_copy_owns_streams_after_source_reload);
     RUN_TEST(test_config_reset_stream_slots_clears_stale_rows);
     RUN_TEST(test_save_stream_configs_preserves_identities_after_batch_reload);
@@ -2601,7 +2604,7 @@ int main(void) {
     RUN_TEST(test_go2rtc_ini_rejects_invalid_ports);
     RUN_TEST(test_go2rtc_ini_rejects_oversized_turn_credentials);
     /* Uses the process-wide custom config path; run last to avoid affecting later tests. */
-    RUN_TEST(test_save_config_round_trips_web_cache_and_mp4_faststart);
+    RUN_TEST(test_save_config_round_trips_web_cache_and_mp4_settings);
     RUN_TEST(test_streaming_config_snapshots_are_thread_local);
     RUN_TEST(test_save_config_allows_only_tracked_non_ini_path);
 

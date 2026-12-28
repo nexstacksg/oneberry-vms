@@ -247,7 +247,7 @@ typedef struct {
     bool mp4_faststart;
     // Write recordings as sealed fragments that survive a crash and can be
     // indexed while they grow. Closing turns the file into an ordinary MP4
-    // without the faststart rewrite. Default false. Access through
+    // without the faststart rewrite. Default true. Access through
     // config_get/set_mp4_fragmented().
     bool mp4_fragmented;
 

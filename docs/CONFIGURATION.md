@@ -244,7 +244,7 @@ mp4_retention_days = 30
   camera was permanently deleted; per-camera overrides still apply, and
   protected recordings are never expired by age.
 - `mp4_faststart`: Whether to rewrite each finished MP4 segment with its index (moov) at the front (default `true`). The rewrite re-reads and re-writes the whole segment, which roughly triples I/O on network storage (NFS/SMB) or a slow HDD; players that use HTTP range requests play either layout, so set `false` when recording to a NAS.
-- `mp4_fragmented`: Experimental. Write each segment as short, complete fragments (default `false`), so a crash or power cut loses at most the last few seconds rather than the whole open file. Closing the segment turns it into an ordinary MP4 with its index at the end, and `mp4_faststart` is ignored. Needs FFmpeg 7.1 or later; older versions keep the normal format and log a warning.
+- `mp4_fragmented` (default `true`): Write short fragments so Live View can play completed portions while recording continues. After a crash, intact fragments on disk can be recovered. Closing normally produces an ordinary MP4 with the index at the end and skips `mp4_faststart`. Requires FFmpeg 7.1 or later with `hybrid_fragmented` support. Without it, the recorder logs a warning and uses conventional MP4. Set `false` to choose conventional MP4 explicitly. Existing settings take precedence over the default.
 - `record_mp4_directly`: Enable direct MP4 recording (instead of HLS-to-MP4 conversion)
 - `mp4_path`: Directory for direct MP4 recordings
 - `mp4_directory_format`: Recording folder layout: `flat`, `year_month` (`YYYY/MM`), or `year_month_day` (`YYYY/MM/DD`, default)
