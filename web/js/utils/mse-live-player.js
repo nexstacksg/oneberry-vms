@@ -34,6 +34,9 @@ const KEEP_BUFFER_SECONDS = 5;
 // No video within this time counts as failure (e.g. codec not decodable)
 const FIRST_FRAME_TIMEOUT_MS = 10000;
 
+// The connection opened but the camera sent nothing: not the browser's fault
+export const MSE_NO_DATA = 'The camera sent no video';
+
 function mediaSourceClass() {
   if (typeof window === 'undefined') return null;
   return window.ManagedMediaSource || window.MediaSource || null;
@@ -86,6 +89,7 @@ export function startMseLive({ video, wsUrl, onPlaying, onError }) {
   let objectUrl = null;
   let firstFrameTimer = null;
   let reportedPlaying = false;
+  let hasData = false;
 
   const fail = (message) => {
     if (stopped) return;
@@ -130,7 +134,7 @@ export function startMseLive({ video, wsUrl, onPlaying, onError }) {
   objectUrl = URL.createObjectURL(ms);
   video.src = objectUrl;
   video.addEventListener('playing', handlePlaying);
-  firstFrameTimer = setTimeout(() => fail('No video received over MSE'), FIRST_FRAME_TIMEOUT_MS);
+  firstFrameTimer = setTimeout(() => fail(hasData ? 'No video received over MSE' : MSE_NO_DATA), FIRST_FRAME_TIMEOUT_MS);
 
   let sourceBuffer = null;
   const pending = [];
@@ -203,6 +207,7 @@ export function startMseLive({ video, wsUrl, onPlaying, onError }) {
       }
       return;
     }
+    hasData = true;
     pending.push(new Uint8Array(event.data));
     appendNext();
   };

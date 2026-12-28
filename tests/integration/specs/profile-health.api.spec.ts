@@ -16,7 +16,11 @@ test('reader history follows the authorized inventory @api', async ({ request })
   expect(status.ok()).toBeTruthy();
   const rows = await status.json();
   const row = rows.find((s: { camera_uuid: string }) => s.camera_uuid === camera.camera_uuid);
-  expect(Object.keys(row).sort()).toEqual(['camera_uuid', 'profiles', 'status']);
+  // What the status signals of the live view and the camera list are made of
+  for (const key of ['camera_uuid', 'profiles', 'status', 'server_time', 'recording_armed']) expect(row).toHaveProperty(key);
+  // Nothing about the camera itself
+  for (const key of ['url', 'name', 'secondary_url', 'onvif_username']) expect(row).not.toHaveProperty(key);
+  expect(row.profiles.main).toHaveProperty('last_frame_at');
   expect(row.profiles.main.source).toBe('reader');
   expect(row.profiles.main.sparkline_fps).toBeUndefined();
   const anonymous = await request.get('/api/health?sparklines=true&history_only=true');

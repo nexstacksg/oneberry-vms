@@ -20,6 +20,21 @@ export function parseAspectRatio(value) {
 }
 
 /**
+ * Shape of a camera's picture, taken from its main stream. A smaller picture is
+ * the low stream, which is often squeezed into another shape (704x576); if that
+ * counted, the wall would change with the quality it plays.
+ * @param {{width?: number, height?: number}} [stream]  main stream size known to the server
+ * @param {{width: number, height: number}} [largest]   largest picture seen here
+ * @returns {number|null} width / height, null while unknown
+ */
+export function cameraPictureAspect(stream, largest) {
+  const known = stream?.width > 0 && stream?.height > 0 ? stream : null;
+  const seen = largest?.width > 0 && largest?.height > 0 ? largest : null;
+  const best = seen && (!known || seen.width * seen.height >= known.width * known.height) ? seen : known;
+  return best ? best.width / best.height : null;
+}
+
+/**
  * Style for a <video> whose picture must be shown with a forced shape: the
  * largest box of that shape that fits its parent, centred, with the picture
  * stretched to it. The parent must be a size container (container-type: size).

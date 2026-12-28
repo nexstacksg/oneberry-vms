@@ -8,6 +8,7 @@ import { useQuery } from '../../../../query-client.js';
 import { useI18n } from '../../../../i18n.js';
 import { formatExpectedFps } from '../ProfileMetadata.jsx';
 import { formatBytes } from '../../system/SystemUtils.js';
+import { LiveHere } from '../list/StreamSignals.jsx';
 import { Sparkline } from './Sparkline.jsx';
 import { useOnScreen } from './useOnScreen.js';
 
@@ -141,6 +142,8 @@ const StreamCard = memo(function StreamCard({ stream, expanded, onToggle }) {
                     stream.recorder_session_active || stream.recording_expected ? t('streamHealth.awaitingSegment') : t('streamHealth.inactive')}
                 {stream.recording_gaps > 0 && <span class="text-destructive"> · {t('streamHealth.recordingGaps')} {stream.recording_gaps}</span>}
             </div>
+
+            <div class="mt-1 text-xs text-muted-foreground">{t('health.liveHere')} · <LiveHere stream={stream} /></div>
 
             {/* Expanded detail */}
             {expanded && (

@@ -6,7 +6,7 @@ import {
   planResize,
   pushedSide,
 } from '../js/utils/scene-drag.js';
-import { sceneArea } from '../js/utils/scene-layout.js';
+import { sceneArea, spanForAspect } from '../js/utils/scene-layout.js';
 
 const tile = (id, x, y, w = 1, h = 1) => ({ instanceId: id, x, y, w, h });
 const places = (tiles) => Object.fromEntries(tiles.map((t) => [t.instanceId, [t.x, t.y, t.w].join()]));
@@ -41,6 +41,11 @@ describe('planMove', () => {
 
 describe('planResize', () => {
   const base = { w: 1, h: 1 };
+  it('a camera added as 3x2 shrinks to one cell', () => {
+    const tiles = [tile('a', 0, 0), tile('b', 1, 0, 3, 2)];
+    const after = planResize(tiles, 'b', spanForAspect(16 / 9, 704 / 576), 'se', 1, sceneArea(tiles), {});
+    expect(after.find(({ instanceId }) => instanceId === 'b')).toMatchObject({ w: 1, h: 1 });
+  });
   const resize = (tiles, id, edges, steps, span = base) => planResize(tiles, id, span, edges, steps, sceneArea(tiles), {});
 
   it('grows inward and pushes the others aside', () => {

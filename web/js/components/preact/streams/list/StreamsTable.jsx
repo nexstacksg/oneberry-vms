@@ -4,6 +4,7 @@ import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
 import { RecordingState } from '../../recording/RecordingState.jsx';
+import { CameraReason, LastRecording, LiveHere } from './StreamSignals.jsx';
 import { useI18n } from '../../../../i18n.js';
 
 export function StreamsTable({
@@ -46,7 +47,9 @@ export function StreamsTable({
               { key: 'resolution', label: t('streams.resolution') },
               { key: 'fps',        label: t('streams.fps') },
               { key: 'recording',  label: t('streams.recording') },
-            ].map(({ key, label }) => (
+              { label: t('health.lastRecording') },
+              { label: t('health.liveHere'), hint: t('health.liveHereHint') },
+            ].map(({ key, label, hint }) => (key ? (
               <th
                 key={key}
                 className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider cursor-pointer select-none hover:text-foreground"
@@ -60,14 +63,16 @@ export function StreamsTable({
                   </span>
                 </span>
               </th>
-            ))}
+            ) : (
+              <th key={label} className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider" title={hint}>{label}</th>
+            )))}
             <th className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider">{t('common.actions')}</th>
           </tr>
         </thead>
         <tbody className="bg-card divide-y divide-border">
           {isSearchingStreams && visibleStreams.length === 0 && (
             <tr>
-              <td colSpan={selectionMode ? 9 : 8} className="text-sm text-muted-foreground" style={{ padding: '2.5rem 1.5rem', textAlign: 'center' }} data-testid="streams-search-empty">
+              <td colSpan={selectionMode ? 11 : 10} className="text-sm text-muted-foreground" style={{ padding: '2.5rem 1.5rem', textAlign: 'center' }} data-testid="streams-search-empty">
                 No cameras match "{streamSearch.trim()}".{' '}
                 <button type="button" className="font-medium text-primary hover:underline" onClick={() => setStreamSearch('')}>Clear search</button>
               </td>
@@ -143,6 +148,7 @@ const StreamRow = memo(function StreamRow({
           >
             {statusLabel}
           </span>
+          <CameraReason stream={stream} />
         </td>
         {/* While selecting, the URL and actions are inert: a click there selects the row */}
         <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
@@ -163,6 +169,8 @@ const StreamRow = memo(function StreamRow({
           //   : ''}
           }
         </td>
+        <td className="px-6 py-4 whitespace-nowrap"><LastRecording stream={stream} /></td>
+        <td className="px-6 py-4 whitespace-nowrap"><LiveHere stream={stream} /></td>
         <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
           <div inert={selectionMode} className={selectionMode ? 'opacity-40' : ''}>
             <StreamActions stream={stream} isEnabling={isEnabling} canModifyStreams={canModifyStreams} canCreateStreams={canCreateStreams} shouldHideCredentials={shouldHideCredentials} {...handlers} />
@@ -172,7 +180,7 @@ const StreamRow = memo(function StreamRow({
       {/* Expandable detail row */}
       {isExpanded && (
         <tr className="bg-muted/30">
-          <td colSpan={selectionMode ? 9 : 8} className="px-6 py-3">
+          <td colSpan={selectionMode ? 11 : 10} className="px-6 py-3">
             <div className="flex flex-wrap gap-4 text-sm">
               {/* Enabled */}
               <div className="flex items-center gap-1.5">

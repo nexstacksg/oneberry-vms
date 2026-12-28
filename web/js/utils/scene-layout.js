@@ -6,14 +6,20 @@
 
 export const SCENE_MAX_SIDE = 16;
 
+// Up to this much wider or narrower than a cell, a camera still takes one cell
+const ONE_CELL_MISMATCH = 1.5;
+
 /**
  * Whole cells (w x h) whose shape is closest to a camera picture's shape.
+ * Ordinary shapes (16:9, 4:3, 5:4) share one cell size, so a wall stays even;
+ * only portrait and panoramic pictures take more cells.
  * @param {number} cameraAspect picture width / height
  * @param {number} cellAspect   cell width / height
  * @returns {{w:number, h:number}}
  */
 export function spanForAspect(cameraAspect, cellAspect) {
   if (!(cameraAspect > 0) || !(cellAspect > 0)) return { w: 1, h: 1 };
+  if (Math.abs(Math.log(cameraAspect / cellAspect)) < Math.log(ONE_CELL_MISMATCH)) return { w: 1, h: 1 };
   let best = { w: 1, h: 1 };
   let bestScore = Number.POSITIVE_INFINITY;
   for (let w = 1; w <= 3; w++) {

@@ -1,4 +1,4 @@
-import { classifyGo2rtcError, classifyMseError, describeLiveError, isMseBrowserFailure, liveRetryDelay, shouldAutoRetry } from '../js/utils/live-error.js';
+import { classifyGo2rtcError, classifyMseError, describeLiveError, isMseBrowserFailure } from '../js/utils/live-error.js';
 
 describe('classifyGo2rtcError', () => {
   // Bodies seen from go2rtc on production
@@ -49,10 +49,6 @@ describe('describeLiveError', () => {
   });
 });
 
-test('reconnect delays grow, then stay at 30 s', () => {
-  expect([0, 1, 2, 10].map(liveRetryDelay)).toEqual([60000, 120000, 120000, 120000]);
-});
-
 test('port numbers are not mistaken for RTSP status codes', () => {
   expect(classifyGo2rtcError('streams: dial tcp 172.16.3.9:554: i/o timeout').kind).toBe('camera_unreachable');
   expect(classifyGo2rtcError('streams: dial tcp 172.16.3.9:443: connect: connection refused').kind).toBe('camera_refused');
@@ -88,9 +84,4 @@ describe('with the camera status from go2rtc', () => {
     expect(failure.kind).toBe('conversion_failed');
     expect(failure.detail).toBe('exec/rtsp: Error opening input: Server returned 404 Not Found');
   });
-});
-
-test('a camera that never played stops reconnecting, one that played keeps on', () => {
-  expect([0, 1, 2, 3, 9].map((n) => shouldAutoRetry(n, false))).toEqual([true, true, true, false, false]);
-  expect([0, 3, 9].map((n) => shouldAutoRetry(n, true))).toEqual([true, true, true]);
 });

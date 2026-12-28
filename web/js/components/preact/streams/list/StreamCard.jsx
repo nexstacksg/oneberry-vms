@@ -3,6 +3,7 @@ import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
 import { RecordingState } from '../../recording/RecordingState.jsx';
+import { CameraReason, LastRecording, LiveHere } from './StreamSignals.jsx';
 import { useI18n } from '../../../../i18n.js';
 
 // Memoised: the list passes stable handlers, so a card only redraws when its
@@ -87,6 +88,7 @@ export const StreamCard = memo(function StreamCard({
             </span>
             <ProfileMetadata profiles={stream.profiles} />
           </div>
+          <CameraReason stream={stream} />
         </div>
         <button
           type="button"
@@ -118,6 +120,14 @@ export const StreamCard = memo(function StreamCard({
           <div>
             <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('streams.recording')}</div>
             <div className="mt-1 text-sm font-medium"><RecordingState stream={stream} detailed={isExpanded} /></div>
+          </div>
+          <div>
+            <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground">{t('health.lastRecording')}</div>
+            <div className="mt-1 text-sm font-medium"><LastRecording stream={stream} /></div>
+          </div>
+          <div>
+            <div className="text-micro font-medium uppercase tracking-wide text-muted-foreground" title={t('health.liveHereHint')}>{t('health.liveHere')}</div>
+            <div className="mt-1 text-sm font-medium"><LiveHere stream={stream} /></div>
           </div>
           {/* Deferred for this version: detection UI hidden, backend kept */}
           {

@@ -7,19 +7,21 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { DetectionOverlay } from './DetectionOverlay.jsx';
 import { SnapshotButton } from './SnapshotManager.jsx';
-import { LoadingIndicator } from './LoadingIndicator.jsx';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { PTZControls } from './PTZControls.jsx';
-import { getGo2rtcWebSocketUrl } from '../../utils/settings-utils.js';
 import { useI18n } from '../../i18n.js';
 import { useQueryClient } from '../../query-client.js';
 import { createPlayerTelemetry } from '../../utils/player-telemetry.js';
 import { StreamQualitySelector } from './StreamQualitySelector.jsx';
 import { useItemQuality } from './useItemQuality.js';
 import { captureVideoSnapshot, createPrivacyHandlers } from './video-cell-helpers.js';
-import { PrivacyModeOverlays, StreamStatusBadge } from './VideoCellOverlays.jsx';
+import { PrivacyModeOverlays } from './VideoCellOverlays.jsx';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import { LivePreviewPoster } from './LivePreviewPoster.jsx';
+import { LiveProgress } from './LiveProgress.jsx';
+import { LiveVideos } from './LiveVideos.jsx';
+import { TileHealth } from './TileHealth.jsx';
+import { useLivePlayer } from './useLivePlayer.js';
 
 /**
  * MSEVideoCell component
@@ -42,35 +44,25 @@ export function MSEVideoCell({
   onVideoDimensions,
   itemQuality = 'auto',
   onItemQualityChange,
-  isOnlyItem = false
+  isOnlyItem = false,
+  visibleTileCount,
+  isFocused = false,
+  isReleased = false
 }) {
   const forcedVideoStyle = getForcedAspectVideoStyle(forcedAspectRatio);
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
   // Component state
-  const [isLoading, setIsLoading] = useState(true);
   // Item resolution when the layout does not keep it (no onItemQualityChange)
   const [localItemQuality, setLocalItemQuality] = useState('auto');
-  const [error, setError] = useState(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
-
-
-  // Auto-retry tracking (separate from manual retryCount to avoid infinite loops)
-  const autoRetryCountRef = useRef(0);
-  const autoRetryTimeoutRef = useRef(null);
-  const MAX_AUTO_RETRIES = 3; // auto-retry up to 3 times before showing error
-
-  // Track previous stream status so we can detect transitions to 'Running'
-  const prevStatusRef = useRef(stream.status);
-
   // PTZ controls state
   const [showPTZControls, setShowPTZControls] = useState(false);
 
   // Privacy mode state
   const [showPrivacyConfirm, setShowPrivacyConfirm] = useState(false);
   const [privacyActive, setPrivacyActive] = useState(!!stream.privacy_mode);
+  useEffect(() => { setPrivacyActive(!!stream.privacy_mode); }, [stream.privacy_mode]);
   const [isTogglingEnabled, setIsTogglingEnabled] = useState(false);
 
   // Detection overlay visibility state (per-camera toggle, constrained by global toggle)
@@ -78,18 +70,19 @@ export function MSEVideoCell({
   const showDetections = globalShowDetections && localShowDetections;
 
   // Refs
-  const videoRef = useRef(null);
   const cellRef = useRef(null);
   // Which stream to play: the tile's Auto/High/Low setting (Nx Witness style).
-  // A fullscreen tile is tall, so Auto picks high quality there too.
   const {
     hasLowQuality,
     itemQuality: tileItemQuality,
     effectiveQuality,
     selectedStreamSource,
+    qualityPending,
   } = useItemQuality(stream, {
     itemQuality: onItemQualityChange ? itemQuality : localItemQuality,
     isOnlyItem,
+    isFullscreen: isFocused,
+    visibleTileCount,
     sizeRef: cellRef,
   });
   const handleItemQualityChange = (quality) => {
@@ -100,319 +93,20 @@ export function MSEVideoCell({
     }
   };
   const detectionOverlayRef = useRef(null);
-  const wsRef = useRef(null);
-  const mediaSourceRef = useRef(null);
-  const sourceBufferRef = useRef(null);
-  const bufferRef = useRef(null);
-  const bufferLenRef = useRef(0);
-  const reconnectTimeoutRef = useRef(null);
-  const initTimeoutRef = useRef(null);
-  const dataHandlerRef = useRef(null);
 
-  // Constants from go2rtc's video-rtc.js
-  const RECONNECT_TIMEOUT = 15000;
-  const CODECS = [
-    'avc1.640029',      // H.264 high 4.1
-    'avc1.64002A',      // H.264 high 4.2
-    'avc1.640033',      // H.264 high 5.1
-    'hvc1.1.6.L153.B0', // H.265 main 5.1
-    'mp4a.40.2',        // AAC LC
-    'mp4a.40.5',        // AAC HE
-    'flac',             // FLAC
-    'opus',             // OPUS
-  ];
-
-  /**
-   * Get supported codecs string for MSE negotiation
-   * @param {Function} isSupported - MediaSource.isTypeSupported function
-   * @returns {string} Comma-separated list of supported codecs
-   */
-  const getCodecs = (isSupported) => {
-    return CODECS
-      .filter(codec => isSupported(`video/mp4; codecs="${codec}"`))
-      .join(',');
-  };
-
-  /**
-   * Initialize MSE and WebSocket connection
-   * Follows go2rtc's video-rtc.js onmse() pattern closely.
-   */
-  const initMSE = async () => {
-    if (!videoRef.current) {
-      initTimeoutRef.current = setTimeout(initMSE, 50);
-      return;
-    }
-
-    setIsLoading(true);
-    setError(null);
-
-    try {
-      const activeStreamSource = selectedStreamSource || stream.name;
-
-      // Use direct WebSocket URL to go2rtc (bypasses lightNVR's HTTP-only proxy)
-      const go2rtcWsUrl = await getGo2rtcWebSocketUrl();
-      const wsUrl = `${go2rtcWsUrl}/api/ws?src=${encodeURIComponent(activeStreamSource)}`;
-      console.log(`[MSE ${stream.name}] Using go2rtc source ${activeStreamSource}`);
-
-      // Create WebSocket connection
-      const ws = new WebSocket(wsUrl);
-      ws.binaryType = 'arraybuffer';
-      wsRef.current = ws;
-
-      // Create MediaSource — match go2rtc's pattern exactly
-      const MediaSourceClass = window.ManagedMediaSource || window.MediaSource;
-      if (!MediaSourceClass) {
-        throw new Error('MediaSource not supported in this browser');
-      }
-
-      const ms = new MediaSourceClass();
-      mediaSourceRef.current = ms;
-
-      // Helper: send codec negotiation once both WS and MS are ready
-      const sendCodecs = () => {
-        if (ws.readyState === WebSocket.OPEN && ms.readyState === 'open') {
-          ws.send(JSON.stringify({
-            type: 'mse',
-            value: getCodecs(MediaSourceClass.isTypeSupported.bind(MediaSourceClass))
-          }));
-        }
-      };
-
-      // Codec negotiation: go2rtc sends inside sourceopen, but we also
-      // need to handle the case where WS opens after sourceopen
-      if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) {
-        ms.addEventListener('sourceopen', sendCodecs, { once: true });
-        videoRef.current.disableRemotePlayback = true;
-        videoRef.current.srcObject = ms;
-      } else {
-        ms.addEventListener('sourceopen', () => {
-          URL.revokeObjectURL(videoRef.current.src);
-          sendCodecs();
-        }, { once: true });
-        videoRef.current.src = URL.createObjectURL(ms);
-        videoRef.current.srcObject = null;
-      }
-
-      videoRef.current.ondblclick = (e) => onToggleFullscreen(stream.name, e, cellRef.current);
-
-      // Start playback
-      videoRef.current.play().catch(() => {
-        if (videoRef.current && !videoRef.current.muted) {
-          videoRef.current.muted = true;
-          videoRef.current.play().catch(() => {});
-        }
-      });
-
-      // WebSocket event handlers
-      ws.addEventListener('open', () => sendCodecs());
-
-      ws.addEventListener('message', (ev) => {
-        if (typeof ev.data === 'string') {
-          handleMessage(JSON.parse(ev.data), ms, MediaSourceClass);
-        } else {
-          handleBinaryData(ev.data);
-        }
-      });
-
-      ws.addEventListener('close', () => handleClose());
-      ws.addEventListener('error', () => handleWsError());
-
-    } catch (err) {
-      console.error(`[MSE ${stream.name}] Init error:`, err);
-      setError(err.message || t('live.failedToInitializeMseStream'));
-      setIsLoading(false);
-    }
-  };
-
-  /**
-   * Handle JSON messages from WebSocket
-   * Matches go2rtc's onmessage['mse'] handler pattern.
-   */
-  const handleMessage = (msg, ms, MediaSourceClass) => {
-    if (msg.type !== 'mse') {
-      if (msg.type === 'error') {
-        setError(msg.value || t('live.streamError'));
-        setIsLoading(false);
-      }
-      return;
-    }
-
-    try {
-      const sb = ms.addSourceBuffer(msg.value);
-      sb.mode = 'segments';
-      sourceBufferRef.current = sb;
-
-      const buf = new Uint8Array(2 * 1024 * 1024);
-      let bufLen = 0;
-      bufferRef.current = buf;
-      bufferLenRef.current = 0;
-
-      sb.addEventListener('updateend', () => {
-        if (!sb.updating && bufLen > 0) {
-          try {
-            sb.appendBuffer(buf.slice(0, bufLen));
-            bufLen = 0;
-            bufferLenRef.current = 0;
-          } catch (e) {
-            // silently ignore — go2rtc pattern
-          }
-        }
-
-        if (!sb.updating && sb.buffered && sb.buffered.length) {
-          const end = sb.buffered.end(sb.buffered.length - 1);
-          const start = end - 5;
-          const start0 = sb.buffered.start(0);
-          if (start > start0) {
-            sb.remove(start0, start);
-            if (ms.setLiveSeekableRange) {
-              ms.setLiveSeekableRange(start, end);
-            }
-          }
-          if (videoRef.current && videoRef.current.currentTime < start) {
-            videoRef.current.currentTime = start;
-          }
-          if (videoRef.current) {
-            const gap = end - videoRef.current.currentTime;
-            videoRef.current.playbackRate = gap > 0.1 ? gap : 0.1;
-          }
-        }
-      });
-
-      // Wire up binary data handler using closure over sb/buf/bufLen
-      dataHandlerRef.current = (data) => {
-        if (sb.updating || bufLen > 0) {
-          const b = new Uint8Array(data);
-          buf.set(b, bufLen);
-          bufLen += b.byteLength;
-          bufferLenRef.current = bufLen;
-        } else {
-          try {
-            sb.appendBuffer(data);
-          } catch (e) {
-            // silently ignore — go2rtc pattern
-          }
-        }
-      };
-
-      setIsLoading(false);
-      setIsPlaying(true);
-      // Reset auto-retry counter on successful stream setup
-      autoRetryCountRef.current = 0;
-    } catch (err) {
-      console.error(`[MSE ${stream.name}] SourceBuffer error:`, err);
-      setError(t('live.failedToCreateMediaBuffer'));
-      setIsLoading(false);
-    }
-  };
-
-  /**
-   * Handle binary video data from WebSocket
-   * Delegates to the closure-based handler set up in handleMessage.
-   */
-  const handleBinaryData = (data) => {
-    if (dataHandlerRef.current) {
-      dataHandlerRef.current(data);
-    }
-  };
-
-  /**
-   * Handle WebSocket errors with auto-retry before surfacing to user.
-   * Initial load races (e.g., go2rtc not yet ready for a stream) are common
-   * when multiple streams start simultaneously; a few retries resolve them.
-   */
-  const handleWsError = () => {
-    autoRetryCountRef.current += 1;
-    if (autoRetryCountRef.current <= MAX_AUTO_RETRIES) {
-      // Exponential back-off: 2s, 4s, 8s
-      const delay = Math.min(2000 * Math.pow(2, autoRetryCountRef.current - 1), 8000);
-      console.warn(`[MSE ${stream.name}] WS error, auto-retry ${autoRetryCountRef.current}/${MAX_AUTO_RETRIES} in ${delay}ms`);
-      autoRetryTimeoutRef.current = setTimeout(() => {
-        autoRetryTimeoutRef.current = null;
-        if (videoRef.current) {
-          cleanup();
-          initMSE();
-        }
-      }, delay);
-    } else {
-      setError(t('live.webSocketConnectionError'));
-    }
-  };
-
-  /**
-   * Handle WebSocket close and reconnection
-   */
-  const handleClose = () => {
-    if (reconnectTimeoutRef.current) return;
-
-    reconnectTimeoutRef.current = setTimeout(() => {
-      reconnectTimeoutRef.current = null;
-      if (videoRef.current) {
-        cleanup();
-        initMSE();
-      }
-    }, RECONNECT_TIMEOUT);
-  };
-
-  /**
-   * Cleanup resources
-   */
-  const cleanup = () => {
-    // Clear timeouts
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
-    }
-    if (initTimeoutRef.current) {
-      clearTimeout(initTimeoutRef.current);
-      initTimeoutRef.current = null;
-    }
-    if (autoRetryTimeoutRef.current) {
-      clearTimeout(autoRetryTimeoutRef.current);
-      autoRetryTimeoutRef.current = null;
-    }
-
-    // Close WebSocket
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-
-    // Clean up MediaSource
-    if (mediaSourceRef.current) {
-      try {
-        if (mediaSourceRef.current.readyState === 'open') {
-          mediaSourceRef.current.endOfStream();
-        }
-      } catch (e) {
-        // silently ignore
-      }
-      mediaSourceRef.current = null;
-    }
-
-    // Clean up video element
-    if (videoRef.current) {
-      if (videoRef.current.src && videoRef.current.src.startsWith('blob:')) {
-        URL.revokeObjectURL(videoRef.current.src);
-      }
-      videoRef.current.src = '';
-      videoRef.current.srcObject = null;
-    }
-
-    sourceBufferRef.current = null;
-    bufferRef.current = null;
-    bufferLenRef.current = 0;
-    dataHandlerRef.current = null;
-  };
-
-  /**
-   * Handle retry button click
-   */
-  const handleRetry = () => {
-    autoRetryCountRef.current = 0; // Reset auto-retry on manual retry
-    setRetryCount(prev => prev + 1);
-    setError(null);
-    setIsLoading(true);
-  };
+  const { state: live, playerRef, videosRef, stillRef } = useLivePlayer(stream, {
+    quality: effectiveQuality,
+    canSwitch: hasLowQuality && tileItemQuality === 'auto',
+    isReady: !qualityPending,
+    isActive: !isReleased && !privacyActive && stream.enabled !== false,
+    keepPicture: !privacyActive,
+    inactiveReason: privacyActive ? 'health.reason.privacy' : 'health.reason.released',
+    isFirst: isFocused,
+    transport: 'mse',
+    delay: initDelay,
+  });
+  const isPlaying = live.isLive;
+  const [videoRef] = useState(() => ({ get current() { return playerRef.current?.video || null; } }));
 
   const { handlePauseForPrivacy, handleResumeFromPrivacy } = createPrivacyHandlers({
     stream,
@@ -433,90 +127,21 @@ export function MSEVideoCell({
     t,
   });
 
-  // Initialize MSE when component mounts or retry is triggered
-  useEffect(() => {
-    if (!stream || !stream.name) return;
-
-    let isMounted = true;
-    let delayTimeout = null;
-
-    const doInit = () => {
-      if (!isMounted) return;
-      initMSE();
-    };
-
-    if (initDelay > 0) {
-      delayTimeout = setTimeout(doInit, initDelay);
-    } else {
-      doInit();
-    }
-
-    return () => {
-      isMounted = false;
-      if (delayTimeout) clearTimeout(delayTimeout);
-      cleanup();
-    };
-  }, [stream?.name, retryCount, selectedStreamSource]);
-
-  // Auto-retry when stream status transitions back to 'Running' while the
-  // error overlay is visible (e.g. camera came back online after an outage).
-  useEffect(() => {
-    const prev = prevStatusRef.current;
-    prevStatusRef.current = stream.status;
-    if (error && stream.status === 'Running' && prev !== 'Running') {
-      console.log(`[MSE ${stream.name}] Status changed to Running — auto-retrying after error`);
-      autoRetryCountRef.current = 0;
-      setError(null);
-      setIsLoading(true);
-      setRetryCount(c => c + 1);
-    }
-  }, [stream.status, error]);
-
-  // Video element event handlers — go2rtc closes WS on video error to trigger reconnect
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-
-    const handlePlay = () => {
-      setIsPlaying(true);
-      setIsLoading(false);
-    };
-
-    const handleError = () => {
-      if (wsRef.current) wsRef.current.close(); // triggers reconnect
-    };
-
-    video.addEventListener('play', handlePlay);
-    video.addEventListener('error', handleError);
-
-    return () => {
-      video.removeEventListener('play', handlePlay);
-      video.removeEventListener('error', handleError);
-    };
-  }, [stream?.name]);
-
   // Player telemetry (TTFF, rebuffer tracking)
+  const telemetryRef = useRef(null);
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !stream?.name) return;
-
-    const telemetry = createPlayerTelemetry(stream.name, 'mse');
-
-    const onPlaying = () => telemetry.recordFirstFrame();
-    const onWaiting = () => telemetry.recordRebufferStart();
-    const onCanPlay = () => telemetry.recordRebufferEnd();
-
-    video.addEventListener('playing', onPlaying);
-    video.addEventListener('waiting', onWaiting);
-    video.addEventListener('canplay', onCanPlay);
-
-    return () => {
-      video.removeEventListener('playing', onPlaying);
-      video.removeEventListener('waiting', onWaiting);
-      video.removeEventListener('canplay', onCanPlay);
-      telemetry.destroy();
-    };
-  }, [stream?.name, retryCount]);
+    if (!stream?.name) return undefined;
+    telemetryRef.current = createPlayerTelemetry(stream.name, 'mse');
+    return () => telemetryRef.current.destroy();
+  }, [stream?.name]);
+  useEffect(() => {
+    if (live.state === 'streaming') {
+      telemetryRef.current?.recordFirstFrame();
+      telemetryRef.current?.recordRebufferEnd();
+    } else if (live.state === 'stalled') {
+      telemetryRef.current?.recordRebufferStart();
+    }
+  }, [live.state]);
 
   return (
     <div
@@ -531,22 +156,19 @@ export function MSEVideoCell({
         containerType: Object.keys(forcedVideoStyle).length > 0 ? 'size' : undefined
       }}
     >
-      {/* Video element */}
-      <video
-        id={`video-${streamId.replace(/\s+/g, '-')}`}
-        className="video-element"
-        ref={videoRef}
-        autoPlay
-        muted
-        playsInline
-        style={{ width: '100%', height: '100%', objectFit: 'contain', backgroundColor: '#000', ...forcedVideoStyle }}
-        onLoadedMetadata={(event) => onVideoDimensions?.(stream.name, event.currentTarget.videoWidth, event.currentTarget.videoHeight)}
-        onResize={(event) => onVideoDimensions?.(stream.name, event.currentTarget.videoWidth, event.currentTarget.videoHeight)}
+      <LiveVideos
+        streamId={streamId}
+        videosRef={videosRef}
+        stillRef={stillRef}
+        transport="mse"
+        onVideoDimensions={(width, height) => onVideoDimensions?.(stream.name, width, height)}
+        onDblClick={(event) => onToggleFullscreen(stream.name, event, cellRef.current)}
+        style={forcedVideoStyle}
       />
 
       <LivePreviewPoster
         streamSource={selectedStreamSource || stream.name}
-        visible={!isPlaying}
+        visible={!live.hasPicture && live.state === 'connecting'}
         delay={0}
       />
 
@@ -564,90 +186,15 @@ export function MSEVideoCell({
       // )}
       }
 
-      {/* Stream name label */}
-      <StreamStatusBadge
-        stream={stream}
-        t={t}
-      />
-
-      {/* Loading indicator */}
-      {isLoading && !error && (
-        <div
-          data-testid="stream-starting-placeholder"
-          style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5, pointerEvents: 'none' }}
-        >
-          <LoadingIndicator message={t('live.streamStarting')} />
-        </div>
+      {!privacyActive && (
+        <>
+          <LiveProgress live={live} onRetry={() => playerRef.current?.retry()} />
+        </>
       )}
-
-      {/* Error overlay */}
-      {error && (
-        <div
-          className="error-overlay"
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            backgroundColor: 'hsl(var(--overlay) / 0.8)',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 20,
-            padding: '20px'
-          }}
-        >
-          <div
-            className="error-icon"
-            style={{
-              fontSize: '28px',
-              marginBottom: '15px',
-              fontWeight: 'bold',
-              width: '40px',
-              height: '40px',
-              lineHeight: '40px',
-              borderRadius: '50%',
-              backgroundColor: 'hsl(var(--danger) / 0.8)',
-              textAlign: 'center'
-            }}
-          >
-            !
-          </div>
-          <p style={{
-            marginBottom: '20px',
-            textAlign: 'center',
-            width: '100%',
-            fontSize: '14px',
-            lineHeight: '1.4',
-            color: 'white'
-          }}>
-            {error}
-          </p>
-          <button
-            className="retry-button"
-            onClick={handleRetry}
-            style={{
-              padding: '8px 20px',
-              backgroundColor: 'hsl(var(--on-overlay))',
-              color: 'hsl(var(--overlay))',
-              borderRadius: '4px',
-              border: 'none',
-              cursor: 'pointer',
-              fontWeight: 'bold',
-              fontSize: '14px',
-              boxShadow: '0 2px 4px hsl(var(--overlay) / 0.2)',
-              transition: 'background-color 0.2s ease'
-            }}
-          >
-            Retry
-          </button>
-        </div>
-      )}
+      <TileHealth stream={stream} player={live} />
 
       {/* Control buttons overlay */}
-      {showControls && isPlaying && !error && (
+      {showControls && isPlaying && (
         <div
           className="stream-controls"
           style={{

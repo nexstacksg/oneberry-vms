@@ -4,36 +4,27 @@
  * with optional two-way audio (backchannel) support
  */
 
-import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'preact/hooks';
+import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { DetectionOverlay } from './DetectionOverlay.jsx';
 import { SnapshotButton } from './SnapshotManager.jsx';
-import { LoadingIndicator } from './LoadingIndicator.jsx';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { PTZControls } from './PTZControls.jsx';
 import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { ConfirmDialog } from './UI.jsx';
-import { getGo2rtcBaseUrl, getGo2rtcWebSocketUrl } from '../../utils/settings-utils.js';
-import { browserCanPlayMse, startMseLive } from '../../utils/mse-live-player.js';
-import { decodedFrameCount } from '../../utils/live-progress.js';
 import { currentDateInputValue, getLocalDayIsoRange } from '../../utils/date-utils.js';
 import { useI18n } from '../../i18n.js';
-import { useQueryClient, fetchJSON } from '../../query-client.js';
+import { useQueryClient } from '../../query-client.js';
 import { createPlayerTelemetry } from '../../utils/player-telemetry.js';
 import { StreamQualitySelector } from './StreamQualitySelector.jsx';
 import { useItemQuality } from './useItemQuality.js';
 import { captureVideoSnapshot, createPrivacyHandlers } from './video-cell-helpers.js';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
-import { PrivacyModeOverlays, StreamStatusBadge } from './VideoCellOverlays.jsx';
+import { PrivacyModeOverlays } from './VideoCellOverlays.jsx';
 import { LivePreviewPoster } from './LivePreviewPoster.jsx';
-import {
-  classifyGo2rtcError,
-  classifyMseError,
-  describeLiveError,
-  isMseBrowserFailure,
-  liveRetryDelay,
-  shouldAutoRetry,
-} from '../../utils/live-error.js';
-import 'webrtc-adapter';
+import { LiveVideos } from './LiveVideos.jsx';
+import { TileHealth } from './TileHealth.jsx';
+import { LiveProgress } from './LiveProgress.jsx';
+import { useLivePlayer } from './useLivePlayer.js';
 import {
   findContainingSegmentIndex,
   findNearestSegmentIndex,
@@ -41,114 +32,13 @@ import {
   getPlayableSegmentTimestamp
 } from './timeline/timelineUtils.js';
 
-// Retry configuration for sending WebRTC offers to go2rtc.
-// Adjust these values to tune reliability vs. latency.
-// Configuration for detecting lack of incoming video data.
-// MAX_VIDEO_DATA_CHECKS × VIDEO_DATA_CHECK_INTERVAL_MS defines the total
-// time we will wait for video frames before surfacing an error.
-const MAX_VIDEO_DATA_CHECKS = 12; // 12 checks × 5,000 ms (5s) interval = 60s total
-const VIDEO_DATA_CHECK_INTERVAL_MS = 5000; // 5 seconds between checks
-const MIN_NO_DATA_CHECKS_BEFORE_RETRY = 6; // 6 checks × 5 s = 30 s, longer than a camera GOP
-// No quick reconnect of a connected tile without video: it fails after
-// MAX_VIDEO_DATA_CHECKS and reconnects with the slow automatic retry
-const MAX_NO_DATA_RECONNECT_ATTEMPTS = 0;
-// One reconnect, and only to re-register a stream go2rtc does not know (404)
-const MAX_OFFER_FAILURE_RECONNECT_ATTEMPTS = 1;
-const OFFER_RETRY_DELAYS_MS = [100, 200, 400, 750, 1000, 1500, 2000, 3000];
-const OFFER_RETRY_JITTER_MS = 250;
-const OFFER_FAILURE_REFRESH_DELAY_MS = 1200;
-const WEBRTC_OFFER_TIMEOUT_MS = 15000;
 const FULLSCREEN_ARROW_SEEK_SECONDS = 10;
 // A recording that ends this close to now is the newest one: after it comes live
 const FULLSCREEN_CAUGHT_UP_TO_LIVE_SECONDS = 180;
 const FULLSCREEN_SEEK_SETTLE_TOLERANCE_SECONDS = 1.5;
 const FULLSCREEN_SEGMENT_CACHE_TTL_MS = 5 * 60 * 1000;
 const FULLSCREEN_SEAMLESS_ADVANCE_REMAINING_SECONDS = 0.85;
-const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
-
-let iceServersCache = null;
-let iceServersInflight = null;
-let go2rtcBaseUrlInflight = null;
 const fullscreenSegmentCache = new Map();
-
-// Sources this browser plays over MSE because it cannot receive their codec
-// over WebRTC (H.265 in most browsers; H.264 in a Firefox without its H.264
-// plugin): no server-side conversion needed. Remembered for the browser
-// session so the next time the camera opens straight away over MSE.
-const MSE_SOURCES_KEY = 'lightnvr-mse-live-sources';
-const mseLiveSources = new Set(readSessionList(MSE_SOURCES_KEY));
-// Sources whose MSE playback failed on this page: WebRTC with conversion
-const mseFailedSources = new Set();
-
-function readSessionList(key) {
-  try {
-    const value = JSON.parse(window.sessionStorage.getItem(key) || '[]');
-    return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
-  } catch (error) {
-    return [];
-  }
-}
-
-function rememberMseSource(source, useMse) {
-  if (useMse) {
-    mseLiveSources.add(source);
-  } else {
-    mseLiveSources.delete(source);
-  }
-  try {
-    window.sessionStorage.setItem(MSE_SOURCES_KEY, JSON.stringify([...mseLiveSources]));
-  } catch (error) {
-    // Private mode or storage blocked: remembered for this page only
-  }
-}
-
-async function getGo2rtcBaseUrlCached() {
-  if (!go2rtcBaseUrlInflight) {
-    go2rtcBaseUrlInflight = getGo2rtcBaseUrl();
-  }
-
-  return go2rtcBaseUrlInflight;
-}
-
-function primeIceServersCache() {
-  if (iceServersCache) {
-    return;
-  }
-
-  if (!iceServersInflight) {
-    iceServersInflight = fetch('/api/ice-servers')
-      .then(async (iceResponse) => {
-        if (!iceResponse.ok) {
-          return DEFAULT_ICE_SERVERS;
-        }
-
-        const iceConfig = await iceResponse.json();
-        if (iceConfig.ice_servers && iceConfig.ice_servers.length > 0) {
-          console.log(`Using ${iceConfig.ice_servers.length} ICE servers from config`);
-          return iceConfig.ice_servers;
-        }
-
-        return DEFAULT_ICE_SERVERS;
-      })
-      .catch((err) => {
-        console.warn('Failed to fetch ICE servers config, using defaults:', err);
-        return DEFAULT_ICE_SERVERS;
-      })
-      .then((iceServers) => {
-        iceServersCache = iceServers;
-        return iceServers;
-      });
-  }
-}
-
-function getIceServersForStartup() {
-  if (iceServersCache) {
-    return iceServersCache;
-  }
-
-  primeIceServersCache();
-  return DEFAULT_ICE_SERVERS;
-}
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) {
@@ -159,10 +49,6 @@ function clamp(value, min, max) {
   const safeMax = Number.isFinite(max) ? max : value;
 
   return Math.min(Math.max(value, safeMin), safeMax);
-}
-
-function getJitteredOfferRetryDelay(baseDelay) {
-  return baseDelay + Math.floor(Math.random() * OFFER_RETRY_JITTER_MS);
 }
 
 function getPreviewFrameIndexForTimelineSample(segment, sampleTimestamp) {
@@ -380,6 +266,27 @@ const CONNECTION_QUALITY_THRESHOLDS = {
   }
 };
 
+function rateConnection(stats) {
+  let lost = 0;
+  let received = 0;
+  let rtt = 0;
+  let jitter = 0;
+  stats.forEach((report) => {
+    if (report.type === 'inbound-rtp' && report.kind === 'video') {
+      lost = report.packetsLost || 0;
+      received = report.packetsReceived || 0;
+      jitter = report.jitter || 0;
+    }
+    if (report.type === 'candidate-pair' && report.state === 'succeeded') rtt = report.currentRoundTripTime || 0;
+  });
+  if (!received) return 'unknown';
+  const loss = (lost / (received + lost)) * 100;
+  const { good, fair, poor } = CONNECTION_QUALITY_THRESHOLDS;
+  if (loss < good.maxLossPercent && rtt < good.maxRttSeconds && jitter < good.maxJitterSeconds) return 'good';
+  if (loss < fair.maxLossPercent && rtt < fair.maxRttSeconds && jitter < fair.maxJitterSeconds) return 'fair';
+  return loss < poor.maxLossPercent && rtt < poor.maxRttSeconds ? 'poor' : 'bad';
+}
+
 /**
  * WebRTCVideoCell component
  * @param {Object} props - Component props
@@ -391,6 +298,9 @@ const CONNECTION_QUALITY_THRESHOLDS = {
  * @param {string} [props.itemQuality] - This tile's resolution: 'auto' (by tile size), 'high' or 'low'
  * @param {Function} [props.onItemQualityChange] - Called when the user changes the tile's resolution
  * @param {boolean} [props.isOnlyItem] - The only camera on the layout (Auto then uses high quality)
+ * @param {number} [props.visibleTileCount] - Live cameras on screen (Auto then weighs the whole wall)
+ * @param {boolean} [props.isFocused] - Looked at alone
+ * @param {boolean} [props.isReleased] - Out of sight for a while: gives up its connection
  * @returns {JSX.Element} WebRTCVideoCell component
  */
 export function WebRTCVideoCell({
@@ -406,6 +316,9 @@ export function WebRTCVideoCell({
   itemQuality = 'auto',
   onItemQualityChange,
   isOnlyItem = false,
+  visibleTileCount,
+  isFocused = false,
+  isReleased = false,
   // Set where one sound control serves all tiles; otherwise the tile has its own
   soundOn,
   onToggleSound
@@ -414,48 +327,10 @@ export function WebRTCVideoCell({
   const queryClient = useQueryClient();
   const forcedVideoStyle = getForcedAspectVideoStyle(forcedAspectRatio);
   const hasForcedAspect = Object.keys(forcedVideoStyle).length > 0;
-  // H.264 version of the selected source, used when this browser cannot play
-  // the camera's own codec (e.g. H.265 or MJPEG) over WebRTC: { from, source }
-  const [h264Fallback, setH264Fallback] = useState(null);
-  // Bumped when a source turns out to need MSE (re-runs the connection effect)
-  const [mseRoute, setMseRoute] = useState(0);
-  // How the live video arrives: 'webrtc' or 'mse'
-  const [transport, setTransport] = useState('webrtc');
-
   // Component state
-  const [isLoading, setIsLoading] = useState(() => {
-    // Derive initial loading state from the incoming stream, so that we
-    // avoid flashing a loading indicator for streams that are already
-    // playing/connected or known to be in an error state.
-    if (!stream) {
-      return true;
-    }
-
-    const status = stream.status || stream.state;
-    if (status === 'error' || status === 'failed') {
-      return false;
-    }
-    if (status === 'playing' || status === 'connected' || status === 'ready') {
-      return false;
-    }
-
-    return true;
-  });
   // Item resolution when the layout does not keep it (no onItemQualityChange)
   const [localItemQuality, setLocalItemQuality] = useState('auto');
-  const [error, setError] = useState(null);
-  // Why the live stream failed: {kind, message, detail, retryable}
-  const [errorInfo, setErrorInfo] = useState(null);
-  // Seconds until the next automatic reconnect of a failed tile
-  const [retryMinutes, setRetryMinutes] = useState(0); // wait before the next automatic reconnect
-  const [retryStopped, setRetryStopped] = useState(false); // automatic reconnects given up
-  // What a long "loading" is waiting for: 'offer' (the camera, via go2rtc)
-  // or 'media' (connected, video not arrived yet), and for how long
-  const [loadingPhase, setLoadingPhase] = useState('offer');
-  const [loadingSeconds, setLoadingSeconds] = useState(0);
-  const [isPlaying, setIsPlaying] = useState(false);
   const [connectionQuality, setConnectionQuality] = useState('unknown'); // 'unknown', 'good', 'fair', 'poor', 'bad'
-  const [retryCount, setRetryCount] = useState(0); // Used to trigger WebRTC re-initialization
   const [showRefreshConfirm, setShowRefreshConfirm] = useState(false);
   const [isFullscreenCell, setIsFullscreenCell] = useState(false);
   const [fullscreenPlayback, setFullscreenPlayback] = useState(null);
@@ -511,24 +386,6 @@ export function WebRTCVideoCell({
   const liveSuspended = isFullscreenCell && Boolean(fullscreenPlayback);
   // Back to live: the last recording frame stays until live shows a picture
   const [awaitingLive, setAwaitingLive] = useState(false);
-  useEffect(() => {
-    if (!awaitingLive) return undefined;
-    if (fullscreenPlayback || !isFullscreenCell) {
-      setAwaitingLive(false);
-      return undefined;
-    }
-    if (isPlaying) {
-      setAwaitingLive(false);
-      setFullscreenPlaybackCoverFrame(null);
-      return undefined;
-    }
-    // live did not come back: do not hold an old frame forever
-    const timer = setTimeout(() => {
-      setAwaitingLive(false);
-      setFullscreenPlaybackCoverFrame(null);
-    }, 10000);
-    return () => clearTimeout(timer);
-  }, [awaitingLive, isPlaying, fullscreenPlayback, isFullscreenCell]);
 
 
   // Backchannel (two-way audio) state
@@ -544,33 +401,13 @@ export function WebRTCVideoCell({
     if (hasSharedSound) setAudioEnabled(soundOn);
   }, [hasSharedSound, soundOn]);
 
-  // Effect to directly set the muted property on the video element
-  // This is necessary because React/Preact doesn't always update the muted attribute correctly
-  useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.muted = !audioEnabled;
-      console.log(`Set video muted=${!audioEnabled} for stream ${stream?.name || 'unknown'}`);
-
-      // Debug: Log audio track info
-      if (videoRef.current.srcObject) {
-        const audioTracks = videoRef.current.srcObject.getAudioTracks();
-        console.log(`Audio tracks for ${stream?.name}: ${audioTracks.length}`, audioTracks.map(t => ({
-          id: t.id,
-          label: t.label,
-          enabled: t.enabled,
-          muted: t.muted,
-          readyState: t.readyState
-        })));
-      }
-    }
-  }, [audioEnabled, stream?.name]);
-
   // PTZ controls state
   const [showPTZControls, setShowPTZControls] = useState(false);
 
   // Privacy mode state
   const [showPrivacyConfirm, setShowPrivacyConfirm] = useState(false);
   const [privacyActive, setPrivacyActive] = useState(!!stream.privacy_mode);
+  useEffect(() => { setPrivacyActive(!!stream.privacy_mode); }, [stream.privacy_mode]);
   const [isTogglingEnabled, setIsTogglingEnabled] = useState(false);
 
   // Detection overlay visibility state (per-camera toggle, constrained by global toggle)
@@ -735,7 +572,6 @@ export function WebRTCVideoCell({
 
 
   // Refs
-  const videoRef = useRef(null);
   const playbackVideoRef = useRef(null);
   const cellRef = useRef(null);
   // Which stream to play: the tile's Auto/High/Low setting (Nx Witness style)
@@ -748,66 +584,48 @@ export function WebRTCVideoCell({
   } = useItemQuality(stream, {
     itemQuality: onItemQualityChange ? itemQuality : localItemQuality,
     isOnlyItem,
-    isFullscreen: isFullscreenCell,
+    isFullscreen: isFullscreenCell || isFocused,
+    visibleTileCount,
     sizeRef: cellRef,
   });
 
-  // Switching between main and sub stream (tile resized, High/Low chosen,
-  // fullscreen) keeps the last picture on screen until the new stream plays,
-  // so a camera that is already showing never goes back to "loading".
-  const holdFrameCanvasRef = useRef(null);
-  const [holdingFrame, setHoldingFrame] = useState(false);
-  const holdSourceRef = useRef(selectedStreamSource);
-  const isPlayingRef = useRef(false);
-  isPlayingRef.current = isPlaying;
-  useLayoutEffect(() => {
-    const previousSource = holdSourceRef.current;
-    holdSourceRef.current = selectedStreamSource;
-    if (!previousSource || previousSource === selectedStreamSource) return;
-    const video = videoRef.current;
-    const canvas = holdFrameCanvasRef.current;
-    // Runs before the old connection is closed, so the video still has its frame
-    if (!video || !canvas || !isPlayingRef.current || !(video.videoWidth > 0) || video.readyState < 2) return;
-    try {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
-      setHoldingFrame(true);
-    } catch {
-      setHoldingFrame(false);
-    }
-  }, [selectedStreamSource]);
-
+  const {
+    state: live, playerRef, videosRef, stillRef,
+  } = useLivePlayer(stream, {
+    quality: effectiveQuality,
+    canSwitch: hasLowQuality && tileItemQuality === 'auto',
+    isReady: !qualityPending,
+    // Live is off while a recording plays in fullscreen (saves the camera
+    // stream, the network and this PC's decoding)
+    isActive: !liveSuspended && !isReleased && !privacyActive && stream.enabled !== false,
+    keepPicture: !privacyActive,
+    inactiveReason: privacyActive ? 'health.reason.privacy' : liveSuspended ? 'health.reason.playback' : 'health.reason.released',
+    isPaused: isLivePaused,
+    isFirst: isFocused || isFullscreenCell,
+    soundOn: audioEnabled && !liveSuspended,
+    delay: initDelay,
+  });
+  const isPlaying = live.isLive;
+  // The video on screen: the player swaps two of them
+  const [videoRef] = useState(() => ({ get current() { return playerRef.current?.video || null; } }));
   useEffect(() => {
-    if (!holdingFrame) return undefined;
-    const video = videoRef.current;
-    let done = false;
-    const release = () => {
-      if (done) return;
-      done = true;
-      setHoldingFrame(false);
-    };
-    // Swap once the new stream has drawn a frame
-    const onPlaying = () => {
-      if (!video.srcObject) return;
-      if (typeof video.requestVideoFrameCallback === 'function') {
-        video.requestVideoFrameCallback(() => release());
-      } else {
-        release();
-      }
-    };
-    video?.addEventListener('playing', onPlaying);
-    video?.addEventListener('loadeddata', onPlaying);
-    // The new stream does not come: show the normal loading/error state
-    const giveUp = window.setTimeout(release, 20000);
-    if (error) release();
-    return () => {
-      done = true;
-      video?.removeEventListener('playing', onPlaying);
-      video?.removeEventListener('loadeddata', onPlaying);
-      window.clearTimeout(giveUp);
-    };
-  }, [holdingFrame, error]);
+    if (!awaitingLive) return undefined;
+    if (fullscreenPlayback || !isFullscreenCell) {
+      setAwaitingLive(false);
+      return undefined;
+    }
+    if (isPlaying) {
+      setAwaitingLive(false);
+      setFullscreenPlaybackCoverFrame(null);
+      return undefined;
+    }
+    // live did not come back: do not hold an old frame forever
+    const timer = setTimeout(() => {
+      setAwaitingLive(false);
+      setFullscreenPlaybackCoverFrame(null);
+    }, 10000);
+    return () => clearTimeout(timer);
+  }, [awaitingLive, isPlaying, fullscreenPlayback, isFullscreenCell]);
   const handleItemQualityChange = (quality) => {
     if (onItemQualityChange) {
       onItemQualityChange(quality);
@@ -815,25 +633,11 @@ export function WebRTCVideoCell({
       setLocalItemQuality(quality);
     }
   };
-  const peerConnectionRef = useRef(null);
   const detectionOverlayRef = useRef(null);
-  const abortControllerRef = useRef(null);
-  const connectionMonitorRef = useRef(null);
-  const reconnectAttemptsRef = useRef(0);
-  const connectionRefreshRequestedRef = useRef(false);  // Track if we've already requested a refresh for this connection attempt
-  const noDataReconnectAttemptsRef = useRef(0); // Separate counter for ICE-connected-but-no-data retries
-  const autoRetryAttemptRef = useRef(0); // Automatic reconnects since the stream last played
-  const everPlayedRef = useRef(false); // This camera has played on this tile
-  useEffect(() => {
-    everPlayedRef.current = false;
-    autoRetryAttemptRef.current = 0;
-  }, [stream?.name]);
   const localStreamRef = useRef(null);
-  const audioSenderRef = useRef(null);
   const audioContextRef = useRef(null);
   const analyserRef = useRef(null);
   const audioLevelIntervalRef = useRef(null);
-  const disconnectRecoveryTimeoutRef = useRef(null);
   const fullscreenTimelineSeekRequestRef = useRef(0);
   const fullscreenPlaybackRequestRef = useRef(0);
   const fullscreenPlaybackTimestampRef = useRef(null);
@@ -1347,899 +1151,6 @@ export function WebRTCVideoCell({
     }
   };
 
-  // Show why the live stream failed: {kind, address?, detail?} from
-  // classifyGo2rtcError() or a kind the browser itself detected
-  const failLive = (failure) => {
-    const described = describeLiveError(t, failure);
-    console.warn(`Live view of ${stream?.name} failed (${described.kind}): ${described.detail || described.message}`);
-    setErrorInfo(described);
-    setError(described.message);
-    setIsLoading(false);
-  };
-
-  // Initialize WebRTC connection when component mounts
-  useEffect(() => {
-    if (!stream || !stream.name || !videoRef.current) return;
-    if (qualityPending) return;
-    // A recording is playing in fullscreen: no live stream until the user
-    // goes back to live (saves the camera stream, the network and the PC's
-    // decoding; the last frame stays on screen meanwhile)
-    if (liveSuspended) {
-      setIsPlaying(false);
-      setIsLoading(false);
-      return;
-    }
-
-    const cameraStreamSource = selectedStreamSource || stream.name;
-    const activeStreamSource = h264Fallback?.from === cameraStreamSource ? h264Fallback.source : cameraStreamSource;
-    setIsLoading(true);
-    setError(null);
-    setLoadingPhase('offer');
-
-    // The browser cannot play this codec over WebRTC: switch to an H.264
-    // version of the same stream, which the NVR converts only while it is
-    // being watched
-    const requestH264Fallback = (reason) => {
-      console.log(`Requesting H.264 version of ${cameraStreamSource} for this browser`);
-      (async () => {
-        try {
-          const data = await fetchJSON(`/api/streams/${encodeURIComponent(stream.name)}/h264`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ quality: cameraStreamSource.endsWith('__low') ? 'low' : 'high' }),
-            timeout: 15000,
-            retries: 0
-          });
-          if (data?.source) {
-            setH264Fallback({ from: cameraStreamSource, source: data.source });
-            return;
-          }
-        } catch (fallbackError) {
-          console.error(`Could not get an H.264 version of stream ${stream.name}:`, fallbackError);
-        }
-        failLive(reason?.liveFailure || { kind: 'codec_unsupported', detail: reason?.message });
-      })();
-    };
-
-    // Source whose codec this browser plays over MSE but not WebRTC
-    if (activeStreamSource === cameraStreamSource && mseLiveSources.has(cameraStreamSource) &&
-        !mseFailedSources.has(cameraStreamSource)) {
-      console.log(`Playing ${cameraStreamSource} over MSE (its codec does not work over WebRTC here)`);
-      setTransport('mse');
-      let stopMse = null;
-      let mseDisposed = false;
-      let playedOnce = false;
-      (async () => {
-        const wsBase = await getGo2rtcWebSocketUrl();
-        if (mseDisposed || !videoRef.current) return;
-        stopMse = startMseLive({
-          video: videoRef.current,
-          wsUrl: `${wsBase}/api/ws?src=${encodeURIComponent(cameraStreamSource)}`,
-          onPlaying: () => {
-            playedOnce = true;
-            everPlayedRef.current = true;
-            autoRetryAttemptRef.current = 0;
-            setIsLoading(false);
-            setIsPlaying(true);
-            setError(null);
-          },
-          onError: (message) => {
-            if (mseDisposed) return;
-            if (playedOnce) {
-              // It played before: a network or server interruption. The tile
-              // reconnects by itself, after the slow automatic retry wait.
-              failLive({ kind: 'connection_lost', detail: message });
-              return;
-            }
-            // Never played because of the camera or the network: say so.
-            // An H.264 conversion would fail the same way.
-            if (!isMseBrowserFailure(message)) {
-              failLive(classifyMseError(message));
-              return;
-            }
-            // Never played: this browser cannot use it after all
-            console.warn(`MSE playback of ${cameraStreamSource} failed (${message}); using WebRTC with H.264 conversion`);
-            mseFailedSources.add(cameraStreamSource);
-            rememberMseSource(cameraStreamSource, false);
-            setTransport('webrtc');
-            requestH264Fallback(new Error(message));
-          },
-        });
-      })();
-      return () => {
-        mseDisposed = true;
-        if (stopMse) stopMse();
-      };
-    }
-    setTransport('webrtc');
-    console.log(`Initializing WebRTC connection for stream ${stream.name} using go2rtc source ${activeStreamSource}`);
-
-    // Reset the refresh flag for this new connection attempt
-    connectionRefreshRequestedRef.current = false;
-
-    // Store cleanup functions
-    let connectionTimeout = null;
-    let offerAnswered = false; // go2rtc answered the WebRTC offer
-    let iceEverConnected = false; // the media connection opened at least once
-    let videoDataTimeout = null;
-    let initDelayTimeout = null;
-    let go2rtcBaseUrl = null;
-    let disposed = false;
-
-    // Async function to initialize WebRTC
-    const initWebRTC = async () => {
-      // Signal go2rtc directly on its own port (http://host:1984/go2rtc) rather
-      // than through lightNVR's /go2rtc proxy. The URL is resolved once and
-      // shared by all cells, so /api/settings is fetched only once.
-      go2rtcBaseUrl = await getGo2rtcBaseUrlCached();
-      // The cell may have unmounted while the URL was resolving; creating a
-      // peer connection now would leak it past cleanup.
-      if (disposed) return;
-      console.log(`Using go2rtc base URL: ${go2rtcBaseUrl}`);
-
-      // Fetch ICE server configuration from API (includes TURN if configured)
-      const iceServers = getIceServersForStartup();
-
-      // Create a new RTCPeerConnection
-      const pc = new RTCPeerConnection({
-        iceTransportPolicy: 'all',
-        bundlePolicy: 'balanced',
-        rtcpMuxPolicy: 'require',
-        iceCandidatePoolSize: 0,
-        iceServers,
-      });
-
-      peerConnectionRef.current = pc;
-
-      // Set up event handlers
-      pc.ontrack = (event) => {
-      console.log(`Track received for stream ${stream.name}: ${event.track.kind}`, event);
-      console.log(`Track muted: ${event.track.muted}, enabled: ${event.track.enabled}, readyState: ${event.track.readyState}`);
-
-      const videoElement = videoRef.current;
-      if (!videoElement) {
-        console.error(`Video element not found for stream ${stream.name}`);
-        return;
-      }
-
-      // Only set srcObject once to avoid interrupting pending play() calls
-      // When multiple tracks arrive (video + audio), each triggers ontrack
-      // Setting srcObject again interrupts the play() call from the first track
-      if (event.streams && event.streams[0]) {
-        if (!videoElement.srcObject || videoElement.srcObject !== event.streams[0]) {
-          videoElement.srcObject = event.streams[0];
-          console.log(`Set srcObject from ontrack event for stream ${stream.name}, tracks:`,
-            event.streams[0].getTracks().map(t => `${t.kind}:${t.readyState}:muted=${t.muted}`));
-        } else {
-          console.log(`srcObject already set for stream ${stream.name}, skipping to avoid interrupting play()`);
-        }
-      }
-
-      if (event.track.kind === 'video') {
-        console.log(`Video track received for stream ${stream.name}`);
-
-        // Track retry attempts for play()
-        let playRetryCount = 0;
-        const maxPlayRetries = 3;
-        let playRetryTimeout = null;
-
-        // Function to attempt play with retry logic
-        const attemptPlay = () => {
-          if (!videoElement || videoElement.paused === false) {
-            // Already playing or element gone
-            return;
-          }
-
-          console.log(`Attempting to play video for stream ${stream.name} (attempt ${playRetryCount + 1})`);
-          videoElement.play()
-            .then(() => {
-              console.log(`Video play() succeeded for stream ${stream.name}`);
-              playRetryCount = 0; // Reset on success
-              if (playRetryTimeout !== null) {
-                clearTimeout(playRetryTimeout);
-                playRetryTimeout = null;
-              }
-            })
-            .catch(err => {
-              // AbortError is expected when srcObject changes or another play() is called
-              // Don't treat it as a fatal error, just log and potentially retry
-              if (err.name === 'AbortError') {
-                console.log(`Video play() was interrupted for stream ${stream.name}, will retry if needed`);
-                playRetryCount++;
-                if (playRetryCount < maxPlayRetries) {
-                  // Retry after a short delay
-                  if (playRetryTimeout !== null) {
-                    clearTimeout(playRetryTimeout);
-                  }
-                  playRetryTimeout = setTimeout(attemptPlay, 500);
-                }
-              } else if (err.name === 'NotAllowedError') {
-                console.warn(`Autoplay blocked for stream ${stream.name}, user interaction required`);
-                failLive({ kind: 'autoplay_blocked' });
-              } else {
-                console.error(`Video play() failed for stream ${stream.name}:`, err);
-              }
-            });
-        };
-
-        // Set a timeout to detect if no video data is received.
-        // When ICE is connected but no video frames have arrived, go2rtc is
-        // likely still establishing the RTSP connection to the camera.  We
-        // keep the loading indicator up and periodically re-check instead of
-        // immediately showing an error.
-        if (videoDataTimeout) {
-          clearTimeout(videoDataTimeout);
-        }
-        let videoDataCheckCount = 0;
-        const maxVideoDataChecks = MAX_VIDEO_DATA_CHECKS;
-        const videoDataCheckInterval = VIDEO_DATA_CHECK_INTERVAL_MS;
-
-        const scheduleVideoDataCheck = () => {
-          videoDataTimeout = setTimeout(() => {
-            videoDataCheckCount++;
-
-            // Video is playing or has dimensions — nothing to do
-            if (videoElement && videoElement.videoWidth > 0 && !videoElement.paused) {
-              return;
-            }
-
-            // Determine current ICE state (may be null if pc was cleaned up)
-            const iceState = peerConnectionRef.current
-              ? peerConnectionRef.current.iceConnectionState
-              : 'closed';
-
-            console.warn(
-              `No video data for stream ${stream.name} after ${videoDataCheckCount * videoDataCheckInterval / 1000}s ` +
-              `(check ${videoDataCheckCount}/${maxVideoDataChecks}, ICE: ${iceState}, ` +
-              `readyState: ${videoElement ? videoElement.readyState : 'N/A'})`
-            );
-
-            // ICE itself failed or closed — show error immediately
-            if (iceState === 'failed' || iceState === 'closed') {
-              failLive({ kind: 'connection_lost', detail: `ICE ${iceState}` });
-              return;
-            }
-
-            // ICE is still connected/checking — camera stream may still be
-            // coming up.  Keep loading state and schedule another check unless
-            // we've exceeded the maximum wait time.
-            if (videoDataCheckCount < maxVideoDataChecks) {
-              console.log(`ICE still ${iceState} for stream ${stream.name}, waiting for camera stream...`);
-              // Re-attempt play() in case the element got stuck. Failures here are non-fatal;
-              // the surrounding retry logic will handle recovery.
-              if (videoElement && videoElement.paused) {
-                videoElement.play().catch(err => {
-                  console.debug(`Non-fatal error calling play() for stream ${stream.name}:`, err);
-                });
-              }
-
-              // After 30 s with ICE connected but no video data, auto-retry
-              // the entire WebRTC connection.  This recovers from go2rtc RTSP
-              // source issues (camera offline, stale state, etc.) without
-              // requiring the user to click Retry manually.  Mirrors the
-              // existing ICE-failure auto-retry at oniceconnectionstatechange.
-              // Uses a dedicated counter (noDataReconnectAttemptsRef) so that
-              // the ICE-connected reset of reconnectAttemptsRef doesn't
-              // inadvertently allow infinite no-data retries.
-              if (
-                videoDataCheckCount >= MIN_NO_DATA_CHECKS_BEFORE_RETRY &&
-                (iceState === 'connected' || iceState === 'completed') &&
-                !connectionRefreshRequestedRef.current &&
-                noDataReconnectAttemptsRef.current < MAX_NO_DATA_RECONNECT_ATTEMPTS
-              ) {
-                connectionRefreshRequestedRef.current = true;
-                noDataReconnectAttemptsRef.current++;
-                console.log(
-                  `Auto-reconnecting stream ${stream.name}: ICE connected but no video data ` +
-                  `after ${videoDataCheckCount * videoDataCheckInterval / 1000}s ` +
-                  `(attempt ${noDataReconnectAttemptsRef.current}/${MAX_NO_DATA_RECONNECT_ATTEMPTS})`
-                );
-                // Reconnect this viewer only. Refreshing the go2rtc
-                // registration would drop the recording and every other
-                // viewer; the manual Retry button still does that.
-                setRetryCount(prev => prev + 1);
-                return; // Stop check chain; the retry useEffect run starts fresh
-              }
-
-              scheduleVideoDataCheck();
-            } else {
-              // Exceeded 90 seconds — give up and show error
-              console.error(`Stream ${stream.name} connected but no video data after ${maxVideoDataChecks * videoDataCheckInterval / 1000}s`);
-              failLive({ kind: 'no_video_data' });
-            }
-          }, videoDataCheckInterval);
-        };
-
-        scheduleVideoDataCheck();
-
-        // Add event handlers
-        videoElement.onloadedmetadata = () => {
-          console.log(`Video metadata loaded for stream ${stream.name}`);
-          // Clear the video data timeout since we got metadata
-          if (videoDataTimeout) {
-            clearTimeout(videoDataTimeout);
-            videoDataTimeout = null;
-          }
-        };
-
-        videoElement.onloadeddata = () => {
-          console.log(`Video data loaded for stream ${stream.name}`);
-        };
-
-        videoElement.onplaying = () => {
-          console.log(`Video playing for stream ${stream.name}`);
-          setIsLoading(false);
-          setIsPlaying(true);
-          // Clear any error (e.g., if video starts playing after timeout error was shown)
-          setError(null);
-          // Video is genuinely playing — reset the no-data retry counter so
-          // future interruptions get a fresh set of auto-reconnect attempts.
-          noDataReconnectAttemptsRef.current = 0;
-          autoRetryAttemptRef.current = 0;
-          everPlayedRef.current = true;
-          // Clear timeouts since video is playing
-          if (videoDataTimeout) {
-            clearTimeout(videoDataTimeout);
-            videoDataTimeout = null;
-          }
-          if (playRetryTimeout) {
-            clearTimeout(playRetryTimeout);
-            playRetryTimeout = null;
-          }
-        };
-
-        videoElement.onwaiting = () => {
-          console.log(`Video waiting for data for stream ${stream.name}`);
-          // If video is waiting and paused, try to play again after a short delay
-          // This handles cases where the video gets stuck in waiting state
-          if (videoElement.paused && playRetryCount < maxPlayRetries) {
-            console.log(`Video paused while waiting for stream ${stream.name}, scheduling retry`);
-            if (playRetryTimeout) {
-              clearTimeout(playRetryTimeout);
-            }
-            playRetryTimeout = setTimeout(attemptPlay, 300);
-          }
-        };
-
-        videoElement.onstalled = () => {
-          console.warn(`Video stalled for stream ${stream.name}`);
-          // Try to recover from stalled state
-          if (videoElement.paused && playRetryCount < maxPlayRetries) {
-            console.log(`Attempting to recover from stalled state for stream ${stream.name}`);
-            if (playRetryTimeout) {
-              clearTimeout(playRetryTimeout);
-            }
-            playRetryTimeout = setTimeout(attemptPlay, 300);
-          }
-        };
-
-        videoElement.onerror = (event) => {
-          console.error(`Error loading video for stream ${stream.name}:`, event);
-          if (videoElement.error) {
-            console.error(`Video error code: ${videoElement.error.code}, message: ${videoElement.error.message}`);
-          }
-          failLive({
-            kind: 'connection_lost',
-            detail: videoElement.error ? `video error ${videoElement.error.code}: ${videoElement.error.message}` : '',
-          });
-          // Clear retry timeout on error
-          if (playRetryTimeout) {
-            clearTimeout(playRetryTimeout);
-            playRetryTimeout = null;
-          }
-        };
-
-        videoElement.ondblclick = (e) => onToggleFullscreen(stream.name, e, cellRef.current);
-
-        // Start initial playback attempt
-        attemptPlay();
-      } else if (event.track.kind === 'audio') {
-        console.log(`Audio track received for stream ${stream.name}`);
-      }
-    };
-
-    const handleIceConnectionStateChange = () => {
-      console.log(`ICE connection state for stream ${stream.name}: ${pc.iceConnectionState}`);
-
-      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
-        iceEverConnected = true;
-        // Connection is established or completed — start monitoring and reset counters
-        // Clear any pending disconnect-recovery timeout since we've recovered
-        if (disconnectRecoveryTimeoutRef.current) {
-          clearTimeout(disconnectRecoveryTimeoutRef.current);
-          disconnectRecoveryTimeoutRef.current = null;
-        }
-        startConnectionMonitoring();
-        reconnectAttemptsRef.current = 0;
-        // Also after a late recovery from 'disconnected', when the tile
-        // already said the connection was lost (`error` here is the value
-        // from when this connection was made, so it is not tested)
-        setError(null);
-      } else if (pc.iceConnectionState === 'failed') {
-        console.error(`WebRTC ICE connection failed for stream ${stream.name}`);
-
-        // Stop connection monitoring
-        if (connectionMonitorRef.current) {
-          clearInterval(connectionMonitorRef.current);
-          connectionMonitorRef.current = null;
-        }
-
-        // No quick reconnect: ICE failure is a network problem between this
-        // browser and go2rtc. Never connected: the media port is blocked.
-        // Connected before: the connection broke. The tile reconnects by
-        // itself after the slow automatic retry wait.
-        failLive({ kind: iceEverConnected ? 'connection_lost' : 'media_blocked', detail: 'ICE failed' });
-      } else if (pc.iceConnectionState === 'disconnected') {
-        // Connection is temporarily disconnected, log but don't show error yet
-        console.warn(`WebRTC ICE connection disconnected for stream ${stream.name}, attempting to recover...`);
-
-        // Stop connection monitoring while disconnected
-        if (connectionMonitorRef.current) {
-          clearInterval(connectionMonitorRef.current);
-          connectionMonitorRef.current = null;
-        }
-
-        // Clear any existing disconnect-recovery timeout before scheduling a new one
-        if (disconnectRecoveryTimeoutRef.current) {
-          clearTimeout(disconnectRecoveryTimeoutRef.current);
-          disconnectRecoveryTimeoutRef.current = null;
-        }
-
-        // Set a timeout to check if the connection recovers on its own
-        disconnectRecoveryTimeoutRef.current = setTimeout(() => {
-          // Clear the ref since this timeout is now firing
-          disconnectRecoveryTimeoutRef.current = null;
-          if (peerConnectionRef.current &&
-              (peerConnectionRef.current.iceConnectionState === 'disconnected' ||
-               peerConnectionRef.current.iceConnectionState === 'failed')) {
-            console.error(`WebRTC ICE connection could not recover for stream ${stream.name}`);
-            failLive({ kind: 'connection_lost', detail: 'ICE disconnected' });
-          } else if (peerConnectionRef.current) {
-            console.log(`WebRTC ICE connection recovered for stream ${stream.name}, current state: ${peerConnectionRef.current.iceConnectionState}`);
-          }
-        }, 10000); // Browsers usually recover from 'disconnected' within seconds
-      } else if (pc.iceConnectionState === 'closed') {
-        // Stop monitoring when closed
-        if (connectionMonitorRef.current) {
-          clearInterval(connectionMonitorRef.current);
-          connectionMonitorRef.current = null;
-        }
-      }
-    };
-
-    pc.oniceconnectionstatechange = handleIceConnectionStateChange;
-
-    // Handle ICE gathering state changes
-    pc.onicegatheringstatechange = () => {
-      console.log(`ICE gathering state for stream ${stream.name}: ${pc.iceGatheringState}`);
-    };
-
-    // Handle ICE candidates - critical for NAT traversal
-    pc.onicecandidate = (event) => {
-      if (event.candidate) {
-        console.log(`ICE candidate for stream ${stream.name}:`, event.candidate.candidate);
-
-        // Send the ICE candidate to the server
-        // Note: go2rtc typically handles ICE candidates in the SDP exchange,
-        // but we log them here for debugging purposes
-        // If trickle ICE is needed, uncomment the code below:
-        /*
-        fetch(`/api/webrtc/ice?src=${encodeURIComponent(activeStreamSource)}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(auth ? { 'Authorization': 'Basic ' + auth } : {})
-          },
-          body: JSON.stringify(event.candidate)
-        }).catch(err => console.warn('Failed to send ICE candidate:', err));
-        */
-      } else {
-        console.log(`ICE gathering complete for stream ${stream.name}`);
-      }
-    };
-
-    // Add video transceiver
-    pc.addTransceiver('video', {direction: 'recvonly'});
-
-    // Add audio transceiver for backchannel support if enabled
-    // Use sendrecv to allow both receiving audio from camera and sending audio to camera
-    if (stream.backchannel_enabled) {
-      console.log(`Adding audio transceiver with sendrecv for backchannel on stream ${stream.name}`);
-      const audioTransceiver = pc.addTransceiver('audio', {direction: 'sendrecv'});
-      // Store reference to the audio sender for later use
-      audioSenderRef.current = audioTransceiver.sender;
-    } else {
-      // Just receive audio from the camera (if available)
-      pc.addTransceiver('audio', {direction: 'recvonly'});
-    }
-
-    // Note: srcObject will be set in the ontrack event handler when we receive the remote stream
-
-    // Connect directly to go2rtc for WebRTC
-    // go2rtcBaseUrl is set at the start of initWebRTC from settings
-
-    // Set a timeout for the media connection. While go2rtc is still
-    // answering the offer (it may be connecting to the camera, or the offer
-    // is being retried) the wait is extended: that failure, with its real
-    // reason, comes from the offer itself.
-    const armConnectionTimeout = () => {
-      connectionTimeout = setTimeout(() => {
-        if (!offerAnswered) {
-          armConnectionTimeout();
-          return;
-        }
-        if (peerConnectionRef.current &&
-            peerConnectionRef.current.iceConnectionState !== 'connected' &&
-            peerConnectionRef.current.iceConnectionState !== 'completed') {
-          console.error(`WebRTC connection timeout for stream ${stream.name}, ICE state: ${peerConnectionRef.current.iceConnectionState}`);
-          failLive({ kind: 'media_blocked', detail: `ICE ${peerConnectionRef.current.iceConnectionState} after 15 s` });
-        }
-      }, 15000); // 15 second timeout
-    };
-    armConnectionTimeout();
-
-    // Create and send offer
-    pc.createOffer()
-      .then(offer => {
-        console.log(`Created offer for stream ${stream.name}`);
-        // For debugging, log a short preview of the SDP
-        if (offer && offer.sdp) {
-          const preview = offer.sdp.substring(0, 120).replace(/\n/g, '\\n');
-          console.log(`SDP offer preview for ${stream.name}: ${preview}...`);
-        }
-        return pc.setLocalDescription(offer);
-      })
-      .then(() => {
-        console.log(`Set local description for stream ${stream.name}, waiting for ICE gathering...`);
-
-        // Create a new AbortController for this request
-        abortControllerRef.current = new AbortController();
-
-        console.log(`Sending offer directly to go2rtc for stream ${stream.name} using source ${activeStreamSource}`);
-
-        // Probe go2rtc quickly while the RTSP producer is warming. Long
-        // exponential backoff makes a ready stream look stalled for 20s+.
-        const maxOfferRetries = OFFER_RETRY_DELAYS_MS.length;
-        const getOfferRetryDelay = (attempt) => OFFER_RETRY_DELAYS_MS[
-          Math.min(attempt, OFFER_RETRY_DELAYS_MS.length - 1)
-        ];
-        const shouldRetryOfferStatus = (status) =>
-          status === 404 || status === 500 || status === 502 || status === 503 || status === 504;
-        const createOfferError = (message, retryable = false) => {
-          const offerError = new Error(message);
-          offerError.retryableOfferFailure = retryable;
-          return offerError;
-        };
-
-        const sendOfferWithRetry = async (attempt) => {
-          let response;
-          const offerAbortController = new AbortController();
-          abortControllerRef.current = offerAbortController;
-          const offerTimeout = setTimeout(() => {
-            offerAbortController.abort();
-          }, WEBRTC_OFFER_TIMEOUT_MS);
-          try {
-            response = await fetch(`${go2rtcBaseUrl}/api/webrtc?src=${encodeURIComponent(activeStreamSource)}`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/sdp',
-              },
-              body: pc.localDescription.sdp,
-              signal: offerAbortController.signal,
-            });
-          } catch (fetchError) {
-            // Aborted by the offer timeout: go2rtc got no answer from the
-            // camera in time. Otherwise the NVR itself could not be reached.
-            const timedOut = offerAbortController.signal.aborted;
-            fetchError.liveFailure = timedOut
-              ? { kind: 'camera_timeout', detail: `no answer within ${WEBRTC_OFFER_TIMEOUT_MS / 1000} s` }
-              : { kind: 'server_unreachable', detail: fetchError.message };
-            // A timed-out offer already waited 15 s: say so now, and let the
-            // tile's slower automatic reconnect try again
-            if (timedOut) {
-              throw fetchError;
-            }
-            if (attempt < maxOfferRetries) {
-              const delay = getJitteredOfferRetryDelay(getOfferRetryDelay(attempt));
-              console.warn(`go2rtc offer request failed for stream ${stream.name} (attempt ${attempt + 1}/${maxOfferRetries + 1}), retrying in ${delay}ms...`, fetchError);
-              await new Promise(resolve => setTimeout(resolve, delay));
-              return sendOfferWithRetry(attempt + 1);
-            }
-            fetchError.retryableOfferFailure = true;
-            throw fetchError;
-          } finally {
-            clearTimeout(offerTimeout);
-          }
-
-          const bodyText = await response.text().catch(() => '');
-
-          if (!response.ok) {
-            // go2rtc answers 500 "codecs not matched" when the source codec
-            // (e.g. an H.265 camera sub-stream) cannot be sent to this browser
-            // over WebRTC. That is permanent for this source: retrying the
-            // offer or refreshing the server-side registration cannot fix it,
-            // and a refresh would tear down recording and every other viewer.
-            if (/codecs not matched/i.test(bodyText)) {
-              console.error(`go2rtc cannot send stream ${activeStreamSource} to this browser over WebRTC: ${bodyText}`);
-              const codecMatch = bodyText.match(/video:(\w+)/);
-              const codecError = createOfferError(
-                `Camera video codec${codecMatch ? ` (${codecMatch[1]})` : ''} is not supported by this browser over WebRTC. ` +
-                'Switch this camera to high quality, or set the camera sub-stream to H.264.',
-                false
-              );
-              codecError.unsupportedCodec = true;
-              codecError.codec = codecMatch ? codecMatch[1].toUpperCase() : '';
-              codecError.liveFailure = classifyGo2rtcError(bodyText, response.status);
-              throw codecError;
-            }
-            const failure = classifyGo2rtcError(bodyText, response.status);
-            // The camera answered for certain (full, wrong password, wrong
-            // path, unreachable, ...): quick retries cannot change that and
-            // only load the camera; the tile reconnects later by itself
-            const definite = !['unknown', 'stream_missing', 'camera_timeout'].includes(failure.kind);
-            if (!definite && shouldRetryOfferStatus(response.status) && attempt < maxOfferRetries) {
-              const delay = getJitteredOfferRetryDelay(getOfferRetryDelay(attempt));
-              console.warn(`go2rtc returned ${response.status} for stream ${stream.name} (attempt ${attempt + 1}/${maxOfferRetries + 1}), retrying in ${delay}ms...`);
-              await new Promise(resolve => setTimeout(resolve, delay));
-              return sendOfferWithRetry(attempt + 1);
-            }
-            console.error(`go2rtc /api/webrtc error for stream ${stream.name}: status=${response.status}, body="${bodyText}"`);
-            const offerError = createOfferError(
-              `Failed to send offer: ${response.status} ${response.statusText}`,
-              !definite && shouldRetryOfferStatus(response.status)
-            );
-            offerError.offerStatus = response.status;
-            offerError.liveFailure = failure.kind === 'unknown' && !failure.detail
-              ? { ...failure, detail: `HTTP ${response.status} ${response.statusText}` }
-              : failure;
-            throw offerError;
-          }
-          return bodyText;
-        };
-
-        return sendOfferWithRetry(0);
-      })
-      .then(sdpAnswer => {
-        offerAnswered = true;
-        setLoadingPhase('media');
-        console.log(`Received SDP answer from go2rtc for stream ${stream.name}`);
-        // Debug: Check if audio is in the SDP answer
-        const hasAudio = sdpAnswer.includes('m=audio');
-        console.log(`SDP answer contains audio: ${hasAudio} for stream ${stream.name}`);
-        if (hasAudio) {
-          // Find the audio section and log a snippet
-          const audioIndex = sdpAnswer.indexOf('m=audio');
-          console.log(`SDP audio section preview: ${sdpAnswer.substring(audioIndex, audioIndex + 200)}...`);
-        }
-        // go2rtc returns raw SDP, wrap it in RTCSessionDescription
-        const answer = {
-          type: 'answer',
-          sdp: sdpAnswer
-        };
-        return pc.setRemoteDescription(new RTCSessionDescription(answer));
-      })
-      .then(() => {
-        console.log(`Set remote description for stream ${stream.name}, ICE state: ${pc.iceConnectionState}`);
-      })
-      .catch(error => {
-        console.error(`Error setting up WebRTC for stream ${stream.name}:`, error);
-        clearTimeout(connectionTimeout);
-        // The browser cannot play this codec over WebRTC. If it plays it
-        // smoothly over MSE (H.265 on most current PCs), use that: no
-        // conversion. Otherwise the NVR converts the stream to H.264 while it
-        // is watched.
-        if (error?.unsupportedCodec && activeStreamSource === cameraStreamSource) {
-          if (/^(H264|H265|HEVC)$/.test(error.codec || '') && !mseFailedSources.has(cameraStreamSource)) {
-            browserCanPlayMse(error.codec).then((smooth) => {
-              if (disposed) return;
-              if (smooth) {
-                console.log(`Switching ${cameraStreamSource} to MSE: ${error.codec} plays smoothly in this browser`);
-                rememberMseSource(cameraStreamSource, true);
-                setMseRoute((prev) => prev + 1);
-              } else {
-                requestH264Fallback(error);
-              }
-            });
-            return;
-          }
-          requestH264Fallback(error);
-          return;
-        }
-        if (
-          error?.retryableOfferFailure && error.offerStatus === 404 &&
-          reconnectAttemptsRef.current < MAX_OFFER_FAILURE_RECONNECT_ATTEMPTS
-        ) {
-          reconnectAttemptsRef.current++;
-          // Only re-register when go2rtc says the stream is missing (404).
-          // A refresh deletes and re-adds the stream server-side, which drops
-          // the recording and every other viewer, so it must not be used for
-          // failures a re-registration cannot fix.
-          const needsRegistration = error.offerStatus === 404;
-          console.log(
-            `${needsRegistration ? 'Refreshing' : 'Retrying'} stream ${stream.name} after WebRTC offer failure ` +
-            `(attempt ${reconnectAttemptsRef.current}/${MAX_OFFER_FAILURE_RECONNECT_ATTEMPTS})`
-          );
-          (async () => {
-            try {
-              if (needsRegistration) {
-                await refreshStreamRegistration();
-              }
-              await new Promise(resolve => setTimeout(resolve, OFFER_FAILURE_REFRESH_DELAY_MS));
-            } catch (refreshError) {
-              console.error(`Error refreshing stream ${stream.name} after offer failure:`, refreshError);
-            }
-            setRetryCount(prev => prev + 1);
-          })();
-          return;
-        }
-
-        failLive(error?.liveFailure || { kind: 'unknown', detail: error?.message });
-      });
-
-    // Set up connection quality monitoring
-    const startConnectionMonitoring = () => {
-      // Clear any existing monitor
-      if (connectionMonitorRef.current) {
-        clearInterval(connectionMonitorRef.current);
-      }
-      
-      // Start a new monitor
-      connectionMonitorRef.current = setInterval(() => {
-        if (!peerConnectionRef.current) return;
-        
-        // Get connection stats
-        peerConnectionRef.current.getStats().then(stats => {
-          let packetsLost = 0;
-          let packetsReceived = 0;
-          let currentRtt = 0;
-          let jitter = 0;
-          
-          stats.forEach(report => {
-            if (report.type === 'inbound-rtp' && report.kind === 'video') {
-              packetsLost = report.packetsLost || 0;
-              packetsReceived = report.packetsReceived || 0;
-              jitter = report.jitter || 0;
-            }
-            
-            if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-              currentRtt = report.currentRoundTripTime || 0;
-            }
-          });
-          
-          // Calculate packet loss percentage
-          const totalPackets = packetsReceived + packetsLost;
-          const lossPercentage = totalPackets > 0 ? (packetsLost / totalPackets) * 100 : 0;
-          
-          // Determine connection quality
-          let quality = 'unknown';
-          
-          if (packetsReceived > 0) {
-            if (
-              lossPercentage < CONNECTION_QUALITY_THRESHOLDS.good.maxLossPercent &&
-              currentRtt < CONNECTION_QUALITY_THRESHOLDS.good.maxRttSeconds &&
-              jitter < CONNECTION_QUALITY_THRESHOLDS.good.maxJitterSeconds
-            ) {
-              quality = 'good';
-            } else if (
-              lossPercentage < CONNECTION_QUALITY_THRESHOLDS.fair.maxLossPercent &&
-              currentRtt < CONNECTION_QUALITY_THRESHOLDS.fair.maxRttSeconds &&
-              jitter < CONNECTION_QUALITY_THRESHOLDS.fair.maxJitterSeconds
-            ) {
-              quality = 'fair';
-            } else if (
-              lossPercentage < CONNECTION_QUALITY_THRESHOLDS.poor.maxLossPercent &&
-              currentRtt < CONNECTION_QUALITY_THRESHOLDS.poor.maxRttSeconds
-            ) {
-              quality = 'poor';
-            } else {
-              quality = 'bad';
-            }
-          }
-          
-          // Update connection quality state if changed
-          if (quality !== connectionQuality) {
-            console.log(`WebRTC connection quality for stream ${stream.name} changed to ${quality}`);
-            console.log(`Stats: loss=${lossPercentage.toFixed(2)}%, rtt=${(currentRtt * 1000).toFixed(0)}ms, jitter=${(jitter * 1000).toFixed(0)}ms`);
-            setConnectionQuality(quality);
-          }
-        }).catch(err => {
-          console.warn(`Error getting WebRTC stats for stream ${stream.name}:`, err);
-        });
-      }, 10000); // Check every 10 seconds
-    };
-    
-    // Start monitoring once we have a connection
-    if (peerConnectionRef.current && peerConnectionRef.current.iceConnectionState === 'connected') {
-      startConnectionMonitoring();
-    }
-    
-    }; // End of initWebRTC async function
-
-    // Stagger initialization to avoid overwhelming go2rtc with concurrent offers
-    if (initDelay > 0) {
-      initDelayTimeout = setTimeout(() => {
-        initDelayTimeout = null;
-        initWebRTC();
-      }, initDelay);
-    } else {
-      initWebRTC();
-    }
-
-    // Cleanup function
-    const cleanupWebRTCResources = () => {
-      console.log(`Cleaning up WebRTC connection for stream ${stream.name}`);
-      disposed = true;
-
-      // Clear timeouts
-      if (initDelayTimeout) {
-        clearTimeout(initDelayTimeout);
-        initDelayTimeout = null;
-      }
-      if (connectionTimeout) {
-        clearTimeout(connectionTimeout);
-        connectionTimeout = null;
-      }
-      if (videoDataTimeout) {
-        clearTimeout(videoDataTimeout);
-        videoDataTimeout = null;
-      }
-      if (disconnectRecoveryTimeoutRef.current) {
-        clearTimeout(disconnectRecoveryTimeoutRef.current);
-        disconnectRecoveryTimeoutRef.current = null;
-      }
-
-      // Stop connection monitoring
-      if (connectionMonitorRef.current) {
-        clearInterval(connectionMonitorRef.current);
-        connectionMonitorRef.current = null;
-      }
-
-      // Abort any pending fetch requests
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort();
-        abortControllerRef.current = null;
-      }
-
-      // Clean up local microphone stream
-      if (localStreamRef.current) {
-        localStreamRef.current.getTracks().forEach(track => track.stop());
-        localStreamRef.current = null;
-      }
-
-      // Clean up audio level monitoring
-      if (audioLevelIntervalRef.current) {
-        clearInterval(audioLevelIntervalRef.current);
-        audioLevelIntervalRef.current = null;
-      }
-      if (audioContextRef.current) {
-        audioContextRef.current.close().catch((err) => {
-          // Log close errors to aid diagnosis of audio cleanup issues
-          console.error('Failed to close AudioContext:', err);
-        });
-        audioContextRef.current = null;
-      }
-      analyserRef.current = null;
-
-      // Clean up video element
-      if (videoRef.current && videoRef.current.srcObject) {
-        const tracks = videoRef.current.srcObject.getTracks();
-        tracks.forEach(track => track.stop());
-        videoRef.current.srcObject = null;
-      }
-
-      // Close peer connection
-      if (peerConnectionRef.current) {
-        peerConnectionRef.current.close();
-        peerConnectionRef.current = null;
-      }
-
-      // Reset audio sender ref
-      audioSenderRef.current = null;
-    };
-
-    return cleanupWebRTCResources;
-  }, [stream?.name, retryCount, selectedStreamSource, h264Fallback, qualityPending, mseRoute, liveSuspended]);
-
   /**
    * Refresh the stream's go2rtc registration
    * This is useful when WebRTC connections fail due to stale go2rtc state
@@ -2282,29 +1193,6 @@ export function WebRTCVideoCell({
   const handleRetry = async ({ reregister = true } = {}) => {
     console.log(`Retry requested for stream ${stream?.name}`);
 
-    // Clean up existing connection
-    if (peerConnectionRef.current) {
-      peerConnectionRef.current.close();
-      peerConnectionRef.current = null;
-    }
-
-    if (videoRef.current && videoRef.current.srcObject) {
-      const tracks = videoRef.current.srcObject.getTracks();
-      tracks.forEach(track => track.stop());
-      videoRef.current.srcObject = null;
-    }
-
-    // Reset state
-    setError(null);
-    setIsLoading(true);
-    setIsPlaying(false);
-
-    // Reset auto-retry counters on manual retry (user gets fresh attempts)
-    reconnectAttemptsRef.current = 0;
-    connectionRefreshRequestedRef.current = false;
-    noDataReconnectAttemptsRef.current = 0;
-    autoRetryAttemptRef.current = 0;
-
     if (reregister === true) {
       // Refresh the stream's go2rtc registration before retrying
       // This helps recover from stale go2rtc state that causes WebRTC failures
@@ -2314,116 +1202,8 @@ export function WebRTCVideoCell({
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
 
-    // Increment retry count to trigger useEffect re-run
-    setRetryCount(prev => prev + 1);
+    playerRef.current?.retry();
   };
-
-  // A failure that can clear up by itself (camera or network down): reconnect
-  // automatically after a minute, then every two minutes, so the tile
-  // recovers without a page reload and without redrawing in between. A camera
-  // that has never played on this tile stops after a few tries: its link is
-  // wrong, and only the Retry button tries again. The reconnect waits while
-  // the page is hidden, and starts at once when the network returns.
-  useEffect(() => {
-    setRetryStopped(false);
-    if (!error || !errorInfo || errorInfo.message !== error || !errorInfo.retryable || liveSuspended) {
-      setRetryMinutes(0);
-      return undefined;
-    }
-    if (!shouldAutoRetry(autoRetryAttemptRef.current, everPlayedRef.current)) {
-      console.log(`Live view of ${stream?.name} never played; automatic reconnects stopped`);
-      setRetryMinutes(0);
-      setRetryStopped(true);
-      return undefined;
-    }
-    const delay = liveRetryDelay(autoRetryAttemptRef.current);
-    setRetryMinutes(Math.max(1, Math.round(delay / 60000)));
-    let done = false;
-    const reconnect = () => {
-      if (done) return;
-      done = true;
-      autoRetryAttemptRef.current++;
-      console.log(`Reconnecting live view of ${stream?.name} (${errorInfo.kind}, automatic attempt ${autoRetryAttemptRef.current})`);
-      setRetryMinutes(0);
-      reconnectAttemptsRef.current = 0;
-      connectionRefreshRequestedRef.current = false;
-      noDataReconnectAttemptsRef.current = 0;
-      setRetryCount((prev) => prev + 1);
-    };
-    let due = false;
-    const onVisible = () => {
-      if (due && !document.hidden) reconnect();
-    };
-    const timer = setTimeout(() => {
-      due = true;
-      onVisible();
-    }, delay);
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('online', reconnect);
-    return () => {
-      done = true;
-      clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('online', reconnect);
-    };
-  }, [error, errorInfo, liveSuspended]);
-
-  // Count how long the tile has been loading, to say what it waits for.
-  // Updated every 5 s, not every second, to keep the tile from redrawing.
-  useEffect(() => {
-    setLoadingSeconds(0);
-    if (!isLoading || error) return undefined;
-    const started = Date.now();
-    const update = () => setLoadingSeconds(Math.floor((Date.now() - started) / 1000));
-    let interval = null;
-    const first = setTimeout(() => {
-      update();
-      interval = setInterval(update, 5000);
-    }, 6000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(interval);
-    };
-  }, [isLoading, error, retryCount]);
-
-  // The connection stays open while the camera stops sending (e.g. it
-  // rebooted or dropped the NVR), which leaves a frozen picture. Reconnect
-  // quietly after a minute: the reconnect then shows the exact reason if the
-  // camera is still away.
-  useEffect(() => {
-    if (!isPlaying || liveSuspended || isLivePaused) {
-      return undefined;
-    }
-    let lastFrames = -1;
-    let lastProgress = Date.now();
-    let stopped = false;
-    const timer = setInterval(async () => {
-      const video = videoRef.current;
-      if (!video || document.hidden) {
-        lastProgress = Date.now();
-        return;
-      }
-      // Counted from the WebRTC connection: Firefox reports no frames on the
-      // video element of a playing WebRTC tile, which looked frozen
-      const frames = await decodedFrameCount(video, peerConnectionRef.current);
-      if (stopped) return;
-      if (frames === null || frames !== lastFrames) {
-        lastFrames = frames;
-        lastProgress = Date.now();
-        return;
-      }
-      const stalled = Math.floor((Date.now() - lastProgress) / 1000);
-      if (stalled >= 60) {
-        console.warn(`Live view of ${stream?.name} has had no new frames for ${stalled} s; reconnecting`);
-        lastProgress = Date.now();
-        setRetryCount((prev) => prev + 1);
-      }
-    }, 2000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [isPlaying, liveSuspended, isLivePaused, retryCount]);
 
   const { handlePauseForPrivacy, handleResumeFromPrivacy } = createPrivacyHandlers({
     stream,
@@ -2490,7 +1270,7 @@ export function WebRTCVideoCell({
 
   // Start push-to-talk (acquire microphone and send audio)
   const startTalking = useCallback(async () => {
-    if (!stream.backchannel_enabled || !audioSenderRef.current) {
+    if (!stream.backchannel_enabled || !playerRef.current?.connection?.audioSender) {
       console.warn('Backchannel not enabled or audio sender not available');
       return;
     }
@@ -2515,8 +1295,9 @@ export function WebRTCVideoCell({
 
       // Get the audio track and replace the sender's track
       const audioTrack = localStream.getAudioTracks()[0];
-      if (audioTrack && audioSenderRef.current) {
-        await audioSenderRef.current.replaceTrack(audioTrack);
+      const sender = playerRef.current?.connection?.audioSender;
+      if (audioTrack && sender) {
+        await sender.replaceTrack(audioTrack);
         console.log(`Started sending audio for backchannel on stream ${stream.name}`);
         setIsTalking(true);
       }
@@ -2548,8 +1329,9 @@ export function WebRTCVideoCell({
       }
 
       // Replace the sender's track with null to stop sending
-      if (audioSenderRef.current) {
-        await audioSenderRef.current.replaceTrack(null);
+      const sender = playerRef.current?.connection?.audioSender;
+      if (sender) {
+        await sender.replaceTrack(null);
         console.log(`Stopped sending audio for backchannel on stream ${stream.name}`);
       }
 
@@ -2570,42 +1352,47 @@ export function WebRTCVideoCell({
     }
   }, [talkMode, isTalking, startTalking, stopTalking]);
 
-  // Player telemetry (TTFF, rebuffer, WebRTC RTT tracking)
+  // Another connection, or none: the microphone belonged to the last one
+  useEffect(() => () => { stopTalking(); }, [live.isLive, live.activeSlot]);
+
+  // How good the connection is, shown next to the camera name when it is weak
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !stream?.name) return;
+    if (!isPlaying) return undefined;
+    const timer = setInterval(async () => {
+      const stats = await playerRef.current?.connection?.pc?.getStats().catch(() => null);
+      if (stats) setConnectionQuality(rateConnection(stats));
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [isPlaying]);
 
+  // Player telemetry (TTFF, rebuffer, WebRTC RTT tracking)
+  const telemetryRef = useRef(null);
+  useEffect(() => {
+    if (!stream?.name) return undefined;
     const telemetry = createPlayerTelemetry(stream.name, 'webrtc');
-
-    const onPlaying = () => telemetry.recordFirstFrame();
-    const onWaiting = () => telemetry.recordRebufferStart();
-    const onCanPlay = () => telemetry.recordRebufferEnd();
-
-    video.addEventListener('playing', onPlaying);
-    video.addEventListener('waiting', onWaiting);
-    video.addEventListener('canplay', onCanPlay);
-
-    // Poll WebRTC stats for RTT
+    telemetryRef.current = telemetry;
     const rttInterval = setInterval(() => {
-      const pc = peerConnectionRef.current;
-      if (!pc) return;
-      pc.getStats().then(stats => {
-        stats.forEach(report => {
+      playerRef.current?.connection?.pc?.getStats().then((stats) => {
+        stats.forEach((report) => {
           if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.currentRoundTripTime) {
             telemetry.updateRtt(report.currentRoundTripTime * 1000); // Convert to ms
           }
         });
       }).catch(() => {});
     }, 5000);
-
     return () => {
-      video.removeEventListener('playing', onPlaying);
-      video.removeEventListener('waiting', onWaiting);
-      video.removeEventListener('canplay', onCanPlay);
       clearInterval(rttInterval);
       telemetry.destroy();
     };
   }, [stream?.name]);
+  useEffect(() => {
+    if (live.state === 'streaming') {
+      telemetryRef.current?.recordFirstFrame();
+      telemetryRef.current?.recordRebufferEnd();
+    } else if (live.state === 'stalled') {
+      telemetryRef.current?.recordRebufferStart();
+    }
+  }, [live.state]);
 
   return (
     <div
@@ -2639,52 +1426,22 @@ export function WebRTCVideoCell({
           containerType: hasForcedAspect && isFullscreenCell ? 'size' : undefined
         }}
       >
-        {/* Video element */}
-        <video
-          id={`video-${streamId.replace(/\s+/g, '-')}`}
-          className="video-element"
-          ref={videoRef}
-          data-transport={transport}
-          autoPlay
-          muted={!audioEnabled}
-          disablePictureInPicture
-          playsInline
+        <LiveVideos
+          streamId={streamId}
+          videosRef={videosRef}
+          stillRef={stillRef}
+          transport={live.transport}
+          onVideoDimensions={(width, height) => onVideoDimensions?.(stream.name, width, height)}
+          onDblClick={(event) => onToggleFullscreen(stream.name, event, cellRef.current)}
           style={{
-            width: '100%',
-            height: '100%',
-            objectFit: 'contain',
-            backgroundColor: '#000',
-            position: 'absolute',
-            inset: isFullscreenCell ? 0 : undefined,
             visibility: isFullscreenCell && fullscreenPlayback && isFullscreenPlaybackFrameReady ? 'hidden' : undefined,
-            ...forcedVideoStyle
-          }}
-          onLoadedMetadata={(event) => onVideoDimensions?.(stream.name, event.currentTarget.videoWidth, event.currentTarget.videoHeight)}
-          onResize={(event) => onVideoDimensions?.(stream.name, event.currentTarget.videoWidth, event.currentTarget.videoHeight)}
-        />
-
-        {/* Last picture, held while switching between main and sub stream */}
-        <canvas
-          ref={holdFrameCanvasRef}
-          className="video-hold-frame"
-          data-testid="video-hold-frame"
-          aria-hidden="true"
-          style={{
-            width: '100%',
-            height: '100%',
-            objectFit: 'contain',
-            backgroundColor: '#000',
-            position: 'absolute',
-            inset: isFullscreenCell ? 0 : undefined,
-            pointerEvents: 'none',
-            display: holdingFrame && !fullscreenPlayback ? 'block' : 'none',
             ...forcedVideoStyle
           }}
         />
 
         <LivePreviewPoster
           streamSource={selectedStreamSource || stream.name}
-          visible={!isPlaying && !fullscreenPlayback && !holdingFrame}
+          visible={!live.hasPicture && live.state === 'connecting' && !fullscreenPlayback}
           delay={0}
         />
 
@@ -2786,14 +1543,6 @@ export function WebRTCVideoCell({
       }
 
       {/* Camera name; its dot also shows a weak connection */}
-      <StreamStatusBadge
-        stream={stream}
-        t={t}
-        show={!isFullscreenCell}
-        isPlaying={isPlaying}
-        connectionQuality={connectionQuality}
-      />
-
       {/* Stream controls */}
       {showControls && (
         <div
@@ -2974,7 +1723,7 @@ export function WebRTCVideoCell({
           </button>
         )}
         {/* Force refresh stream button - show during connecting (isLoading) or playing */}
-        {showFullStreamControls && (isPlaying || isLoading) && (
+        {showFullStreamControls && live.state !== 'inactive' && (live.hasPicture || live.state !== 'unavailable') && (
           <button
             className="force-refresh-btn"
             title={t('live.forceRefreshStream')}
@@ -3001,7 +1750,7 @@ export function WebRTCVideoCell({
       )}
 
       {/* Fullscreen-only timeline dock */}
-      {isFullscreenCell && !error && (
+      {isFullscreenCell && (live.state !== 'unavailable' || fullscreenPlayback) && (
         <FullscreenTimelineOverlay
           streamName={stream.name}
           isVisible={isFullscreenCell}
@@ -3044,132 +1793,17 @@ export function WebRTCVideoCell({
         </div>
       )}
 
-      {/* Loading indicator (not while the last picture is held during a stream switch) */}
-      {isLoading && !holdingFrame && (
-        <div
-          data-testid="stream-starting-placeholder"
-          style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, zIndex: 5, pointerEvents: 'none' }}
-        >
-          <LoadingIndicator
-            message={loadingSeconds < 6
-              ? t('live.streamStarting')
-              : t(loadingPhase === 'media' ? 'live.error.waitingForVideo' : 'live.error.waitingForCamera', { seconds: loadingSeconds })}
-          />
-        </div>
+      {!fullscreenPlayback && !privacyActive && (
+        <>
+          <LiveProgress live={live} onRetry={() => handleRetry({ reregister: live.failure?.kind === 'stream_missing' })} />
+        </>
       )}
-
-      {/* Error indicator */}
-      {error && (
-        <div
-          className="error-indicator"
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            width: '100%',
-            height: '100%',
-            display: 'flex',
-            flexDirection: 'column',
-            justifyContent: 'center',
-            alignItems: 'center',
-            backgroundColor: 'hsl(var(--overlay) / 0.7)',
-            color: 'white',
-            zIndex: 10,
-            textAlign: 'center',
-            pointerEvents: 'auto',
-            transform: 'none'
-          }}
-        >
-          <div
-            className="error-content"
-            title={errorInfo?.message === error && errorInfo.detail
-              ? `${error}\n${t('live.error.serverSaid', { detail: errorInfo.detail })}`
-              : error}
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              justifyContent: 'center',
-              alignItems: 'center',
-              width: '80%',
-              maxWidth: '300px',
-              padding: '20px',
-              borderRadius: '8px',
-              backgroundColor: 'hsl(var(--overlay) / 0.5)'
-            }}
-          >
-            <div
-              className="error-icon"
-              style={{
-                fontSize: '28px',
-                marginBottom: '15px',
-                fontWeight: 'bold',
-                width: '40px',
-                height: '40px',
-                lineHeight: '40px',
-                borderRadius: '50%',
-                backgroundColor: 'hsl(var(--danger) / 0.8)',
-                textAlign: 'center'
-              }}
-            >
-              !
-            </div>
-            <p style={{
-              marginBottom: '20px',
-              textAlign: 'center',
-              width: '100%',
-              fontSize: '14px',
-              lineHeight: '1.4'
-            }}>
-              {error}
-            </p>
-            {errorInfo?.message === error && errorInfo.detail && (
-              <p
-                className="error-detail"
-                style={{ marginTop: '-12px', marginBottom: '14px', fontSize: '11px', opacity: 0.75, wordBreak: 'break-word', width: '100%' }}
-              >
-                {t('live.error.serverSaid', { detail: errorInfo.detail })}
-              </p>
-            )}
-            {(retryMinutes > 0 || retryStopped) && (
-              <p
-                className="error-retrying"
-                data-testid={retryStopped ? 'live-retry-stopped' : 'live-retry-later'}
-                style={{ marginTop: '-8px', marginBottom: '14px', fontSize: '12px', opacity: 0.85 }}
-              >
-                {retryStopped ? t('live.error.retryStopped') : t('live.error.retryingLater', { minutes: retryMinutes })}
-              </p>
-            )}
-            <button
-              className="retry-button"
-              onClick={(e) => {
-                e.stopPropagation();
-                e.preventDefault();
-                console.log(`Retry button clicked for stream ${stream?.name}`);
-                handleRetry({ reregister: errorInfo?.message === error && errorInfo.kind === 'stream_missing' });
-              }}
-              style={{
-                padding: '8px 20px',
-                backgroundColor: 'hsl(var(--on-overlay))',
-                color: 'hsl(var(--overlay))',
-                borderRadius: '4px',
-                border: 'none',
-                cursor: 'pointer',
-                fontWeight: 'bold',
-                fontSize: '14px',
-                boxShadow: '0 2px 4px hsl(var(--overlay) / 0.2)',
-                transition: 'background-color 0.2s ease',
-                pointerEvents: 'auto'
-              }}
-              onMouseOver={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay) / 0.85)'}
-              onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'hsl(var(--on-overlay))'}
-            >
-              {t('common.retry')}
-            </button>
-          </div>
-        </div>
-      )}
+      <TileHealth
+        stream={stream}
+        player={live}
+        connectionNote={['fair', 'poor', 'bad'].includes(connectionQuality)
+          ? t('live.connectionQuality', { quality: t(`live.connectionQuality.${connectionQuality}`) }) : ''}
+      />
       <ConfirmDialog
         isOpen={showRefreshConfirm}
         onClose={() => setShowRefreshConfirm(false)}

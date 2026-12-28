@@ -14,6 +14,7 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { ConfirmDialog } from './UI.jsx';
 import { EditUserModal } from './users/EditUserModal.jsx';
 import { SidebarMenu, getMenuPlace } from './SidebarMenu.jsx';
+import { ProblemIcon } from './TileHealth.jsx';
 import { CameraDialogs } from './streams/CameraDialogs.jsx';
 import { getAuthHeaders, isDemoMode, validateSession } from '../../utils/auth-utils.js';
 import { navigateToAppPage } from '../../utils/navigation-utils.js';
@@ -153,6 +154,7 @@ const RowMenuButton = ({ label, isOpen, onOpen }) => (
 const SidebarCameraRow = memo(({
   cameraHref,
   cameraName,
+  stream,
   statusKind,
   statusLabel,
   isSelected,
@@ -187,9 +189,12 @@ const SidebarCameraRow = memo(({
         {/* Found by IP address or RTSP link: show what matched under the name */}
         {matchHint && <span className="sidebar-camera-match" title={matchHint}>{matchHint}</span>}
       </span>
-      {(statusKind === 'offline' || statusKind === 'disabled') && (
-        <span className={`sidebar-camera-note is-${statusKind}`}>{statusLabel}</span>
-      )}
+      <ProblemIcon
+        stream={stream}
+        fallback={(statusKind === 'offline' || statusKind === 'disabled') && (
+          <span className={`sidebar-camera-note is-${statusKind}`}>{statusLabel}</span>
+        )}
+      />
       {isOnScreen && (
         <svg className="sidebar-camera-on-screen" role="img" aria-label="On screen" viewBox="0 0 24 24" fill="none" stroke="currentColor">
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M3 5h18v11H3zM8 20h8M12 16v4" />
@@ -1696,6 +1701,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         key={stream.name}
         cameraHref={cameraHref}
         cameraName={stream.name}
+        stream={stream}
         statusKind={statusKind}
         statusLabel={t(`sidebar.status.${statusKind}`)}
         isSelected={selectedCameraNames.has(stream.name)}

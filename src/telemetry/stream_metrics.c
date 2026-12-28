@@ -736,6 +736,7 @@ int metrics_snapshot_statuses(metrics_status_t *out, int capacity) {
         if (m->active && m->profile_count) {
             metrics_status_t *row = &out[count++];
             memcpy(row->camera_uuid, m->camera_uuid, sizeof(row->camera_uuid));
+            memcpy(row->stream_name, m->stream_name, sizeof(row->stream_name));
             row->status = m->health_status;
             row->profile_count = m->profile_count;
             memcpy(row->profiles, m->profiles, sizeof(row->profiles));

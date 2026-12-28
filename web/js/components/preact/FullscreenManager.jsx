@@ -2,9 +2,18 @@
  * Fullscreen functionality for LiveView
  * React component for managing fullscreen mode
  */
-import { useState, useEffect, useCallback, useRef } from 'preact/hooks';
+import { useState, useEffect, useCallback } from 'preact/hooks';
 import { tinykeys } from 'tinykeys';
+import { nextTileKey } from '../../utils/tile-navigation.js';
 
+
+/** The cameras of the grid with their place on screen, whatever the layout */
+function gridTiles() {
+  return [...document.querySelectorAll('[data-live-tile]')].map((tile) => {
+    const { left, top, width, height } = tile.getBoundingClientRect();
+    return { key: tile.dataset.liveTile, x: Math.round(left), y: Math.round(top), width, height, cell: tile.querySelector('.video-cell') };
+  }).filter((tile) => tile.cell && tile.width > 0);
+}
 
 /**
  * Show a brief grid-position overlay inside the newly-fullscreen cell so the
@@ -12,17 +21,16 @@ import { tinykeys } from 'tinykeys';
  *
  * The overlay is injected directly into the DOM (not via React/Preact) so it
  * works inside the native fullscreen element without needing a portal.
- *
- * @param {HTMLElement} nextCell       - The .video-cell element now in fullscreen
- * @param {string}      nextStreamName - The stream that is now visible
- * @param {Array}       streamsToShow  - All streams on the current page
- * @param {number}      cols           - Grid column count
- * @param {number}      rows           - Grid row count
  */
-function showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows) {
+function showGridOverlay(nextCell, nextKey, tiles) {
   // Remove any stale overlay left from rapid navigation.
   const existing = nextCell.querySelector('.fs-grid-overlay');
   if (existing) existing.remove();
+
+  const left = Math.min(...tiles.map(({ x }) => x));
+  const top = Math.min(...tiles.map(({ y }) => y));
+  const width = Math.max(...tiles.map((tile) => tile.x + tile.width)) - left;
+  const height = Math.max(...tiles.map((tile) => tile.y + tile.height)) - top;
 
   const overlay = document.createElement('div');
   overlay.className = 'fs-grid-overlay';
@@ -30,39 +38,31 @@ function showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows) {
     position: 'absolute',
     bottom: '20px', left: '20px', top: 'auto', right: 'auto',
     background: 'hsl(var(--overlay) / 0.65)',
-    padding: '8px',
     borderRadius: '8px',
     zIndex: '9999',
-    display: 'grid',
-    gridTemplateColumns: `repeat(${cols}, 1fr)`,
-    gap: '4px',
     width: 'min(180px, 22vw)',
+    aspectRatio: `${width} / ${height}`,
     backdropFilter: 'blur(4px)',
     pointerEvents: 'auto',
-    boxSizing: 'border-box',
   });
 
-  // Build the mini grid.
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols; col++) {
-      const idx = row * cols + col;
-      const stream = streamsToShow[idx];
-      const isCurrent = stream && stream.name === nextStreamName;
-      const cell = document.createElement('div');
-      Object.assign(cell.style, {
-        aspectRatio: '16/9',
-        background: !stream
-          ? 'hsl(var(--on-overlay) / 0.05)'
-          : isCurrent
-            ? 'hsl(var(--on-overlay) / 0.65)'
-            : 'hsl(var(--on-overlay) / 0.18)',
-        border: `1px solid ${isCurrent ? 'hsl(var(--on-overlay) / 0.9)' : 'hsl(var(--on-overlay) / 0.25)'}`,
-        borderRadius: '2px',
-        boxSizing: 'border-box',
-      });
-      overlay.appendChild(cell);
-    }
-  }
+  // The mini grid: each camera where it is
+  tiles.forEach((tile) => {
+    const isCurrent = tile.key === nextKey;
+    const cell = document.createElement('div');
+    Object.assign(cell.style, {
+      position: 'absolute',
+      left: `${((tile.x - left) / width) * 100}%`,
+      top: `${((tile.y - top) / height) * 100}%`,
+      width: `${(tile.width / width) * 100}%`,
+      height: `${(tile.height / height) * 100}%`,
+      background: isCurrent ? 'hsl(var(--on-overlay) / 0.65)' : 'hsl(var(--on-overlay) / 0.18)',
+      border: `1px solid ${isCurrent ? 'hsl(var(--on-overlay) / 0.9)' : 'hsl(var(--overlay) / 0.6)'}`,
+      borderRadius: '2px',
+      boxSizing: 'border-box',
+    });
+    overlay.appendChild(cell);
+  });
 
   // Cycle through four corners when the user hovers to keep it out of the way.
   const CORNERS = [
@@ -89,8 +89,8 @@ function showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows) {
 
 /**
  * Navigate to an adjacent stream in the native fullscreen grid.
- * Finds the currently fullscreen .video-cell, locates its grid position, then
- * steps in the requested direction (with wrap-around), skipping empty cells.
+ * Finds the tile of the fullscreen .video-cell and steps to the next one in the
+ * requested direction (see tile-navigation.js).
  *
  * IMPORTANT: The browser Fullscreen API is a *stack* — every requestFullscreen()
  * call pushes a new entry, and exitFullscreen() only pops the top.  To avoid
@@ -101,62 +101,28 @@ function showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows) {
  * transitions from rapid key presses.
  *
  * @param {'ArrowLeft'|'ArrowRight'|'ArrowUp'|'ArrowDown'} direction
- * @param {Array}  streamsToShow - streams visible in the current page
- * @param {number} cols          - grid column count
- * @param {number} rows          - grid row count
  */
 
 // Guard: true while a fullscreen transition is in progress.
 let _fsNavBusy = false;
 
-function navigateFullscreenGrid(direction, streamsToShow, cols, rows) {
+/** Fullscreen is moving from one camera to another */
+export const isFullscreenNavigating = () => _fsNavBusy;
+
+// Navigation is over; tell those who ignored the fullscreen changes in between
+function endNavigation() {
+  _fsNavBusy = false;
+  document.dispatchEvent(new Event('fullscreenchange'));
+}
+
+function navigateFullscreenGrid(direction) {
   if (_fsNavBusy) return; // drop key if transition already underway
 
-  const fullscreenEl = document.fullscreenElement;
-  if (!fullscreenEl) return;
-
-  // The fullscreen element is the .video-cell div (data-stream-name is on it)
-  const streamName = fullscreenEl.dataset.streamName;
-  if (!streamName) return;
-
-  const currentIndex = streamsToShow.findIndex(s => s.name === streamName);
-  if (currentIndex === -1) return;
-
-  let nextRow = Math.floor(currentIndex / cols);
-  let nextCol = currentIndex % cols;
-
-  // Walk one step at a time in the requested direction, wrapping around, until
-  // we land on a populated cell (or exhaust all possibilities).
-  const maxAttempts = cols * rows;
-  let nextCell = null;
-  let nextStreamName = null;
-  for (let i = 0; i < maxAttempts; i++) {
-    if (direction === 'ArrowRight') {
-      nextCol = (nextCol + 1) % cols;
-    } else if (direction === 'ArrowLeft') {
-      nextCol = (nextCol - 1 + cols) % cols;
-    } else if (direction === 'ArrowDown') {
-      nextRow = (nextRow + 1) % rows;
-    } else if (direction === 'ArrowUp') {
-      nextRow = (nextRow - 1 + rows) % rows;
-    }
-
-    const nextIndex = nextRow * cols + nextCol;
-    if (nextIndex < streamsToShow.length) {
-      const nextStream = streamsToShow[nextIndex];
-      // Query the DOM for the cell; it remains in the DOM even while another
-      // element is in fullscreen mode.
-      const candidate = document.querySelector(
-        `[data-stream-name="${CSS.escape(nextStream.name)}"].video-cell`
-      );
-      if (candidate && candidate !== fullscreenEl) {
-        nextCell = candidate;
-        nextStreamName = nextStream.name;
-      }
-      break;
-    }
-  }
-
+  const currentKey = document.fullscreenElement?.closest('[data-live-tile]')?.dataset.liveTile;
+  if (!currentKey) return;
+  const tiles = gridTiles();
+  const nextKey = nextTileKey(tiles, currentKey, direction);
+  const nextCell = tiles.find(({ key }) => key === nextKey)?.cell;
   if (!nextCell) return;
 
   _fsNavBusy = true;
@@ -168,15 +134,15 @@ function navigateFullscreenGrid(direction, streamsToShow, cols, rows) {
     if (!document.fullscreenElement) {
       // Stack is fully empty — enter fullscreen for the next cell.
       nextCell.requestFullscreen()
-        .then(() => showGridOverlay(nextCell, nextStreamName, streamsToShow, cols, rows))
+        .then(() => showGridOverlay(nextCell, nextKey, tiles))
         .catch(err => console.warn(`Grid nav fullscreen switch failed: ${err.message}`))
-        .finally(() => { _fsNavBusy = false; });
+        .finally(endNavigation);
     } else {
       // Stack still has entries — keep draining.
       document.addEventListener('fullscreenchange', drainAndEnter, { once: true });
       document.exitFullscreen().catch(err => {
         console.warn(`Grid nav fullscreen drain failed: ${err.message}`);
-        _fsNavBusy = false;
+        endNavigation();
       });
     }
   };
@@ -184,28 +150,15 @@ function navigateFullscreenGrid(direction, streamsToShow, cols, rows) {
   document.addEventListener('fullscreenchange', drainAndEnter, { once: true });
   document.exitFullscreen().catch(err => {
     console.warn(`Grid nav fullscreen exit failed: ${err.message}`);
-    _fsNavBusy = false;
+    endNavigation();
   });
 }
 
 /**
  * Hook: bind arrow keys for grid navigation while a stream is in native
- * fullscreen.  Refs keep streamsToShow/cols/rows fresh without re-subscribing
- * tinykeys on every render.
- *
- * @param {Array}  streamsToShow
- * @param {number} cols
- * @param {number} rows
+ * fullscreen.
  */
-export function useFullscreenGridNav(streamsToShow, cols, rows) {
-  const streamsRef = useRef(streamsToShow);
-  const colsRef    = useRef(cols);
-  const rowsRef    = useRef(rows);
-
-  useEffect(() => { streamsRef.current = streamsToShow; }, [streamsToShow]);
-  useEffect(() => { colsRef.current = cols; },            [cols]);
-  useEffect(() => { rowsRef.current = rows; },            [rows]);
-
+export function useFullscreenGridNav() {
   useEffect(() => {
     // Use a capture-phase listener instead of tinykeys so the handler runs
     // before the browser's native fullscreen-controls overlay can mark the
@@ -234,12 +187,12 @@ export function useFullscreenGridNav(streamsToShow, cols, rows) {
 
       // Prevent the browser from scrolling the page or seeking the video.
       e.preventDefault();
-      navigateFullscreenGrid(direction, streamsRef.current, colsRef.current, rowsRef.current);
+      navigateFullscreenGrid(direction);
     };
 
     window.addEventListener('keydown', handler, { capture: true });
     return () => window.removeEventListener('keydown', handler, { capture: true });
-  }, []); // empty deps: refs keep values current
+  }, []);
 }
 
 /**

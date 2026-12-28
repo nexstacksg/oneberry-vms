@@ -102,6 +102,7 @@ typedef struct {
 // but the recording intent, which the recording state depends on.
 typedef struct {
     char camera_uuid[CAMERA_UUID_STRING_SIZE];
+    char stream_name[MAX_STREAM_NAME];
     stream_health_status_t status;
     int profile_count;
     profile_metrics_t profiles[2];

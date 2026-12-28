@@ -1527,6 +1527,13 @@ void test_claim_onvif_device_api_requires_existing_stream(void) {
     clear_onvif_inventory();
 }
 
+/* Adding a stream starts go2rtc. A real one would outlive this test, take the
+ * ports of an installed recorder and rewrite its configuration. */
+bool __wrap_go2rtc_process_start(int api_port) {
+    (void)api_port;
+    return false;
+}
+
 int main(void) {
     init_logger();
     load_default_config(&g_config);
@@ -1537,6 +1544,9 @@ int main(void) {
 
     mkdir_recursive(g_storage_path);
     safe_strcpy(g_config.storage_path, g_storage_path, sizeof(g_config.storage_path), 0);
+
+    /* Never the go2rtc folder of a recorder installed on this machine */
+    snprintf(g_config.go2rtc_config_dir, sizeof(g_config.go2rtc_config_dir), "%s/go2rtc", g_tmp_root);
 
     if (init_database(g_db_path) != 0) {
         fprintf(stderr, "FATAL: init_database failed\n");

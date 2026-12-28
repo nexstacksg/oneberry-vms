@@ -502,6 +502,26 @@ static int handle_get_stream_summaries(
     return 0;
 }
 
+// What the live status needs on top of the profile: when the reader last had a
+// picture, and how many it gets now.
+static void add_profile_progress(cJSON *item, const metrics_status_t *row) {
+    cJSON *profiles = cJSON_GetObjectItemCaseSensitive(item, "profiles");
+    for (int role = 0; role < row->profile_count; role++) {
+        const profile_metrics_t *p = &row->profiles[role];
+        cJSON *profile = cJSON_GetObjectItemCaseSensitive(profiles, role ? "secondary" : "main");
+        cJSON_AddNumberToObject(profile, "last_frame_at", (double)p->stats.last_video_at);
+        if (p->available) cJSON_AddNumberToObject(profile, "current_fps", p->fps);
+        else cJSON_AddNullToObject(profile, "current_fps");
+    }
+}
+
+// Detection watches the camera and would start a recording
+static bool detection_is_armed(const char *stream_name) {
+    unified_detection_state_t state = get_unified_detection_state(stream_name);
+    return state == UDT_STATE_BUFFERING || state == UDT_STATE_RECORDING ||
+           state == UDT_STATE_POST_BUFFER;
+}
+
 // A NULL camera can only match an unrestricted live-view grant and token.
 // Scoped callers still need current tags, collections and location membership.
 static void send_stream_statuses(http_response_t *res, const user_t *user,
@@ -527,6 +547,7 @@ static void send_stream_statuses(http_response_t *res, const user_t *user,
     }
     result = cJSON_CreateArray();
     if (!result) goto done;
+    const time_t now = time(NULL);
     for (int i = 0; i < count; i++) {
         const metrics_status_t *row = &rows[i];
         fleet_health_state_t health = fleet_health_from_metrics(row->status);
@@ -545,7 +566,11 @@ static void send_stream_statuses(http_response_t *res, const user_t *user,
         cJSON_AddItemToArray(result, item);
         cJSON_AddStringToObject(item, "camera_uuid", row->camera_uuid);
         cJSON_AddStringToObject(item, "status", table_status(health));
+        // Viewers compare the times below with this clock, not their own
+        cJSON_AddNumberToObject(item, "server_time", (double)now);
         add_profile_metadata(item, row->profiles, row->profile_count);
+        add_profile_progress(item, row);
+        cJSON_AddBoolToObject(item, "recording_armed", detection_is_armed(row->stream_name));
         stream_config_t recording = {
             .enabled = !row->disabled, .record = row->record, .record_on_schedule = row->scheduled
         };

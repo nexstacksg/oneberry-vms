@@ -14,6 +14,7 @@ import { MSEVideoCell } from './MSEVideoCell.jsx';
 import { WebRTCVideoCell } from './WebRTCVideoCell.jsx';
 import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { LiveTileVideo } from './LiveTileVideo.jsx';
+import { useLiveFocus } from './useLiveFocus.js';
 import { LivePlaybackFrame } from './LivePlaybackFrame.jsx';
 import { LiveTimeline } from './LiveTimeline.jsx';
 import { getMenuPlace, SidebarMenu } from './SidebarMenu.jsx';
@@ -73,6 +74,7 @@ import {
 } from '../../utils/scene-drag.js';
 import {
   CELL_ASPECT_OPTIONS,
+  cameraPictureAspect,
   computeCellPadding,
   getTileArrangement,
   parseAspectRatio,
@@ -662,8 +664,9 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   // ({ tiles, area: cells shown }), and the edge it is pushed against
   const [dragScene, setDragScene] = useState(null);
   const [pushedEdge, setPushedEdge] = useState('');
-  // Picture shape each camera actually sends, reported by the video cells
-  const [videoAspectByCamera, setVideoAspectByCamera] = useState({});
+  // Largest picture each camera sent, reported by the video cells. Not the last
+  // one: low streams often have another shape than the camera.
+  const [largestPictures, setLargestPictures] = useState({});
   // Item resolution per camera for the classic grid (layout tiles keep their own)
   const [classicItemQuality, setClassicItemQuality] = useState(() => {
     try {
@@ -1023,10 +1026,11 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
   const handleVideoDimensions = useCallback((cameraName, width, height) => {
     if (!cameraName || !(width > 0) || !(height > 0)) return;
-    const aspect = width / height;
-    setVideoAspectByCamera((previous) => (
-      Math.abs((previous[cameraName] || 0) - aspect) < 0.01 ? previous : { ...previous, [cameraName]: aspect }
-    ));
+    setLargestPictures((previous) => {
+      const largest = previous[cameraName];
+      return largest && largest.width * largest.height >= width * height
+        ? previous : { ...previous, [cameraName]: { width, height } };
+    });
   }, []);
 
   // Update loading state based on streams query status
@@ -2703,11 +2707,18 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const keptAliveTileEntries = useMemo(() => keptAliveTabs.flatMap((entry) => (
     entry.view.tiles
       .filter((tile) => tile.cameraId)
-      .map((tile) => ({ ...tile, keptAliveTabKey: entry.tabKey, keptAliveOnlyItem: entry.cameraCount === 1 }))
+      .map((tile) => ({ ...tile, keptAliveTabKey: entry.tabKey, keptAliveOnlyItem: entry.cameraCount === 1, keptAliveCount: entry.cameraCount }))
   )), [keptAliveTabs]);
 
   // Arrow-key navigation between streams while one is in native fullscreen.
-  useFullscreenGridNav(streamsToShow, cols, rows);
+  useFullscreenGridNav();
+  // One camera looked at alone, and the others that give way to it
+  const liveFocus = useLiveFocus();
+  // What decodes on screen: Auto quality weighs the whole wall. A camera that
+  // is reconnecting still counts, so the others do not change with it.
+  const visibleTileCount = useMemo(() => streamsToShow.filter((stream) => (
+    stream.enabled !== false && !stream.privacy_mode
+  )).length, [streamsToShow]);
 
   const isWorkspaceMode = workspaceStarted;
   const orderedTotalPages = Math.ceil(orderedStreams.length / maxStreams);
@@ -2724,8 +2735,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const effectiveCellAspect =
     parseAspectRatio(layoutCellAspect) ||
     parseAspectRatio(cameraDisplay[firstCameraName]?.aspectRatio) ||
-    videoAspectByCamera[firstCameraName] ||
-    (firstCameraStream?.width > 0 && firstCameraStream?.height > 0 ? firstCameraStream.width / firstCameraStream.height : null) ||
+    cameraPictureAspect(firstCameraStream, largestPictures[firstCameraName]) ||
     16 / 9;
   const cellArrangement = isWorkspaceMode
     ? { cols: workspaceGridCols, rows: workspaceGridRows }
@@ -2748,8 +2758,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
   const getCameraAspect = (cameraName) => {
     const stream = streamByName.get(cameraName);
     return parseAspectRatio(cameraDisplay[cameraName]?.aspectRatio) ||
-      videoAspectByCamera[cameraName] ||
-      (stream?.width > 0 && stream?.height > 0 ? stream.width / stream.height : null);
+      cameraPictureAspect(stream, largestPictures[cameraName]);
   };
   getCameraAspectRef.current = getCameraAspect;
   // Cells a new camera takes; the first camera on an "auto" layout sets the cell shape
@@ -3700,12 +3709,14 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                     index,
                     totalStreams: streamsToShow.length,
                   });
+                const liveKey = isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : stream.name;
                 // Global index in orderedStreams for drag-and-drop (pagination offset)
                 const globalIndex = currentPage * maxStreams + index;
 
                 return (
                   <div
-                    key={isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : stream.name}
+                    key={liveKey}
+                    data-live-tile={isKeptAlive ? undefined : liveKey}
                     data-tile-id={!isKeptAlive && tileInstanceId ? tileInstanceId : undefined}
                     data-kept-alive-tab={isKeptAlive ? keptAliveTabKey : undefined}
                     className={isKeptAlive ? 'live-workspace-tile-kept-alive' : `live-workspace-tile ${removingTileIds.has(tileInstanceId) ? 'is-removing' : ''} ${tileInstanceId && selectedTileIds.includes(tileInstanceId) ? 'is-selected' : ''} ${tileInstanceId && movingTileId === tileInstanceId ? 'is-moving' : ''} ${tileInstanceId && resizingTileId === tileInstanceId ? 'is-resizing' : ''}`}
@@ -3775,7 +3786,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                       ))
                     )}
                     <LiveTileVideo
-                      tileKey={isWorkspaceMode ? `${keptAliveTabKey || activeTabKey}|${tileInstanceId}` : ''}
+                      tileKey={isWorkspaceMode ? liveKey : ''}
                       visible={!isKeptAlive}
                       soundOn={isSoundOn && !isKeptAlive && timelineTile?.instanceId === tileInstanceId}
                       onToggleSound={() => {
@@ -3795,7 +3806,10 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                       onVideoDimensions={handleVideoDimensions}
                       itemQuality={workspaceTile ? workspaceTile.quality : (classicItemQuality[stream.name] || 'auto')}
                       onItemQualityChange={(quality) => setTileItemQuality(tileInstanceId, stream.name, quality)}
-                      isOnlyItem={isKeptAlive ? item.keptAliveOnlyItem : streamsToShow.length === 1}
+                      isOnlyItem={isKeptAlive ? item.keptAliveOnlyItem : visibleTileCount === 1}
+                      visibleTileCount={isKeptAlive ? item.keptAliveCount : visibleTileCount}
+                      isFocused={liveFocus.key === liveKey}
+                      isReleased={liveFocus.othersReleased && liveFocus.key !== liveKey}
                     />
                     </div>
                   </div>

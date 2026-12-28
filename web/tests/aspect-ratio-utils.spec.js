@@ -1,4 +1,5 @@
 import {
+  cameraPictureAspect,
   computeCellPadding,
   findTileAtPoint,
   getForcedAspectVideoStyle,
@@ -86,5 +87,19 @@ describe('swapTilePlaces / findTileAtPoint', () => {
   it('finds the tile under a point, ignoring the dragged one', () => {
     expect(findTileAtPoint(tiles, { x: 40, y: 12 })?.instanceId).toBe('c');
     expect(findTileAtPoint(tiles, { x: 5, y: 5 }, 'a')).toBeNull();
+  });
+});
+
+describe('cameraPictureAspect', () => {
+  const main = { width: 1920, height: 1080 };
+  it('a low stream of another shape does not change the camera', () => {
+    expect(cameraPictureAspect(main, { width: 704, height: 576 })).toBeCloseTo(16 / 9);
+  });
+  it('the main picture itself beats what the server says', () => {
+    expect(cameraPictureAspect(main, { width: 2048, height: 1536 })).toBeCloseTo(4 / 3);
+  });
+  it('uses whatever is known', () => {
+    expect(cameraPictureAspect({ width: 0, height: 0 }, { width: 704, height: 576 })).toBeCloseTo(704 / 576);
+    expect(cameraPictureAspect(undefined, undefined)).toBeNull();
   });
 });

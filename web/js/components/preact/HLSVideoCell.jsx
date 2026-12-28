@@ -17,8 +17,10 @@ import { createPlayerTelemetry } from '../../utils/player-telemetry.js';
 import { StreamQualitySelector } from './StreamQualitySelector.jsx';
 import { useItemQuality } from './useItemQuality.js';
 import { captureVideoSnapshot, createPrivacyHandlers } from './video-cell-helpers.js';
-import { PrivacyModeOverlays, StreamStatusBadge } from './VideoCellOverlays.jsx';
+import { PrivacyModeOverlays } from './VideoCellOverlays.jsx';
 import { LivePreviewPoster } from './LivePreviewPoster.jsx';
+import { useFrameWatch } from './useFrameWatch.js';
+import { TileHealth } from './TileHealth.jsx';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import Hls from 'hls.js';
 
@@ -43,7 +45,10 @@ export function HLSVideoCell({
   onVideoDimensions,
   itemQuality = 'auto',
   onItemQualityChange,
-  isOnlyItem = false
+  isOnlyItem = false,
+  visibleTileCount,
+  isFocused = false,
+  isReleased = false
 }) {
   const forcedVideoStyle = getForcedAspectVideoStyle(forcedAspectRatio);
   const { t } = useI18n();
@@ -64,6 +69,7 @@ export function HLSVideoCell({
   // isTogglingEnabled: true while API call in flight
   const [showPrivacyConfirm, setShowPrivacyConfirm] = useState(false);
   const [privacyActive, setPrivacyActive] = useState(!!stream.privacy_mode);
+  useEffect(() => { setPrivacyActive(!!stream.privacy_mode); }, [stream.privacy_mode]);
   const [isTogglingEnabled, setIsTogglingEnabled] = useState(false);
 
   // HLS source state: 'go2rtc' (go2rtc's dynamic HLS), 'native' (lightNVR FFmpeg-based HLS), or 'failed'
@@ -85,15 +91,17 @@ export function HLSVideoCell({
   const videoRef = useRef(null);
   const cellRef = useRef(null);
   // Which stream to play: the tile's Auto/High/Low setting (Nx Witness style).
-  // A fullscreen tile is tall, so Auto picks high quality there too.
   const {
     hasLowQuality,
     itemQuality: tileItemQuality,
     effectiveQuality,
     selectedStreamSource,
+    qualityPending,
   } = useItemQuality(stream, {
     itemQuality: onItemQualityChange ? itemQuality : localItemQuality,
     isOnlyItem,
+    isFullscreen: isFocused,
+    visibleTileCount,
     sizeRef: cellRef,
   });
   const handleItemQualityChange = (quality) => {
@@ -102,6 +110,16 @@ export function HLSVideoCell({
     } else {
       setLocalItemQuality(quality);
     }
+  };
+  const isActive = !isReleased && !privacyActive;
+  const frames = useFrameWatch(videoRef, isPlaying);
+  const live = {
+    state: !isActive ? 'inactive' : error ? 'unavailable' : !isPlaying ? 'connecting' : frames.isStalled ? 'stalled' : 'streaming',
+    profile: effectiveQuality,
+    transport: 'hls',
+    lastFrameAt: frames.lastFrameAt,
+    waitingSince: frames.lastFrameAt,
+    hasPicture: isPlaying,
   };
   const hlsPlayerRef = useRef(null);
   const detectionOverlayRef = useRef(null);
@@ -149,6 +167,14 @@ export function HLSVideoCell({
   useEffect(() => {
     if (!stream || !stream.name) {
       console.warn(`[HLS] Skipping init - no stream data`);
+      return;
+    }
+    if (qualityPending) return;
+    // Out of sight, or private: no connection until it is wanted again
+    if (!isActive) {
+      setIsPlaying(false);
+      setIsLoading(false);
+      setError(null);
       return;
     }
 
@@ -530,7 +556,7 @@ export function HLSVideoCell({
         videoRef.current.load();
       }
     };
-  }, [stream?.name, retryCount, hlsMode, selectedStreamSource]);
+  }, [stream?.name, retryCount, hlsMode, selectedStreamSource, qualityPending, isActive]);
 
   // Auto-retry when stream status transitions back to 'Running' while the
   // error overlay is visible (e.g. camera came back online after an outage).
@@ -649,7 +675,7 @@ export function HLSVideoCell({
 
       <LivePreviewPoster
         streamSource={selectedStreamSource || stream.name}
-        visible={!isPlaying}
+        visible={!isPlaying && !privacyActive}
         enabled={hlsMode === 'go2rtc'}
         delay={0}
       />
@@ -668,11 +694,7 @@ export function HLSVideoCell({
       // )}
       }
 
-      {/* Stream name overlay */}
-      <StreamStatusBadge
-        stream={stream}
-        t={t}
-      />
+      <TileHealth stream={stream} player={live} />
 
       {/* Stream controls */}
       {showControls && (

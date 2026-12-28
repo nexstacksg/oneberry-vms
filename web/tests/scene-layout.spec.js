@@ -28,6 +28,12 @@ describe('spanForAspect', () => {
   it('a 4:3 camera in 16:9 cells stays one cell (closest shape)', () => {
     expect(spanForAspect(4 / 3, 16 / 9)).toEqual({ w: 1, h: 1 });
   });
+  it('ordinary shapes take one cell whichever camera shapes the cells', () => {
+    const shapes = [16 / 9, 2688 / 1520, 4 / 3, 5 / 4, 704 / 576];
+    shapes.forEach((camera) => shapes.forEach((cell) => {
+      expect(spanForAspect(camera, cell)).toEqual({ w: 1, h: 1 });
+    }));
+  });
   it('a panoramic camera takes a wide span', () => {
     expect(spanForAspect(32 / 9, 16 / 9)).toEqual({ w: 2, h: 1 });
   });

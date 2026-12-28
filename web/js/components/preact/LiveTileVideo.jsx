@@ -29,8 +29,11 @@ import {
   usePlayback,
 } from '../../utils/live-playback.js';
 import { showSnapshotPreview } from './UI.jsx';
-import { StreamStatusBadge } from './VideoCellOverlays.jsx';
+import { FOCUS_GRACE_MS } from '../../utils/live-focus.js';
+import { TileHealth } from './TileHealth.jsx';
 
+// To the status signals, a tile that plays the past shows nothing live
+const PLAYBACK = { state: 'inactive', reason: 'health.reason.playback' };
 const TICK_MS = 250;
 const PRELOAD_SECONDS = 8;
 const LOADING_DELAY_MS = 400;
@@ -518,7 +521,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
         <div className={`live-recording-message ${hasPicture ? 'is-over-picture' : ''}`} role="status" data-testid="tile-loading"><span>Loading recording…</span></div>
       ) : null}
 
-      <StreamStatusBadge stream={stream} showStatus={false} />
+      <TileHealth stream={stream} player={PLAYBACK} />
 
       {hasPicture && !gap && !error && (
         <div className="live-recording-tools">
@@ -537,10 +540,32 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
  * soundOn       this is the tile the user listens to
  * VideoCell     the live player; not mounted while a recording plays
  */
-export function LiveTileVideo({ tileKey, visible, VideoCell, soundOn, onToggleSound, onSoundBlocked, ...cellProps }) {
+// A camera of a tab in the background keeps playing this long, for a quick look
+// at another tab. Then it gives up its connection and keeps its last picture.
+const HIDDEN_TILE_GRACE_MS = FOCUS_GRACE_MS;
+
+function useIsHiddenLong(visible) {
+  const [isLong, setIsLong] = useState(false);
+  useEffect(() => {
+    if (visible) {
+      setIsLong(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setIsLong(true), HIDDEN_TILE_GRACE_MS);
+    return () => window.clearTimeout(timer);
+  }, [visible]);
+  return isLong && !visible;
+}
+
+/**
+ * @param {boolean} props.isFocused   this camera is looked at alone
+ * @param {boolean} props.isReleased  another one is, for long enough
+ */
+export function LiveTileVideo({ tileKey, visible, VideoCell, soundOn, onToggleSound, onSoundBlocked, isReleased, ...cellProps }) {
+  const isHiddenLong = useIsHiddenLong(visible);
   const isPlayback = usePlayback(Boolean) && Boolean(tileKey);
   if (!isPlayback) {
-    return <VideoCell {...cellProps} soundOn={tileKey ? soundOn : undefined} onToggleSound={onToggleSound} />;
+    return <VideoCell {...cellProps} isReleased={isReleased || isHiddenLong} soundOn={tileKey ? soundOn : undefined} onToggleSound={onToggleSound} />;
   }
   if (!visible) return null;
   return (

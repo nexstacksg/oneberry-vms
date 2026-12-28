@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from 'preact/hooks';
 import { useQuery, useQueryClient } from '../../../../query-client.js';
+import { provideCameraStatus } from '../../../../utils/live-status-store.js';
 
 export function useStreamStatuses(inventory, updatedAt, active) {
   const client = useQueryClient();
@@ -11,6 +12,8 @@ export function useStreamStatuses(inventory, updatedAt, active) {
     { enabled: active && !!updatedAt, refetchInterval: 10000, cacheTime: 0, staleTime: 0 }
   );
   const statuses = useMemo(() => data && new Map(data.map(row => [row.camera_uuid, row])), [data]);
+  // The status signals of the list read the same answer
+  useEffect(() => { if (data) provideCameraStatus(data); }, [data]);
   const lastMismatch = useRef(null);
 
   // Refresh configuration once when the authorized reader inventory changes.
