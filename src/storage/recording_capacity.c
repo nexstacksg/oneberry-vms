@@ -965,6 +965,15 @@ bool recording_claim_exists(const char *path) {
     return p != NULL;
 }
 
+time_t recording_open_since(const char *uuid) {
+    time_t since = 0;
+    capacity_lock(MEDIA_DIAG_LOCK_WAIT_OTHER);
+    for (const recording_claim_t *p = claims; p; p = p->next)
+        if (!strcmp(p->camera->uuid, uuid) && (!since || p->opened < since)) since = p->opened;
+    capacity_unlock();
+    return since;
+}
+
 void recording_claim_close(recording_claim_t *claim, int error) {
     if (!claim) return;
     capacity_lock(MEDIA_DIAG_LOCK_WAIT_CLOSE);

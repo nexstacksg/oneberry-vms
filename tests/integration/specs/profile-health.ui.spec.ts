@@ -12,12 +12,13 @@ test('separates stale secondary metadata and missing samples from zero @ui', asy
   const stream = { camera_uuid: 'fixture', name: 'Profile fixture', status: 'Degraded', enabled: true, streaming_enabled: true, profiles };
   let fullReads = 0;
   let polls = 0;
+  let recovered = false;
   await page.route('**/api/streams', route => {
     fullReads++;
     return route.fulfill({ json: { streams: [stream] } });
   });
   await page.route('**/api/streams?status_only=true', route => {
-    const recovered = ++polls >= 2;
+    polls++;
     return route.fulfill({ json: [{
       camera_uuid: stream.camera_uuid, status: recovered ? 'Running' : 'Degraded',
       profiles: recovered ? { ...profiles, secondary: { ...profiles.secondary, status: 'up', stale: false } } : profiles,
@@ -29,10 +30,14 @@ test('separates stale secondary metadata and missing samples from zero @ui', asy
   } }));
   await page.goto('/streams.html');
   await expect(page.locator('[data-profile-metadata]:visible').first()).toContainText('Last known');
-  await expect.poll(() => polls, { timeout: 16000 }).toBeGreaterThanOrEqual(2);
+  // Opening the page may read the list twice (prefetch and mount); status answers never do
+  const loaded = fullReads;
+  recovered = true;
+  const seen = polls;
+  await expect.poll(() => polls, { timeout: 16000 }).toBeGreaterThan(seen);
   await expect(page.locator('[data-profile-metadata]:visible').first()).not.toContainText('Last known');
   await expect(page.getByText('Profile fixture', { exact: true }).first()).toBeVisible();
-  expect(fullReads).toBe(1);
+  expect(fullReads).toBe(loaded);
   await page.locator('#health-tab').click();
   const panel = page.locator('#health-panel');
   await expect(panel).toContainText('0.0 / 25');

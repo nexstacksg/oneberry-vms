@@ -1,4 +1,5 @@
 import { cameraPolicyError, quotaLowered, retentionDays, serverPolicyError } from '../js/utils/recording-policy.js';
+import { recordingHealth } from '../js/utils/live-health.js';
 import { pauseReason, recordingStatus } from '../js/utils/recording-status.js';
 
 const en = jest.requireActual('../public/locales/en.json');
@@ -34,10 +35,16 @@ describe('recording policy', () => {
   });
 });
 
+const NOW = 1000000;
+const badge = (changes, options) => {
+  const row = { server_time: NOW, ...changes };
+  return recordingStatus(row, recordingHealth(row, options));
+};
+
 describe('recording status', () => {
   test('a paused camera says why and what to do', () => {
     for (const reason of ['camera_limit', 'server_limit', 'disk_full', 'storage_unavailable', 'write_failed', 'new']) {
-      const status = recordingStatus({ recording_state: 'paused', recording_pause_reason: reason });
+      const status = badge({ recording_state: 'paused', recording_pause_reason: reason });
       expect(status.tone).toBe('danger');
       expect(en[status.label]).toBeTruthy();
       expect(en[status.hint]).toBeTruthy();
@@ -47,8 +54,17 @@ describe('recording status', () => {
 
   test('other states are named, and an unreported state shows nothing', () => {
     for (const state of ['recording', 'waiting', 'outside_schedule', 'disabled']) {
-      expect(en[recordingStatus({ recording_state: state }).label]).toBeTruthy();
+      expect(en[badge({ recording_state: state }).label]).toBeTruthy();
     }
-    expect(recordingStatus({})).toBeNull();
+    expect(badge({}).tone).toBe('muted');
+  });
+
+  test('the badge never says more than the signal: no success over a stalled writer', () => {
+    expect(badge({ recording_state: 'recording', last_write_at: NOW - 1 })).toMatchObject({ tone: 'success', label: 'recording.state.recording' });
+    expect(badge({ recording_state: 'recording', last_write_at: NOW - 1000 })).toMatchObject({ tone: 'danger', label: 'health.recording.stalled' });
+    expect(badge({ recording_state: 'recording', last_write_at: NOW - 1 }, { ageMs: 60000 })).toMatchObject({ tone: 'muted', label: 'health.recording.unknown' });
+    expect(badge({ recording_state: 'waiting', recording_expected_since: NOW - 5 })).toMatchObject({ tone: 'warning', label: 'recording.state.waiting' });
+    expect(badge({ recording_state: 'waiting', recording_expected_since: NOW - 60 })).toMatchObject({ tone: 'danger', label: 'health.recording.stalled' });
+    expect(badge({ recording_state: 'disabled', recording_armed: true })).toMatchObject({ tone: 'info', label: 'health.recording.armed' });
   });
 });

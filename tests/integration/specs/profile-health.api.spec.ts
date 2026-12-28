@@ -17,7 +17,7 @@ test('reader history follows the authorized inventory @api', async ({ request })
   const rows = await status.json();
   const row = rows.find((s: { camera_uuid: string }) => s.camera_uuid === camera.camera_uuid);
   // What the status signals of the live view and the camera list are made of
-  for (const key of ['camera_uuid', 'profiles', 'status', 'server_time', 'recording_armed']) expect(row).toHaveProperty(key);
+  for (const key of ['camera_uuid', 'profiles', 'status', 'server_time', 'recording_armed', 'recording_expected_since']) expect(row).toHaveProperty(key);
   // Nothing about the camera itself
   for (const key of ['url', 'name', 'secondary_url', 'onvif_username']) expect(row).not.toHaveProperty(key);
   expect(row.profiles.main).toHaveProperty('last_frame_at');

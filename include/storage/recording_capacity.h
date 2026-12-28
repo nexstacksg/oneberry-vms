@@ -2,6 +2,7 @@
 #pragma once
 #include "core/config.h"
 #include <cjson/cJSON.h>
+#include <time.h>
 
 typedef struct recording_claim recording_claim_t;
 
@@ -26,3 +27,6 @@ void recording_claim_written(recording_claim_t *claim, uint64_t end, bool video)
 void recording_claim_close(recording_claim_t *claim, int error);
 // Whether a recorder has this file open right now.
 bool recording_claim_exists(const char *path);
+// When the oldest file still open for this camera was opened, or 0. It may
+// have no video yet.
+time_t recording_open_since(const char *uuid);

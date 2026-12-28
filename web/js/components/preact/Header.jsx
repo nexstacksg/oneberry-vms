@@ -15,6 +15,8 @@ import { ConfirmDialog } from './UI.jsx';
 import { EditUserModal } from './users/EditUserModal.jsx';
 import { SidebarMenu, getMenuPlace } from './SidebarMenu.jsx';
 import { ProblemIcon } from './TileHealth.jsx';
+import { useCameraHealth } from './useCameraHealth.js';
+import { cameraKind } from '../../utils/live-health.js';
 import { CameraDialogs } from './streams/CameraDialogs.jsx';
 import { getAuthHeaders, isDemoMode, validateSession } from '../../utils/auth-utils.js';
 import { navigateToAppPage } from '../../utils/navigation-utils.js';
@@ -151,12 +153,31 @@ const RowMenuButton = ({ label, isOpen, onOpen }) => (
   </div>
 );
 
+/** Online, offline and so on: the same signal as the camera's tile and its problem icon */
+function useSidebarStatus(stream) {
+  const { t } = useI18n();
+  const { row, camera } = useCameraHealth(stream);
+  // Until the first answer, and for cameras it leaves out, what the camera list says
+  const isUnreported = camera.state === 'unknown' && !row;
+  const statusKind = isUnreported ? getStreamStatusKind(stream) : cameraKind(camera);
+  return { statusKind, statusLabel: t(`sidebar.status.${statusKind}`) };
+}
+
+function SidebarLayoutCamera({ cameraName, stream }) {
+  const status = useSidebarStatus(stream || {});
+  const statusKind = stream ? status.statusKind : 'offline';
+  return (
+    <li className="sidebar-layout-camera" title={`${cameraName}${stream ? ` - ${status.statusLabel}` : ''}`}>
+      <span className={`sidebar-camera-status is-${statusKind}`} aria-hidden="true"></span>
+      <span className="sidebar-camera-name">{cameraName}</span>
+    </li>
+  );
+}
+
 const SidebarCameraRow = memo(({
   cameraHref,
   cameraName,
   stream,
-  statusKind,
-  statusLabel,
   isSelected,
   isOnScreen,
   onCameraClick,
@@ -167,7 +188,9 @@ const SidebarCameraRow = memo(({
   onOpenMenu,
   inFolder = false,
   matchHint = '',
-}) => (
+}) => {
+  const { statusKind, statusLabel } = useSidebarStatus(stream);
+  return (
   <li className={`sidebar-camera-node ${isSelected ? 'is-active' : ''} ${menuOpen ? 'is-menu-open' : ''} ${inFolder ? 'is-in-folder' : ''}`} role="presentation" onContextMenu={(event) => onOpenMenu(event, cameraName)}>
     <a
       href={cameraHref}
@@ -203,7 +226,8 @@ const SidebarCameraRow = memo(({
     </a>
     <RowMenuButton label={`Open ${cameraName} camera menu`} isOpen={menuOpen} onOpen={(event) => onOpenMenu(event, cameraName)} />
   </li>
-));
+  );
+});
 
 const isKnownValue = (value) => Boolean(value) && value !== 'Unknown' && value !== 'NetworkVideoTransmitter';
 const hasKnownModel = (device) => isKnownValue(device?.model);
@@ -1695,15 +1719,12 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
   const renderSidebarCameraRow = (stream, inFolder) => {
     const cameraHref = makeLiveHref({ cols: 1, rows: 1, stream: stream.name });
-    const statusKind = getStreamStatusKind(stream);
     return (
       <SidebarCameraRow
         key={stream.name}
         cameraHref={cameraHref}
         cameraName={stream.name}
         stream={stream}
-        statusKind={statusKind}
-        statusLabel={t(`sidebar.status.${statusKind}`)}
         isSelected={selectedCameraNames.has(stream.name)}
         isOnScreen={liveCameras.cameraNames.has(stream.name)}
         onCameraClick={handleSourceCameraClick}
@@ -2235,17 +2256,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
             {layout.tiles.map((tile, index) => {
               const cameraName = tile.camera;
               const stream = streamByName.get(cameraName);
-              const statusKind = stream ? getStreamStatusKind(stream) : 'offline';
-              return (
-                <li
-                  key={`${tile.id}-${index}`}
-                  className="sidebar-layout-camera"
-                  title={`${cameraName}${stream ? ` - ${t(`sidebar.status.${statusKind}`)}` : ''}`}
-                >
-                  <span className={`sidebar-camera-status is-${statusKind}`} aria-hidden="true"></span>
-                  <span className="sidebar-camera-name">{cameraName}</span>
-                </li>
-              );
+              return <SidebarLayoutCamera key={`${tile.id}-${index}`} cameraName={cameraName} stream={stream} />;
             })}
           </ul>
         )}

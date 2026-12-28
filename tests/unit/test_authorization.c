@@ -2283,6 +2283,28 @@ void test_stream_health_filters_camera_metrics_by_live_view_scope(void) {
     cJSON *main_profile = cJSON_GetObjectItem(cJSON_GetObjectItem(row, "profiles"), "main");
     TEST_ASSERT_TRUE(cJSON_IsNumber(cJSON_GetObjectItem(main_profile, "last_frame_at")));
     TEST_ASSERT_NOT_NULL(cJSON_GetObjectItem(main_profile, "current_fps"));
+    /* Not due to record: no time, and no profile to blame */
+    TEST_ASSERT_EQUAL_INT(0, cJSON_GetObjectItem(row, "recording_expected_since")->valueint);
+    TEST_ASSERT_NULL(cJSON_GetObjectItem(row, "recording_profile"));
+    cJSON_Delete(json);
+
+    visible.record = true;
+    strcpy(visible.recording_quality, "low");
+    metrics_bind_profiles(&visible);
+    json = NULL;
+    for (int i = 0; i < 12; i++) { /* The sampler runs every few seconds */
+        json = call_handler_path(handle_get_streams, HTTP_METHOD_GET,
+            "/api/streams?status_only=true", NULL, api_key, 200);
+        row = cJSON_GetArrayItem(json, 0);
+        if (cJSON_GetObjectItem(row, "recording_expected_since")->valuedouble > 0) break;
+        cJSON_Delete(json);
+        json = NULL;
+        sleep(1);
+    }
+    TEST_ASSERT_NOT_NULL(json);
+    TEST_ASSERT_TRUE(cJSON_GetObjectItem(row, "recording_expected_since")->valuedouble <=
+                     cJSON_GetObjectItem(row, "server_time")->valuedouble);
+    TEST_ASSERT_EQUAL_STRING("secondary", cJSON_GetObjectItem(row, "recording_profile")->valuestring);
     cJSON_Delete(json);
 
     /* Keep unauthenticated process probes healthy without disclosing cameras. */

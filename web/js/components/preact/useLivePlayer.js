@@ -3,10 +3,9 @@ import { getStreamQualitySource } from '../../utils/stream-quality-utils.js';
 import { openLiveConnection } from '../../utils/live-connections.js';
 import { FEED_STALE_MS, profileHealth } from '../../utils/live-health.js';
 import { createLivePlayer } from '../../utils/live-player.js';
-import { reportLiveSession } from '../../utils/live-sessions.js';
 import { getCameraStatus, subscribeCameraStatus } from '../../utils/live-status-store.js';
+import { useSharedLiveState } from './useSharedLiveState.js';
 
-let nextTileId = 1;
 const INITIAL = { state: 'connecting', activeSlot: 0, hasPicture: false, isLive: false };
 
 function upstreamOf(cameraUuid, profile) {
@@ -74,13 +73,7 @@ export function useLivePlayer(stream, {
     });
   }, [stream.name, stream.backchannel_enabled, high, low, quality, canSwitch, isReady, isActive, keepPicture, inactiveReason, isPaused, isFirst, soundOn, transport, delay]);
 
-  // Other pages show what this workstation plays
-  const [tileId] = useState(() => { nextTileId += 1; return nextTileId; });
-  const { state: live, profile, transport: protocol, width, height, degraded, reason, hasPicture, waitingSince } = state;
-  useEffect(() => {
-    if (cameraUuid) reportLiveSession(tileId, cameraUuid, { state: live, profile, transport: protocol, width, height, degraded, reason, hasPicture, waitingSince });
-  }, [cameraUuid, tileId, live, profile, protocol, width, height, degraded, reason, hasPicture, waitingSince]);
-  useEffect(() => () => reportLiveSession(tileId, cameraUuid, null), [cameraUuid, tileId]);
+  useSharedLiveState(cameraUuid, state);
 
   return { state, playerRef, videosRef, stillRef };
 }

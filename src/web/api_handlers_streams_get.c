@@ -515,11 +515,19 @@ static void add_profile_progress(cJSON *item, const metrics_status_t *row) {
     }
 }
 
-// Detection watches the camera and would start a recording
-static bool detection_is_armed(const char *stream_name) {
-    unified_detection_state_t state = get_unified_detection_state(stream_name);
-    return state == UDT_STATE_BUFFERING || state == UDT_STATE_RECORDING ||
-           state == UDT_STATE_POST_BUFFER;
+// Since when footage is due, by the schedule or for a detection event, and from
+// which profile. A writer that never starts has no write to judge it by.
+static void add_recording_expectation(cJSON *item, const metrics_status_t *row,
+                                      unified_detection_state_t detection) {
+    bool event = detection == UDT_STATE_RECORDING || detection == UDT_STATE_POST_BUFFER;
+    time_t since = row->disabled ? 0 : row->recording_expected_since;
+    const char *profile = row->record_low ? "secondary" : "main";
+    if (!since && event && !row->disabled) {
+        since = recording_open_since(row->camera_uuid);
+        profile = "main"; // Detection always records the main stream
+    }
+    cJSON_AddNumberToObject(item, "recording_expected_since", (double)since);
+    if (since) cJSON_AddStringToObject(item, "recording_profile", profile);
 }
 
 // A NULL camera can only match an unrestricted live-view grant and token.
@@ -570,7 +578,11 @@ static void send_stream_statuses(http_response_t *res, const user_t *user,
         cJSON_AddNumberToObject(item, "server_time", (double)now);
         add_profile_metadata(item, row->profiles, row->profile_count);
         add_profile_progress(item, row);
-        cJSON_AddBoolToObject(item, "recording_armed", detection_is_armed(row->stream_name));
+        unified_detection_state_t detection = get_unified_detection_state(row->stream_name);
+        // Detection watches the camera and would start a recording
+        cJSON_AddBoolToObject(item, "recording_armed", detection == UDT_STATE_BUFFERING ||
+            detection == UDT_STATE_RECORDING || detection == UDT_STATE_POST_BUFFER);
+        add_recording_expectation(item, row, detection);
         stream_config_t recording = {
             .enabled = !row->disabled, .record = row->record, .record_on_schedule = row->scheduled
         };

@@ -19,7 +19,8 @@ import { useItemQuality } from './useItemQuality.js';
 import { captureVideoSnapshot, createPrivacyHandlers } from './video-cell-helpers.js';
 import { PrivacyModeOverlays } from './VideoCellOverlays.jsx';
 import { LivePreviewPoster } from './LivePreviewPoster.jsx';
-import { useFrameWatch } from './useFrameWatch.js';
+import { createHlsRecovery } from '../../utils/hls-recovery.js';
+import { useSharedLiveState } from './useSharedLiveState.js';
 import { TileHealth } from './TileHealth.jsx';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import Hls from 'hls.js';
@@ -112,19 +113,31 @@ export function HLSVideoCell({
     }
   };
   const isActive = !isReleased && !privacyActive;
-  const frames = useFrameWatch(videoRef, isPlaying);
+  // The one place that starts the player again (see hls-recovery.js)
+  const [watch, setWatch] = useState({ state: 'connecting', retryAt: 0, lastFrameAt: 0, waitingSince: 0, hasPicture: false });
+  const [recovery] = useState(() => createHlsRecovery({
+    onChange: setWatch,
+    restart: () => {
+      setError(null);
+      setIsLoading(true);
+      setIsPlaying(false);
+      setRetryCount((count) => count + 1);
+    },
+  }));
+  useEffect(() => () => recovery.destroy(), [recovery]);
   const live = {
-    state: !isActive ? 'inactive' : error ? 'unavailable' : !isPlaying ? 'connecting' : frames.isStalled ? 'stalled' : 'streaming',
+    ...watch,
+    state: isActive ? watch.state : 'inactive',
+    reason: !isActive ? (privacyActive ? 'health.reason.privacy' : undefined) : watch.reason,
     profile: effectiveQuality,
     transport: 'hls',
-    lastFrameAt: frames.lastFrameAt,
-    waitingSince: frames.lastFrameAt,
-    hasPicture: isPlaying,
   };
+  useSharedLiveState(stream.camera_uuid, live);
   const hlsPlayerRef = useRef(null);
   const detectionOverlayRef = useRef(null);
   const fatalErrorCountRef = useRef(0);  // Track consecutive fatal error recovery attempts
   const recoveringRef = useRef(false);   // True when we're in the middle of error recovery (prevents counter reset)
+  const wasRelayAwayRef = useRef(false);
   const hlsUrlRef = useRef(null);        // Master manifest URL — stored for session-expiry recovery
   const prevStatusRef = useRef(stream.status); // Track previous stream status for transition detection
 
@@ -175,6 +188,7 @@ export function HLSVideoCell({
       setIsPlaying(false);
       setIsLoading(false);
       setError(null);
+      recovery.close({ forget: true });
       return;
     }
 
@@ -190,10 +204,18 @@ export function HLSVideoCell({
     let nativeLoadedHandler = null;
     let nativeErrorHandler = null;
 
+    const giveUp = (message, options) => {
+      setError(message);
+      setIsLoading(false);
+      setIsPlaying(false);
+      recovery.failed(options);
+    };
+
     // Async initialization function - MUST be defined before doInit to avoid TDZ errors
     const initHls = async () => {
       let hlsStreamUrl;
       let usingGo2rtc = false;
+      let go2rtcEnabled = false;
 
       // Check if force native HLS is enabled in settings.
       // When enabled, always use lightNVR's native FFmpeg-based HLS regardless of go2rtc state.
@@ -208,7 +230,7 @@ export function HLSVideoCell({
       } else {
       // Check if go2rtc is enabled in runtime settings.
       // When enabled, we NEVER fall back to ffmpeg HLS - it's go2rtc or nothing.
-      const go2rtcEnabled = await isGo2rtcEnabled();
+      go2rtcEnabled = await isGo2rtcEnabled();
       if (!isMounted) return;
 
       // If go2rtc is enabled in settings, always use go2rtc mode regardless of initial hlsMode.
@@ -223,8 +245,10 @@ export function HLSVideoCell({
       // Determine which HLS source to use based on effective mode
       if (effectiveMode === 'go2rtc') {
         // Check if go2rtc is actually available before trying to use it
-        const go2rtcReady = await isGo2rtcAvailable();
+        // Its answer is kept for minutes: after a "no", ask again
+        const go2rtcReady = await isGo2rtcAvailable(wasRelayAwayRef.current);
         if (!isMounted) return;
+        wasRelayAwayRef.current = !go2rtcReady;
 
         if (go2rtcReady) {
           // Get go2rtc base URL for HLS streaming
@@ -250,8 +274,7 @@ export function HLSVideoCell({
         } else if (go2rtcEnabled) {
           // go2rtc is enabled but not responding - do NOT fall back to ffmpeg HLS
           console.error(`[HLS ${stream.name}] go2rtc is enabled but not responding - no fallback to ffmpeg HLS`);
-          setError(t('live.go2rtcNotRespondingRetry'));
-          setIsLoading(false);
+          giveUp(t('live.go2rtcNotRespondingRetry'));
           return;
         } else {
           // go2rtc is not enabled - use native lightNVR HLS
@@ -269,8 +292,7 @@ export function HLSVideoCell({
       } else {
         // Mode is 'failed' - don't attempt anything
         console.error(`[HLS ${stream.name}] All HLS modes have failed`);
-        setError(t('live.hlsStreamingUnavailableBoth'));
-        setIsLoading(false);
+        giveUp(t('live.hlsStreamingUnavailableBoth'), { retryable: false });
         return;
       }
       } // end of !forceNative else block
@@ -382,11 +404,9 @@ export function HLSVideoCell({
                 fatalErrorCountRef.current = 0;
                 setHlsMode('native');
               } else {
-                setError(usingGo2rtc
+                giveUp(usingGo2rtc
                   ? t('live.go2rtcHlsFailedRetry')
                   : (data.details || t('live.hlsStreamUnavailable')));
-                setIsLoading(false);
-                setIsPlaying(false);
               }
             }
             return;
@@ -433,9 +453,7 @@ export function HLSVideoCell({
                 fatalErrorCountRef.current = 0;
                 setHlsMode('native');
               } else {
-                setError(data.details || t('live.hlsPlaybackError'));
-                setIsLoading(false);
-                setIsPlaying(false);
+                giveUp(data.details || t('live.hlsPlaybackError'));
               }
             }
           }
@@ -461,17 +479,13 @@ export function HLSVideoCell({
           if (usingGo2rtc) {
             if (go2rtcEnabled) {
               console.error(`[HLS ${stream.name}] go2rtc HLS failed (native player) - no fallback (go2rtc enabled)`);
-              setError(t('live.go2rtcHlsFailedRetry'));
-              setIsLoading(false);
-              setIsPlaying(false);
+              giveUp(t('live.go2rtcHlsFailedRetry'));
             } else {
               console.warn(`[HLS ${stream.name}] go2rtc HLS failed (native player), falling back to native lightNVR HLS`);
               setHlsMode('native');
             }
           } else {
-            setError(t('live.hlsStreamFailedToLoad'));
-            setIsLoading(false);
-            setIsPlaying(false);
+            giveUp(t('live.hlsStreamFailedToLoad'));
           }
         };
 
@@ -481,8 +495,7 @@ export function HLSVideoCell({
         // Fallback for truly unsupported browsers
         console.error(`HLS not supported for stream ${stream.name} - neither HLS.js nor native support available`);
         if (isMounted) {
-          setError(t('live.hlsNotSupportedModernBrowser'));
-          setIsLoading(false);
+          giveUp(t('live.hlsNotSupportedModernBrowser'), { retryable: false });
         }
       }
     };
@@ -502,6 +515,7 @@ export function HLSVideoCell({
       console.log(`[HLS ${stream.name}] Initializing HLS player...`);
       setIsLoading(true);
       setError(null);
+      recovery.opening(videoRef.current);
 
       await initHls();
     };
@@ -533,7 +547,9 @@ export function HLSVideoCell({
       }
 
       // Destroy HLS.js instance
+      recovery.close();
       recoveringRef.current = false;
+      fatalErrorCountRef.current = 0;
       if (hlsPlayerRef.current) {
         hlsPlayerRef.current.destroy();
         hlsPlayerRef.current = null;
@@ -567,6 +583,7 @@ export function HLSVideoCell({
       console.log(`[HLS ${stream.name}] Status changed to Running — auto-retrying after error`);
       fatalErrorCountRef.current = 0;
       recoveringRef.current = false;
+      recovery.reset();
       setError(null);
       setIsLoading(true);
       setIsPlaying(false);
@@ -593,6 +610,7 @@ export function HLSVideoCell({
     // Reset state
     fatalErrorCountRef.current = 0;  // Reset fatal error counter on manual retry
     recoveringRef.current = false;
+    recovery.close({ forget: true });
     setError(null);
     setIsLoading(true);
     setIsPlaying(false);

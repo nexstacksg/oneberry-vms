@@ -106,8 +106,9 @@ typedef struct {
     stream_health_status_t status;
     int profile_count;
     profile_metrics_t profiles[2];
-    bool disabled, record, scheduled;
+    bool disabled, record, record_low, scheduled;
     uint8_t schedule[168];
+    time_t recording_expected_since; // Continuous recording is due since then, or 0.
 } metrics_status_t;
 
 int metrics_snapshot_statuses(metrics_status_t *out, int capacity);
@@ -162,7 +163,7 @@ typedef struct {
     atomic_uint_fast64_t error_io;
 
     /* Recording metrics */
-    bool record, scheduled, recording_expected;
+    bool record, record_low, scheduled, recording_expected;
     uint8_t schedule[168];
     time_t recording_expected_since;
     atomic_int recording_active;          /* 1 if recording, 0 otherwise */
@@ -190,6 +191,10 @@ typedef struct {
     /* Read-write lock for this slot */
     pthread_rwlock_t lock;
 } stream_metrics_t;
+
+// Note when continuous recording becomes due and when it no longer is, so that
+// missing footage is timed from there. The caller holds the slot lock.
+void metrics_track_recording(stream_metrics_t *m, time_t now);
 
 /* The first advancing observation is due immediately. Caller holds the slot lock. */
 bool metrics_observation_due(const stream_metrics_t *m, time_t now);

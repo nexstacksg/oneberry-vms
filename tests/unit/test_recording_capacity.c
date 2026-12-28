@@ -166,6 +166,22 @@ static void test_camera_reduction_and_schedule_close(void) {
     TEST_ASSERT_EQUAL_INT(0, set_stream_retention_config("a", &policy));
 }
 
+// An event whose file has no video yet is late from the moment it was opened
+static void test_open_file_is_dated(void) {
+    AVIOContext *io = NULL;
+    stream_config_t config;
+    TEST_ASSERT_EQUAL_INT(0, get_stream_config_by_name("a", &config));
+    TEST_ASSERT_EQUAL(0, recording_open_since(config.camera_uuid));
+    time_t before = time(NULL);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_open_stream(&io, first, "a", 60));
+    time_t after = time(NULL);
+    offset += 40;
+    time_t since = recording_open_since(config.camera_uuid);
+    TEST_ASSERT_TRUE(since >= before && since <= after);
+    TEST_ASSERT_EQUAL_INT(0, recording_file_close(&io));
+    TEST_ASSERT_EQUAL(0, recording_open_since(config.camera_uuid));
+}
+
 static void test_history_is_counted_once(void) {
     const char *sql = "INSERT INTO recordings(stream_name,camera_uuid,file_path,start_time,"
         "end_time,size_bytes,is_complete,protected) SELECT name,camera_uuid,"
@@ -626,6 +642,7 @@ int main(void) {
     RUN_TEST(test_pressure_and_trailer);
     RUN_TEST(test_quota_change_does_not_poison_buffered_output);
     RUN_TEST(test_camera_reduction_and_schedule_close);
+    RUN_TEST(test_open_file_is_dated);
     RUN_TEST(test_history_is_counted_once);
     RUN_TEST(test_write_failure_and_recovery_events);
     RUN_TEST(test_concurrent_admission);

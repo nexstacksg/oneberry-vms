@@ -1,5 +1,5 @@
 import {
-  cameraHealth, liveHealth, profileHealth, recordingHealth, nextProblemAt, tileProblems,
+  cameraHealth, cameraKind, liveHealth, profileHealth, recordingHealth, nextProblemAt, tileProblems,
 } from '../js/utils/live-health.js';
 
 const NOW = 1000000;
@@ -35,6 +35,37 @@ describe('camera signal', () => {
   });
 });
 
+describe('camera signal and what this workstation sees', () => {
+  const lost = (seconds) => row({ profiles: { main: { status: 'down', last_frame_at: NOW - seconds, failure: 'interrupted' } } });
+  test('a moving picture outweighs a status that is not up to date yet', () => {
+    [10, 60].forEach((seconds) => {
+      expect(cameraHealth(lost(seconds), { live: { state: 'streaming' } })).toEqual({ state: 'online', tone: 'success' });
+    });
+    expect(cameraHealth(null, { live: { state: 'streaming' } }).state).toBe('online');
+  });
+  test('anything less than a moving picture does not', () => {
+    ['unverified', 'stalled', 'reconnecting', 'unavailable', 'inactive'].forEach((state) => {
+      expect(cameraHealth(lost(60), { live: { state } }).state).toBe('offline');
+    });
+  });
+  test('one failed stream stays visible while the other one plays', () => {
+    expect(cameraHealth(row({ profiles: { main: down, secondary: up } }), { live: { state: 'streaming' } }))
+      .toMatchObject({ state: 'online', failedProfile: 'main' });
+  });
+  test('privacy and a camera that is off stay what they are', () => {
+    expect(cameraHealth(row(), { privacy: true, live: { state: 'streaming' } }).state).toBe('disabled');
+    expect(cameraHealth(row(), { enabled: false, live: { state: 'streaming' } }).state).toBe('disabled');
+  });
+  test('the dot of the camera list follows the same signal', () => {
+    expect(cameraKind(cameraHealth(row()))).toBe('online');
+    expect(cameraKind(cameraHealth(row({ profiles: { main: up, secondary: down } })))).toBe('warning');
+    expect(cameraKind(cameraHealth(lost(10)))).toBe('warning');
+    expect(cameraKind(cameraHealth(lost(60)))).toBe('offline');
+    expect(cameraKind(cameraHealth(row(), { ageMs: 60000 }))).toBe('unknown');
+    expect(cameraKind(cameraHealth(row(), { enabled: false }))).toBe('disabled');
+  });
+});
+
 describe('recording signal', () => {
   test('writing needs a recent write, not a setting', () => {
     expect(recordingHealth(row()).state).toBe('writing');
@@ -46,8 +77,52 @@ describe('recording signal', () => {
     expect(recordingHealth(full)).toMatchObject({ tone: 'danger', reason: 'recording.paused.disk_full.hint' });
     expect(cameraHealth(full).tone).toBe('success');
   });
-  test('waiting becomes a failure when it lasts', () => {
-    expect(recordingHealth(row({ recording_state: 'waiting', last_write_at: NOW - 5 })).tone).toBe('warning');
+  const waiting = (changes) => recordingHealth(row({ recording_state: 'waiting', ...changes }));
+  test('waiting becomes a failure 30 seconds after footage was due', () => {
+    expect(waiting({ last_write_at: 0, recording_expected_since: NOW - 30 }).tone).toBe('warning');
+    expect(waiting({ last_write_at: 0, recording_expected_since: NOW - 31 })).toMatchObject({ state: 'stalled', tone: 'danger' });
+  });
+  test('a new schedule gets its own grace period, whatever was saved before', () => {
+    expect(waiting({ last_write_at: NOW - 40000, recording_expected_since: NOW - 10 }).tone).toBe('warning');
+    expect(waiting({ last_write_at: NOW - 40000, recording_expected_since: NOW - 31 }).tone).toBe('danger');
+  });
+  test('saved in this interval, then no more: counted from the last write', () => {
+    expect(waiting({ last_write_at: NOW - 10, recording_expected_since: NOW - 4000 }).tone).toBe('warning');
+    expect(waiting({ last_write_at: NOW - 31, recording_expected_since: NOW - 4000 }).tone).toBe('danger');
+  });
+  test('an older recorder does not say when footage was due: no alarm from old footage', () => {
+    expect(waiting({ last_write_at: NOW - 40000 }).tone).toBe('warning');
+    expect(waiting({ last_write_at: 0 }).tone).toBe('warning');
+  });
+  test('the first write clears the failure, and a stall starts after 12 seconds', () => {
+    const due = { recording_expected_since: NOW - 4000 };
+    expect(recordingHealth(row({ ...due, last_write_at: NOW })).tone).toBe('success');
+    expect(recordingHealth(row({ ...due, last_write_at: NOW - 12 })).tone).toBe('success');
+    expect(recordingHealth(row({ ...due, last_write_at: NOW - 13 })).tone).toBe('danger');
+  });
+  test('an event that is not saved fails although continuous recording is off', () => {
+    ['disabled', 'outside_schedule'].forEach((recording_state) => {
+      const event = (seconds) => recordingHealth(row({ recording_state, recording_armed: true, last_write_at: 0, recording_expected_since: seconds && NOW - seconds }));
+      expect(event(0)).toMatchObject({ state: 'armed', tone: 'info' });
+      expect(event(20).tone).toBe('info');
+      expect(event(31)).toMatchObject({ state: 'stalled', tone: 'danger' });
+    });
+  });
+  test('a failed stream is only blamed when it is the recorded one', () => {
+    const cause = (recording_profile, profiles) => {
+      const status = row({ recording_state: 'waiting', recording_expected_since: NOW - 60, last_write_at: 0, recording_profile, profiles });
+      return recordingHealth(status, { camera: cameraHealth(status) }).reason;
+    };
+    const mainLost = { main: down, secondary: up };
+    const lowLost = { main: up, secondary: down };
+    expect(cause('main', mainLost)).toBe('health.reason.mainFailed');
+    expect(cause('main', lowLost)).toBe('recording.state.waiting.hint');
+    expect(cause('secondary', lowLost)).toBe('health.reason.lowFailed');
+    expect(cause('secondary', mainLost)).toBe('recording.state.waiting.hint');
+    expect(cause(undefined, mainLost)).toBe('recording.state.waiting.hint');
+    expect(cause(undefined, { main: down, secondary: down })).toBe('health.reason.cameraGone');
+  });
+  test('an open gap is a failure', () => {
     expect(recordingHealth(row({ recording_state: 'waiting', gap_started_at: NOW - 90 })).tone).toBe('danger');
   });
   test('intentional states', () => {

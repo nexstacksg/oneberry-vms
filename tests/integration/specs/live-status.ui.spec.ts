@@ -228,6 +228,32 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     await expect(page.getByTestId('live-spinner')).toHaveCount(0);
   });
 
+  for (const count of [1, 9]) {
+    test(`a failed stream says so in the middle of its tile, ${count} cameras`, async ({ page }) => {
+      const wall = new Wall(page, count);
+      wall.refused = () => true;
+      wall.rows = (index) => row(index, { profiles: { main: { status: 'down', last_frame_at: now() - 300, failure: 'interrupted' } } });
+      for (const size of [{ width: 1920, height: 1080 }, { width: 700, height: 900 }]) {
+        await page.setViewportSize(size);
+        if (size.width === 1920) await wall.open();
+        const overlay = wall.tile(0).locator('.live-failure');
+        await expect(overlay.getByRole('button')).toBeVisible({ timeout: 20000 });
+        // Tiles glide to their new size
+        await expect(async () => {
+          const [tile, cover, message] = await Promise.all([wall.tile(0), overlay, overlay.locator('.error-content')]
+            .map(async (part) => (await part.boundingBox())!));
+          for (const box of [cover, message]) {
+            expect(Math.abs(box.x + box.width / 2 - tile.x - tile.width / 2)).toBeLessThan(2);
+            expect(Math.abs(box.y + box.height / 2 - tile.y - tile.height / 2)).toBeLessThan(2);
+          }
+          // It covers its own tile and no other
+          expect(Math.abs(cover.width - tile.width)).toBeLessThan(4);
+          expect(Math.abs(cover.height - tile.height)).toBeLessThan(4);
+        }).toPass({ timeout: 5000 });
+      }
+    });
+  }
+
   for (const [count, low] of [[1, false], [4, false], [16, true], [17, true]] as const) {
     test(`Auto asks for ${low ? 'low' : 'main'} streams only with ${count} cameras`, async ({ page }) => {
       const wall = new Wall(page, count);
@@ -339,9 +365,146 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     expect(opened).toBe(0);
   });
 
+  test('64 tiles reconnect with the camera list open in a second window', async ({ page, context }) => {
+    test.setTimeout(90000);
+    await context.addInitScript(() => {
+      const load = ((window as any).load = { messages: 0, bytes: 0, received: 0, timers: new Set<number>() });
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function count(message) {
+        load.messages += 1;
+        load.bytes += JSON.stringify(message).length;
+        post.call(this, message);
+      };
+      const { setInterval: start, clearInterval: stop } = window;
+      // What keeps the views of 5 seconds up to date
+      (window as any).setInterval = (handler: any, delay: number, ...rest: any[]) => {
+        const id = start(handler, delay, ...rest);
+        if (delay === 5000) load.timers.add(id as any);
+        return id;
+      };
+      (window as any).clearInterval = (id: any) => { load.timers.delete(id); stop(id); };
+    });
+    const wall = new Wall(page, 64);
+    await wall.open();
+    await expect(page.locator('[data-live-state="streaming"]')).toHaveCount(64, { timeout: 40000 });
+    const list = await context.newPage();
+    await list.route(/\/api\/streams(\?.*)?$/, (route) => route.fulfill({
+      json: Array.from({ length: 64 }, (_, i) => (route.request().url().includes('status_only') ? wall.rows(i) : camera(i))),
+    }));
+    await list.goto('/streams.html', { waitUntil: 'domcontentloaded' });
+    await expect(list.locator('[data-testid="live-here"][data-state="streaming"]:visible')).toHaveCount(64, { timeout: 15000 });
+    await page.bringToFront();
+    const work = async (target: Page) => {
+      const session = await target.context().newCDPSession(target);
+      await session.send('Performance.enable');
+      return async () => (await session.send('Performance.getMetrics')).metrics.find(({ name }) => name === 'ScriptDuration')!.value;
+    };
+    const [wallWork, listWork] = [await work(page), await work(list)];
+    const before = [await wallWork(), await listWork()];
+    await page.evaluate(() => {
+      Object.assign((window as any).load, { messages: 0, bytes: 0 });
+      (window as any).fakePeers.filter((peer: any) => peer.source && !peer.isClosed).forEach((peer: any) => {
+        peer.iceConnectionState = 'failed';
+        peer.oniceconnectionstatechange?.();
+      });
+    });
+    await page.waitForTimeout(1000);
+    await expect(page.locator('[data-live-state="streaming"]')).toHaveCount(64, { timeout: 30000 });
+    await page.waitForTimeout(12000);
+    const used = [await wallWork(), await listWork()].map((value, i) => Math.round((value - before[i]) * 1000));
+    const counts = await page.evaluate(() => { const { messages, bytes, timers } = (window as any).load; return { messages, kB: Math.round(bytes / 1024), timers: timers.size }; });
+    const listTimers = await list.evaluate(() => (window as any).load.timers.size);
+    console.log(`64-tile reconnect: ${JSON.stringify({ ...counts, wallScriptMs: used[0], listScriptMs: used[1], listTimers })}`);
+    await expect(list.locator('[data-testid="live-here"][data-state="streaming"]:visible')).toHaveCount(64);
+    // At most a few messages a second, and one clock for all cameras
+    expect(counts.messages).toBeLessThan(80);
+    // Each tile also measures its own connection every 5 seconds
+    expect(counts.timers).toBeLessThan(64 + 10);
+    expect(listTimers).toBeLessThan(10);
+  });
+
   const sizes = (page: Page) => page.locator('.live-workspace-tile[data-tile-id]').evaluateAll((tiles) => (
     tiles.map((tile) => { const { width, height } = tile.getBoundingClientRect(); return `${Math.round(width / 4)}x${Math.round(height / 4)}`; })
   ));
+
+  test('a camera that plays is offline nowhere, and one that does not is offline everywhere', async ({ page }) => {
+    const wall = new Wall(page, 2);
+    const lost = { main: { status: 'down', last_frame_at: now() - 300, failure: 'interrupted' } };
+    // The server's answer is behind: it still calls both cameras lost
+    wall.rows = (index) => row(index, { status: 'Error', profiles: lost });
+    wall.refused = (source) => source.startsWith('cam02');
+    await wall.open();
+    const dot = (name: string) => page.locator(`[data-camera-id="${name}"] .sidebar-camera-status`);
+    const icon = (name: string) => page.locator(`[data-camera-id="${name}"]`).getByTestId('camera-problem');
+    await expect(wall.health(0)).toHaveAttribute('data-live-state', 'streaming');
+    await expect(wall.health(0)).toHaveAttribute('data-camera-state', 'online');
+    await expect(dot('cam01')).toHaveClass(/is-online/);
+    await expect(icon('cam01')).toHaveCount(0);
+    await expect(wall.health(1)).toHaveAttribute('data-camera-state', 'offline');
+    await expect(dot('cam02')).toHaveClass(/is-offline/);
+    await expect(icon('cam02')).toHaveAttribute('data-problem', 'offline');
+    // Both change in the same moment when the camera comes back
+    wall.refused = () => false;
+    await wall.tile(1).getByRole('button', { name: 'Retry' }).click();
+    await expect(wall.health(1)).toHaveAttribute('data-live-state', 'streaming', { timeout: 10000 });
+    await expect(dot('cam02')).toHaveClass(/is-online/, { timeout: 300 });
+    await expect(icon('cam02')).toHaveCount(0, { timeout: 300 });
+  });
+
+  test('tile, table and card say the same about recording', async ({ page }) => {
+    const wall = new Wall(page, 5);
+    const at = now();
+    const cases: [Row, string, string, string][] = [
+      // What the server says, the state, the tone and the words
+      [{ recording_state: 'waiting', last_write_at: 0, recording_expected_since: at - 90 }, 'stalled', 'danger', 'Not saving footage'],
+      [{ recording_state: 'recording', last_write_at: at - 1000, recording_expected_since: at - 5000 }, 'stalled', 'danger', 'Not saving footage'],
+      [{ recording_state: 'recording' }, 'writing', 'success', 'Recording'],
+      [{ recording_state: 'disabled', recording_armed: true, last_write_at: 0 }, 'armed', 'info', 'Armed, waiting for an event'],
+      [{ recording_state: 'waiting', last_write_at: at - 90000, recording_expected_since: at + 60 }, 'stalled', 'warning', 'Waiting for video'],
+    ];
+    let changes = cases.map(([change]) => change);
+    wall.rows = (index) => row(index, changes[index]);
+    await wall.open();
+    for (let i = 0; i < 5; i += 1) await expect(wall.health(i)).toHaveAttribute('data-recording-state', cases[i][1]);
+    await expect(page.locator('.tile-glow.is-danger')).toHaveCount(2);
+    const agree = async (place: ReturnType<Page['locator']>, [, state, tone, words]: typeof cases[0], timeout = 5000) => {
+      const badge = place.getByTestId('recording-state').first().locator('.badge');
+      await expect(badge).toHaveClass(new RegExp(`badge-${tone}`), { timeout });
+      await expect(badge).toHaveText(words);
+      await expect(place.getByTestId('last-recording')).toHaveAttribute('data-state', state);
+      const last = place.getByTestId('last-recording');
+      if (tone === 'danger') await expect(last).toContainText('Not saving footage');
+      else await expect(last).not.toContainText('Not saving footage');
+    };
+    for (const width of [1920, 900]) {
+      await page.setViewportSize({ width, height: 1080 });
+      await page.goto('/streams.html', { waitUntil: 'domcontentloaded' });
+      for (let i = 0; i < 5; i += 1) {
+        const place = page.locator('#streams-page tr:visible, #streams-page article:visible').filter({ hasText: camera(i).name }).first();
+        await agree(place, cases[i]);
+      }
+    }
+    // The first write clears the failure
+    changes = cases.map(() => ({ recording_state: 'recording' }));
+    const first = page.locator('#streams-page tr:visible, #streams-page article:visible').filter({ hasText: 'cam01' }).first();
+    await agree(first, cases[2], 12000);
+  });
+
+  test('the camera list stops claiming anything when the server no longer answers', async ({ page }) => {
+    const wall = new Wall(page, 2);
+    await wall.open();
+    await page.goto('/streams.html', { waitUntil: 'domcontentloaded' });
+    const first = page.locator('#streams-page tr:visible, #streams-page article:visible').filter({ hasText: 'cam01' }).first();
+    await expect(first.getByTestId('recording-state').locator('.badge')).toHaveText('Recording');
+    await page.route('**/api/streams?status_only=true', (route) => route.abort());
+    await expect(first.getByTestId('recording-state').locator('.badge')).toHaveText('Unknown', { timeout: 25000 });
+    await expect(first.getByTestId('last-recording')).toHaveAttribute('data-state', 'unknown');
+    await expect(first.getByTestId('last-recording')).not.toContainText('ago');
+    await expect(first).not.toContainText('Running');
+    await page.unroute('**/api/streams?status_only=true');
+    await expect(first.getByTestId('recording-state').locator('.badge')).toHaveText('Recording', { timeout: 12000 });
+    await expect(first).toContainText('Running');
+  });
 
   test('Delete removes the selected camera', async ({ page }) => {
     const wall = new Wall(page, 4);

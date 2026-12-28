@@ -2533,6 +2533,13 @@ body.is-scene-resizing-nesw * {
 .live-failure {
     position: absolute;
     inset: 0;
+    /* It fills the tile. .error-indicator is a small box, moved to the middle
+       by half its size, which would push this one to the top left. */
+    transform: none;
+    width: auto;
+    max-width: none;
+    padding: 0;
+    border-radius: 0;
     z-index: 10;
     display: flex;
     align-items: center;

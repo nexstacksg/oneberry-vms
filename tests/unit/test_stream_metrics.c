@@ -169,6 +169,25 @@ static void test_recording_boundaries(void) {
     TEST_ASSERT_TRUE(recording_schedule_allows(true, m.schedule, 100));
 }
 
+// Late is counted from when footage became due, not from an older write
+static void test_recording_expectation(void) {
+    stream_metrics_t m = {.record = true};
+    metrics_track_recording(&m, 1000);
+    TEST_ASSERT_EQUAL(1000, m.recording_expected_since);
+    metrics_track_recording(&m, 1005);
+    TEST_ASSERT_EQUAL(1000, m.recording_expected_since);
+    m.scheduled = true; // Every hour is off
+    metrics_track_recording(&m, 1010);
+    TEST_ASSERT_FALSE(m.recording_expected);
+    TEST_ASSERT_EQUAL(0, m.recording_expected_since);
+    memset(m.schedule, 1, sizeof(m.schedule));
+    metrics_track_recording(&m, 9000);
+    TEST_ASSERT_EQUAL(9000, m.recording_expected_since);
+    m.record = false;
+    metrics_track_recording(&m, 9005);
+    TEST_ASSERT_EQUAL(0, m.recording_expected_since);
+}
+
 static void test_observation_persistence_interval(void) {
     stream_metrics_t m = {0};
     TEST_ASSERT_FALSE(metrics_observation_due(&m, 1000));
@@ -192,6 +211,7 @@ int main(void) {
     RUN_TEST(test_observation_persistence_interval);
     RUN_TEST(test_history_wrap_and_gaps);
     RUN_TEST(test_recording_boundaries);
+    RUN_TEST(test_recording_expectation);
     RUN_TEST(test_reader_windows_and_interruption);
     RUN_TEST(test_partial_failure);
     RUN_TEST(test_parallel_consumers_are_counted_once);

@@ -10,7 +10,7 @@
 import { clientCapacity } from './live-capacity.js';
 import { createFailover } from './live-failover.js';
 import { LIVE_ERROR_KINDS } from './live-error.js';
-import { decodedFrameCount } from './live-progress.js';
+import { createFrameObserver } from './live-progress.js';
 import { createConnectGate, isSustainedRetry, liveRetryDelay } from './live-retry.js';
 
 const TICK_MS = 1000;
@@ -70,8 +70,6 @@ function removePlayer(player) {
   window.removeEventListener('online', revalidateAll);
 }
 
-const elementFrames = (video) => video.getVideoPlaybackQuality?.().totalVideoFrames || 0;
-
 /**
  * @param {Object} parts
  * @param {HTMLVideoElement[]} parts.videos  two of them
@@ -95,7 +93,8 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
   let failure = null;
   let lastFrameAt = 0; // of the picture on the tile, also when it is only a still
   let dueAt = 0; // pictures are expected since then: a tile that was suspended is not late
-  let progressAt = 0; // counts up while pictures are due
+  let progressAt = 0; // counts up while pictures are due and seen not to come
+  let checkedAt = 0;
   let hasStill = false;
   let isPlayingWell = 0; // since when
   let sawUpstreamDown = false;
@@ -104,6 +103,8 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
   let isDestroyed = false;
   const failover = createFailover();
   const now = () => Date.now();
+  // The one rule for every connection, retry and change of stream
+  const mayConnect = () => Boolean(want?.isActive) && !want.isPaused && !isDestroyed;
 
   /* ---- What the tile shows ---- */
 
@@ -136,8 +137,13 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
       waitingSince: 0,
     };
     if (!want?.isActive) return { ...base, state: 'inactive', reason: want?.inactiveReason, failure: null, lastFrameAt };
-    if (want.isPaused && current) return { ...base, state: 'inactive', reason: 'health.reason.paused', lastFrameAt };
+    if (want.isPaused) return { ...base, state: 'inactive', reason: 'health.reason.paused', failure: null, lastFrameAt };
     const quiet = current ? now() - progressAt : Infinity;
+    const waitingSince = Math.max(lastFrameAt, dueAt);
+    if (current && quiet < STALL_WARN_MS && now() - waitingSince >= STALL_WARN_MS) {
+      // Not seen to have stopped, nor to be moving
+      return { ...base, state: 'unverified', reason: 'health.reason.unverified', lastFrameAt };
+    }
     if (current && quiet < STALL_WARN_MS) {
       const degraded = current.profile === want.profile ? null : current.profile === 'high' ? 'usingMain' : 'usingLow';
       // While a chosen stream is still loading, that is no degradation yet
@@ -146,7 +152,6 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     }
     const reason = failure ? LIVE_ERROR_KINDS[failure.kind]?.key : undefined;
     const isCameraGone = getUpstream(current?.profile || want.profile) === 'down';
-    const waitingSince = Math.max(lastFrameAt, dueAt);
     const stalled = {
       ...base,
       waitingSince,
@@ -200,7 +205,14 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     window.clearTimeout(stream.gateTimer);
     window.clearTimeout(stream.delayTimer);
     stream.leaveGate?.();
+    stream.observer?.stop();
     stream.connection?.close();
+    settle();
+  }
+  // Main as a replacement for low keeps its place until it is closed
+  function settle() {
+    failover.settle(want?.profile !== 'high'
+      && [current, next].some((stream) => stream?.profile === 'high' && !stream.isClosed));
   }
   const closeNext = () => {
     close(next);
@@ -226,8 +238,6 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
       source: want.sources[profile],
       slot: current ? 1 - current.slot : activeSlot,
       phase: 'offer',
-      frames: 0,
-      dropped: 0,
     };
     next = stream;
     stoppedSource = '';
@@ -269,8 +279,8 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     failure = null;
     hasRegisteredAgain = false;
     isPlayingWell = now();
-    lastFrameAt = progressAt = now();
-    stream.frames = elementFrames(videos[stream.slot]);
+    lastFrameAt = progressAt = checkedAt = now();
+    stream.observer = createFrameObserver(videos[stream.slot], () => stream.connection?.pc);
     window.clearTimeout(stream.gateTimer);
     stream.leaveGate();
     failover.played(stream.profile);
@@ -285,6 +295,11 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     const isReroute = result.reroute;
     if (stream === current) closeCurrent();
     else closeNext();
+    if (!mayConnect()) {
+      // The operator paused it: the picture stays, resuming connects again
+      report();
+      return;
+    }
     if (isReroute) {
       connect(stream.profile);
       return;
@@ -315,7 +330,7 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
 
   function retryNow() {
     cancelRetry();
-    if (!want?.isActive) return;
+    if (!mayConnect()) return;
     const profile = choose();
     // Nobody looks: revalidate() goes on when the page is shown again
     if (document.hidden) {
@@ -331,10 +346,14 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     connect(profile);
   }
 
-  const choose = () => failover.choose(want.profile, want.canSwitch, {
-    high: getUpstream('high'),
-    low: getUpstream('low'),
-  });
+  function choose() {
+    const profile = failover.choose(want.profile, want.canSwitch, {
+      high: getUpstream('high'),
+      low: getUpstream('low'),
+    });
+    settle();
+    return profile;
+  }
 
   /** Bring the connections in line with what is wanted */
   function apply() {
@@ -357,6 +376,12 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
       report();
       return;
     }
+    if (want.isPaused) {
+      cancelRetry();
+      closeNext();
+      report();
+      return;
+    }
     const profile = choose();
     if (current?.source === want.sources[profile]) {
       if (next && next.source !== current.source) closeNext();
@@ -373,7 +398,7 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
   /* ---- Watching the picture ---- */
 
   async function tick() {
-    if (!want?.isActive || isDestroyed) return;
+    if (!mayConnect()) return;
     if (!retry && choose() !== (next || current)?.profile) apply();
     else if (retry && choose() !== retry.profile) apply();
     if (getUpstream(want.profile) === 'down') sawUpstreamDown = true;
@@ -386,13 +411,13 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
       report();
       return;
     }
-    if (want.isPaused) {
-      progressAt = now();
-      return;
-    }
     const video = videos[stream.slot];
-    if (await hasNewFrames(stream, video)) {
-      if (stream !== current) return;
+    const { evidence, decoded, lost } = await stream.observer.check();
+    if (stream !== current || !mayConnect()) return;
+    const sinceCheck = now() - checkedAt;
+    checkedAt = now();
+    if (decoded > 0) clientCapacity.report(decoded, lost);
+    if (evidence === 'fresh') {
       lastFrameAt = progressAt = now();
       if (!isPlayingWell) isPlayingWell = now();
       if (now() - isPlayingWell > STABLE_MS) {
@@ -401,27 +426,14 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
       failover.played(stream.profile);
       stream.isNudged = false;
       stream.isWaking = false;
-    } else if (stream === current && !next) {
+    } else if (evidence === 'unknown') {
+      // No proof either way: neither fresh nor a reason to reconnect
+      progressAt = Math.min(now(), progressAt + sinceCheck);
+      isPlayingWell = 0;
+    } else if (!next) {
       watchStall(stream, video);
     }
     report();
-  }
-
-  async function hasNewFrames(stream, video) {
-    const quality = video.getVideoPlaybackQuality?.();
-    const frames = quality?.totalVideoFrames || 0;
-    if (frames > stream.frames) {
-      clientCapacity.report(frames - stream.frames, Math.max(0, quality.droppedVideoFrames - stream.dropped));
-      stream.frames = frames;
-      stream.dropped = quality.droppedVideoFrames;
-      return true;
-    }
-    // Firefox does not count frames of WebRTC here: ask the connection
-    const decoded = await decodedFrameCount(video, stream.connection?.pc);
-    if (decoded === null) return !video.paused && stream.connection?.pc?.iceConnectionState !== 'disconnected';
-    const isNew = stream.decoded !== undefined && decoded !== stream.decoded;
-    stream.decoded = decoded;
-    return isNew;
   }
 
   function watchStall(stream, video) {
@@ -478,13 +490,20 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
         attempt = 0;
         stoppedSource = '';
       }
-      if (previous?.isActive !== want.isActive || previous?.isPaused !== want.isPaused) dueAt = progressAt = now();
+      if (previous?.isPaused && !want.isPaused) {
+        // Look once whether what was paused still works
+        attempt = 0;
+        stoppedSource = '';
+        failure = null;
+        if (current) current.isWaking = true;
+      }
+      if (previous?.isActive !== want.isActive || previous?.isPaused !== want.isPaused) dueAt = progressAt = checkedAt = now();
       showActive();
       apply();
     },
     /** The operator asked: start again with everything */
     retry() {
-      if (!want?.isActive) return;
+      if (!mayConnect()) return;
       failover.reset();
       failure = null;
       attempt = 0;
@@ -494,8 +513,8 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     },
     /** The page, network or PC is back: find out quickly whether pictures still come */
     revalidate() {
-      if (!want?.isActive) return;
-      dueAt = now();
+      if (!mayConnect()) return;
+      dueAt = checkedAt = now();
       if (current) {
         current.isWaking = true;
         progressAt = now();

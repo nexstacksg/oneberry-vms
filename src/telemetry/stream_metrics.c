@@ -233,6 +233,13 @@ static void project_main(stream_metrics_t *m) {
     m->uptime_seconds = p->uptime;
 }
 
+void metrics_track_recording(stream_metrics_t *m, time_t now) {
+    bool expected = m->record && recording_schedule_allows(m->scheduled, m->schedule, now);
+    if (expected == m->recording_expected) return;
+    m->recording_expected = expected;
+    m->recording_expected_since = expected ? now : 0;
+}
+
 static stream_health_status_t sample_readers(stream_metrics_t *m, time_t now) {
     for (int role = PROFILE_MAIN; role <= PROFILE_SECONDARY && role < m->profile_count; role++) {
         profile_metrics_t *p = &m->profiles[role];
@@ -242,11 +249,7 @@ static stream_health_status_t sample_readers(stream_metrics_t *m, time_t now) {
         if (m->disabled) p->status = STREAM_HEALTH_DISABLED;
         metrics_history_append(&m->history[role], now, p->available, p->fps, p->bitrate_bps);
     }
-    bool expected = m->record && recording_schedule_allows(m->scheduled, m->schedule, now);
-    if (expected != m->recording_expected) {
-        m->recording_expected = expected;
-        m->recording_expected_since = expected ? now : 0;
-    }
+    metrics_track_recording(m, now);
     project_main(m);
     return metrics_aggregate_profiles(m->profiles, m->profile_count);
 }
@@ -547,6 +550,7 @@ void metrics_bind_profiles(const stream_config_t *cfg) {
     }
     m->disabled = disabled;
     m->record = cfg->enabled && cfg->record && !cfg->privacy_mode;
+    m->record_low = cfg->secondary_url[0] && !strcmp(cfg->recording_quality, "low");
     m->scheduled = cfg->record_on_schedule;
     memcpy(m->schedule, cfg->recording_schedule, sizeof(m->schedule));
     m->expected_segment_duration = cfg->segment_duration;
@@ -742,6 +746,8 @@ int metrics_snapshot_statuses(metrics_status_t *out, int capacity) {
             memcpy(row->profiles, m->profiles, sizeof(row->profiles));
             row->disabled = m->disabled;
             row->record = m->record;
+            row->record_low = m->record_low;
+            row->recording_expected_since = m->recording_expected_since;
             row->scheduled = m->scheduled;
             memcpy(row->schedule, m->schedule, sizeof(row->schedule));
         }

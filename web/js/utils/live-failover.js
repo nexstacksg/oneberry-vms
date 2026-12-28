@@ -14,7 +14,9 @@ export const RETURN_AFTER_MAX_MS = 5 * 60 * 1000;
 // The other stream failed too: leave it alone for this long, so that a tile with
 // two failing streams does not jump between them
 const OTHER_FAILED_MS = 60000;
-// A shared outage of low streams must not put the whole wall on main streams
+// A shared outage of low streams must not put the whole wall on main streams.
+// A place is taken before the main stream opens and kept until it has closed,
+// also while the low stream loads again: both are open then.
 export const MAX_MAIN_FALLBACKS = 4;
 
 const mainFallbacks = new Set();
@@ -33,12 +35,11 @@ export function createFailover({ now = Date.now, capacity = clientCapacity } = {
 
   const stopUsingOther = () => {
     isUsingOther = false;
-    mainFallbacks.delete(id);
     failingSince = 0;
     healthySince = 0;
   };
   const reserve = (profile) => {
-    if (profile === 'low') return true;
+    if (profile === 'low' || mainFallbacks.has(id)) return true;
     if (mainFallbacks.size >= MAX_MAIN_FALLBACKS || capacity.isConstrained()) return false;
     mainFallbacks.add(id);
     return true;
@@ -109,7 +110,14 @@ export function createFailover({ now = Date.now, capacity = clientCapacity } = {
       otherFailedAt = -Infinity;
       stopUsingOther();
     },
+    /** isMainOpen: whether a main stream is still open as a replacement */
+    settle(isMainOpen) {
+      if (!isUsingOther && !isMainOpen) mainFallbacks.delete(id);
+    },
     /** Nothing plays any more: what failed before says nothing about later */
-    release() { stopUsingOther(); },
+    release() {
+      stopUsingOther();
+      mainFallbacks.delete(id);
+    },
   };
 }

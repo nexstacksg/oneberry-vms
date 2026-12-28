@@ -41,10 +41,17 @@ export function profileHealth(profile, serverTime) {
 
 const isFresh = (row, ageMs) => Boolean(row) && ageMs <= FEED_STALE_MS;
 
-export function cameraHealth(row, { ageMs = 0, enabled = true, privacy = false } = {}) {
+/**
+ * live: what this workstation shows of the camera. A picture that moves here is
+ * newer proof than the server's last answer, so it is not called lost meanwhile.
+ */
+export function cameraHealth(row, { ageMs = 0, enabled = true, privacy = false, live = null } = {}) {
   if (privacy) return signal('disabled', 'neutral', { reason: 'health.reason.privacy' });
   if (!enabled) return signal('disabled', 'neutral');
-  if (!isFresh(row, ageMs)) return signal('unknown', 'neutral', { reason: 'health.reason.noStatus' });
+  const isSeen = live?.state === 'streaming';
+  if (!isFresh(row, ageMs)) {
+    return isSeen ? signal('online', 'success') : signal('unknown', 'neutral', { reason: 'health.reason.noStatus' });
+  }
   const { main, secondary } = row.profiles || {};
   const mainHealth = profileHealth(main, row.server_time);
   const lowHealth = secondary ? profileHealth(secondary, row.server_time) : null;
@@ -55,6 +62,7 @@ export function cameraHealth(row, { ageMs = 0, enabled = true, privacy = false }
       ? signal('online', 'warning', { reason: `health.reason.${failed}Failed`, failedProfile: failed })
       : signal('online', 'success');
   }
+  if (isSeen) return signal('online', 'success');
   if (mainHealth === 'unknown' && !lowHealth) return signal('unknown', 'neutral', { reason: 'health.reason.noStatus' });
   const since = Math.max(main?.last_frame_at || 0, secondary?.last_frame_at || 0);
   const failure = main?.failure || secondary?.failure;
@@ -66,6 +74,21 @@ export function cameraHealth(row, { ageMs = 0, enabled = true, privacy = false }
     : signal('offline', 'danger', { reason, since });
 }
 
+/** For the dot in lists: online, warning, offline, disabled or unknown */
+export function cameraKind(camera) {
+  if (camera.state === 'interrupted' || (camera.state === 'online' && camera.tone === 'warning')) return 'warning';
+  return camera.state;
+}
+
+// Why footage may be missing. A failed stream only explains it when it is the
+// one the recorder reads, which older recorders do not say.
+function missingFootageCause(row, camera) {
+  if (['offline', 'interrupted'].includes(camera?.state)) return { reason: 'health.reason.cameraGone' };
+  const failed = camera?.failedProfile;
+  const recorded = { main: 'main', secondary: 'low' }[row.recording_profile];
+  return failed && failed === recorded ? { reason: `health.reason.${failed}Failed` } : {};
+}
+
 /** Footage, judged by when the writer last saved a picture, never by settings. */
 export function recordingHealth(row, { ageMs = 0, enabled = true, camera } = {}) {
   if (!isFresh(row, ageMs) || !row.recording_state) {
@@ -73,10 +96,11 @@ export function recordingHealth(row, { ageMs = 0, enabled = true, camera } = {})
   }
   const lastWrite = row.last_write_at || 0;
   const now = row.server_time || lastWrite;
-  // The main stream is the one that is recorded
-  const isCameraGone = camera && ['offline', 'interrupted'].includes(camera.state);
-  const cause = isCameraGone ? { reason: 'health.reason.cameraGone' }
-    : camera?.failedProfile === 'main' ? { reason: 'health.reason.mainFailed' } : {};
+  const cause = missingFootageCause(row, camera);
+  // Late is counted within the present schedule or event. Without its start
+  // (older recorders) an old write proves nothing.
+  const dueSince = row.recording_expected_since || 0;
+  const isLate = dueSince > 0 && now - Math.max(dueSince, lastWrite) > RECORDING_LATE_SECONDS;
   switch (row.recording_state) {
     case 'recording':
       // Selected to record, but nothing has been saved for a while
@@ -87,12 +111,13 @@ export function recordingHealth(row, { ageMs = 0, enabled = true, camera } = {})
     case 'paused':
       return signal('stalled', 'danger', { since: lastWrite, reason: pauseReason(row.recording_pause_reason).hint });
     case 'waiting': {
-      const missingSince = row.gap_started_at && !row.gap_ended_at ? row.gap_started_at : lastWrite;
-      const isLate = missingSince > 0 && now - missingSince > RECORDING_LATE_SECONDS;
-      return signal('stalled', isLate ? 'danger' : 'warning', { since: lastWrite, reason: 'recording.state.waiting.hint', ...cause });
+      const hasOpenGap = row.gap_started_at > 0 && !row.gap_ended_at && now - row.gap_started_at > RECORDING_LATE_SECONDS;
+      return signal('stalled', isLate || hasOpenGap ? 'danger' : 'warning', { since: lastWrite, reason: 'recording.state.waiting.hint', ...cause });
     }
     case 'outside_schedule':
     case 'disabled':
+      // A detection event is due whatever continuous recording is set to
+      if (isLate) return signal('stalled', 'danger', { since: lastWrite, reason: 'recording.state.waiting.hint', ...cause });
       if (enabled && row.recording_armed) return signal('armed', 'info', { since: lastWrite });
       return signal(row.recording_state, 'neutral', { since: lastWrite });
     default:
@@ -102,6 +127,8 @@ export function recordingHealth(row, { ageMs = 0, enabled = true, camera } = {})
 
 const LIVE_TONES = {
   streaming: 'success',
+  // The browser cannot tell whether the picture moves: neither fine nor failed
+  unverified: 'neutral',
   connecting: 'neutral',
   stalled: 'warning',
   reconnecting: 'warning',

@@ -1,19 +1,21 @@
 const PAUSE_REASONS = ['camera_limit', 'server_limit', 'disk_full', 'storage_unavailable', 'write_failed'];
-const TONES = { recording: 'success', paused: 'danger', waiting: 'warning', outside_schedule: 'muted', disabled: 'muted' };
+
+const TONES = { neutral: 'muted' };
+const LABELS = { writing: 'recording.state.recording', outside_schedule: 'recording.state.outside_schedule', disabled: 'recording.state.disabled' };
 
 /**
- * What a camera is saving right now, apart from whether it is connected.
- * Returns translation keys, or null when the server has not reported it.
+ * The badge for what a camera is saving right now.
+ * @param {Object} row        from the status feed
+ * @param {Object} recording  recordingHealth() of that row: only this says whether it works
+ * @returns {{tone: string, label: string, hint: string|null}} translation keys
  */
-export function recordingStatus(stream) {
-  const tone = TONES[stream.recording_state];
-  if (!tone) return null;
-  if (stream.recording_state !== 'paused') {
-    const key = `recording.state.${stream.recording_state}`;
-    return { tone, label: key, hint: stream.recording_state === 'waiting' ? `${key}.hint` : null };
-  }
-  const reason = pauseReason(stream.recording_pause_reason);
-  return { tone, ...reason };
+export function recordingStatus(row, recording) {
+  const { state, reason = null } = recording;
+  const tone = TONES[recording.tone] || recording.tone;
+  if (state === 'stalled' && row.recording_state === 'paused') return { tone, ...pauseReason(row.recording_pause_reason) };
+  // Due for a moment only: no failure yet
+  if (state === 'stalled' && tone === 'warning') return { tone, label: 'recording.state.waiting', hint: reason };
+  return { tone, label: LABELS[state] || `health.recording.${state}`, hint: reason };
 }
 
 export function pauseReason(reason) {

@@ -7,10 +7,9 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useI18n } from '../../i18n.js';
-import { cameraHealth, liveHealth, nextProblemAt, recordingHealth, tileProblems } from '../../utils/live-health.js';
-import { useLiveSession } from '../../utils/live-sessions.js';
-import { useCameraStatus } from '../../utils/live-status-store.js';
+import { liveHealth, nextProblemAt, tileProblems } from '../../utils/live-health.js';
 import { cx } from '../ui/cx.js';
+import { useCameraHealth } from './useCameraHealth.js';
 
 const CAMERA = 'M2 6.5h9.5v11H2zM11.5 10.5 20 7v10l-8.5-3.5';
 const ICONS = {
@@ -34,11 +33,11 @@ function Icon({ name, tone }) {
   );
 }
 
-function useHealth(stream, player) {
-  const { row, ageMs } = useCameraStatus(stream.camera_uuid);
-  const enabled = stream.enabled !== false;
-  const camera = cameraHealth(row, { ageMs, enabled, privacy: stream.privacy_mode });
-  const signals = { camera, live: liveHealth(player), recording: recordingHealth(row, { ageMs, enabled, camera }) };
+/** player: of the tile, or none to judge the best view of the camera on this workstation */
+function useHealth(stream, ownPlayer) {
+  const { row, ageMs, live, camera, recording } = useCameraHealth(stream);
+  const player = ownPlayer === undefined ? live : ownPlayer;
+  const signals = { camera, live: liveHealth(player), recording };
   // A stopped picture becomes a problem by the clock alone
   const [, redraw] = useState(0);
   const dueAt = nextProblemAt(player);
@@ -47,7 +46,7 @@ function useHealth(stream, player) {
     const timer = window.setTimeout(() => redraw((n) => n + 1), Math.max(0, dueAt - Date.now()) + 20);
     return () => window.clearTimeout(timer);
   }, [dueAt]);
-  return { row, signals, problems: tileProblems(signals, player) };
+  return { row, ageMs, signals, problems: tileProblems(signals, player) };
 }
 
 export function age(t, seconds) {
@@ -60,7 +59,7 @@ export function age(t, seconds) {
 /** What is wrong with a camera, for the camera list. Nothing while all is well. */
 export function ProblemIcon({ stream, fallback = null }) {
   const { t } = useI18n();
-  const { problems } = useHealth(stream, useLiveSession(stream.camera_uuid));
+  const { problems } = useHealth(stream);
   const [problem] = problems;
   if (!problem) return fallback;
   const label = problems.map(({ kind }) => t(`health.problem.${kind}`)).join(', ');
@@ -77,7 +76,7 @@ export function ProblemIcon({ stream, fallback = null }) {
  */
 export function TileHealth({ stream, player, connectionNote }) {
   const { t } = useI18n();
-  const { row, signals, problems } = useHealth(stream, player);
+  const { row, ageMs, signals, problems } = useHealth(stream, player);
   const [problem] = problems;
   const label = problems.map(({ kind }) => t(`health.problem.${kind}`)).join(', ');
   const isOld = problems.some(({ kind }) => kind === 'offline' || kind === 'stopped') && player?.state !== 'streaming';
@@ -95,7 +94,7 @@ export function TileHealth({ stream, player, connectionNote }) {
         {/* A new problem starts to pulse again */}
         {problem && <div key={problem.kind} class={cx('tile-glow', `is-${problem.tone}`, isOld && 'is-old')} role="img" aria-label={`${stream.name}: ${label}`} />}
       </div>
-      <TileDetails stream={stream} row={row} signals={signals} problems={problems} player={player} connectionNote={connectionNote} />
+      <TileDetails stream={stream} row={row} ageMs={ageMs} signals={signals} problems={problems} player={player} connectionNote={connectionNote} />
     </>
   );
 }
@@ -140,7 +139,7 @@ function TileDetails(props) {
 
 const PROTOCOLS = { webrtc: 'WebRTC', mse: 'MSE', hls: 'HLS', h264: 'WebRTC (H.264)' };
 
-function DetailsCard({ row, signals, problems, player, connectionNote, buttonRef }) {
+function DetailsCard({ row, ageMs, signals, problems, player, connectionNote, buttonRef }) {
   const { t } = useI18n();
   const cardRef = useRef(null);
   const [, tick] = useState(0);
@@ -168,8 +167,10 @@ function DetailsCard({ row, signals, problems, player, connectionNote, buttonRef
   const isPlaying = player?.state === 'streaming';
   const wait = Math.ceil(((player?.retryAt || 0) - Date.now()) / 1000);
   const ago = (key, seconds) => t(key, { age: age(t, Math.max(0, seconds)) });
+  // The answer itself may be old
+  const serverTime = (row?.server_time || 0) + ageMs / 1000;
   const facts = {
-    camera: [signals.camera.since > 0 && row && ago('health.lastPicture', row.server_time - signals.camera.since)],
+    camera: [signals.camera.since > 0 && row && ago('health.lastPicture', serverTime - signals.camera.since)],
     live: [
       isPlaying && [
         t(isLow ? 'health.profile.low' : 'health.profile.main'),
@@ -181,7 +182,7 @@ function DetailsCard({ row, signals, problems, player, connectionNote, buttonRef
       !isPlaying && player?.state !== 'inactive' && player?.lastFrameAt > 0 && ago('health.lastPicture', (Date.now() - player.lastFrameAt) / 1000),
       !isPlaying && wait > 0 && t('health.nextTry', { seconds: wait }),
     ],
-    recording: [signals.recording.state !== 'writing' && row?.last_write_at > 0 && ago('health.lastSaved', row.server_time - row.last_write_at)],
+    recording: [signals.recording.state !== 'writing' && row?.last_write_at > 0 && ago('health.lastSaved', serverTime - row.last_write_at)],
   };
   return (
     <div ref={cardRef} popover="manual" class="tile-details" data-testid="tile-details">
