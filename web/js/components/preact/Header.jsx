@@ -176,12 +176,20 @@ function SidebarLayoutCamera({ cameraName, stream }) {
   );
 }
 
+const readLiveCameras = (detail) => ({
+  cameraNames: new Set(detail?.cameraNames),
+  shownNames: new Set(detail?.shownNames),
+  layoutNames: new Set(detail?.layoutNames),
+  unsavedLayoutIds: new Set(detail?.unsavedLayoutIds),
+  lockedReason: detail?.lockedReason || '',
+});
+
 const SidebarCameraRow = memo(({
   cameraHref,
   cameraName,
   stream,
   isSelected,
-  isOnScreen,
+  screen,
   onCameraClick,
   onCameraDoubleClick,
   onCameraDragStart,
@@ -220,8 +228,9 @@ const SidebarCameraRow = memo(({
           <span className={`sidebar-camera-note is-${statusKind}`}>{statusLabel}</span>
         )}
       />
-      {isOnScreen && (
-        <svg className="sidebar-camera-on-screen" role="img" aria-label="On screen" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+      {screen && (
+        // now: on screen; waiting: on the layout, while others are looked at
+        <svg className={`sidebar-camera-on-screen is-${screen}`} role="img" aria-label={screen === 'now' ? 'On screen' : 'On the layout, not on screen now'} viewBox="0 0 24 24" fill="none" stroke="currentColor">
           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.8" d="M3 5h18v11H3zM8 20h8M12 16v4" />
         </svg>
       )}
@@ -458,8 +467,10 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     getSelected: () => cameraSelectionRef.current.selected,
     onSelect: (names, anchor) => selectCameras({ ...EMPTY_SELECTION, selected: new Set(names), anchor }),
   });
-  // What Live View shows, and the layouts with changes that are not saved
-  const [liveCameras, setLiveCameras] = useState({ cameraNames: new Set(), unsavedLayoutIds: new Set() });
+  // The cameras of the view that is open (a layout, or a few cameras of it), those
+  // in sight now, those of the layout, why none can be added, and the layouts
+  // with changes that are not saved
+  const [liveCameras, setLiveCameras] = useState(() => readLiveCameras());
   // Add, edit or delete a camera in a dialog over Live View
   const [cameraDialogRequest, setCameraDialogRequest] = useState(null);
   const [locationSearch, setLocationSearch] = useState(() => (typeof window !== 'undefined' ? window.location.search : ''));
@@ -695,8 +706,9 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
 
   useEffect(() => {
     const handleLiveCameras = (event) => {
-      const cameraNames = new Set(event.detail?.cameraNames || []);
-      setLiveCameras({ cameraNames, unsavedLayoutIds: new Set(event.detail?.unsavedLayoutIds || []) });
+      const next = readLiveCameras(event.detail);
+      const { cameraNames } = next;
+      setLiveCameras(next);
       // Selected in Live View: selected here too. Cameras that are not on
       // screen stay selected until something else is.
       const selectedOnScreen = new Set(event.detail?.selected || []);
@@ -1376,6 +1388,12 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     window.dispatchEvent(new CustomEvent('oneberry:open-cameras', { detail: { cameraNames: names, layoutId } }));
   }, []);
 
+  // Look at some cameras of the view only; the layout stays as it is
+  const showOnlyCameras = (cameraNames) => {
+    setMobileMenuOpen(false);
+    window.dispatchEvent(new CustomEvent('oneberry:show-only-cameras', { detail: { cameraNames } }));
+  };
+
   // Lock, share or copy a layout: Live View does it and shows the dialog
   const requestLayoutAction = (action, layoutId) => {
     setMobileMenuOpen(false);
@@ -1724,6 +1742,11 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
     setCameraDialogRequest({ action, cameraNames });
   };
 
+  const getScreenState = (name) => {
+    if (liveCameras.shownNames.has(name)) return 'now';
+    return liveCameras.cameraNames.has(name) || liveCameras.layoutNames.has(name) ? 'waiting' : '';
+  };
+
   const renderSidebarCameraRow = (stream, inFolder) => {
     const cameraHref = makeLiveHref({ cols: 1, rows: 1, stream: stream.name });
     return (
@@ -1733,7 +1756,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
         cameraName={stream.name}
         stream={stream}
         isSelected={selectedCameraNames.has(stream.name)}
-        isOnScreen={liveCameras.cameraNames.has(stream.name)}
+        screen={getScreenState(stream.name)}
         onCameraClick={handleSourceCameraClick}
         onCameraDoubleClick={handleSourceCameraDoubleClick}
         onCameraDragStart={handleCameraDragStart}
@@ -2077,15 +2100,26 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       if (!streamByName.has(id)) return null;
       const names = selectedCameraNames.has(id) ? selectedCameraNameList : [id];
       const isSingle = names.length === 1;
-      const layoutChoices = liveLayouts.layouts.filter(canChangeLayout);
+      const isInView = names.every((name) => liveCameras.cameraNames.has(name));
+      const canShowOnly = names.every((name) => liveCameras.cameraNames.has(name) || liveCameras.layoutNames.has(name));
+      const isShownOnly = names.length === liveCameras.shownNames.size && names.every((name) => liveCameras.shownNames.has(name));
       return {
         title: isSingle ? names[0] : `${names.length} cameras selected`,
         sections: [
           [
-            { label: isSingle ? 'Show' : 'Show together', onSelect: () => openCameras(names) },
-            layoutChoices.length > 0 && {
-              label: 'Add to layout',
-              items: layoutChoices.map((layout) => ({ key: layout.id, label: layout.name, onSelect: () => openCameras(names, layout.id) })),
+            {
+              label: 'Add to view',
+              testId: 'camera-menu-add',
+              disabled: isInView || Boolean(liveCameras.lockedReason),
+              title: isInView ? 'Already in this view' : liveCameras.lockedReason || undefined,
+              onSelect: () => openCameras(names),
+            },
+            {
+              label: isSingle ? 'Show only this camera' : `Show only these ${names.length}`,
+              testId: 'camera-menu-show-only',
+              disabled: !canShowOnly || isShownOnly,
+              title: !canShowOnly ? 'Add to view first' : isShownOnly ? 'Shown now' : undefined,
+              onSelect: () => showOnlyCameras(names),
             },
           ],
           canManageSidebarCameras && [

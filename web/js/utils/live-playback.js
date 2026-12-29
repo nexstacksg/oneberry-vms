@@ -42,6 +42,9 @@ function updateWaiting() {
   isWaiting = next;
 }
 
+/** Tiles are loading and none has a picture of this moment yet */
+export const isPlaybackWaiting = () => isWaiting;
+
 /** state: 'loading', 'ready', 'empty' (nothing to play now), or null when the tile is gone */
 export function setTileState(key, state) {
   if (state === null) tiles.delete(key);

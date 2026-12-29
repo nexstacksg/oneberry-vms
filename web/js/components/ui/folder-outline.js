@@ -57,6 +57,16 @@ export function useFolderOutline({ value, watch, slideKey, radius = 12, inset = 
   const settling = useRef(null); // a tab let go, on its way to its place
 
   const selectedTab = () => list.current?.querySelector('[aria-selected="true"]');
+  // Scrolls the bar only: scrollIntoView would also move a page that is scrolled down
+  const showSelected = () => {
+    const tab = selectedTab();
+    if (!tab) return;
+    const { offsetLeft, offsetWidth, scrollLeft } = list.current;
+    const start = tab.offsetLeft - offsetLeft;
+    const end = start + tab.offsetWidth - offsetWidth;
+    if (start < scrollLeft) list.current.scrollLeft = start;
+    else if (end > scrollLeft) list.current.scrollLeft = Math.min(start, end);
+  };
   // Only the part that is not scrolled out of the list
   const clip = (left, width) => {
     const { offsetLeft, offsetWidth, scrollLeft } = list.current;
@@ -140,7 +150,7 @@ export function useFolderOutline({ value, watch, slideKey, radius = 12, inset = 
     // The tab under the mouse keeps the outline
     if (held.current?.isMoving) return undefined;
     glide.current.style.opacity = 0;
-    selectedTab()?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    showSelected();
     slide();
     return stop;
   }, [value, watch, slide]);
@@ -152,7 +162,7 @@ export function useFolderOutline({ value, watch, slideKey, radius = 12, inset = 
     const observer = new ResizeObserver(() => {
       if (!bar.current || held.current?.isMoving || measure() === sizes) return;
       sizes = measure();
-      selectedTab()?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      showSelected();
       // A slide under way ends at the new place by itself
       if (!frame.current) snap();
     });

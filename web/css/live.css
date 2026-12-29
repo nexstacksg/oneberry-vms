@@ -536,6 +536,13 @@
     transform: translateY(-1px);
 }
 
+/* Leaves the large view, removes nothing: not red */
+.live-workspace-tile-close.is-back:hover {
+    border-color: hsl(var(--border-color));
+    background: hsl(var(--background));
+    color: hsl(var(--foreground));
+}
+
 .live-workspace-tile-close svg {
     width: 0.9rem;
     height: 0.9rem;
@@ -1356,7 +1363,8 @@
 .video-container.is-workspace-grid > .live-workspace-tile[data-growing] { z-index: 9; }
 .live-scene-viewport .video-container.is-workspace-grid[data-growing] { transition: none; }
 /* Buttons made for the final size would shrink and stretch on the way */
-[data-growing] :is(.stream-controls, .live-recording-tools, .tile-name, .tile-info) { visibility: hidden; }
+/* The remove button too: a second click on the one that closes the large view must not remove a camera */
+[data-growing] :is(.stream-controls, .live-recording-tools, .tile-name, .tile-info, .live-workspace-tile-close) { visibility: hidden; }
 /* Only one camera to look at: no need to mark it, or to expand it */
 .video-container.has-expanded .live-workspace-tile.is-selected .live-tile-frame::after,
 .video-container.is-single-camera .expand-btn { display: none; }
@@ -1565,6 +1573,7 @@
 
 /* Moving or resizing a camera: the block it will take */
 .video-container.is-workspace-grid > .live-scene-snap-preview {
+    position: relative;
     z-index: 1;
     width: auto;
     height: auto;
@@ -1757,6 +1766,12 @@ body.is-scene-resizing-nesw * {
     opacity: 1;
 }
 
+/* Leaving the large view: on phones too, and always there without a mouse */
+.video-container.is-workspace-grid .live-workspace-tile .live-workspace-tile-close.is-back { display: inline-flex; }
+@media (hover: none) {
+    .video-container.is-workspace-grid .live-workspace-tile .live-workspace-tile-close.is-back { opacity: 1; }
+}
+
 .video-container.is-workspace-grid .live-workspace-tile .live-workspace-tile-close svg {
     width: 60%;
     height: 60%;
@@ -1836,7 +1851,14 @@ body.is-scene-resizing-nesw * {
     white-space: nowrap;
 }
 .live-layout-crumb { overflow: hidden; color: hsl(var(--muted-foreground)); text-overflow: ellipsis; }
-.live-layout-crumb::before { content: '›'; margin: 0 0.45rem; }
+.live-layout-crumb::before { display: inline-block; content: '›'; margin: 0 0.45rem; color: hsl(var(--muted-foreground)); text-decoration: none; }
+.live-layout-crumb[aria-current] { color: hsl(var(--foreground)); }
+.live-layout-home { color: hsl(var(--muted-foreground)); }
+:is(.live-layout-home, button.live-layout-crumb):hover { color: hsl(var(--foreground)); text-decoration: underline; text-underline-offset: 3px; }
+/* Room for what is looked at, after the name */
+.live-layout-tab.is-aside { max-width: 34rem; }
+.live-layout-tab .live-layout-crumb::before { margin-left: 0.15rem; }
+.live-layout-tab .live-layout-crumb { flex: 0 1 auto; min-width: 0; white-space: nowrap; }
 
 .live-layout-new {
     position: relative;
@@ -2354,6 +2376,17 @@ body.is-scene-resizing-nesw * {
     border-left: 1px solid hsl(var(--foreground));
     pointer-events: none;
 }
+/* Its line and its time can be dragged; close to it, a click still picks a time */
+.live-timeline-handle {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -7px;
+    width: 14px;
+}
+.live-timeline-handle,
+.live-timeline-marker b { cursor: ew-resize; pointer-events: auto; }
+.live-timeline-track.is-scrubbing { cursor: ew-resize; }
 .live-timeline-marker b {
     position: absolute;
     top: 0;
@@ -2554,7 +2587,8 @@ body.is-scene-resizing-nesw * {
     width: clamp(20px, 6cqw, 30px);
     height: clamp(20px, 6cqw, 30px);
 }
-.video-cell:hover :is(.tile-name, .tile-info), .video-cell:focus-within :is(.tile-name, .tile-info), .tile-info.is-open { opacity: 1; }
+/* The same over a recording */
+:is(.video-cell, .live-recording):is(:hover, :focus-within) :is(.tile-name, .tile-info), .tile-info.is-open { opacity: 1; }
 /* Lighter, like the other buttons: darker would not show on black bars */
 .tile-info:hover { background-image: linear-gradient(hsl(var(--on-overlay) / 0.14) 0 0); }
 .tile-info.is-open { background-image: linear-gradient(hsl(var(--on-overlay) / 0.25) 0 0); }

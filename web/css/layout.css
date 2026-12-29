@@ -709,6 +709,11 @@ body > .container {
   height: 0.9375rem;
 }
 
+/* On the layout, but others are looked at now */
+.sidebar-camera-on-screen.is-waiting {
+  opacity: 0.38;
+}
+
 .sidebar-camera-auth-badge {
   flex: 0 1 auto;
   min-width: 0;

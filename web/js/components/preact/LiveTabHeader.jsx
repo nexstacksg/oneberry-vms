@@ -3,17 +3,28 @@ import { useFolderOutline } from '../ui/folder-outline.js';
 /**
  * The bar above the video: one tab per open layout (Nx Witness), drawn as a
  * folder that opens into the video area. Children sit at the end of the bar.
- * isPlain: there is nothing to switch between, so no tabs, only the name
- * (and the camera that is expanded, if any).
+ * isPlain: there is nothing to switch between, so no tabs, only the name.
+ * crumbs: what is looked at of the open layout: [{ label, onSelect }]. The
+ * name in front of them goes back to the whole layout (onShowAll).
  *
  * Tab: { key, layoutId, name, isDraft, isTemporary, isLocked }
  */
-export function LiveTabHeader({ tabs, activeKey, isPlain, expandedCamera, onSelect, onKeep, onClose, onMove, onNew, onMenu, children }) {
+export function LiveTabHeader({ tabs, activeKey, isPlain, crumbs = [], onShowAll, onSelect, onKeep, onClose, onMove, onNew, onMenu, children }) {
   const shownTabs = isPlain ? [] : tabs;
+  const isAside = crumbs.length > 0;
+  const go = (action) => (event) => {
+    event.stopPropagation();
+    event.currentTarget.blur();
+    action();
+  };
+  const trail = crumbs.map(({ label, onSelect: goTo }) => (
+    goTo ? <button type="button" key={label} className="live-layout-crumb" onClick={go(goTo)}>{label}</button>
+      : <span key={label} className="live-layout-crumb" aria-current="page">{label}</span>
+  ));
   const { bar, line, fill, glide, listProps } = useFolderOutline({
     value: activeKey,
     // Anything that changes how wide the tabs are
-    watch: JSON.stringify(shownTabs.map((tab) => [tab.key, tab.name, tab.isDraft, tab.isLocked])),
+    watch: JSON.stringify([crumbs.map(({ label }) => label), shownTabs.map((tab) => [tab.key, tab.name, tab.isDraft, tab.isLocked])]),
     radius: 8,
     inset: 1,
     onSelect: (tab) => onSelect(tab.dataset.tabKey),
@@ -27,7 +38,7 @@ export function LiveTabHeader({ tabs, activeKey, isPlain, expandedCamera, onSele
         <path ref={line} className="live-layout-outline-line" />
       </svg>
       <span ref={glide} className="live-layout-glide" aria-hidden="true" />
-      {isPlain && <span className="live-layout-plain" data-testid="live-view-plain">Live view{expandedCamera && <span className="live-layout-crumb">{expandedCamera}</span>}</span>}
+      {isPlain && <span className="live-layout-plain" data-testid="live-view-plain">{isAside ? <button type="button" className="live-layout-home" onClick={go(onShowAll)}>Live view</button> : 'Live view'}{trail}</span>}
       <div
         {...listProps}
         hidden={shownTabs.length === 0}
@@ -46,7 +57,7 @@ export function LiveTabHeader({ tabs, activeKey, isPlain, expandedCamera, onSele
               aria-selected={isActive}
               data-tab-key={key}
               data-layout-id={layoutId || ''}
-              className={`live-layout-tab ${isActive ? 'is-active' : ''} ${isDraft ? 'is-draft' : ''} ${isTemporary && !isDraft ? 'is-temporary' : ''}`}
+              className={`live-layout-tab ${isActive ? 'is-active' : ''} ${isDraft ? 'is-draft' : ''} ${isTemporary && !isDraft ? 'is-temporary' : ''} ${isActive && isAside ? 'is-aside' : ''}`}
               title={isDraft ? `${name} (unsaved changes)` : isTemporary ? `${name}. The next layout you open replaces this tab. Double-click to keep it.` : name}
               onClick={() => { if (!isActive) onSelect(key); }}
               onDblClick={() => onKeep(key)}
@@ -59,7 +70,12 @@ export function LiveTabHeader({ tabs, activeKey, isPlain, expandedCamera, onSele
                   <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" strokeWidth="1.4" />
                 </svg>
               )}
-              <span className="live-layout-tab-name">{name}</span>
+              {isActive && isAside ? (
+                <>
+                  <button type="button" className="live-layout-tab-name live-layout-home" title={`Back to ${name}`} onClick={go(onShowAll)}>{name}</button>
+                  {trail}
+                </>
+              ) : <span className="live-layout-tab-name">{name}</span>}
               {isDraft && <span className="live-layout-tab-draft" aria-label="Unsaved changes">*</span>}
               <button
                 type="button"

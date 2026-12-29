@@ -154,7 +154,7 @@ function DetailsCard({ row, ageMs, signals, problems, player, connectionNote, bu
     const button = buttonRef.current.getBoundingClientRect();
     const { offsetWidth: width, offsetHeight: height } = card;
     // Above the button; from a small tile below it, so its own picture stays free
-    const tile = buttonRef.current.closest('.video-cell').getBoundingClientRect();
+    const tile = buttonRef.current.closest('.video-cell, .live-recording').getBoundingClientRect();
     const above = button.top - height - 4;
     const below = tile.bottom + 4;
     const isBelow = above < tile.top && below + height < window.innerHeight;

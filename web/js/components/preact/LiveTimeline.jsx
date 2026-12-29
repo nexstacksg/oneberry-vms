@@ -1,7 +1,7 @@
 /**
  * Timeline under the Live View tiles. It shows the recordings of the tile that was
  * clicked, or of all cameras together. Click it to play all tiles from that time,
- * drag it to look around.
+ * drag it to look around, or drag the marker to move through the recordings.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -32,6 +32,7 @@ import { loadOpenClip } from '../../utils/open-recording.js';
 import {
   getPlayback,
   getPlaybackTime,
+  isPlaybackWaiting,
   returnToLive,
   seekPlayback,
   updatePlayback,
@@ -44,6 +45,10 @@ const SPEEDS = [0.5, 1, 2, 4, 8];
 const REFRESH_MS = 10000;
 const SLIDE_MS = 180; // as in live.css: --live-timeline-height
 const DRAG_THRESHOLD_PX = 4;
+// Dragging the marker: the pictures follow as fast as they load, but one that
+// does not load must not hold up the others for longer than this
+const SCRUB_MS = 120;
+const SCRUB_WAIT_MS = 800;
 
 const clock = (time) => dayjs.unix(time).format('HH:mm:ss');
 
@@ -52,14 +57,17 @@ const stepButtonTitle = (isLive) => (isLive ? 'Play the newest recording' : 'Bac
 /**
  * cameras     names of all cameras in the view
  * cameraName  the camera whose recordings the bar shows; empty for all together
+ * groupName   what all of them together are called
  */
-export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpen, soundOn, onToggleSound }) {
+export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', message, isOpen, onToggleOpen, soundOn, onToggleSound }) {
   const playback = usePlayback();
   const [span, setSpan] = useState(DEFAULT_TIMELINE_SPAN);
   const [, redraw] = useState(null);
   const [width, setWidth] = useState(0);
   const [hoverX, setHoverX] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
+  // The time of the marker while it is dragged
+  const [scrubTime, setScrubTime] = useState(null);
   const [preview, setPreview] = useState(null);
   // Opening or closing: the track stays until it has slid out of sight
   const [isMoving, setIsMoving] = useState(false);
@@ -80,7 +88,7 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
 
   const now = recordingNow();
   const isLive = !playback;
-  const time = getPlaybackTime() ?? now;
+  const time = scrubTime ?? getPlaybackTime() ?? now;
   const names = cameras.join('\n');
   const hasCameras = cameras.length > 0;
   const shownCameras = cameraName ? [cameraName] : cameras;
@@ -166,13 +174,13 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
     return getPlayableEdge(shownCameras);
   };
   // Move all tiles to a time; at or past what can be played it is live
-  const goTo = async (target) => {
+  const goTo = async (target, changes) => {
     pickRef.current += 1;
     const pick = pickRef.current;
     const isPlayable = target < edge || (target < recordingNow() && target < await openPlayableEdge());
     if (pick !== pickRef.current) return; // Another time was picked meanwhile
     if (isPlayable) {
-      seekPlayback(target);
+      seekPlayback(target, changes);
       return;
     }
     awayRef.current = false;
@@ -262,29 +270,67 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
   const handlePointerDown = (event) => {
     if (!hasCameras || event.button !== 0) return;
     event.currentTarget.setPointerCapture?.(event.pointerId);
-    dragRef.current = { x: event.clientX, left, moved: false };
+    const isMarker = Boolean(event.target.closest?.('.live-timeline-marker'));
+    dragRef.current = {
+      x: event.clientX, left, moved: false, isMarker, time, resume: isLive || Boolean(playback.playing), soughtAt: 0,
+    };
   };
   const handlePointerMove = (event) => {
     const drag = dragRef.current;
     if (!drag) {
-      if (event.pointerType !== 'touch') setHoverX(pointerX(event));
+      // On the marker: its own time is shown there
+      if (event.pointerType !== 'touch') setHoverX(event.target.closest?.('.live-timeline-marker') ? null : pointerX(event));
       return;
     }
     const dx = event.clientX - drag.x;
     if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
     drag.moved = true;
     setHoverX(null);
+    if (drag.isMarker) {
+      scrubTo(drag, drag.time + dx / scale);
+      return;
+    }
     setIsDragging(true);
     // Not past now
     leftRef.current = Math.min(drag.left - dx / scale, recordingNow() - LIVE_POSITION * span);
     redraw({});
+  };
+  // The marker goes with the pointer, all tiles show that moment, standing still
+  const scrubTo = (drag, wanted) => {
+    drag.target = Math.max(left, Math.min(left + span, wanted, recordingNow()));
+    drag.isAtNow = wanted >= recordingNow();
+    setScrubTime(drag.target);
+    window.clearTimeout(drag.timer);
+    const follow = () => {
+      if (dragRef.current !== drag) return;
+      const waited = performance.now() - drag.soughtAt;
+      if (waited < SCRUB_MS || (isPlaybackWaiting() && waited < SCRUB_WAIT_MS)) {
+        drag.timer = window.setTimeout(follow, 40);
+        return;
+      }
+      // Newer than what can be played: decided when the marker is let go
+      if (drag.target >= edge || drag.target === drag.sought) return;
+      pickRef.current += 1;
+      drag.soughtAt = performance.now();
+      drag.sought = drag.target;
+      seekPlayback(drag.target, { playing: false });
+    };
+    follow();
+  };
+  const finishScrub = async (drag) => {
+    window.clearTimeout(drag.timer);
+    // From where the marker was dropped, and as it was before
+    await goTo(drag.isAtNow ? Infinity : drag.target, { playing: drag.resume });
+    setScrubTime(null);
   };
   const finishPointer = (event, cancelled = false) => {
     const drag = dragRef.current;
     dragRef.current = null;
     if (!drag) return;
     setHoverX(null);
-    if (drag.moved) {
+    if (drag.isMarker) {
+      if (drag.moved) finishScrub(drag);
+    } else if (drag.moved) {
       setIsDragging(false);
       awayRef.current = isAway(leftRef.current, span);
       redraw({});
@@ -333,7 +379,7 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
     >
       <div className="live-timeline-controls">
         <div className="live-timeline-source">
-          <strong data-testid="live-timeline-camera">{cameraName || (hasCameras ? 'All cameras' : 'Timeline')}</strong>
+          <strong data-testid="live-timeline-camera">{cameraName || (hasCameras ? groupName : 'Timeline')}</strong>
           {!isOpen && !isLive && <span>{dayjs.unix(time).format('MMM D, HH:mm:ss')}</span>}
         </div>
 
@@ -410,7 +456,7 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
       {isTrackShown && (
         <div
           ref={trackRef}
-          className={`live-timeline-track ${disabled ? 'is-disabled' : ''} ${isDragging ? 'is-dragging' : ''}`}
+          className={`live-timeline-track ${disabled ? 'is-disabled' : ''} ${isDragging ? 'is-dragging' : ''} ${scrubTime !== null ? 'is-scrubbing' : ''}`}
           data-testid="live-timeline-track"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
@@ -471,7 +517,8 @@ export function LiveTimeline({ cameras, cameraName, message, isOpen, onToggleOpe
               </div>
             </>
           )}
-          {markerX >= 0 && markerX <= width && <div className="live-timeline-marker" style={{ left: `${markerX}px` }}>
+          {markerX >= 0 && markerX <= width && <div className="live-timeline-marker" style={{ left: `${markerX}px` }} data-testid="live-timeline-marker">
+            <span className="live-timeline-handle" title="Drag to move through the recordings" />
             <b data-testid="live-timeline-time" style={{ transform: `translateX(${Math.max(-markerX, Math.min(width - markerX - 64, -32))}px)` }}>{clock(time)}</b>
           </div>}
         </div>
