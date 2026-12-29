@@ -350,6 +350,7 @@
   "health.reason.cameraGone": "Il server non riceve video dalla telecamera.",
   "health.reason.usingMain": "Flusso principale finché non torna quello a bassa qualità.",
   "health.reason.usingLow": "Flusso principale non disponibile, bassa qualità mostrata.",
+  "health.reason.detectionStartFailed": "Impossibile avviare la registrazione dell’ultimo evento. Controlla lo spazio di archiviazione e il registro del registratore.",
   "health.reason.unverified": "Questo browser non può stabilire se l’immagine è ancora in movimento.",
   "health.reason.paused": "In pausa da te.",
   "health.reason.playback": "Riproduzione di una registrazione.",

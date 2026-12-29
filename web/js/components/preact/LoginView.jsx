@@ -79,6 +79,7 @@ export function LoginView() {
   // Check URL for error, auth_required, or logout parameter
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.has('logout')) localStorage.removeItem('username');
     if (urlParams.has('error')) {
       const errorType = urlParams.get('error');
       if (errorType === 'rate_limited') {

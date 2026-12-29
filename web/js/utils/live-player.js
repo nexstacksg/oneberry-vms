@@ -211,8 +211,11 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
   }
   // Main as a replacement for low keeps its place until it is closed
   function settle() {
-    failover.settle(want?.profile !== 'high'
-      && [current, next].some((stream) => stream?.profile === 'high' && !stream.isClosed));
+    const hasMain = [current, next].some((stream) => stream?.profile === 'high' && !stream.isClosed);
+    // A paused tile won't call choose() again until resume. Cancel the
+    // fallback decision too if its pending or playing main has gone away.
+    if (want?.isPaused && !hasMain) failover.release();
+    else failover.settle(want?.profile !== 'high' && hasMain);
   }
   const closeNext = () => {
     close(next);
@@ -379,6 +382,7 @@ export function createLivePlayer({ videos, still, openConnection, getUpstream, r
     if (want.isPaused) {
       cancelRetry();
       closeNext();
+      settle();
       report();
       return;
     }

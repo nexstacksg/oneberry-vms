@@ -1234,6 +1234,7 @@
   "health.reason.cameraGone": "O servidor não recebe vídeo da câmera.",
   "health.reason.usingMain": "Exibindo o fluxo principal até o de baixa qualidade voltar.",
   "health.reason.usingLow": "Fluxo principal indisponível, exibindo baixa qualidade.",
+  "health.reason.detectionStartFailed": "Não foi possível iniciar a gravação do último evento. Verifique o armazenamento e o log do gravador.",
   "health.reason.unverified": "Este navegador não consegue saber se a imagem ainda está em movimento.",
   "health.reason.paused": "Pausado por você.",
   "health.reason.playback": "Reproduzindo uma gravação.",

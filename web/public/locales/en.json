@@ -1501,6 +1501,7 @@
   "health.reason.cameraGone": "The server gets no video from the camera.",
   "health.reason.usingMain": "Showing the main stream until the low-quality one works again.",
   "health.reason.usingLow": "Main stream unavailable, showing low quality.",
+  "health.reason.detectionStartFailed": "The last event recording failed to start. Check storage and the recorder log.",
   "health.reason.unverified": "This browser cannot tell whether the picture is still moving.",
   "health.reason.paused": "Paused by you.",
   "health.reason.playback": "Playing a recording.",

@@ -419,6 +419,31 @@ static void test_detection_path_rejects_invalid_generated_component(void) {
     }
 }
 
+static void test_failed_event_is_visible_until_next_success(void) {
+    build_input(AV_CODEC_ID_NONE);
+    int slot = find_empty_slot();
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, slot);
+    detection_contexts[slot] = ctx;
+    feed(10);
+    injected_uuid = "../invalid";
+    handle_recording_state(ctx, true, time(NULL));
+    injected_uuid = NULL;
+    detection_recording_status_t status = get_detection_recording_status(STREAM);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_BUFFERING, status.state);
+    TEST_ASSERT_TRUE(status.start_failed);
+    TEST_ASSERT_TRUE(status.expected_since > 0);
+    TEST_ASSERT_NULL(ctx->mp4_writer);
+
+    atomic_store(&ctx->external_motion_trigger, 1);
+    feed_keyframe();
+    status = get_detection_recording_status(STREAM);
+    TEST_ASSERT_EQUAL_INT(UDT_STATE_RECORDING, status.state);
+    TEST_ASSERT_FALSE(status.start_failed);
+    TEST_ASSERT_TRUE(status.expected_since > 0);
+    udt_stop_recording(ctx);
+    TEST_ASSERT_EQUAL_INT64(0, get_detection_recording_status(STREAM).expected_since);
+}
+
 static void test_collision_does_not_publish_detection_row_or_alter_file(void) {
     build_input(AV_CODEC_ID_NONE);
     int64_t before = scalar("SELECT count(*) FROM recordings", 0);
@@ -834,6 +859,7 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_detection_records_pcm_audio_with_voice_enhancement);
     RUN_TEST(test_external_trigger_cycle);
+    RUN_TEST(test_failed_event_is_visible_until_next_success);
     RUN_TEST(test_detection_stream_hand_off);
     RUN_TEST(test_onvif_onset_fast_path);
     RUN_TEST(test_start_recording_audio_variants);

@@ -350,6 +350,7 @@
   "health.reason.cameraGone": "服务器未收到摄像机视频。",
   "health.reason.usingMain": "低质量码流恢复前显示主码流。",
   "health.reason.usingLow": "主码流不可用，显示低质量画面。",
+  "health.reason.detectionStartFailed": "上次事件录像启动失败。请检查存储空间和录像机日志。",
   "health.reason.unverified": "此浏览器无法判断画面是否仍在更新。",
   "health.reason.paused": "已由您暂停。",
   "health.reason.playback": "正在播放录像。",

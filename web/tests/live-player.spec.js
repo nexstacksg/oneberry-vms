@@ -429,7 +429,7 @@ describe('paused by the operator', () => {
 describe('main streams used as a fallback', () => {
   const openMains = (wall) => wall.filter(({ open }) => open().includes('cam')).length;
   // Eight tiles, four of them on main because low failed
-  const fallenBack = async () => {
+  const fallenBack = async (deliverFrame = true) => {
     const wall = Array.from({ length: 8 }, () => tile());
     wall.forEach(({ connections, upstream }) => {
       upstream.low = 'down';
@@ -438,7 +438,7 @@ describe('main streams used as a fallback', () => {
     for (let i = 0; i < 7; i += 1) await jest.advanceTimersByTimeAsync(1000);
     const onMain = wall.filter(({ open }) => open().includes('cam'));
     expect(onMain).toHaveLength(MAX_MAIN_FALLBACKS);
-    onMain.forEach(({ connections }) => connections[connections.length - 1].onFrame());
+    if (deliverFrame) onMain.forEach(({ connections }) => connections[connections.length - 1].onFrame());
     return { wall, onMain };
   };
   const last = ({ connections }) => connections[connections.length - 1];
@@ -452,6 +452,16 @@ describe('main streams used as a fallback', () => {
     return most;
   };
 
+  test('pausing pending mains frees their places for the waiting tiles', async () => {
+    const { wall, onMain } = await fallenBack(false);
+    onMain.forEach(({ player }) => player.update({ isPaused: true }));
+    expect(openMains(wall)).toBe(0);
+    await step(wall, 2);
+    expect(openMains(wall)).toBe(MAX_MAIN_FALLBACKS);
+    expect(openMains(onMain)).toBe(0);
+    onMain.forEach(({ player }) => player.update({ isPaused: false }));
+    expect(await step(wall, 10)).toBe(MAX_MAIN_FALLBACKS);
+  });
   test('never more than the limit while low is loading', async () => {
     const { wall, onMain } = await fallenBack();
     wall.forEach(({ upstream }) => { upstream.low = 'up'; });

@@ -96,6 +96,9 @@ export function recordingHealth(row, { ageMs = 0, enabled = true, camera } = {})
   }
   const lastWrite = row.last_write_at || 0;
   const now = row.server_time || lastWrite;
+  if (enabled && row.detection_start_failed && row.recording_state !== 'paused') {
+    return signal('stalled', 'danger', { since: lastWrite, reason: 'health.reason.detectionStartFailed' });
+  }
   const cause = missingFootageCause(row, camera);
   // Late is counted within the present schedule or event. Without its start
   // (older recorders) an old write proves nothing.

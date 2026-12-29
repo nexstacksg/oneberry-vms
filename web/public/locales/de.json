@@ -350,6 +350,7 @@
   "health.reason.cameraGone": "Der Server erhält kein Video von der Kamera.",
   "health.reason.usingMain": "Zeigt den Hauptstream, bis der andere wieder läuft.",
   "health.reason.usingLow": "Hauptstream nicht verfügbar, zeigt niedrige Qualität.",
+  "health.reason.detectionStartFailed": "Die letzte Ereignisaufnahme konnte nicht gestartet werden. Prüfen Sie den Speicher und das Rekorderprotokoll.",
   "health.reason.unverified": "Dieser Browser kann nicht feststellen, ob sich das Bild noch bewegt.",
   "health.reason.paused": "Von Ihnen angehalten.",
   "health.reason.playback": "Spielt eine Aufnahme ab.",

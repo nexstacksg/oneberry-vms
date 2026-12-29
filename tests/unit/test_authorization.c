@@ -2280,6 +2280,7 @@ void test_stream_health_filters_camera_metrics_by_live_view_scope(void) {
     /* Evidence for the live and recording status */
     TEST_ASSERT_TRUE(cJSON_GetObjectItem(row, "server_time")->valuedouble > 0);
     TEST_ASSERT_TRUE(cJSON_IsFalse(cJSON_GetObjectItem(row, "recording_armed")));
+    TEST_ASSERT_TRUE(cJSON_IsFalse(cJSON_GetObjectItem(row, "detection_start_failed")));
     cJSON *main_profile = cJSON_GetObjectItem(cJSON_GetObjectItem(row, "profiles"), "main");
     TEST_ASSERT_TRUE(cJSON_IsNumber(cJSON_GetObjectItem(main_profile, "last_frame_at")));
     TEST_ASSERT_NOT_NULL(cJSON_GetObjectItem(main_profile, "current_fps"));

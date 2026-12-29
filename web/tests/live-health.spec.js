@@ -9,6 +9,14 @@ const row = (changes = {}) => ({
   server_time: NOW, profiles: { main: up, secondary: up }, recording_state: 'recording', last_write_at: NOW - 1, ...changes,
 });
 
+test('an event writer that failed to open alerts even before the first write', () => {
+  const event = row({ recording_state: 'disabled', recording_armed: true, last_write_at: 0,
+    recording_expected_since: NOW, detection_start_failed: true });
+  const recording = recordingHealth(event);
+  expect(recording).toMatchObject({ state: 'stalled', tone: 'danger', reason: 'health.reason.detectionStartFailed' });
+  expect(recordingHealth({ ...event, detection_start_failed: false, recording_state: 'recording', last_write_at: NOW }).state).toBe('writing');
+});
+
 describe('camera signal', () => {
   test('online while pictures arrive', () => {
     expect(cameraHealth(row())).toEqual({ state: 'online', tone: 'success' });

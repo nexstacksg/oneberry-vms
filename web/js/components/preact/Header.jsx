@@ -18,6 +18,7 @@ import { ProblemIcon } from './TileHealth.jsx';
 import { useCameraHealth } from './useCameraHealth.js';
 import { cameraKind } from '../../utils/live-health.js';
 import { CameraDialogs } from './streams/CameraDialogs.jsx';
+import { setLiveAccount } from '../../utils/live-sessions.js';
 import { getAuthHeaders, isDemoMode, validateSession } from '../../utils/auth-utils.js';
 import { navigateToAppPage } from '../../utils/navigation-utils.js';
 import { getStreamStatusKind } from '../../utils/building-hierarchy.js';
@@ -726,6 +727,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
   const setUsername = (username) => {
     _setUsername(username);
     localStorage.setItem('username', username);
+    setLiveAccount(username);
   };
 
   const setUserRole = (userrole) => {

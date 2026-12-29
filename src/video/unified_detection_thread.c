@@ -1537,18 +1537,22 @@ uint64_t get_unified_detection_recording_id(const char *stream_name) {
  * Get the current state of a unified detection thread
  */
 unified_detection_state_t get_unified_detection_state(const char *stream_name) {
-    if (!stream_name) {
-        return UDT_STATE_STOPPED;
-    }
+    return get_detection_recording_status(stream_name).state;
+}
+
+detection_recording_status_t get_detection_recording_status(const char *stream_name) {
+    detection_recording_status_t status = { .state = UDT_STATE_STOPPED };
+    if (!stream_name) return status;
 
     pthread_mutex_lock(&contexts_mutex);
-
     unified_detection_ctx_t *ctx = find_context_by_name(stream_name);
-    unified_detection_state_t state = ctx ? atomic_load(&ctx->state) : UDT_STATE_STOPPED;
-
+    if (ctx) {
+        status.state = atomic_load(&ctx->state);
+        status.start_failed = atomic_load(&ctx->recording_start_failed);
+        status.expected_since = (time_t)atomic_load(&ctx->recording_expected_since);
+    }
     pthread_mutex_unlock(&contexts_mutex);
-
-    return state;
+    return status;
 }
 
 /**
@@ -2602,10 +2606,22 @@ static int process_packet(unified_detection_ctx_t *ctx, AVPacket *pkt) {
  * Start recording - create MP4 writer
  * A caller only reaches this function when no continuous recording is active.
  */
+static int udt_open_recording(unified_detection_ctx_t *ctx, time_t now);
+
 static int udt_start_recording(unified_detection_ctx_t *ctx) {
     if (!ctx) return -1;
-
     time_t now = time(NULL);
+    // Both external motion and detector triggers reach here. Keep the first
+    // failed attempt visible across polling intervals and repeated triggers.
+    if (!atomic_load(&ctx->recording_expected_since))
+        atomic_store(&ctx->recording_expected_since, now);
+    int result = udt_open_recording(ctx, now);
+    if (result == 0) atomic_store(&ctx->recording_expected_since, now);
+    atomic_store(&ctx->recording_start_failed, result != 0);
+    return result;
+}
+
+static int udt_open_recording(unified_detection_ctx_t *ctx, time_t now) {
     memset(&ctx->placement, 0, sizeof(ctx->placement));
     if (storage_placement_select(ctx->stream_name, &ctx->placement) != 0 ||
         ctx->placement.status != STORAGE_PLACEMENT_READY ||
@@ -2813,6 +2829,7 @@ static int udt_stop_recording(unified_detection_ctx_t *ctx) {
         return 0;
     }
 
+    atomic_store(&ctx->recording_expected_since, 0);
     log_info("[%s] Stopping detection recording: %s", ctx->stream_name, ctx->current_recording_path);
 
     time_t end_time = time(NULL);

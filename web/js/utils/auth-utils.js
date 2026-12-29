@@ -3,6 +3,7 @@
  * Helper functions for managing authentication state and session validation
  */
 
+import { resetLiveSessions } from './live-sessions.js';
 import { enhancedFetch } from '../fetch-utils.js';
 
 /**
@@ -29,6 +30,8 @@ export function getAuthHeaders() {
  */
 export function clearAuthState() {
   // Clear localStorage
+  resetLiveSessions();
+  localStorage.removeItem('username');
   localStorage.removeItem('auth');
   
   // Clear cookies

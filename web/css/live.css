@@ -2527,6 +2527,9 @@ body.is-scene-resizing-nesw * {
 }
 .live-video:not([data-shown="true"]) { opacity: 0; pointer-events: none; }
 .live-still { pointer-events: none; }
+/* A retained frame is visibly different from live video from the first
+   paint. The stronger .is-old warning still wins when recovery runs late. */
+.live-still[data-shown="true"] { filter: grayscale(0.55) brightness(0.8); }
 .live-still:not([data-shown="true"]) { display: none; }
 
 /* Why a tile has no live picture. Its reason also stays readable on small tiles */

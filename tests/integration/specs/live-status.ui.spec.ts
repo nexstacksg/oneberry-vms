@@ -136,6 +136,10 @@ function fakePeerConnection() {
       set('setRemoteDescription', async (description: any) => {
         peer.remoteDescription = description;
         peer.source = description.sdp.replace('answer ', '');
+        if (peer.source === (window as any).holdSource) {
+          await new Promise<void>((resolve) => { (window as any).releaseSource = resolve; });
+          if (peer.isClosed) return;
+        }
         peer.media = media = (peer.source.endsWith('__low') ? lowCanvas : canvas).captureStream(10);
         peer.iceConnectionState = 'connected';
         peer.oniceconnectionstatechange?.();
@@ -156,6 +160,18 @@ const names = (from: number, to: number, low: boolean) => (
 );
 
 test.describe('Live View status and stream choice @ui @liveview', () => {
+  test('a failed event start alerts over healthy video and clears on recovery', async ({ page }) => {
+    const wall = new Wall(page, 1);
+    wall.rows = () => row(0, { recording_state: 'disabled', recording_armed: true,
+      detection_start_failed: true, last_write_at: 0, recording_expected_since: now() });
+    await wall.open();
+    await expect(wall.health(0)).toHaveAttribute('data-live-state', 'streaming');
+    await expect(wall.health(0)).toHaveAttribute('data-problem', 'notRecording');
+    wall.rows = () => row(0, { detection_start_failed: false });
+    await expect(wall.health(0)).toHaveAttribute('data-recording-state', 'writing', { timeout: 10000 });
+    await expect(wall.health(0)).toHaveAttribute('data-problem', '');
+  });
+
   test('three independent signals; a recording failure shows over a healthy picture', async ({ page }) => {
     const wall = new Wall(page, 4);
     wall.rows = (index) => row(index, [
@@ -282,6 +298,7 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     expect(await wall.sources()).toHaveLength(16);
     await wall.fullscreen(null);
     await expect.poll(() => wall.sources()).toEqual(names(0, 16, true));
+    await expect(wall.tile(5).locator('.live-video[data-shown="true"]')).toHaveCSS('filter', 'none');
     await page.waitForTimeout(3000);
     expect(await wall.sources()).toHaveLength(16);
 
@@ -290,8 +307,15 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     // The other cameras still report their health
     await expect(wall.health(5)).toHaveAttribute('data-live-state', 'inactive');
     await expect(wall.health(5)).toHaveAttribute('data-camera-state', 'online');
+    await page.evaluate(() => { (window as any).holdSource = 'cam06__low'; });
     await wall.fullscreen(null);
     await expect.poll(() => wall.sources(), { timeout: 10000 }).toEqual(names(0, 16, true));
+    const still = wall.tile(5).getByTestId('live-still');
+    await expect(still).toBeVisible();
+    await expect(still).toHaveCSS('filter', 'grayscale(0.55) brightness(0.8)');
+    await page.evaluate(() => (window as any).releaseSource());
+    await expect(still).toBeHidden();
+    await expect(wall.tile(5).locator('.live-video[data-shown="true"]')).toHaveCSS('filter', 'none');
   });
 
   test('another tab: its cameras are let go after 5 s, and come back', async ({ page }) => {
@@ -363,6 +387,27 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     await expect(page.locator('[data-testid="live-here"]:visible').first()).toHaveAttribute('data-state', 'inactive');
     await expect(page.locator('[data-testid="last-recording"]:visible').first()).toHaveAttribute('data-state', 'stalled');
     expect(opened).toBe(0);
+  });
+
+  test('a second account cannot inherit the previous wall after a heartbeat', async ({ page, context }) => {
+    const wall = new Wall(page, 1);
+    await wall.open();
+    await expect(wall.health(0)).toHaveAttribute('data-live-state', 'streaming');
+    const list = await context.newPage();
+    await list.route(/\/api\/streams(\?.*)?$/, (route) => route.fulfill({
+      json: [route.request().url().includes('status_only') ? row(0) : camera(0)],
+    }));
+    await list.goto('/streams.html', { waitUntil: 'domcontentloaded' });
+    const local = list.locator('[data-testid="live-here"]:visible').first();
+    await expect(local).toHaveAttribute('data-state', 'streaming');
+    await list.route('**/api/auth/verify', (route) => route.fulfill({
+      json: { authenticated: true, username: 'second-viewer', id: 99, role: 'admin', auth_enabled: true },
+    }));
+    await list.reload({ waitUntil: 'domcontentloaded' });
+    await expect.poll(() => list.evaluate(() => localStorage.getItem('username'))).toBe('second-viewer');
+    await expect(local).toHaveAttribute('data-state', 'inactive');
+    await list.waitForTimeout(5500);
+    await expect(local).toHaveAttribute('data-state', 'inactive');
   });
 
   test('64 tiles reconnect with the camera list open in a second window', async ({ page, context }) => {

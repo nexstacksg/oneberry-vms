@@ -16,7 +16,7 @@ function openWindow() {
   let api;
   jest.isolateModules(() => { api = require('../js/utils/live-sessions.js'); });
   // Opens its channel while this is the present window
-  api.subscribeLiveSession('', () => {})();
+  api.setLiveAccount(stored.username);
   return { ...api, events };
 }
 
@@ -106,9 +106,31 @@ test('another account learns nothing', () => {
   heard.mockClear();
   stored.username = 'two';
   list.events.storage({ key: 'username' });
+  wall.events.storage({ key: 'username' });
   expect(heard).toHaveBeenCalled();
   expect(list.getLiveSession('cam')).toBeNull();
+  jest.advanceTimersByTime(5500);
+  expect(list.getLiveSession('cam')).toBeNull();
+  expect(wall.getLiveSession('cam')).toBeNull();
   // A message that was sent before the change
   channels[1].onmessage({ data: { from: 'old', account: 'one', tiles: [{ cameraUuid: 'cam', ...PLAYS }] } });
   expect(list.getLiveSession('cam')).toBeNull();
+});
+
+test('logout during batching invalidates old tile callbacks even after another login', () => {
+  const [wall, list] = [openWindow(), openWindow()];
+  list.subscribeLiveSession('cam', () => {});
+  wall.reportLiveSession(1, 'cam', PLAYS);
+  stored.username = '';
+  handlers.forEach((events) => events.storage({ key: 'username' }));
+  stored.username = 'two';
+  handlers.forEach((events) => events.storage({ key: 'username' }));
+  wall.setLiveAccount('two');
+  list.setLiveAccount('two');
+  wall.reportLiveSession(1, 'cam', { state: 'stalled' }, 0);
+  wall.reportLiveSession(2, 'fresh', PLAYS);
+  jest.advanceTimersByTime(5500);
+  expect(list.getLiveSession('fresh')).toMatchObject(PLAYS);
+  expect(list.getLiveSession('cam')).toBeNull();
+  expect(wall.getLiveSession('cam')).toBeNull();
 });

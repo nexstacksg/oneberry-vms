@@ -350,6 +350,7 @@
   "health.reason.cameraGone": "サーバーがカメラの映像を受信していません。",
   "health.reason.usingMain": "低画質が復旧するまでメインストリームを表示しています。",
   "health.reason.usingLow": "メインストリームを利用できないため、低画質で表示しています。",
+  "health.reason.detectionStartFailed": "直近のイベント録画を開始できませんでした。ストレージとレコーダーのログを確認してください。",
   "health.reason.unverified": "このブラウザーでは、映像が動いているかどうかを確認できません。",
   "health.reason.paused": "一時停止中です。",
   "health.reason.playback": "録画を再生中です。",

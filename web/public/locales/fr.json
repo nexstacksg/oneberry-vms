@@ -350,6 +350,7 @@
   "health.reason.cameraGone": "Le serveur ne reçoit pas de vidéo de la caméra.",
   "health.reason.usingMain": "Flux principal affiché jusqu'au retour du flux basse qualité.",
   "health.reason.usingLow": "Flux principal indisponible, basse qualité affichée.",
+  "health.reason.detectionStartFailed": "L’enregistrement du dernier événement n’a pas pu démarrer. Vérifiez le stockage et le journal de l’enregistreur.",
   "health.reason.unverified": "Ce navigateur ne peut pas savoir si l’image bouge encore.",
   "health.reason.paused": "Mis en pause par vous.",
   "health.reason.playback": "Lecture d'un enregistrement.",

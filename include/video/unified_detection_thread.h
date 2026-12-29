@@ -54,6 +54,12 @@ typedef enum {
     UDT_STATE_STOPPED            // Thread has stopped
 } unified_detection_state_t;
 
+typedef struct {
+    unified_detection_state_t state;
+    time_t expected_since;
+    bool start_failed;
+} detection_recording_status_t;
+
 /**
  * Unified Detection Thread Context
  * 
@@ -98,6 +104,8 @@ typedef struct {
     _Atomic uint64_t current_recording_id;
     
     // Detection state
+    atomic_llong recording_expected_since; // Accepted event, even before the file opens
+    atomic_bool recording_start_failed;
     atomic_llong last_detection_time;      // When last detection occurred (stored as atomic epoch seconds)
     atomic_llong last_detection_check_time; // When last detection check was attempted (for time-based interval)
     atomic_llong post_buffer_end_time;     // When post-buffer recording should end
@@ -322,6 +330,7 @@ uint64_t get_unified_detection_recording_id(const char *stream_name);
  * @return Current state, or UDT_STATE_STOPPED if not found
  */
 unified_detection_state_t get_unified_detection_state(const char *stream_name);
+detection_recording_status_t get_detection_recording_status(const char *stream_name);
 
 /**
  * Get the effective stream status based on the UDT state for API reporting.

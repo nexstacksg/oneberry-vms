@@ -22,7 +22,11 @@ let batchTimer = null;
 let clock = null; // the only one, for all cameras
 
 // Windows of another account, or from before a logout, are not for this one
-const account = () => {
+let owner = null;
+let generation = 0;
+export const liveSessionGeneration = () => generation;
+
+const storedAccount = () => {
   try {
     return window.localStorage?.getItem('username') || '';
   } catch {
@@ -39,7 +43,7 @@ function changed(cameraUuid) {
 function send(tiles = [...own.values()]) {
   window.clearTimeout(batchTimer);
   batchTimer = null;
-  channel?.postMessage({ from: windowId, account: account(), tiles });
+  if (owner && storedAccount() === owner) channel?.postMessage({ from: windowId, account: owner, tiles });
 }
 const sendSoon = () => { batchTimer ||= window.setTimeout(send, BATCH_MS); };
 
@@ -60,32 +64,61 @@ function keepClock() {
   }
 }
 
-function openChannel() {
-  if (channel || typeof BroadcastChannel === 'undefined') return;
-  channel = new BroadcastChannel(CHANNEL);
+// Only a verified session can open a channel. A storage event can retire it,
+// but must never transfer the old window's players to another user.
+export function resetLiveSessions() {
+  generation += 1;
+  send([]);
+  channel?.close?.();
+  channel = null;
+  owner = null;
+  own.clear();
+  others.clear();
+  keepClock();
+  changed();
+}
+
+let watching = false;
+export function setLiveAccount(username) {
+  if (!username) {
+    resetLiveSessions();
+    return;
+  }
+  if (owner === username) return;
+  if (owner) resetLiveSessions();
+  owner = username;
+  if (!watching) {
+    watching = true;
+    window.addEventListener('pagehide', () => { if (own.size) send([]); });
+    window.addEventListener('pageshow', () => {
+      if (owner && storedAccount() !== owner) resetLiveSessions();
+      else if (own.size) sendSoon();
+    });
+    window.addEventListener('storage', ({ key }) => {
+      if (key === 'username' || key === null) resetLiveSessions();
+    });
+  }
+  if (typeof BroadcastChannel === 'undefined') return;
+  const active = new BroadcastChannel(`${CHANNEL}:${owner}`);
+  channel = active;
   channel.onmessage = ({ data }) => {
+    if (active !== channel || storedAccount() !== owner) return;
     if (data?.ask) {
       if (own.size) sendSoon();
       return;
     }
     if (!data?.from || !Array.isArray(data.tiles)) return;
-    if (data.tiles.length && data.account === account()) others.set(data.from, { at: Date.now(), account: data.account, tiles: data.tiles });
+    if (data.tiles.length && data.account === owner) others.set(data.from, { at: Date.now(), account: data.account, tiles: data.tiles });
     else if (!others.delete(data.from)) return;
     changed();
   };
-  // Closed, or left for another page: the others need not wait until it expires
-  window.addEventListener('pagehide', () => { if (own.size) send([]); });
-  window.addEventListener('pageshow', () => { if (own.size) sendSoon(); });
-  window.addEventListener('storage', ({ key }) => {
-    if (key !== 'username' && key !== null) return;
-    changed();
-    if (own.size) sendSoon();
-  });
+  if (listeners.size) channel.postMessage({ ask: true });
+  if (own.size) sendSoon();
 }
 
-/** player: what the tile shows (see live-health.js), or null when it is gone */
-export function reportLiveSession(tileId, cameraUuid, player) {
-  openChannel();
+/** Ignore late callbacks from players mounted before logout. */
+export function reportLiveSession(tileId, cameraUuid, player, mounted = generation) {
+  if (mounted !== generation) return;
   const last = own.get(tileId);
   if (player) own.set(tileId, { cameraUuid, ...player });
   else if (!own.delete(tileId)) return;
@@ -105,7 +138,7 @@ function indexTiles() {
     else byCamera.set(tile.cameraUuid, [tile]);
   };
   own.forEach(add);
-  const present = account();
+  const present = owner;
   others.forEach(({ account: owner, tiles }) => { if (owner === present) tiles.forEach(add); });
   byCamera.forEach((tiles) => tiles.sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state)));
 }
@@ -118,7 +151,6 @@ export function getLiveSession(cameraUuid) {
 
 /** listener: called when what is known about this camera may have changed */
 export function subscribeLiveSession(cameraUuid, listener) {
-  openChannel();
   const isFirst = listeners.size === 0;
   if (!listeners.has(cameraUuid)) listeners.set(cameraUuid, new Set());
   listeners.get(cameraUuid).add(listener);
