@@ -3,16 +3,21 @@ import { useFolderOutline } from '../ui/folder-outline.js';
 /**
  * The bar above the video: one tab per open layout (Nx Witness), drawn as a
  * folder that opens into the video area. Children sit at the end of the bar.
+ * isPlain: there is nothing to switch between, so no tabs, only the name
+ * (and the camera that is expanded, if any).
  *
- * Tab: { key, layoutId, name, isMain, isDraft, isTemporary, isLocked }
+ * Tab: { key, layoutId, name, isDraft, isTemporary, isLocked }
  */
-export function LiveTabHeader({ tabs, activeKey, onSelect, onKeep, onClose, onMenu, children }) {
+export function LiveTabHeader({ tabs, activeKey, isPlain, expandedCamera, onSelect, onKeep, onClose, onMove, onNew, onMenu, children }) {
+  const shownTabs = isPlain ? [] : tabs;
   const { bar, line, fill, glide, listProps } = useFolderOutline({
     value: activeKey,
     // Anything that changes how wide the tabs are
-    watch: JSON.stringify(tabs.map((tab) => [tab.key, tab.name, tab.isDraft, tab.isLocked])),
+    watch: JSON.stringify(shownTabs.map((tab) => [tab.key, tab.name, tab.isDraft, tab.isLocked])),
     radius: 8,
     inset: 1,
+    onSelect: (tab) => onSelect(tab.dataset.tabKey),
+    onMove: (tab, index) => onMove(tab.dataset.tabKey, index),
   });
 
   return (
@@ -22,14 +27,16 @@ export function LiveTabHeader({ tabs, activeKey, onSelect, onKeep, onClose, onMe
         <path ref={line} className="live-layout-outline-line" />
       </svg>
       <span ref={glide} className="live-layout-glide" aria-hidden="true" />
+      {isPlain && <span className="live-layout-plain" data-testid="live-view-plain">Live view{expandedCamera && <span className="live-layout-crumb">{expandedCamera}</span>}</span>}
       <div
         {...listProps}
+        hidden={shownTabs.length === 0}
         className="live-layout-tabs"
         aria-label="Open layouts"
         data-testid="layout-tabs"
         onWheel={(event) => { if (!event.ctrlKey && !event.deltaX) event.currentTarget.scrollLeft += event.deltaY; }}
       >
-        {tabs.map(({ key, layoutId, name, isMain, isDraft, isTemporary, isLocked }) => {
+        {shownTabs.map(({ key, layoutId, name, isDraft, isTemporary, isLocked }) => {
           const isActive = key === activeKey;
           return (
             <div
@@ -41,7 +48,7 @@ export function LiveTabHeader({ tabs, activeKey, onSelect, onKeep, onClose, onMe
               data-layout-id={layoutId || ''}
               className={`live-layout-tab ${isActive ? 'is-active' : ''} ${isDraft ? 'is-draft' : ''} ${isTemporary && !isDraft ? 'is-temporary' : ''}`}
               title={isDraft ? `${name} (unsaved changes)` : isTemporary ? `${name}. The next layout you open replaces this tab. Double-click to keep it.` : name}
-              onClick={() => onSelect(key)}
+              onClick={() => { if (!isActive) onSelect(key); }}
               onDblClick={() => onKeep(key)}
               onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onClose(key); } }}
               onContextMenu={(event) => { event.preventDefault(); onMenu(event, key); }}
@@ -54,23 +61,28 @@ export function LiveTabHeader({ tabs, activeKey, onSelect, onKeep, onClose, onMe
               )}
               <span className="live-layout-tab-name">{name}</span>
               {isDraft && <span className="live-layout-tab-draft" aria-label="Unsaved changes">*</span>}
-              {!isMain && (
-                <button
-                  type="button"
-                  className="live-layout-tab-close"
-                  aria-label={`Close ${name}`}
-                  title="Close"
-                  onClick={(event) => { event.stopPropagation(); onClose(key); }}
-                >
-                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
-                    <path strokeLinecap="round" strokeWidth="1.8" d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-                  </svg>
-                </button>
-              )}
+              <button
+                type="button"
+                className="live-layout-tab-close"
+                aria-label={`Close ${name}`}
+                title="Close"
+                onClick={(event) => { event.stopPropagation(); onClose(key); }}
+              >
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+                  <path strokeLinecap="round" strokeWidth="1.8" d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
+                </svg>
+              </button>
             </div>
           );
         })}
       </div>
+      {shownTabs.length > 0 && (
+        <button type="button" className="live-layout-new" data-testid="new-view" aria-label="New view" title="New view" onClick={onNew}>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+            <path strokeLinecap="round" strokeWidth="1.6" d="M8 3.5v9M3.5 8h9" />
+          </svg>
+        </button>
+      )}
       {children}
     </div>
   );

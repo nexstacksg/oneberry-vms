@@ -201,6 +201,7 @@
     display: flex;
     align-items: center;
     gap: 0.375rem;
+    margin-left: auto;
 }
 
 .live-display-menu-wrap {
@@ -929,12 +930,6 @@
     padding: 0 !important;
 }
 
-.video-cell .stream-controls > button svg,
-.video-cell .stream-controls > div:not(.stream-quality-selector) > button svg {
-    width: 17px !important;
-    height: 17px !important;
-}
-
 .video-cell .stream-controls .ptz-toggle-btn.active,
 .video-cell .stream-controls .detection-toggle-btn.active,
 .video-cell .stream-controls .fullscreen-btn.active {
@@ -952,33 +947,6 @@
 .video-cell .stream-controls .talk-mode-btn {
     font-size: 10px !important;
     opacity: 0.7;
-}
-
-.video-cell .stream-controls.stream-controls-fullscreen {
-    align-items: center;
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-    flex-wrap: nowrap;
-    box-sizing: border-box;
-    min-width: 0;
-    max-width: calc(100% - 2rem);
-    justify-content: flex-end;
-    left: auto !important;
-    right: 1rem !important;
-    bottom: calc(var(--fullscreen-timeline-dock-height, 0px) + 0.75rem) !important;
-    width: auto !important;
-    border: 1px solid hsl(var(--on-overlay) / 0.16) !important;
-    border-radius: 0.625rem !important;
-    background: hsl(var(--overlay) / 0.82) !important;
-    box-shadow: 0 10px 28px hsl(var(--overlay) / 0.45);
-    padding: 0.25rem 0.375rem !important;
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
-}
-
-.video-cell .stream-controls.stream-controls-fullscreen > * {
-    flex-shrink: 0;
 }
 
 .placeholder {
@@ -1154,15 +1122,6 @@
         min-width: 44px;
     }
 
-    .video-cell .stream-controls.stream-controls-fullscreen {
-        left: auto !important;
-        right: 0.5rem !important;
-        bottom: calc(var(--fullscreen-timeline-dock-height, 0px) + env(safe-area-inset-bottom, 0px) + 0.5rem) !important;
-        gap: 0.375rem !important;
-        max-width: calc(100% - 1rem);
-        padding: 0.3125rem 0.375rem !important;
-    }
-
     /* Improve loading indicator visibility on mobile */
     .loading-indicator {
         background-color: hsl(var(--overlay) / 0.5);
@@ -1181,30 +1140,6 @@
         min-height: 44px;
         min-width: 100px;
         font-size: var(--text-heading);
-    }
-
-    .fullscreen-timeline-overlay {
-        padding-bottom: env(safe-area-inset-bottom, 0px);
-    }
-
-    .fullscreen-timeline-overlay.is-docked {
-        max-height: min(34dvh, 13.5rem);
-        overflow: hidden;
-    }
-
-    .fullscreen-timeline-body {
-        max-height: calc(min(34dvh, 13.5rem) - 0.75rem);
-        overflow-y: auto;
-        overscroll-behavior: contain;
-    }
-
-    .fullscreen-timeline-toolbar {
-        gap: 0.5rem;
-        scrollbar-width: none;
-    }
-
-    .fullscreen-timeline-toolbar::-webkit-scrollbar {
-        display: none;
     }
 }
 
@@ -1280,22 +1215,6 @@
         height: 36px !important;
         min-width: 36px;
         min-height: 36px;
-    }
-
-    .video-cell .stream-controls.stream-controls-fullscreen {
-        right: 0.375rem !important;
-        bottom: calc(var(--fullscreen-timeline-dock-height, 0px) + env(safe-area-inset-bottom, 0px) + 0.375rem) !important;
-        max-width: calc(100% - 0.75rem);
-    }
-
-    .fullscreen-timeline-overlay.is-docked {
-        max-height: min(40dvh, 12rem);
-    }
-
-    .fullscreen-timeline-body {
-        padding-left: 0.375rem !important;
-        padding-right: 0.375rem !important;
-        max-height: calc(min(40dvh, 12rem) - 0.75rem);
     }
 }
 
@@ -1411,6 +1330,43 @@
 .video-container.is-workspace-grid.is-single-camera {
     --tile-gap-px: 0px;
 }
+
+/* One camera expanded over the whole view; the others wait out of sight.
+   Out of the grid's columns, or it would only fill its own cells. */
+.video-container.is-workspace-grid.has-expanded > .live-workspace-tile:not(.is-expanded) {
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 260ms ease, visibility 0s 260ms;
+}
+.video-container.is-workspace-grid.has-expanded > .live-workspace-tile.is-expanded {
+    position: absolute !important;
+    inset: 0;
+    z-index: 9;
+    grid-area: auto !important;
+    container-type: size;
+    display: grid;
+    place-items: center;
+    width: auto;
+    max-width: none;
+    height: auto;
+    aspect-ratio: auto;
+    cursor: default;
+}
+.video-container.is-workspace-grid > .live-workspace-tile[data-growing] { z-index: 9; }
+.live-scene-viewport .video-container.is-workspace-grid[data-growing] { transition: none; }
+/* Buttons made for the final size would shrink and stretch on the way */
+[data-growing] :is(.stream-controls, .live-recording-tools, .tile-name, .tile-info) { visibility: hidden; }
+/* Only one camera to look at: no need to mark it, or to expand it */
+.video-container.has-expanded .live-workspace-tile.is-selected .live-tile-frame::after,
+.video-container.is-single-camera .expand-btn { display: none; }
+
+/* Phones: the list becomes one screen (less the bars above and the timeline), and comes back after */
+#live-page:not(.fullscreen-mode) .video-container.is-workspace-grid.is-mobile-workspace-stack.has-expanded {
+    flex: none;
+    height: max(14rem, calc(100dvh - 18.5rem));
+}
+.video-container.is-workspace-grid.is-mobile-workspace-stack.has-expanded > .live-workspace-tile:not(.is-expanded) { display: none; }
 
 /* Share layout dialog */
 .live-share-dialog-backdrop {
@@ -1720,7 +1676,7 @@ body.is-scene-resizing-nesw * {
     container-name: camera-cell;
 }
 
-.video-cell .stream-controls:not(.stream-controls-fullscreen) {
+.video-cell .stream-controls {
     right: 14px !important; /* as far in as the info button on the left */
     bottom: clamp(4px, 1.4cqw, 10px) !important;
     gap: clamp(2px, 1cqw, 8px) !important;
@@ -1730,17 +1686,17 @@ body.is-scene-resizing-nesw * {
     align-items: center;
 }
 
-.video-cell .stream-controls:not(.stream-controls-fullscreen) svg {
+.video-cell .stream-controls svg {
     width: clamp(14px, 2.6cqw, 18px) !important;
     height: clamp(14px, 2.6cqw, 18px) !important;
     flex: none; /* never squeezed by the button */
 }
 
-.video-cell .stream-controls:not(.stream-controls-fullscreen) .stream-quality-selector {
+.video-cell .stream-controls .stream-quality-selector {
     height: clamp(20px, 3.6cqw, 26px) !important;
 }
 
-.video-cell .stream-controls:not(.stream-controls-fullscreen) .stream-quality-selector button {
+.video-cell .stream-controls .stream-quality-selector button {
     min-width: clamp(24px, 4.6cqw, 32px) !important;
     height: clamp(16px, 3cqw, 22px) !important;
     line-height: clamp(16px, 3cqw, 22px) !important;
@@ -1750,38 +1706,38 @@ body.is-scene-resizing-nesw * {
 
 /* Smaller tiles keep only the most used buttons */
 @container camera-cell (max-width: 560px) {
-    .stream-controls:not(.stream-controls-fullscreen) .privacy-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .talk-mode-btn {
+    .stream-controls .privacy-btn,
+    .stream-controls .talk-mode-btn {
         display: none !important;
     }
 }
 
 @container camera-cell (max-width: 420px) {
-    .stream-controls:not(.stream-controls-fullscreen) .snapshot-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .force-refresh-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .detection-toggle-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .ptz-toggle-btn,
-    .stream-controls:not(.stream-controls-fullscreen) .ptt-btn {
+    .stream-controls .snapshot-btn,
+    .stream-controls .force-refresh-btn,
+    .stream-controls .detection-toggle-btn,
+    .stream-controls .ptz-toggle-btn,
+    .stream-controls .ptt-btn {
         display: none !important;
     }
 }
 
 @container camera-cell (max-width: 300px) {
-    .stream-controls:not(.stream-controls-fullscreen) .stream-quality-selector,
-    .stream-controls:not(.stream-controls-fullscreen) .audio-toggle-btn {
+    .stream-controls .stream-quality-selector,
+    .stream-controls .audio-toggle-btn {
         display: none !important;
     }
 }
 
-/* Very small tiles: no button bar (double-click still opens fullscreen) */
+/* Very small tiles: no button bar (double-click still expands the camera) */
 @container camera-cell (max-width: 170px) {
-    .stream-controls:not(.stream-controls-fullscreen) {
+    .stream-controls {
         display: none !important;
     }
 }
 
 @container camera-cell (max-height: 100px) {
-    .stream-controls:not(.stream-controls-fullscreen) {
+    .stream-controls {
         display: none !important;
     }
 }
@@ -1833,7 +1789,7 @@ body.is-scene-resizing-nesw * {
    A folder like .folder-tabs, but as low as possible to leave the video its room */
 .live-layout-tabs {
     display: flex;
-    flex: 1 1 auto;
+    flex: 0 1 auto;
     align-items: flex-end;
     align-self: stretch;
     gap: 2px;
@@ -1842,6 +1798,75 @@ body.is-scene-resizing-nesw * {
     overflow-y: hidden;
     scrollbar-width: none;
     padding-top: 4px;
+}
+
+.live-layout-tabs[hidden] {
+    display: none;
+}
+
+/* A tab is being dragged: it follows the mouse, the others make room */
+.live-layout-tabs[data-moving] .live-layout-tab {
+    transition: transform var(--duration-base) var(--ease-out);
+}
+
+.live-layout-tabs[data-moving] .live-layout-tab[data-held] {
+    z-index: 1;
+    transition: none;
+    cursor: grabbing;
+}
+
+:root .live-layout-tab[data-held]::before {
+    inset: 1px 1px 0;
+    border-radius: 0.45rem 0.45rem 0 0;
+    background: hsl(var(--background));
+    opacity: 1;
+    transition: none;
+}
+
+/* Instead of tabs, when there is only one view and it is no layout */
+.live-layout-plain {
+    position: relative;
+    display: flex;
+    align-items: center;
+    /* As high as the tabs, so the video does not move when they appear */
+    height: calc(1.9rem + 4px);
+    padding-left: 0.25rem;
+    font-size: var(--text-caption);
+    font-weight: 600;
+    white-space: nowrap;
+}
+.live-layout-crumb { overflow: hidden; color: hsl(var(--muted-foreground)); text-overflow: ellipsis; }
+.live-layout-crumb::before { content: '›'; margin: 0 0.45rem; }
+
+.live-layout-new {
+    position: relative;
+    display: grid;
+    flex: 0 0 auto;
+    align-self: flex-end;
+    place-items: center;
+    width: 1.625rem;
+    height: calc(1.9rem - 6px);
+    margin: 0 0 3px -0.375rem;
+    padding: 0;
+    border: 0;
+    border-radius: 0.45rem;
+    background: transparent;
+    color: hsl(var(--muted-foreground));
+    cursor: pointer;
+}
+
+.live-layout-new:hover {
+    background: hsl(var(--secondary));
+    color: hsl(var(--foreground));
+}
+
+:root[data-theme="light"] .live-layout-new:hover {
+    background: hsl(0 0% 100% / 0.6);
+}
+
+.live-layout-new svg {
+    width: 0.85rem;
+    height: 0.85rem;
 }
 
 .live-layout-tabs::-webkit-scrollbar {
@@ -2523,7 +2548,7 @@ body.is-scene-resizing-nesw * {
 }
 .tile-info {
     bottom: clamp(4px, 1.4cqw, 10px);
-    z-index: 36; /* above the button bar, which is as wide as the screen in fullscreen */
+    z-index: 36; /* above the button bar, which may be as wide as the tile */
     display: grid;
     place-items: center;
     width: clamp(20px, 6cqw, 30px);
@@ -2533,12 +2558,6 @@ body.is-scene-resizing-nesw * {
 /* Lighter, like the other buttons: darker would not show on black bars */
 .tile-info:hover { background-image: linear-gradient(hsl(var(--on-overlay) / 0.14) 0 0); }
 .tile-info.is-open { background-image: linear-gradient(hsl(var(--on-overlay) / 0.25) 0 0); }
-/* Fullscreen: level with its button bar */
-.video-cell:has(.stream-controls-fullscreen) .tile-info {
-    left: 1rem;
-    bottom: calc(var(--fullscreen-timeline-dock-height, 0px) + 0.75rem);
-}
-
 .tile-details {
     position: fixed;
     inset: auto;

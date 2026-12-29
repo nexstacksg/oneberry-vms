@@ -7,11 +7,8 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { DetectionOverlay } from './DetectionOverlay.jsx';
 import { SnapshotButton } from './SnapshotManager.jsx';
-import { showStatusMessage } from './ToastContainer.jsx';
 import { PTZControls } from './PTZControls.jsx';
-import { FullscreenTimelineOverlay } from './FullscreenTimelineOverlay.jsx';
 import { ConfirmDialog } from './UI.jsx';
-import { currentDateInputValue, getLocalDayIsoRange } from '../../utils/date-utils.js';
 import { useI18n } from '../../i18n.js';
 import { useQueryClient } from '../../query-client.js';
 import { createPlayerTelemetry } from '../../utils/player-telemetry.js';
@@ -22,230 +19,10 @@ import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import { PrivacyModeOverlays } from './VideoCellOverlays.jsx';
 import { LivePreviewPoster } from './LivePreviewPoster.jsx';
 import { LiveVideos } from './LiveVideos.jsx';
+import { ExpandButton } from './ExpandButton.jsx';
 import { TileHealth } from './TileHealth.jsx';
 import { LiveProgress } from './LiveProgress.jsx';
 import { useLivePlayer } from './useLivePlayer.js';
-import {
-  findContainingSegmentIndex,
-  findNearestSegmentIndex,
-  formatTimestampAsLocalDate,
-  getPlayableSegmentTimestamp
-} from './timeline/timelineUtils.js';
-
-const FULLSCREEN_ARROW_SEEK_SECONDS = 10;
-// A recording that ends this close to now is the newest one: after it comes live
-const FULLSCREEN_CAUGHT_UP_TO_LIVE_SECONDS = 180;
-const FULLSCREEN_SEEK_SETTLE_TOLERANCE_SECONDS = 1.5;
-const FULLSCREEN_SEGMENT_CACHE_TTL_MS = 5 * 60 * 1000;
-const FULLSCREEN_SEAMLESS_ADVANCE_REMAINING_SECONDS = 0.85;
-const fullscreenSegmentCache = new Map();
-
-function clamp(value, min, max) {
-  if (!Number.isFinite(value)) {
-    return min;
-  }
-
-  const safeMin = Number.isFinite(min) ? min : value;
-  const safeMax = Number.isFinite(max) ? max : value;
-
-  return Math.min(Math.max(value, safeMin), safeMax);
-}
-
-function getPreviewFrameIndexForTimelineSample(segment, sampleTimestamp) {
-  const start = Number(segment?.start_timestamp);
-  const end = Number(segment?.end_timestamp);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
-    return 1;
-  }
-
-  const ratio = clamp((sampleTimestamp - start) / (end - start), 0, 1);
-  if (ratio < 0.33) {
-    return 0;
-  }
-  if (ratio < 0.66) {
-    return 1;
-  }
-
-  return 2;
-}
-
-function buildFullscreenPlaybackSample(segment, sampleTimestamp) {
-  if (!segment || !segment.id) {
-    return null;
-  }
-
-  const segmentStart = Number(segment.start_timestamp);
-  const segmentEnd = Number(segment.end_timestamp);
-  if (!Number.isFinite(segmentStart) || !Number.isFinite(segmentEnd) || segmentEnd <= segmentStart) {
-    return null;
-  }
-
-  const safeTimestamp = getPlayableSegmentTimestamp(segment, sampleTimestamp);
-
-  if (!Number.isFinite(safeTimestamp)) {
-    return null;
-  }
-
-  const offsetSeconds = Math.max(0, safeTimestamp - segmentStart);
-  const segmentVersion = encodeURIComponent(`${segment.id}-${segmentStart}-${segmentEnd}`);
-  const startOffset = Math.max(0, offsetSeconds - 0.05);
-
-  return {
-    key: `seek-${segment.id}-${safeTimestamp}`,
-    timestamp: safeTimestamp,
-    segmentId: segment.id,
-    segmentStartTimestamp: segmentStart,
-    segmentEndTimestamp: segmentEnd,
-    offsetSeconds,
-    thumbUrl: `/api/recordings/thumbnail/${segment.id}/${getPreviewFrameIndexForTimelineSample(segment, safeTimestamp)}`,
-    playbackUrl: `/api/recordings/play/${segment.id}?v=${segmentVersion}#t=${startOffset.toFixed(3)}`,
-  };
-}
-
-function getFullscreenPlaybackStartTimestamp(sample) {
-  const segmentStart = Number(sample?.segmentStartTimestamp);
-  if (Number.isFinite(segmentStart)) {
-    return segmentStart;
-  }
-
-  const timestamp = Number(sample?.timestamp);
-  const offsetSeconds = Number(sample?.offsetSeconds);
-  if (Number.isFinite(timestamp) && Number.isFinite(offsetSeconds)) {
-    return timestamp - offsetSeconds;
-  }
-
-  return null;
-}
-
-function getFullscreenPlaybackTimestampFromVideo(sample, video) {
-  const startTimestamp = getFullscreenPlaybackStartTimestamp(sample);
-  const currentTime = Number(video?.currentTime);
-  if (!Number.isFinite(startTimestamp) || !Number.isFinite(currentTime)) {
-    return null;
-  }
-
-  return startTimestamp + currentTime;
-}
-
-function captureVideoFrame(video, maxWidth = 1920) {
-  if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-    return null;
-  }
-
-  try {
-    const scale = Math.min(1, maxWidth / video.videoWidth);
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-
-    const context = canvas.getContext('2d');
-    if (!context) {
-      return null;
-    }
-
-    context.drawImage(video, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL('image/jpeg', 0.86);
-  } catch (error) {
-    console.debug('Unable to capture fullscreen playback transition frame', error);
-    return null;
-  }
-}
-
-function getFullscreenSegmentCacheKey(streamName, selectedDate) {
-  return `${streamName}:${selectedDate}`;
-}
-
-function normalizeFullscreenSegments(rawSegments) {
-  return [...(Array.isArray(rawSegments) ? rawSegments : [])]
-    .filter((segment) => (
-      segment &&
-      segment.id &&
-      Number.isFinite(Number(segment.start_timestamp)) &&
-      Number.isFinite(Number(segment.end_timestamp))
-    ))
-    .sort((a, b) => Number(a.start_timestamp) - Number(b.start_timestamp));
-}
-
-// The fullscreen timeline bar already loaded this day: reuse its list
-// instead of downloading the same (large) list again
-function primeFullscreenSegments(streamName, selectedDate, rawSegments) {
-  if (!streamName || !selectedDate || !Array.isArray(rawSegments)) {
-    return;
-  }
-  fullscreenSegmentCache.set(getFullscreenSegmentCacheKey(streamName, selectedDate), {
-    segments: normalizeFullscreenSegments(rawSegments),
-    expiresAt: Date.now() + FULLSCREEN_SEGMENT_CACHE_TTL_MS,
-    inflight: null,
-  });
-}
-
-async function fetchFullscreenSegments(streamName, selectedDate) {
-  const cacheKey = getFullscreenSegmentCacheKey(streamName, selectedDate);
-  const cached = fullscreenSegmentCache.get(cacheKey);
-  const now = Date.now();
-
-  if (cached?.segments && cached.expiresAt > now) {
-    return cached.segments;
-  }
-
-  if (cached?.inflight) {
-    return cached.inflight;
-  }
-
-  const dayRange = getLocalDayIsoRange(selectedDate);
-  if (!dayRange?.startTime || !dayRange?.endTime) {
-    return [];
-  }
-
-  const inflight = fetch(
-    `/api/timeline/segments?stream=${encodeURIComponent(streamName)}&start=${encodeURIComponent(dayRange.startTime)}&end=${encodeURIComponent(dayRange.endTime)}`
-  )
-    .then(async (response) => {
-      if (!response.ok) {
-        return [];
-      }
-
-      const payload = await response.json();
-      const segments = normalizeFullscreenSegments(payload?.segments);
-      fullscreenSegmentCache.set(cacheKey, {
-        segments,
-        expiresAt: Date.now() + FULLSCREEN_SEGMENT_CACHE_TTL_MS,
-        inflight: null,
-      });
-      return segments;
-    })
-    .catch((error) => {
-      console.warn('Unable to fetch fullscreen timeline segments', error);
-      fullscreenSegmentCache.delete(cacheKey);
-      return [];
-    });
-
-  fullscreenSegmentCache.set(cacheKey, {
-    segments: cached?.segments || [],
-    expiresAt: cached?.expiresAt || 0,
-    inflight,
-  });
-
-  return inflight;
-}
-
-function getSafeFullscreenPlaybackSpeed(speed) {
-  return Number.isFinite(speed) && speed > 0 ? speed : 1;
-}
-
-function applyFullscreenPlaybackSpeed(video, speed) {
-  if (!video) {
-    return;
-  }
-
-  const safeSpeed = getSafeFullscreenPlaybackSpeed(speed);
-  try {
-    video.defaultPlaybackRate = safeSpeed;
-    video.playbackRate = safeSpeed;
-  } catch (error) {
-    console.warn('Unable to set fullscreen playback speed', error);
-  }
-}
 
 // Connection quality classification thresholds
 // Packet loss values are percentages (0-100), RTT and jitter are in seconds.
@@ -291,7 +68,7 @@ function rateConnection(stats) {
  * WebRTCVideoCell component
  * @param {Object} props - Component props
  * @param {Object} props.stream - Stream object
- * @param {Function} props.onToggleFullscreen - Fullscreen toggle handler
+ * @param {Function} props.onToggleFullscreen - Expands the tile, or shows all again
  * @param {string} props.streamId - Stream ID for stable reference
  * @param {string} [props.forcedAspectRatio] - Show the picture with this shape ("16:9"…), or "auto"
  * @param {Function} [props.onVideoDimensions] - (streamName, width, height) when the picture size is known
@@ -310,7 +87,6 @@ export function WebRTCVideoCell({
   initDelay = 0,
   showControls = true,
   globalShowDetections = true,
-  isPageFullscreen = false,
   forcedAspectRatio = 'auto',
   onVideoDimensions,
   itemQuality = 'auto',
@@ -320,8 +96,7 @@ export function WebRTCVideoCell({
   isFocused = false,
   isReleased = false,
   // Set where one sound control serves all tiles; otherwise the tile has its own
-  soundOn,
-  onToggleSound
+  soundOn
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -332,61 +107,6 @@ export function WebRTCVideoCell({
   const [localItemQuality, setLocalItemQuality] = useState('auto');
   const [connectionQuality, setConnectionQuality] = useState('unknown'); // 'unknown', 'good', 'fair', 'poor', 'bad'
   const [showRefreshConfirm, setShowRefreshConfirm] = useState(false);
-  const [isFullscreenCell, setIsFullscreenCell] = useState(false);
-  const [fullscreenPlayback, setFullscreenPlayback] = useState(null);
-  const [fullscreenPlaybackTimestamp, setFullscreenPlaybackTimestamp] = useState(null);
-  const [fullscreenPlaybackSpeed, setFullscreenPlaybackSpeed] = useState(1);
-  // Pause state shown on the fullscreen timeline: the recording player's, or the live view's
-  const [isFullscreenPlaybackPaused, setIsFullscreenPlaybackPaused] = useState(false);
-  const [isLivePaused, setIsLivePaused] = useState(false);
-  // Set when the user paused the recording, so autoplay hooks do not resume it
-  const fullscreenUserPausedRef = useRef(false);
-  const fullscreenTogglePauseRef = useRef(null);
-
-  function resumeLiveVideo() {
-    const liveVideo = videoRef.current;
-    if (liveVideo && liveVideo.paused) {
-      liveVideo.play().catch(() => {});
-    }
-    setIsLivePaused(false);
-  }
-
-  // Timeline pause/play button and Space key: pause or resume what is on screen
-  const handleFullscreenTogglePause = () => {
-    if (fullscreenPlayback) {
-      const playbackVideo = playbackVideoRef.current;
-      if (!playbackVideo) return;
-      if (playbackVideo.paused) {
-        fullscreenUserPausedRef.current = false;
-        applyFullscreenPlaybackSpeed(playbackVideo, fullscreenPlaybackSpeed);
-        playbackVideo.play().catch(() => {});
-      } else {
-        fullscreenUserPausedRef.current = true;
-        playbackVideo.pause();
-      }
-      return;
-    }
-
-    const liveVideo = videoRef.current;
-    if (!liveVideo) return;
-    if (isLivePaused) {
-      resumeLiveVideo();
-    } else {
-      liveVideo.pause();
-      setIsLivePaused(true);
-    }
-  };
-  fullscreenTogglePauseRef.current = handleFullscreenTogglePause;
-  const fullscreenPlaybackState = fullscreenPlayback
-    ? (isFullscreenPlaybackPaused ? 'paused' : 'playing')
-    : (isLivePaused ? 'live-paused' : 'live');
-  const [fullscreenPlaybackCoverFrame, setFullscreenPlaybackCoverFrame] = useState(null);
-  const [isFullscreenPlaybackFrameReady, setIsFullscreenPlaybackFrameReady] = useState(false);
-  // Live is off while a recording plays in fullscreen
-  const liveSuspended = isFullscreenCell && Boolean(fullscreenPlayback);
-  // Back to live: the last recording frame stays until live shows a picture
-  const [awaitingLive, setAwaitingLive] = useState(false);
-
 
   // Backchannel (two-way audio) state
   const [isTalking, setIsTalking] = useState(false);
@@ -413,166 +133,8 @@ export function WebRTCVideoCell({
   // Detection overlay visibility state (per-camera toggle, constrained by global toggle)
   const [localShowDetections, setLocalShowDetections] = useState(true);
   const showDetections = globalShowDetections && localShowDetections;
-  const isTimelineFullscreenControls = isFullscreenCell || isPageFullscreen;
-  const showFullStreamControls = !isTimelineFullscreenControls;
-
-  const handleFullscreenPreviewSelect = (sample) => {
-    // Picking a time on the timeline plays from there
-    fullscreenUserPausedRef.current = false;
-    if (!sample) {
-      return;
-    }
-
-    const nextRequestId = fullscreenPlaybackRequestRef.current + 1;
-    fullscreenPlaybackRequestRef.current = nextRequestId;
-    fullscreenPlaybackCoverRequestRef.current = nextRequestId;
-    fullscreenSeamlessAdvanceSegmentRef.current = null;
-
-    const playbackVideo = playbackVideoRef.current;
-    const lastGoodPlaybackFrame = fullscreenLastGoodPlaybackFrameRef.current;
-    const currentPlaybackFrame = playbackVideo && !playbackVideo.ended && !playbackVideo.seeking
-      ? captureVideoFrame(playbackVideo)
-      : null;
-    const transitionFrame =
-      lastGoodPlaybackFrame ||
-      currentPlaybackFrame ||
-      captureVideoFrame(videoRef.current) ||
-      fullscreenPlaybackCoverFrameRef.current ||
-      sample.thumbUrl;
-    setIsFullscreenPlaybackFrameReady(false);
-    if (transitionFrame) {
-      fullscreenPlaybackCoverFrameRef.current = transitionFrame;
-      setFullscreenPlaybackCoverFrame(transitionFrame);
-    }
-
-    if (fullscreenPlayback &&
-        playbackVideo &&
-        sample.segmentId === fullscreenPlayback.segmentId) {
-      const segmentDuration = Number.isFinite(playbackVideo.duration) ? playbackVideo.duration : Infinity;
-      const nextOffset = Number.isFinite(segmentDuration)
-        ? clamp(sample.offsetSeconds, 0, segmentDuration)
-        : sample.offsetSeconds;
-      const sampleStartTimestamp = getFullscreenPlaybackStartTimestamp(sample);
-      const nextTimestamp = Number.isFinite(sampleStartTimestamp)
-        ? sampleStartTimestamp + nextOffset
-        : sample.timestamp;
-
-      fullscreenPlaybackSeekTargetRef.current = nextTimestamp;
-      setFullscreenPlayback((current) => current
-        ? { ...current, timestamp: nextTimestamp, offsetSeconds: nextOffset }
-        : sample);
-      setFullscreenPlaybackTimestamp(nextTimestamp);
-      fullscreenPlaybackTimestampRef.current = nextTimestamp;
-      applyFullscreenPlaybackSpeed(playbackVideo, fullscreenPlaybackSpeed);
-      try {
-        playbackVideo.currentTime = nextOffset;
-        playbackVideo.play().catch((error) => {
-          console.debug('Fullscreen playback seek did not resume automatically', error);
-        });
-      } catch (error) {
-        console.warn('Unable to seek fullscreen playback sample', error);
-        setFullscreenPlayback(sample);
-      }
-      return;
-    }
-
-    fullscreenPlaybackSeekTargetRef.current = Number.isFinite(sample.timestamp) ? sample.timestamp : null;
-    setFullscreenPlayback(sample);
-    setFullscreenPlaybackTimestamp(sample.timestamp ?? null);
-    fullscreenPlaybackTimestampRef.current = sample.timestamp ?? null;
-  };
-  const handleReturnToLive = () => {
-    fullscreenPlaybackRequestRef.current += 1;
-    const lastRecordingFrame = playbackVideoRef.current ? captureVideoFrame(playbackVideoRef.current) : null;
-    if (playbackVideoRef.current) {
-      try {
-        playbackVideoRef.current.pause();
-      } catch (error) {
-        // Ignore pause failures during cleanup.
-      }
-      playbackVideoRef.current.removeAttribute('src');
-      try {
-        playbackVideoRef.current.load();
-      } catch (error) {
-        // Ignore cleanup failures.
-      }
-    }
-    setFullscreenPlayback(null);
-    setFullscreenPlaybackTimestamp(null);
-    setIsFullscreenPlaybackFrameReady(false);
-    resumeLiveVideo();
-    fullscreenUserPausedRef.current = false;
-    setIsFullscreenPlaybackPaused(false);
-    fullscreenPlaybackTimestampRef.current = null;
-    fullscreenPlaybackSeekTargetRef.current = null;
-    fullscreenPlaybackCoverRequestRef.current += 1;
-    fullscreenPlaybackCoverFrameRef.current = null;
-    fullscreenLastGoodPlaybackFrameRef.current = null;
-    fullscreenLastGoodPlaybackFrameAtRef.current = 0;
-    fullscreenLastGoodPlaybackFrameSegmentRef.current = null;
-    if (lastRecordingFrame && isFullscreenCell) {
-      setFullscreenPlaybackCoverFrame(lastRecordingFrame);
-      setAwaitingLive(true);
-    } else {
-      setFullscreenPlaybackCoverFrame(null);
-    }
-  };
-
-  const handleFullscreenPlaybackEnded = () => {
-    if (!fullscreenPlayback) {
-      return;
-    }
-
-    const segmentEnd = Number(fullscreenPlayback.segmentEndTimestamp);
-    const fallbackTimestamp = Number.isFinite(segmentEnd)
-      ? segmentEnd
-      : fullscreenPlayback.timestamp ?? fullscreenPlaybackTimestampRef.current;
-
-    if (Number.isFinite(fallbackTimestamp)) {
-      setFullscreenPlaybackTimestamp(fallbackTimestamp);
-      fullscreenPlaybackTimestampRef.current = fallbackTimestamp;
-    }
-
-    if (!Number.isFinite(segmentEnd)) {
-      return;
-    }
-
-    const preloadedNext = fullscreenNextPlaybackRef.current;
-    if (preloadedNext?.sample &&
-        preloadedNext.sample.segmentId !== fullscreenPlayback.segmentId) {
-      handleFullscreenPreviewSelect(preloadedNext.sample);
-      return;
-    }
-
-    const requestId = fullscreenPlaybackRequestRef.current + 1;
-    fullscreenPlaybackRequestRef.current = requestId;
-    // Continue with the next recording, skipping over any gap
-    resolveFullscreenPlaybackSample(segmentEnd + 1, {
-      mode: 'forward'
-    }).then((sample) => {
-      if (requestId !== fullscreenPlaybackRequestRef.current) {
-        return;
-      }
-
-      if (sample && sample.segmentId !== fullscreenPlayback.segmentId) {
-        handleFullscreenPreviewSelect(sample);
-        return;
-      }
-
-      // Played up to the newest recording: carry on with live instead of
-      // sitting on the last frame
-      if (segmentEnd >= Math.floor(Date.now() / 1000) - FULLSCREEN_CAUGHT_UP_TO_LIVE_SECONDS) {
-        handleReturnToLive();
-        return;
-      }
-      setIsFullscreenPlaybackPaused(true);
-      showStatusMessage('End of recordings for this camera', 'info', 3000);
-    });
-  };
-
 
   // Refs
-  const playbackVideoRef = useRef(null);
   const cellRef = useRef(null);
   // Which stream to play: the tile's Auto/High/Low setting (Nx Witness style)
   const {
@@ -584,7 +146,7 @@ export function WebRTCVideoCell({
   } = useItemQuality(stream, {
     itemQuality: onItemQualityChange ? itemQuality : localItemQuality,
     isOnlyItem,
-    isFullscreen: isFullscreenCell || isFocused,
+    isFullscreen: isFocused,
     visibleTileCount,
     sizeRef: cellRef,
   });
@@ -595,37 +157,16 @@ export function WebRTCVideoCell({
     quality: effectiveQuality,
     canSwitch: hasLowQuality && tileItemQuality === 'auto',
     isReady: !qualityPending,
-    // Live is off while a recording plays in fullscreen (saves the camera
-    // stream, the network and this PC's decoding)
-    isActive: !liveSuspended && !isReleased && !privacyActive && stream.enabled !== false,
+    isActive: !isReleased && !privacyActive && stream.enabled !== false,
     keepPicture: !privacyActive,
-    inactiveReason: privacyActive ? 'health.reason.privacy' : liveSuspended ? 'health.reason.playback' : 'health.reason.released',
-    isPaused: isLivePaused,
-    isFirst: isFocused || isFullscreenCell,
-    soundOn: audioEnabled && !liveSuspended,
+    inactiveReason: privacyActive ? 'health.reason.privacy' : 'health.reason.released',
+    isFirst: isFocused,
+    soundOn: audioEnabled,
     delay: initDelay,
   });
   const isPlaying = live.isLive;
   // The video on screen: the player swaps two of them
   const [videoRef] = useState(() => ({ get current() { return playerRef.current?.video || null; } }));
-  useEffect(() => {
-    if (!awaitingLive) return undefined;
-    if (fullscreenPlayback || !isFullscreenCell) {
-      setAwaitingLive(false);
-      return undefined;
-    }
-    if (isPlaying) {
-      setAwaitingLive(false);
-      setFullscreenPlaybackCoverFrame(null);
-      return undefined;
-    }
-    // live did not come back: do not hold an old frame forever
-    const timer = setTimeout(() => {
-      setAwaitingLive(false);
-      setFullscreenPlaybackCoverFrame(null);
-    }, 10000);
-    return () => clearTimeout(timer);
-  }, [awaitingLive, isPlaying, fullscreenPlayback, isFullscreenCell]);
   const handleItemQualityChange = (quality) => {
     if (onItemQualityChange) {
       onItemQualityChange(quality);
@@ -638,518 +179,6 @@ export function WebRTCVideoCell({
   const audioContextRef = useRef(null);
   const analyserRef = useRef(null);
   const audioLevelIntervalRef = useRef(null);
-  const fullscreenTimelineSeekRequestRef = useRef(0);
-  const fullscreenPlaybackRequestRef = useRef(0);
-  const fullscreenPlaybackTimestampRef = useRef(null);
-  const fullscreenPlaybackSeekTargetRef = useRef(null);
-  const fullscreenPlaybackCoverFrameRef = useRef(null);
-  const fullscreenPlaybackCoverRequestRef = useRef(0);
-  const fullscreenLastGoodPlaybackFrameRef = useRef(null);
-  const fullscreenLastGoodPlaybackFrameAtRef = useRef(0);
-  const fullscreenLastGoodPlaybackFrameSegmentRef = useRef(null);
-  const fullscreenNextPlaybackRef = useRef(null);
-  const fullscreenNextPlaybackCleanupRef = useRef(null);
-  const fullscreenSeamlessAdvanceSegmentRef = useRef(null);
-
-  const cleanupFullscreenNextPlayback = useCallback(() => {
-    if (typeof fullscreenNextPlaybackCleanupRef.current === 'function') {
-      fullscreenNextPlaybackCleanupRef.current();
-    }
-    fullscreenNextPlaybackCleanupRef.current = null;
-    fullscreenNextPlaybackRef.current = null;
-  }, []);
-
-  const rememberFullscreenPlaybackFrame = useCallback((video, segmentId, options = {}) => {
-    if (!video || video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight) {
-      return;
-    }
-
-    // A fallback cover for switches; encoding a frame blocks the page for
-    // tens of milliseconds, so it is taken rarely and smaller (the switch
-    // itself captures a fresh full-size frame)
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (!options.force && now - fullscreenLastGoodPlaybackFrameAtRef.current < 4000) {
-      return;
-    }
-
-    const frame = captureVideoFrame(video, options.force ? 1920 : 1280);
-    if (!frame) {
-      return;
-    }
-
-    fullscreenLastGoodPlaybackFrameRef.current = frame;
-    fullscreenLastGoodPlaybackFrameAtRef.current = now;
-    fullscreenLastGoodPlaybackFrameSegmentRef.current = segmentId ?? null;
-  }, []);
-
-  useEffect(() => {
-    const syncFullscreenState = () => {
-      const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement;
-      setIsFullscreenCell(fullscreenElement === cellRef.current);
-    };
-
-    syncFullscreenState();
-    document.addEventListener('fullscreenchange', syncFullscreenState);
-    document.addEventListener('webkitfullscreenchange', syncFullscreenState);
-
-    return () => {
-      document.removeEventListener('fullscreenchange', syncFullscreenState);
-      document.removeEventListener('webkitfullscreenchange', syncFullscreenState);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isFullscreenCell) {
-      setFullscreenPlayback(null);
-      setFullscreenPlaybackTimestamp(null);
-      setFullscreenPlaybackCoverFrame(null);
-      setIsFullscreenPlaybackFrameReady(false);
-      cleanupFullscreenNextPlayback();
-      // Leaving fullscreen always shows the live view running again
-      resumeLiveVideo();
-      fullscreenUserPausedRef.current = false;
-      setIsFullscreenPlaybackPaused(false);
-    }
-  }, [cleanupFullscreenNextPlayback, isFullscreenCell]);
-
-  useEffect(() => {
-    const video = playbackVideoRef.current;
-    if (!fullscreenPlayback || !video) {
-      return undefined;
-    }
-
-    const targetSpeed = getSafeFullscreenPlaybackSpeed(fullscreenPlaybackSpeed);
-    const seekTo = Math.max(0, fullscreenPlayback.offsetSeconds || 0);
-    const applySeek = () => {
-      applyFullscreenPlaybackSpeed(video, targetSpeed);
-      video.muted = !audioEnabled;
-      try {
-        if (Math.abs(Number(video.currentTime) - seekTo) > 0.15) {
-          if (typeof video.fastSeek === 'function') {
-            video.fastSeek(seekTo);
-          } else {
-            video.currentTime = seekTo;
-          }
-        }
-      } catch (error) {
-        console.warn('Unable to seek fullscreen playback video', error);
-      }
-
-      video.play().catch((error) => {
-        console.debug('Fullscreen playback autoplay did not start automatically', error);
-      });
-    };
-
-    if (video.readyState >= 1) {
-      applySeek();
-      return undefined;
-    }
-
-    video.addEventListener('loadedmetadata', applySeek, { once: true });
-    return () => video.removeEventListener('loadedmetadata', applySeek);
-  }, [audioEnabled, fullscreenPlayback, fullscreenPlaybackSpeed]);
-
-  const handleFullscreenPlaybackTimeUpdate = () => {
-    const video = playbackVideoRef.current;
-    if (!fullscreenPlayback || !video) {
-      return;
-    }
-
-    const nextTimestamp = getFullscreenPlaybackTimestampFromVideo(fullscreenPlayback, video);
-    if (Number.isFinite(nextTimestamp)) {
-      const seekTarget = fullscreenPlaybackSeekTargetRef.current;
-      if (Number.isFinite(seekTarget)) {
-        const isStillSettling = video.seeking || Math.abs(nextTimestamp - seekTarget) > FULLSCREEN_SEEK_SETTLE_TOLERANCE_SECONDS;
-        if (isStillSettling) {
-          return;
-        }
-
-        fullscreenPlaybackSeekTargetRef.current = null;
-      }
-
-      setFullscreenPlaybackTimestamp(nextTimestamp);
-      fullscreenPlaybackTimestampRef.current = nextTimestamp;
-      rememberFullscreenPlaybackFrame(video, fullscreenPlayback.segmentId);
-      requestFullscreenPlaybackCoverRelease(video);
-    }
-
-    const remainingSeconds = Number.isFinite(video.duration)
-      ? video.duration - (Number(video.currentTime) || 0)
-      : Infinity;
-    const preloadedNext = fullscreenNextPlaybackRef.current;
-    if (remainingSeconds <= FULLSCREEN_SEAMLESS_ADVANCE_REMAINING_SECONDS &&
-        preloadedNext?.sample &&
-        preloadedNext.video &&
-        (preloadedNext.ready || preloadedNext.video.readyState >= 2) &&
-        preloadedNext.sample.segmentId !== fullscreenPlayback.segmentId &&
-        fullscreenSeamlessAdvanceSegmentRef.current !== fullscreenPlayback.segmentId) {
-      rememberFullscreenPlaybackFrame(video, fullscreenPlayback.segmentId, { force: true });
-      fullscreenSeamlessAdvanceSegmentRef.current = fullscreenPlayback.segmentId;
-      handleFullscreenPreviewSelect(preloadedNext.sample);
-    }
-  };
-
-  const handleFullscreenPlaybackSeeked = () => {
-    const video = playbackVideoRef.current;
-    if (!fullscreenPlayback || !video) {
-      fullscreenPlaybackSeekTargetRef.current = null;
-      return;
-    }
-
-    const nextTimestamp = getFullscreenPlaybackTimestampFromVideo(fullscreenPlayback, video);
-    const seekTarget = fullscreenPlaybackSeekTargetRef.current;
-    if (Number.isFinite(seekTarget) &&
-        (!Number.isFinite(nextTimestamp) || Math.abs(nextTimestamp - seekTarget) > FULLSCREEN_SEEK_SETTLE_TOLERANCE_SECONDS)) {
-      return;
-    }
-
-    if (Number.isFinite(nextTimestamp)) {
-      setFullscreenPlaybackTimestamp(nextTimestamp);
-      fullscreenPlaybackTimestampRef.current = nextTimestamp;
-      rememberFullscreenPlaybackFrame(video, fullscreenPlayback.segmentId, { force: true });
-    }
-
-    fullscreenPlaybackSeekTargetRef.current = null;
-    requestFullscreenPlaybackCoverRelease(video, fullscreenPlaybackCoverRequestRef.current);
-  };
-
-  const releaseFullscreenPlaybackCoverIfReady = (
-    video = playbackVideoRef.current,
-    requestId = fullscreenPlaybackCoverRequestRef.current
-  ) => {
-    if (requestId !== fullscreenPlaybackCoverRequestRef.current) {
-      return;
-    }
-
-    if (!fullscreenPlayback || !video || video.readyState < 2) {
-      return;
-    }
-
-    const nextTimestamp = getFullscreenPlaybackTimestampFromVideo(fullscreenPlayback, video);
-    const seekTarget = fullscreenPlaybackSeekTargetRef.current;
-    if (Number.isFinite(seekTarget) &&
-        (!Number.isFinite(nextTimestamp) || Math.abs(nextTimestamp - seekTarget) > FULLSCREEN_SEEK_SETTLE_TOLERANCE_SECONDS)) {
-      return;
-    }
-
-    // `canplay` can fire before the new recording has painted in fullscreen.
-    // Keep the previous decoded frame over the player until this element can
-    // provide a real frame, otherwise the browser may expose its black backing
-    // surface during segment-to-segment source changes.
-    const decodedFrame = captureVideoFrame(video);
-    if (decodedFrame) {
-      fullscreenLastGoodPlaybackFrameRef.current = decodedFrame;
-      fullscreenLastGoodPlaybackFrameAtRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      fullscreenLastGoodPlaybackFrameSegmentRef.current = fullscreenPlayback.segmentId ?? null;
-    } else if (video.readyState < 3) {
-      return;
-    }
-
-    fullscreenPlaybackCoverFrameRef.current = null;
-    setIsFullscreenPlaybackFrameReady(true);
-    setFullscreenPlaybackCoverFrame(null);
-  };
-
-  const requestFullscreenPlaybackCoverRelease = (
-    video = playbackVideoRef.current,
-    requestId = fullscreenPlaybackCoverRequestRef.current
-  ) => {
-    if (!video) {
-      return;
-    }
-
-    if (typeof video.requestVideoFrameCallback === 'function') {
-      video.requestVideoFrameCallback(() => releaseFullscreenPlaybackCoverIfReady(video, requestId));
-      return;
-    }
-
-    requestAnimationFrame(() => releaseFullscreenPlaybackCoverIfReady(video, requestId));
-  };
-
-  useEffect(() => {
-    fullscreenPlaybackTimestampRef.current = fullscreenPlaybackTimestamp;
-  }, [fullscreenPlaybackTimestamp]);
-
-  useEffect(() => {
-    fullscreenPlaybackCoverFrameRef.current = fullscreenPlaybackCoverFrame;
-  }, [fullscreenPlaybackCoverFrame]);
-
-  useEffect(() => {
-    const video = playbackVideoRef.current;
-    if (!video || !isFullscreenCell) {
-      return;
-    }
-
-    applyFullscreenPlaybackSpeed(video, fullscreenPlaybackSpeed);
-    video.muted = !audioEnabled;
-  }, [audioEnabled, fullscreenPlaybackSpeed, isFullscreenCell]);
-
-  const resolveFullscreenPlaybackSample = useCallback(async (targetTimestamp, options = {}) => {
-    if (!stream?.name || !Number.isFinite(targetTimestamp)) {
-      return null;
-    }
-
-    const {
-      mode = 'nearest',
-      maxForwardGapSeconds = null
-    } = options;
-    const safeTargetTimestamp = Math.floor(Math.max(targetTimestamp, 0));
-    // Only the day of the target time is loaded; playing on past its end
-    // also loads the next day (not 5 days per click as before)
-    const targetDate = formatTimestampAsLocalDate(safeTargetTimestamp);
-    if (!targetDate) {
-      return null;
-    }
-    const allSegmentsMap = new Map();
-    const addSegments = (list) => {
-      (Array.isArray(list) ? list : []).forEach((segment) => {
-        if (segment?.id && !allSegmentsMap.has(segment.id)) {
-          allSegmentsMap.set(segment.id, segment);
-        }
-      });
-    };
-    addSegments(await fetchFullscreenSegments(stream.name, targetDate));
-    if (mode === 'forward') {
-      const hasLater = [...allSegmentsMap.values()].some((segment) => Number(segment.end_timestamp) >= safeTargetTimestamp);
-      const nextDate = formatTimestampAsLocalDate(safeTargetTimestamp + 86400);
-      if (!hasLater && nextDate && nextDate <= formatTimestampAsLocalDate(Math.floor(Date.now() / 1000))) {
-        addSegments(await fetchFullscreenSegments(stream.name, nextDate));
-      }
-    }
-
-    if (!allSegmentsMap.size) {
-      return null;
-    }
-
-    const segments = [...allSegmentsMap.values()].sort((a, b) => Number(a.start_timestamp) - Number(b.start_timestamp));
-    const containingIndex = findContainingSegmentIndex(segments, safeTargetTimestamp);
-    if (mode === 'forward') {
-      const forwardIndex = containingIndex !== -1
-        ? containingIndex
-        : segments.findIndex((segment) => Number(segment.end_timestamp) >= safeTargetTimestamp);
-
-      if (forwardIndex === -1) {
-        return null;
-      }
-
-      const segment = segments[forwardIndex];
-      const segmentStart = Number(segment.start_timestamp);
-      if (Number.isFinite(maxForwardGapSeconds) &&
-          Number.isFinite(segmentStart) &&
-          segmentStart > safeTargetTimestamp &&
-          segmentStart - safeTargetTimestamp > maxForwardGapSeconds) {
-        return null;
-      }
-
-      return buildFullscreenPlaybackSample(segment, Math.max(safeTargetTimestamp, segmentStart));
-    }
-
-    const sampleIndex = containingIndex !== -1
-      ? containingIndex
-      : findNearestSegmentIndex(segments, safeTargetTimestamp);
-    if (sampleIndex === -1) {
-      return null;
-    }
-
-    return buildFullscreenPlaybackSample(segments[sampleIndex], safeTargetTimestamp);
-  }, [stream?.name]);
-
-  useEffect(() => {
-    cleanupFullscreenNextPlayback();
-
-    if (!isFullscreenCell || !fullscreenPlayback) {
-      return undefined;
-    }
-
-    const segmentEnd = Number(fullscreenPlayback.segmentEndTimestamp);
-    if (!Number.isFinite(segmentEnd)) {
-      return undefined;
-    }
-
-    let cancelled = false;
-
-    resolveFullscreenPlaybackSample(segmentEnd + 1, {
-      mode: 'forward',
-      maxForwardGapSeconds: 5
-    }).then((sample) => {
-      if (cancelled ||
-          !sample?.playbackUrl ||
-          sample.segmentId === fullscreenPlayback.segmentId) {
-        return;
-      }
-
-      const preloadVideo = document.createElement('video');
-      preloadVideo.preload = 'auto';
-      preloadVideo.muted = true;
-      preloadVideo.playsInline = true;
-      preloadVideo.src = sample.playbackUrl;
-
-      const preloadedPlayback = {
-        sample,
-        video: preloadVideo,
-        ready: preloadVideo.readyState >= 2
-      };
-
-      const markReady = () => {
-        preloadedPlayback.ready = true;
-      };
-
-      const cleanup = () => {
-        preloadVideo.removeEventListener('loadeddata', markReady);
-        preloadVideo.removeEventListener('canplay', markReady);
-        try {
-          preloadVideo.pause();
-        } catch (error) {
-          // Ignore cleanup failures.
-        }
-        preloadVideo.removeAttribute('src');
-        try {
-          preloadVideo.load();
-        } catch (error) {
-          // Ignore cleanup failures.
-        }
-        if (fullscreenNextPlaybackCleanupRef.current === cleanup) {
-          fullscreenNextPlaybackCleanupRef.current = null;
-        }
-        if (fullscreenNextPlaybackRef.current?.sample?.segmentId === sample.segmentId) {
-          fullscreenNextPlaybackRef.current = null;
-        }
-      };
-
-      preloadVideo.addEventListener('loadeddata', markReady);
-      preloadVideo.addEventListener('canplay', markReady);
-
-      fullscreenNextPlaybackRef.current = preloadedPlayback;
-      fullscreenNextPlaybackCleanupRef.current = cleanup;
-
-      try {
-        preloadVideo.load();
-      } catch (error) {
-        cleanup();
-      }
-    });
-
-    return () => {
-      cancelled = true;
-      cleanupFullscreenNextPlayback();
-    };
-  }, [
-    cleanupFullscreenNextPlayback,
-    fullscreenPlayback?.segmentEndTimestamp,
-    fullscreenPlayback?.segmentId,
-    isFullscreenCell,
-    resolveFullscreenPlaybackSample
-  ]);
-
-  useEffect(() => {
-    if (!isFullscreenCell) {
-      return undefined;
-    }
-
-    const handleFullscreenTimelineKeys = (event) => {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
-        return;
-      }
-
-      const isSpace = event.key === ' ' || event.code === 'Space';
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && !isSpace) {
-        return;
-      }
-
-      const fullscreenElement = document.fullscreenElement || document.webkitFullscreenElement;
-      if (fullscreenElement !== cellRef.current) {
-        return;
-      }
-      // Leave typing in the date field alone
-      if (event.target instanceof HTMLElement && event.target.closest('input, select, textarea')) {
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-
-      if (isSpace) {
-        fullscreenTogglePauseRef.current?.();
-        return;
-      }
-
-      const directionSeconds = event.key === 'ArrowLeft' ? -FULLSCREEN_ARROW_SEEK_SECONDS : FULLSCREEN_ARROW_SEEK_SECONDS;
-      const playbackVideo = playbackVideoRef.current;
-      const nowTimestamp = Math.floor(Date.now() / 1000);
-      const todayDate = currentDateInputValue();
-      const timestampFromVideo = fullscreenPlayback
-        ? getFullscreenPlaybackTimestampFromVideo(fullscreenPlayback, playbackVideo)
-        : null;
-      const baseTimestamp = Number.isFinite(timestampFromVideo)
-        ? timestampFromVideo
-        : Number.isFinite(fullscreenPlaybackTimestampRef.current)
-          ? fullscreenPlaybackTimestampRef.current
-          : nowTimestamp;
-
-      let targetTimestamp = Math.floor(Math.max(0, baseTimestamp + directionSeconds));
-      if (formatTimestampAsLocalDate(targetTimestamp) === todayDate) {
-        targetTimestamp = Math.min(targetTimestamp, nowTimestamp);
-      }
-      const requestId = fullscreenTimelineSeekRequestRef.current + 1;
-
-      fullscreenTimelineSeekRequestRef.current = requestId;
-      setFullscreenPlaybackTimestamp(targetTimestamp);
-      fullscreenPlaybackTimestampRef.current = targetTimestamp;
-      fullscreenPlaybackSeekTargetRef.current = targetTimestamp;
-
-      resolveFullscreenPlaybackSample(targetTimestamp).then((sample) => {
-        if (requestId !== fullscreenTimelineSeekRequestRef.current) {
-          return;
-        }
-
-        // Going back from live into the minute still being recorded: play the
-        // end of the newest recording instead of staying on live
-        if (sample && directionSeconds < 0 && targetTimestamp > Number(sample.segmentEndTimestamp)) {
-          const newestEnd = Number(sample.segmentEndTimestamp);
-          const backTarget = Math.max(Number(sample.segmentStartTimestamp) || 0, newestEnd - FULLSCREEN_ARROW_SEEK_SECONDS);
-          resolveFullscreenPlaybackSample(backTarget).then((backSample) => {
-            if (requestId !== fullscreenTimelineSeekRequestRef.current || !backSample) return;
-            handleFullscreenPreviewSelect(backSample);
-          });
-          return;
-        }
-        // Past the newest recording is the part still being recorded: that is live
-        const isAfterNewestRecording = sample &&
-          targetTimestamp > Number(sample.segmentEndTimestamp) &&
-          targetTimestamp >= Math.floor(Date.now() / 1000) - FULLSCREEN_CAUGHT_UP_TO_LIVE_SECONDS;
-        if (!sample || isAfterNewestRecording) {
-          fullscreenPlaybackSeekTargetRef.current = null;
-          if (isAfterNewestRecording || targetTimestamp >= Math.floor(Date.now() / 1000) - 5) {
-            // Nothing recorded yet at the live edge: show live
-            handleReturnToLive();
-            return;
-          }
-          // Keep the cursor on what is actually playing
-          const currentTimestamp = fullscreenPlayback ? baseTimestamp : null;
-          setFullscreenPlaybackTimestamp(currentTimestamp);
-          fullscreenPlaybackTimestampRef.current = currentTimestamp;
-          showStatusMessage(`No recording at ${new Date(targetTimestamp * 1000).toLocaleTimeString()}`, 'warning', 3000);
-          return;
-        }
-
-        handleFullscreenPreviewSelect(sample);
-      });
-    };
-
-    window.addEventListener('keydown', handleFullscreenTimelineKeys, { capture: true });
-    return () => window.removeEventListener('keydown', handleFullscreenTimelineKeys, { capture: true });
-  }, [fullscreenPlayback, fullscreenPlaybackSpeed, isFullscreenCell, resolveFullscreenPlaybackSample]);
-
-  const setPlaybackVideoRef = (element) => {
-    playbackVideoRef.current = element;
-    if (element && !isFullscreenCell) {
-      return;
-    }
-
-    if (element) {
-      applyFullscreenPlaybackSpeed(element, fullscreenPlaybackSpeed);
-    }
-  };
 
   /**
    * Refresh the stream's go2rtc registration
@@ -1399,134 +428,32 @@ export function WebRTCVideoCell({
       className="video-cell"
       data-stream-name={stream.name}
       data-stream-id={streamId}
-      data-fullscreen-timeline-arrows="seek"
       ref={cellRef}
       style={{
         position: 'relative',
         pointerEvents: 'auto',
         zIndex: 1,
-        display: isFullscreenCell ? 'flex' : 'block',
-        flexDirection: isFullscreenCell ? 'column' : 'row',
-        minHeight: isFullscreenCell ? 0 : undefined,
+        display: 'block',
         overflow: 'hidden',
-        // A forced picture shape is sized against the cell (or the fullscreen stage)
-        containerType: hasForcedAspect && !isFullscreenCell ? 'size' : undefined
+        // A forced picture shape is sized against the cell
+        containerType: hasForcedAspect ? 'size' : undefined
       }}
     >
-      <div
-        className="fullscreen-video-stage"
-        style={{
-          display: isFullscreenCell ? 'block' : 'contents',
-          position: isFullscreenCell ? 'relative' : undefined,
-          flex: isFullscreenCell ? '1 1 auto' : undefined,
-          minHeight: isFullscreenCell ? 0 : undefined,
-          width: isFullscreenCell ? '100%' : undefined,
-          overflow: isFullscreenCell ? 'hidden' : undefined,
-          backgroundColor: isFullscreenCell ? 'black' : undefined,
-          containerType: hasForcedAspect && isFullscreenCell ? 'size' : undefined
-        }}
-      >
-        <LiveVideos
-          streamId={streamId}
-          videosRef={videosRef}
-          stillRef={stillRef}
-          transport={live.transport}
-          onVideoDimensions={(width, height) => onVideoDimensions?.(stream.name, width, height)}
-          onDblClick={(event) => onToggleFullscreen(stream.name, event, cellRef.current)}
-          style={{
-            visibility: isFullscreenCell && fullscreenPlayback && isFullscreenPlaybackFrameReady ? 'hidden' : undefined,
-            ...forcedVideoStyle
-          }}
-        />
+      <LiveVideos
+        streamId={streamId}
+        videosRef={videosRef}
+        stillRef={stillRef}
+        transport={live.transport}
+        onVideoDimensions={(width, height) => onVideoDimensions?.(stream.name, width, height)}
+        onDblClick={(event) => onToggleFullscreen(stream.name, event, cellRef.current)}
+        style={forcedVideoStyle}
+      />
 
-        <LivePreviewPoster
-          streamSource={selectedStreamSource || stream.name}
-          visible={!live.hasPicture && live.state === 'connecting' && !fullscreenPlayback}
-          delay={0}
-        />
-
-        {isFullscreenCell && fullscreenPlayback && (
-          <video
-            ref={setPlaybackVideoRef}
-            className="video-element"
-            autoPlay
-            muted={!audioEnabled}
-            preload="auto"
-            playsInline
-            disablePictureInPicture
-            src={fullscreenPlayback.playbackUrl}
-            poster={fullscreenPlaybackCoverFrame || fullscreenPlayback.thumbUrl || undefined}
-            onEnded={handleFullscreenPlaybackEnded}
-            onPlay={() => setIsFullscreenPlaybackPaused(false)}
-            onPause={(event) => {
-              // Reaching the end of a recording is not a pause: the next one follows
-              if (!event.currentTarget.ended) setIsFullscreenPlaybackPaused(true);
-            }}
-            onTimeUpdate={handleFullscreenPlaybackTimeUpdate}
-            onSeeked={handleFullscreenPlaybackSeeked}
-            onLoadedMetadata={() => {
-              applyFullscreenPlaybackSpeed(playbackVideoRef.current, fullscreenPlaybackSpeed);
-            }}
-            onLoadedData={() => {
-              requestFullscreenPlaybackCoverRelease(playbackVideoRef.current);
-            }}
-            onCanPlay={() => {
-              const video = playbackVideoRef.current;
-              if (video) {
-                applyFullscreenPlaybackSpeed(video, fullscreenPlaybackSpeed);
-                requestFullscreenPlaybackCoverRelease(video);
-                if (fullscreenUserPausedRef.current) return;
-                video.play().catch((error) => {
-                  console.debug('Fullscreen playback canplay did not resume automatically', error);
-                });
-              }
-            }}
-            onPlaying={() => {
-              requestFullscreenPlaybackCoverRelease(playbackVideoRef.current);
-            }}
-            onClick={() => {
-              const video = playbackVideoRef.current;
-              if (!video) return;
-              applyFullscreenPlaybackSpeed(video, fullscreenPlaybackSpeed);
-              if (video.paused) {
-                video.play().catch(() => {});
-              } else {
-                video.pause();
-              }
-            }}
-            style={{
-              width: '100%',
-              height: '100%',
-              objectFit: 'contain',
-              position: 'absolute',
-              inset: 0,
-              zIndex: 1,
-              backgroundColor: '#000',
-              opacity: isFullscreenPlaybackFrameReady ? 1 : 0,
-              transition: 'opacity 80ms linear',
-              ...forcedVideoStyle
-            }}
-          />
-        )}
-
-        {isFullscreenCell && fullscreenPlaybackCoverFrame && (
-          <img
-            src={fullscreenPlaybackCoverFrame}
-            alt=""
-            aria-hidden="true"
-            style={{
-              width: '100%',
-              height: '100%',
-              objectFit: 'contain',
-              position: 'absolute',
-              inset: 0,
-              zIndex: 2,
-              pointerEvents: 'none',
-              backgroundColor: '#000'
-            }}
-          />
-        )}
-      </div>
+      <LivePreviewPoster
+        streamSource={selectedStreamSource || stream.name}
+        visible={!live.hasPicture && live.state === 'connecting'}
+        delay={0}
+      />
 
       {/* Detection overlay component */}
       {/* Deferred for this version: detection UI hidden, backend kept */}
@@ -1546,22 +473,17 @@ export function WebRTCVideoCell({
       {/* Stream controls */}
       {showControls && (
         <div
-          className={`stream-controls ${isTimelineFullscreenControls ? 'stream-controls-fullscreen' : ''}`}
+          className="stream-controls"
           style={{
             position: 'absolute',
-            left: isTimelineFullscreenControls ? 0 : undefined,
-            right: isTimelineFullscreenControls ? 0 : '10px',
-            bottom: isTimelineFullscreenControls ? 'var(--fullscreen-timeline-dock-height, 0px)' : '10px',
-            width: isTimelineFullscreenControls ? '100%' : undefined,
+            right: '10px',
+            bottom: '10px',
             display: 'flex',
             gap: '10px',
-            justifyContent: isTimelineFullscreenControls ? 'flex-end' : undefined,
-            zIndex: isTimelineFullscreenControls ? 35 : 5,
-            background: isTimelineFullscreenControls
-              ? 'linear-gradient(to top, hsl(var(--overlay) / 0.62), hsl(var(--overlay) / 0.18), hsl(var(--overlay) / 0))'
-              : 'hsl(var(--overlay) / 0.5)',
-            padding: isTimelineFullscreenControls ? '8px 16px 10px' : '5px',
-            borderRadius: isTimelineFullscreenControls ? 0 : '4px'
+            zIndex: 5,
+            background: 'hsl(var(--overlay) / 0.5)',
+            padding: '5px',
+            borderRadius: '4px'
           }}
         >
         {hasLowQuality && (
@@ -1571,15 +493,12 @@ export function WebRTCVideoCell({
               onChange={handleItemQualityChange}
             />
         )}
-        {showFullStreamControls && (
-              <SnapshotButton
-                streamId={streamId}
-                streamName={stream.name}
-                onSnapshot={handleSnapshot}
-              />
-        )}
+        <SnapshotButton
+          streamId={streamId}
+          streamName={stream.name}
+          onSnapshot={handleSnapshot}
+        />
         {/* Pause for privacy button */}
-        {showFullStreamControls && (
         <button
           type="button"
           className="privacy-btn"
@@ -1591,13 +510,12 @@ export function WebRTCVideoCell({
             <line x1="12" y1="2" x2="12" y2="12"/>
           </svg>
         </button>
-        )}
         {/* Audio playback toggle button (for hearing camera audio) */}
-        {isPlaying && (!hasSharedSound || isFullscreenCell) && (
+        {isPlaying && !hasSharedSound && (
           <button
             className={`audio-toggle-btn ${audioEnabled ? 'active' : ''}`}
             title={audioEnabled ? t('live.muteCameraAudio') : t('live.unmuteCameraAudio')}
-            onClick={() => (hasSharedSound ? onToggleSound?.() : setAudioEnabled(!audioEnabled))}
+            onClick={() => setAudioEnabled(!audioEnabled)}
           >
             {/* Speaker icon - different icon based on muted state */}
             {audioEnabled ? (
@@ -1616,7 +534,7 @@ export function WebRTCVideoCell({
           </button>
         )}
         {/* Two-way audio controls for backchannel */}
-        {showFullStreamControls && stream.backchannel_enabled && isPlaying && (
+        {stream.backchannel_enabled && isPlaying && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px', position: 'relative' }}>
             {/* Mode toggle button */}
             <button
@@ -1676,7 +594,7 @@ export function WebRTCVideoCell({
         {/* Detection overlay toggle button */}
         {/* Deferred for this version: detection UI hidden, backend kept */}
         {
-        // {showFullStreamControls && stream.detection_based_recording && stream.detection_model && isPlaying && (
+        // {stream.detection_based_recording && stream.detection_model && isPlaying && (
         //   <button
         //     className={`detection-toggle-btn ${showDetections ? 'active' : ''}`}
         //     title={showDetections ? t('live.hideDetections') : t('live.showDetections')}
@@ -1708,7 +626,7 @@ export function WebRTCVideoCell({
         // )}
         }
         {/* PTZ control toggle button */}
-        {showFullStreamControls && stream.ptz_enabled && isPlaying && (
+        {stream.ptz_enabled && isPlaying && (
           <button
             className={`ptz-toggle-btn ${showPTZControls ? 'active' : ''}`}
             title={showPTZControls ? t('live.hidePtzControls') : t('live.showPtzControls')}
@@ -1723,7 +641,7 @@ export function WebRTCVideoCell({
           </button>
         )}
         {/* Force refresh stream button - show during connecting (isLoading) or playing */}
-        {showFullStreamControls && live.state !== 'inactive' && (live.hasPicture || live.state !== 'unavailable') && (
+        {live.state !== 'inactive' && (live.hasPicture || live.state !== 'unavailable') && (
           <button
             className="force-refresh-btn"
             title={t('live.forceRefreshStream')}
@@ -1737,39 +655,14 @@ export function WebRTCVideoCell({
             </svg>
           </button>
         )}
-        <button
-          className="fullscreen-btn"
-          title={t('live.toggleFullscreen')}
-          data-id={streamId}
-          data-name={stream.name}
-          onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
-        </button>
+        <ExpandButton className="fullscreen-btn" isExpanded={isFocused} onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)} />
       </div>
-      )}
-
-      {/* Fullscreen-only timeline dock */}
-      {isFullscreenCell && (live.state !== 'unavailable' || fullscreenPlayback) && (
-        <FullscreenTimelineOverlay
-          streamName={stream.name}
-          isVisible={isFullscreenCell}
-          mode="dock"
-          playbackTimestamp={fullscreenPlaybackTimestamp}
-          playbackSpeed={fullscreenPlaybackSpeed}
-          onPlaybackSpeedChange={setFullscreenPlaybackSpeed}
-          onPreviewSelect={handleFullscreenPreviewSelect}
-          onReturnToLive={handleReturnToLive}
-          playbackState={fullscreenPlaybackState}
-          onTogglePause={handleFullscreenTogglePause}
-          onDaySegments={(date, segments) => primeFullscreenSegments(stream.name, date, segments)}
-        />
       )}
 
       {/* PTZ Controls overlay */}
       <PTZControls
         stream={stream}
-        isVisible={showPTZControls && !isFullscreenCell}
+        isVisible={showPTZControls}
         onClose={() => setShowPTZControls(false)}
       />
 
@@ -1793,10 +686,8 @@ export function WebRTCVideoCell({
         </div>
       )}
 
-      {!fullscreenPlayback && !privacyActive && (
-        <>
-          <LiveProgress live={live} onRetry={() => handleRetry({ reregister: live.failure?.kind === 'stream_missing' })} />
-        </>
+      {!privacyActive && (
+        <LiveProgress live={live} onRetry={() => handleRetry({ reregister: live.failure?.kind === 'stream_missing' })} />
       )}
       <TileHealth
         stream={stream}

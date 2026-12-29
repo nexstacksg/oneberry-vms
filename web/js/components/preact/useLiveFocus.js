@@ -1,30 +1,22 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { createFocus } from '../../utils/live-focus.js';
-import { isFullscreenNavigating } from './FullscreenManager.jsx';
 
 /**
- * The camera of the grid that is looked at alone (its tile is fullscreen), and
- * whether the others have given up their connections meanwhile.
- * @returns {{key: string|null, othersReleased: boolean}}
+ * Whether the other cameras of the grid have given up their connections while
+ * one camera is looked at alone.
+ * @param {string|null} key  the expanded camera
  */
-export function useLiveFocus() {
-  const [focus, setFocus] = useState({ key: null, othersReleased: false });
+export function useLiveFocus(key) {
+  const [othersReleased, setOthersReleased] = useState(false);
+  const controllerRef = useRef(null);
   useEffect(() => {
-    const controller = createFocus(setFocus);
-    const sync = () => {
-      const element = document.fullscreenElement || document.webkitFullscreenElement;
-      const key = element?.closest('[data-live-tile]')?.dataset.liveTile;
-      if (key) controller.enter(key);
-      // Between two cameras, fullscreen ends for a moment: still the same session
-      else if (!isFullscreenNavigating()) controller.exit();
-    };
-    document.addEventListener('fullscreenchange', sync);
-    document.addEventListener('webkitfullscreenchange', sync);
-    return () => {
-      document.removeEventListener('fullscreenchange', sync);
-      document.removeEventListener('webkitfullscreenchange', sync);
-      controller.destroy();
-    };
+    const controller = createFocus((focus) => setOthersReleased(focus.othersReleased));
+    controllerRef.current = controller;
+    return () => controller.destroy();
   }, []);
-  return focus;
+  useEffect(() => {
+    if (key) controllerRef.current.enter(key);
+    else controllerRef.current.exit();
+  }, [key]);
+  return othersReleased;
 }

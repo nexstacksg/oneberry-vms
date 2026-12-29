@@ -1,16 +1,17 @@
 import {
   LIVE_TABS_STORAGE_KEY,
-  MAIN_TAB_KEY,
   createLayoutTab,
   keepTab,
   openLayoutTab,
-  createMainTab,
+  dropEmptyViews,
+  isSingleNewView,
   loadLayoutTabs,
-  nextUnsavedTitle,
+  moveTab,
+  nextNewViewTitle,
   reconcileTabsWithLayouts,
   saveLayoutTabs,
   tabKeyAfterClose,
-  withMainTab,
+  startingTabs,
 } from '../js/utils/live-layout-tabs.js';
 
 const memoryStorage = () => {
@@ -22,15 +23,15 @@ const memoryStorage = () => {
 };
 
 describe('layout tabs', () => {
-  it('names tabs without a saved layout Unsaved layout, Unsaved layout 2, ...', () => {
-    expect(nextUnsavedTitle([])).toBe('Unsaved layout');
+  it('names new views New 1, New 2, ...', () => {
+    expect(nextNewViewTitle([])).toBe('New 1');
     const first = createLayoutTab('', []);
     const second = createLayoutTab('', [first]);
-    expect(second.title).toBe('Unsaved layout 2');
+    expect(second.title).toBe('New 2');
     // a saved layout tab has no title of its own
     expect(createLayoutTab('abc', [first]).title).toBe('');
     // the first free number is reused
-    expect(nextUnsavedTitle([{ layoutId: '', title: 'Unsaved layout 2' }])).toBe('Unsaved layout');
+    expect(nextNewViewTitle([{ layoutId: '', title: 'New 2' }])).toBe('New 1');
   });
 
   it('after closing the active tab, the one to its right is shown, else the left one', () => {
@@ -45,7 +46,7 @@ describe('layout tabs', () => {
     const storage = memoryStorage();
     const tabs = [
       { key: 'a', layoutId: 'l1', title: '', draft: null, temporary: true },
-      { key: 'b', layoutId: '', title: 'Unsaved layout', draft: { tiles: [{ instanceId: 't1' }], cellAspect: 'auto', cellSpacing: 'medium', autoGrid: true, baseline: '' }, temporary: false },
+      { key: 'b', layoutId: '', title: 'New 1', draft: { tiles: [{ instanceId: 't1' }], cellAspect: 'auto', cellSpacing: 'medium', autoGrid: true, baseline: '' }, temporary: false },
     ];
     saveLayoutTabs('alice', tabs, 'b', storage);
     expect(loadLayoutTabs('alice', storage)).toEqual({ tabs, activeKey: 'b' });
@@ -60,19 +61,19 @@ describe('layout tabs', () => {
     expect(loadLayoutTabs('alice', storage)).toBeNull();
   });
 
-  it('drops tabs of deleted layouts, but keeps an unsaved draft as an unsaved layout', () => {
+  it('drops tabs of deleted layouts, but keeps an unsaved draft as a new view', () => {
     const tabs = [
       { key: 'a', layoutId: 'kept', title: '', draft: null },
       { key: 'b', layoutId: 'gone', title: '', draft: null },
       { key: 'c', layoutId: 'gone2', title: '', draft: { tiles: [{ instanceId: 't' }], baseline: 'x' } },
     ];
     const next = reconcileTabsWithLayouts(tabs, ['kept']);
-    expect(next.map((tab) => [tab.key, tab.layoutId, tab.title])).toEqual([['a', 'kept', ''], ['c', '', 'Unsaved layout']]);
+    expect(next.map((tab) => [tab.key, tab.layoutId, tab.title])).toEqual([['a', 'kept', ''], ['c', '', 'New 1']]);
     expect(next[1].draft.baseline).toBe('');
   });
 
   describe('temporary tabs', () => {
-    const start = [createMainTab()];
+    const start = [createLayoutTab()];
     const ids = (tabs) => tabs.map((tab) => tab.layoutId);
 
     test('the next layout replaces a temporary tab, in the same place', () => {
@@ -101,26 +102,39 @@ describe('layout tabs', () => {
     });
   });
 
-  describe('main view', () => {
-    const tab = (key, cameras, layoutId = '') => ({
-      key, layoutId, title: layoutId ? '' : key, draft: cameras ? { tiles: cameras.map((cameraId) => ({ cameraId })) } : null,
+  describe('new views', () => {
+    const tab = (key, cameras, layoutId = '', title = layoutId ? '' : key) => ({
+      key, layoutId, title, draft: cameras ? { tiles: cameras.map((cameraId) => ({ cameraId })) } : null,
     });
-    const shown = ({ tabs, activeKey }) => [tabs.map((t) => t.key), activeKey];
+    const shown = ({ tabs, activeKey }) => [tabs.map((t) => t.title || t.key), activeKey];
 
-    it('is there on a first visit, and is always first', () => {
-      expect(withMainTab([])).toEqual({ tabs: [createMainTab()], activeKey: MAIN_TAB_KEY });
-      const main = createMainTab({ tiles: [{ cameraId: 'Lobby' }] });
-      expect(withMainTab([tab('a', null, 'l1'), main], 'a')).toEqual({ tabs: [main, tab('a', null, 'l1')], activeKey: 'a' });
+    it('starts with one empty view', () => {
+      const { tabs, activeKey } = startingTabs([]);
+      expect(tabs).toEqual([{ key: activeKey, layoutId: '', title: 'New 1', draft: null }]);
+      expect(isSingleNewView(tabs)).toBe(true);
+      expect(isSingleNewView([tab('a', null, 'l1')])).toBe(false);
     });
 
-    it('takes over the "New Layout" tabs of earlier versions', () => {
-      const old = [tab('n1', null), tab('n2', ['A']), tab('l', null, 'l1'), tab('n3', ['A', 'B', 'C']), tab('n4', ['D', 'E'])];
-      const fromLayout = withMainTab(old, 'l');
-      expect(shown(fromLayout)).toEqual([[MAIN_TAB_KEY, 'l', 'n4'], 'l']);
-      expect(fromLayout.tabs[0].draft.tiles).toHaveLength(3);
-      const fromNew = withMainTab(old, 'n2');
-      expect(shown(fromNew)).toEqual([[MAIN_TAB_KEY, 'l', 'n3', 'n4'], MAIN_TAB_KEY]);
-      expect(fromNew.tabs[0].draft.tiles).toEqual([{ cameraId: 'A' }]);
+    it('keeps empty views only while they are open', () => {
+      const tabs = [tab('n1', null), tab('l', null, 'l1'), tab('n2', ['A'])];
+      expect(dropEmptyViews(tabs, 'l').map((t) => t.key)).toEqual(['l', 'n2']);
+      expect(dropEmptyViews(tabs, 'n1')).toHaveLength(3);
+    });
+
+    it('takes over the main view of earlier versions, in its place', () => {
+      const main = tab('main', ['A', 'B'], '', 'Main view');
+      expect(shown(startingTabs([main, tab('l', null, 'l1'), tab('n', ['C'], '', 'New 1')], 'l'))).toEqual([['New 2', 'l', 'New 1'], 'l']);
+      expect(startingTabs([main], 'main').tabs[0].draft.tiles).toHaveLength(2);
+      // An empty one goes, unless it is what was open
+      const empty = tab('main', null, '', 'Main view');
+      expect(shown(startingTabs([empty, tab('l', null, 'l1')], 'l'))).toEqual([['l'], 'l']);
+      expect(shown(startingTabs([empty, tab('l', null, 'l1')], 'main'))).toEqual([['New 1', 'l'], 'main']);
+    });
+
+    it('moves a tab', () => {
+      const tabs = ['a', 'b', 'c'].map((key) => tab(key, null, key));
+      const keys = (key, index) => moveTab(tabs, key, index).map((t) => t.key).join('');
+      expect([keys('a', 2), keys('c', 0), keys('b', 1), keys('a', 9), keys('x', 0)]).toEqual(['bca', 'cab', 'abc', 'bca', 'abc']);
     });
   });
 });

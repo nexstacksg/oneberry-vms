@@ -21,6 +21,7 @@ import { PrivacyModeOverlays } from './VideoCellOverlays.jsx';
 import { LivePreviewPoster } from './LivePreviewPoster.jsx';
 import { createHlsRecovery } from '../../utils/hls-recovery.js';
 import { useSharedLiveState } from './useSharedLiveState.js';
+import { ExpandButton } from './ExpandButton.jsx';
 import { TileHealth } from './TileHealth.jsx';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import Hls from 'hls.js';
@@ -41,7 +42,6 @@ export function HLSVideoCell({
   initDelay = 0,
   showControls = true,
   globalShowDetections = true,
-  isPageFullscreen = false,
   forcedAspectRatio = 'auto',
   onVideoDimensions,
   itemQuality = 'auto',
@@ -818,15 +818,7 @@ export function HLSVideoCell({
             </svg>
           </button>
         )}
-        <button
-          className="fullscreen-btn"
-          title={t('live.toggleFullscreen')}
-          data-id={streamId}
-          data-name={stream.name}
-          onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
-        </button>
+        <ExpandButton className="fullscreen-btn" isExpanded={isFocused} onClick={(e) => onToggleFullscreen(stream.name, e, cellRef.current)} />
       </div>
       )}
 

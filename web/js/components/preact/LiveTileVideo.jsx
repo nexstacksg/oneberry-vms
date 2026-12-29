@@ -9,6 +9,7 @@ import dayjs from 'dayjs';
 import { fetchJSON } from '../../fetch-utils.js';
 import { getForcedAspectVideoStyle } from '../../utils/aspect-ratio-utils.js';
 import { formatFilenameTimestamp } from '../../utils/date-utils.js';
+import { recordingStalled, shouldSeekWaitingClip } from '../../utils/recording-buffer.js';
 import { SHORT_GAP_SECONDS, clipOffset, clipRate, findNextClip, followClock } from '../../utils/live-timeline.js';
 import {
   findLoadedClip,
@@ -30,6 +31,7 @@ import {
 } from '../../utils/live-playback.js';
 import { showSnapshotPreview } from './UI.jsx';
 import { FOCUS_GRACE_MS } from '../../utils/live-focus.js';
+import { ExpandButton } from './ExpandButton.jsx';
 import { TileHealth } from './TileHealth.jsx';
 
 // To the status signals, a tile that plays the past shows nothing live
@@ -57,7 +59,7 @@ const clipUrl = (clip) => `/api/recordings/play/${clip.id}?pieces=1&v=${clip.id}
 // sealed: the clip is still being recorded. Its finished file is loaded anew
 const isSameClip = (a, b) => Boolean(a && b) && a.id === b.id && Boolean(a.sealed) === Boolean(b.sealed);
 
-function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundBlocked }) {
+function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundBlocked, isExpanded, onToggleExpanded }) {
   const playback = usePlayback();
   const camera = stream.name;
   const videoRefs = [useRef(null), useRef(null)];
@@ -120,7 +122,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
   };
 
   const loadClip = (slot, clip, converted = false) => {
-    const next = { ...clip, converted };
+    const next = { ...clip, converted, converting: false, stall: null };
     stopFeed(slot);
     clipsRef.current[slot] = next;
     Object.assign(videoRefs[slot].current.dataset, { recording: clip.id, start: clip.start_timestamp, open: Boolean(clip.sealed) });
@@ -141,6 +143,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
 
   // This browser may not play the camera's codec: ask for a converted copy
   const convertClip = async (slot, clip) => {
+    clip.converting = true;
     const isWanted = () => clipsRef.current[slot] === clip;
     if (slot === activeRef.current && placeRef.current?.clip?.id === clip.id) pendingRef.current = slot;
     const giveUpAt = Date.now() + 60000;
@@ -263,13 +266,14 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     const video = videoRefs[slot].current;
     pendingRef.current = slot;
     activeVideo.pause();
+    if (clipsRef.current[slot]) clipsRef.current[slot].stall = null;
     const isWaiting = isSameClip(clipsRef.current[slot], clip)
       && (!clip.sealed || feedsRef.current[slot]?.covers(getPlaybackTime() - clip.start_timestamp));
     if (!isWaiting) {
       loadClip(slot, clip);
     } else if (video.readyState >= 1) {
       const target = targetOf(clip, video);
-      if (Math.abs(video.currentTime - target) > 0.3) video.currentTime = target;
+      if (shouldSeekWaitingClip(video, target, getPlayback())) video.currentTime = target;
       showPending(slot);
     }
   };
@@ -339,6 +343,26 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     });
   };
 
+  // A stalled media request may never fire either canplay or error. The
+  // shared clock can be stopped here, so use elapsed time to recover.
+  const waitForVideo = (slot) => {
+    report('loading');
+    const clip = clipsRef.current[slot];
+    const video = videoRefs[slot].current;
+    if (!clip || clip.converting || !recordingStalled(clip, video, performance.now())) return;
+    if (clip.sealed) {
+      openClipFailed(slot, false);
+    } else if (!clip.retried) {
+      pendingRef.current = slot;
+      loadClip(slot, { ...clip, retried: true }, clip.converted);
+    } else {
+      clipsRef.current[slot] = null;
+      video.removeAttribute('src');
+      video.load();
+      fail('Recording stalled. Retrying…', placeRef.current.until, Date.now() + RETRY_MS);
+    }
+  };
+
   // Keep the picture in step with the clock
   const followWith = (video, clip) => {
     const { playing, speed } = getPlayback();
@@ -346,9 +370,11 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
     const isAtEnd = video.ended || (Number.isFinite(video.duration) && target >= video.duration - 0.1);
     if (video.seeking || (video.readyState < (playing ? 3 : 2) && !isAtEnd)) {
       if (playing && video.paused && !video.seeking) playVideo(video);
-      report('loading');
+      waitForVideo(activeRef.current);
       return;
     }
+    const loaded = clipsRef.current[activeRef.current];
+    if (loaded) loaded.stall = null;
     report('ready');
     const drift = video.currentTime - target;
     if (!playing) {
@@ -391,8 +417,12 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
       return;
     }
     if (place.type !== 'clip') return;
-    if (pendingRef.current !== null) report('loading');
-    else followWith(videoRefs[activeRef.current].current, place.clip);
+    if (pendingRef.current !== null) {
+      waitForVideo(pendingRef.current);
+      return;
+    }
+    followWith(videoRefs[activeRef.current].current, place.clip);
+    if (placeRef.current !== place || isLocatingRef.current) return;
 
     if (pendingRef.current === null && (place.until - time) / entry.speed < PRELOAD_SECONDS) {
       const { next } = endOfClip(place.clip);
@@ -528,6 +558,7 @@ function RecordingPlayer({ tileKey, stream, forcedAspectRatio, soundOn, onSoundB
           <button type="button" title="Take snapshot" aria-label="Take snapshot" onClick={takeSnapshot}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" /><circle cx="12" cy="13" r="4" /></svg>
           </button>
+          <ExpandButton isExpanded={isExpanded} onClick={(event) => onToggleExpanded(camera, event)} />
         </div>
       )}
     </div>
@@ -559,15 +590,19 @@ function useIsHiddenLong(visible) {
 
 /**
  * @param {boolean} props.isFocused   this camera is looked at alone
- * @param {boolean} props.isReleased  another one is, for long enough
+ * @param {boolean} props.isReleased  another one is, for long enough: no live connection, no recording
  */
-export function LiveTileVideo({ tileKey, visible, VideoCell, soundOn, onToggleSound, onSoundBlocked, isReleased, ...cellProps }) {
+export function LiveTileVideo({ tileKey, visible, VideoCell, soundOn, onSoundBlocked, isReleased, ...cellProps }) {
   const isHiddenLong = useIsHiddenLong(visible);
+  // Already let go when its tab went to the background: it does not come back for that
+  const wasReleasedRef = useRef(false);
+  if (visible) wasReleasedRef.current = Boolean(isReleased);
+  const isLetGo = isReleased || isHiddenLong || (!visible && wasReleasedRef.current);
   const isPlayback = usePlayback(Boolean) && Boolean(tileKey);
   if (!isPlayback) {
-    return <VideoCell {...cellProps} isReleased={isReleased || isHiddenLong} soundOn={tileKey ? soundOn : undefined} onToggleSound={onToggleSound} />;
+    return <VideoCell {...cellProps} isReleased={isLetGo} soundOn={tileKey ? soundOn : undefined} />;
   }
-  if (!visible) return null;
+  if (!visible || isReleased) return null;
   return (
     <RecordingPlayer
       key={cellProps.stream.name}
@@ -576,6 +611,8 @@ export function LiveTileVideo({ tileKey, visible, VideoCell, soundOn, onToggleSo
       forcedAspectRatio={cellProps.forcedAspectRatio}
       soundOn={soundOn}
       onSoundBlocked={onSoundBlocked}
+      isExpanded={cellProps.isFocused}
+      onToggleExpanded={cellProps.onToggleFullscreen}
     />
   );
 }

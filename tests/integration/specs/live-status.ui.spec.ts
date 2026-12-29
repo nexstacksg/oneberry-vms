@@ -84,12 +84,10 @@ class Wall {
   health(index: number) {
     return this.tile(index).getByTestId('tile-health');
   }
-  fullscreen(index: number | null) {
-    return this.page.evaluate((name) => {
-      const target = name && document.querySelector(`.video-cell[data-stream-name="${name}"]`);
-      Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => target || null });
-      document.dispatchEvent(new Event('fullscreenchange'));
-    }, index === null ? null : camera(index).name);
+  /** Double-click a camera to expand it; null goes back to all of them */
+  async expand(index: number | null) {
+    if (index === null) await this.page.keyboard.press('Escape');
+    else await this.tile(index).dblclick();
   }
 }
 
@@ -312,23 +310,23 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     await expect.poll(() => wall.sources(), { timeout: 20000 }).toEqual(names(0, 16, true));
 
     // A short look releases nothing
-    await wall.fullscreen(0);
+    await wall.expand(0);
     await expect.poll(() => wall.sources()).toContain('cam01');
     await page.waitForTimeout(3000);
     expect(await wall.sources()).toHaveLength(16);
-    await wall.fullscreen(null);
+    await wall.expand(null);
     await expect.poll(() => wall.sources()).toEqual(names(0, 16, true));
     await expect(wall.tile(5).locator('.live-video[data-shown="true"]')).toHaveCSS('filter', 'none');
     await page.waitForTimeout(3000);
     expect(await wall.sources()).toHaveLength(16);
 
-    await wall.fullscreen(0);
+    await wall.expand(0);
     await expect.poll(() => wall.sources(), { timeout: 8000 }).toEqual(['cam01']);
     // The other cameras still report their health
     await expect(wall.health(5)).toHaveAttribute('data-live-state', 'inactive');
     await expect(wall.health(5)).toHaveAttribute('data-camera-state', 'online');
     await page.evaluate(() => { (window as any).holdSource = 'cam06__low'; });
-    await wall.fullscreen(null);
+    await wall.expand(null);
     await expect.poll(() => wall.sources(), { timeout: 10000 }).toEqual(names(0, 16, true));
     const still = wall.tile(5).getByTestId('live-still');
     await expect(still).toBeVisible();
@@ -338,13 +336,127 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     await expect(wall.tile(5).locator('.live-video[data-shown="true"]')).toHaveCSS('filter', 'none');
   });
 
+  test('expand: over the live view only, with its timeline, and back into its place', async ({ page }) => {
+    const wall = new Wall(page, 6);
+    await wall.open();
+    await expect.poll(() => wall.sources(), { timeout: 20000 }).toHaveLength(6);
+    const frame = (index: number) => page.locator('.live-tile-frame', { has: wall.tile(index) });
+    const box = async (index: number) => (await frame(index).boundingBox())!;
+    const settled = () => expect(page.locator('[data-growing]')).toHaveCount(0);
+    // The cameras ease in when the page opens
+    await expect.poll(() => page.evaluate(() => [...document.querySelectorAll('.live-workspace-tile')]
+      .flatMap((tile) => tile.getAnimations()).length)).toBe(0);
+    const before = await box(4);
+    const view = (await page.locator('.live-scene-viewport').boundingBox())!;
+
+    await wall.expand(4);
+    await settled();
+    const big = await box(4);
+    // As large as the view allows, in the shape of the picture, and inside it
+    expect(Math.min(view.width - big.width, view.height - big.height)).toBeLessThan(10);
+    expect(big.width / big.height).toBeCloseTo(before.width / before.height, 1);
+    expect(big.y).toBeGreaterThanOrEqual(view.y - 1);
+    expect(big.y + big.height).toBeLessThanOrEqual(view.y + view.height + 1);
+    expect(await page.evaluate(() => document.fullscreenElement)).toBeNull();
+    await expect(wall.tile(0)).toBeHidden();
+    await expect(page.getByTestId('live-timeline-camera')).toHaveText('cam05');
+    await expect(page.locator('.fullscreen-timeline-overlay')).toHaveCount(0);
+
+    // Up and down go through the cameras; Delete cannot reach one out of sight
+    await page.keyboard.press('ArrowUp');
+    await expect(wall.tile(1)).toBeVisible();
+    await expect(wall.tile(4)).toBeHidden();
+    await expect(page.getByTestId('live-timeline-camera')).toHaveText('cam02');
+    await page.keyboard.press('ArrowDown');
+    await expect(wall.tile(4)).toBeVisible();
+    await page.keyboard.press('Delete');
+    await page.waitForTimeout(400);
+
+    // Every way back
+    await page.getByTestId('show-all-cameras').click();
+    await settled();
+    await expect(wall.tile(0)).toBeVisible();
+    expect(await box(4)).toEqual(before);
+    await expect(page.locator('[data-live-tile]')).toHaveCount(6);
+    await wall.tile(4).hover();
+    await wall.tile(4).locator('.expand-btn').click();
+    await expect(wall.tile(0)).toBeHidden();
+    await settled();
+    await wall.tile(4).hover();
+    await wall.tile(4).locator('.expand-btn').click();
+    await expect(wall.tile(0)).toBeVisible();
+    // Turned around halfway
+    await wall.expand(4);
+    await page.waitForTimeout(100);
+    await wall.expand(null);
+    await settled();
+    expect(await box(4)).toEqual(before);
+    // The layout did not change
+    await expect(page.getByTestId('layout-draft-actions')).toHaveCount(0);
+  });
+
+  test('expand: leaving the tab reconnects nothing, and a new camera shows all of them', async ({ page }) => {
+    const wall = new Wall(page, 6, 1);
+    await wall.open();
+    await expect.poll(() => wall.sources(), { timeout: 20000 }).toHaveLength(6);
+    await wall.expand(0);
+    await expect.poll(() => wall.sources(), { timeout: 8000 }).toEqual(['cam01']);
+    const count = await page.evaluate(() => (window as any).fakePeers.length);
+    await page.getByTestId('new-view').click();
+    await page.waitForTimeout(2000);
+    // Only the expanded one goes back to its low stream
+    const since = await page.evaluate((from) => (window as any).fakePeers.slice(from).map((peer: any) => peer.source), count);
+    expect(since.filter((source: string) => source !== 'cam01__low')).toEqual([]);
+    await page.getByTestId('layout-tabs').getByRole('tab').filter({ hasText: 'wall' }).click();
+    await expect.poll(() => wall.sources(), { timeout: 10000 }).toHaveLength(6);
+    await expect(wall.tile(5)).toBeVisible();
+
+    await wall.expand(0);
+    await expect(wall.tile(5)).toBeHidden();
+    await page.locator('#sidebar-camera-list-panel').getByText('cam07', { exact: true }).dblclick();
+    await expect(wall.tile(6)).toBeVisible();
+    await expect(wall.tile(5)).toBeVisible();
+  });
+
+  test('expand: in the past too, where the others stop playing', async ({ page }) => {
+    const wall = new Wall(page, 6);
+    await wall.open();
+    await page.locator('.live-timeline-track').click({ position: { x: 200, y: 20 } });
+    const recordings = page.getByTestId('tile-recording');
+    await expect(recordings).toHaveCount(6);
+    await recordings.nth(4).dblclick({ position: { x: 60, y: 60 } });
+    await expect(recordings.nth(0)).toBeHidden();
+    await expect(page.getByTestId('live-timeline-camera')).toHaveText('cam05');
+    await expect(recordings).toHaveCount(6);
+    await expect(recordings).toHaveCount(1, { timeout: 7000 });
+    await page.keyboard.press('Escape');
+    await expect(recordings).toHaveCount(6);
+  });
+
+  test('expand: on a phone, and back to the same place in the list', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 780 });
+    const wall = new Wall(page, 6);
+    await wall.open();
+    await wall.tile(4).scrollIntoViewIfNeeded();
+    const before = (await wall.tile(4).boundingBox())!;
+    await wall.expand(4);
+    await expect(page.locator('[data-growing]')).toHaveCount(0);
+    const big = (await wall.tile(4).boundingBox())!;
+    expect(big.width).toBeGreaterThan(370);
+    expect(big.y).toBeGreaterThan(0);
+    expect((await page.locator('.live-timeline').boundingBox())!.y).toBeGreaterThanOrEqual(big.y + big.height);
+    await page.getByTestId('show-all-cameras').click();
+    await expect(page.locator('[data-growing]')).toHaveCount(0);
+    expect((await wall.tile(4).boundingBox())!.y).toBeCloseTo(before.y, 0);
+  });
+
   test('another tab: its cameras are let go after 5 s, and come back', async ({ page }) => {
     const wall = new Wall(page, 9);
     await wall.open();
     await expect.poll(() => wall.sources(), { timeout: 20000 }).toHaveLength(9);
     const tabs = page.getByTestId('layout-tabs').getByRole('tab');
     // A quick look at another tab keeps them
-    await tabs.first().click();
+    await page.getByTestId('new-view').click();
     await page.waitForTimeout(2500);
     expect(await wall.sources()).toHaveLength(9);
     await expect.poll(() => wall.sources(), { timeout: 6000 }).toEqual([]);
@@ -357,7 +469,7 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     const wall = new Wall(page, 16);
     await wall.open();
     await expect.poll(() => wall.sources(), { timeout: 20000 }).toHaveLength(16);
-    await wall.fullscreen(0);
+    await wall.expand(0);
     await page.waitForTimeout(24000);
     const seen = await page.evaluate(() => {
       const found = new Set<string>();
@@ -367,7 +479,7 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
       return found.size;
     });
     expect(seen).toBe(0);
-    await wall.fullscreen(null);
+    await wall.expand(null);
     await expect.poll(() => wall.sources(), { timeout: 10000 }).toEqual(names(0, 16, true));
     await page.waitForTimeout(1500);
     expect(await page.evaluate(() => [...(window as any).seen])).toEqual([]);
@@ -378,7 +490,7 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     wall.refused = (source) => source === 'cam01';
     await wall.open();
     await expect.poll(() => wall.sources(), { timeout: 20000 }).toHaveLength(16);
-    await wall.fullscreen(0);
+    await wall.expand(0);
     await expect(wall.health(0)).toHaveAttribute('data-problem', 'reduced', { timeout: 8000 });
     expect(await wall.sources()).toContain('cam01__low');
     await expect(wall.health(0)).toHaveAttribute('data-live-state', 'streaming');

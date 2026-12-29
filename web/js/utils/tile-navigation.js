@@ -1,6 +1,6 @@
 /**
- * The tile the arrow keys go to from a fullscreen camera, by where the tiles
- * are on screen. Down goes on at the top of the next column, right at the
+ * The tile the arrow keys go to from an expanded camera, by where the tiles
+ * are in the layout. Down goes on at the top of the next column, right at the
  * start of the next row, so every camera can be reached with one pair of keys.
  * @param {{key: string, x: number, y: number}[]} tiles
  * @returns {string|null}
