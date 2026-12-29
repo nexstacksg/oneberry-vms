@@ -233,21 +233,11 @@ export function SystemView() {
 
   return (
     <section id="system-page" className="page">
-      <SystemControls
-        onRestartConfirm={handleRestartConfirm}
-        isRestarting={isRestarting}
-        canControlSystem={canControlSystem}
-      />
-
-      <ContentLoader
-        isLoading={isLoading}
-        hasData={hasData}
-        loadingMessage={t('system.loadingSystemInformation')}
-        emptyMessage={t('system.systemInformationUnavailable')}
-      >
+      {/* Outside the loader: a restart must stay possible when the information fails to load */}
+      <div className="mb-4 flex flex-wrap items-center gap-3">
         <Tabs
           variant="page"
-          class="mb-4"
+          class="min-w-0 flex-1"
           label={t('system.sections')}
           value={activeTab}
           onChange={setActiveTab}
@@ -256,7 +246,19 @@ export function SystemView() {
             { value: 'versions', label: t('system.versions'), id: 'versions-tab', controls: 'versions-panel', testId: 'versions-tab' },
           ]}
         />
+        <SystemControls
+          onRestartConfirm={handleRestartConfirm}
+          isRestarting={isRestarting}
+          canControlSystem={canControlSystem}
+        />
+      </div>
 
+      <ContentLoader
+        isLoading={isLoading}
+        hasData={hasData}
+        loadingMessage={t('system.loadingSystemInformation')}
+        emptyMessage={t('system.systemInformationUnavailable')}
+      >
         {activeTab === 'system' ? (
           <div role="tabpanel" id="system-panel" aria-labelledby="system-tab">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">

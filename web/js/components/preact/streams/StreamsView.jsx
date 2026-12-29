@@ -8,7 +8,7 @@ import { StreamsTable } from './list/StreamsTable.jsx';
 import { StreamCard } from './list/StreamCard.jsx';
 import { useState, useEffect, useMemo } from 'preact/hooks';
 import { ContentLoader } from '../LoadingIndicator.jsx';
-import { ConfirmDialog, Tabs } from '../../ui/index.js';
+import { Button, ConfirmDialog, Icon, Tabs } from '../../ui/index.js';
 import { useCameraDialogs } from './useCameraDialogs.jsx';
 import { HealthView } from './health/HealthView.jsx';
 import { useSessionRole } from '../../../hooks/use-session-role.js';
@@ -176,48 +176,48 @@ export function StreamsView() {
     handlers
   });
 
+  const addButton = canModifyStreams && canCreateStreams && (
+    <Button
+      id="add-stream-btn"
+      variant="primary"
+      size="sm"
+      icon={<Icon name="plus" />}
+      onClick={() => openAddCameraDialog()}
+      title="Find cameras on the network, or add one by address"
+    >
+      {t('streams.addStream')}
+    </Button>
+  );
+
   return (
     <section id="streams-page" className="page">
-      <div className="ui-card page-header flex justify-between items-center mb-4 p-4">
-        <h2 className="text-xl font-bold">{t('nav.streams')}</h2>
-        <div className="controls flex items-center space-x-2">
-          {!canModifyStreams && userRole && (
-            <span className="text-sm text-muted-foreground italic mr-2">
-              {t('streams.readOnlyInsufficientPermissions')}
-            </span>
-          )}
-          {canModifyStreams && !canCreateStreams && userRole === 'user' && (
-            <span className="text-sm text-muted-foreground italic mr-2">
-              {t('streams.createStreamRestricted')}
-            </span>
-          )}
-          {canModifyStreams && canCreateStreams && (
-            <button
-              id="add-stream-btn"
-              className="btn btn-primary focus:outline-none focus:ring-2 focus:ring-primary focus:ring-offset-2"
-              onClick={() => openAddCameraDialog()}
-              title="Find cameras on the network, or add one by address"
-            >
-              Add Camera
-            </button>
-          )}
-        </div>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <Tabs
+          variant="page"
+          class="min-w-0 flex-1"
+          label={t('nav.streams')}
+          value={activeTab}
+          onChange={setActiveTab}
+          items={[
+            { value: 'streams', label: t('nav.streams'), id: 'streams-tab', controls: 'streams-panel' },
+            { value: 'health', label: t('nav.health'), id: 'health-tab', controls: 'health-panel' },
+          ]}
+        />
+        {!canModifyStreams && userRole && (
+          <span className="text-sm text-muted-foreground italic">
+            {t('streams.readOnlyInsufficientPermissions')}
+          </span>
+        )}
+        {canModifyStreams && !canCreateStreams && userRole === 'user' && (
+          <span className="text-sm text-muted-foreground italic">
+            {t('streams.createStreamRestricted')}
+          </span>
+        )}
       </div>
-      <Tabs
-        variant="page"
-        class="mb-4"
-        label={t('nav.streams')}
-        value={activeTab}
-        onChange={setActiveTab}
-        items={[
-          { value: 'streams', label: t('nav.streams'), id: 'streams-tab', controls: 'streams-panel' },
-          { value: 'health', label: t('nav.health'), id: 'health-tab', controls: 'health-panel' },
-        ]}
-      />
 
       {activeTab === 'health' ? (
         <div role="tabpanel" id="health-panel" aria-labelledby="health-tab">
-          <HealthView />
+          <HealthView cameras={inventory} />
         </div>
       ) : (
         <div role="tabpanel" id="streams-panel" aria-labelledby="streams-tab">
@@ -225,7 +225,7 @@ export function StreamsView() {
             isLoading={isLoading}
             hasData={hasData}
             loadingMessage={t('streams.loadingStreams')}
-            emptyMessage={canModifyStreams ? t('streams.noStreamsConfiguredYetAdd') : t('streams.noStreamsConfiguredYet')}
+            emptyMessage={<><span className="block mb-4">{t('streams.noStreamsConfiguredYet')}</span>{addButton}</>}
           >
             <div className="ui-card streams-container overflow-hidden">
               <StreamsToolbar
@@ -247,6 +247,7 @@ export function StreamsView() {
                 setStreamsViewMode={setStreamsViewMode}
                 streamSearch={streamSearch}
                 setStreamSearch={setStreamSearch}
+                addButton={addButton}
               />
               {streamsViewMode === 'table' ? (
                 <StreamsTable

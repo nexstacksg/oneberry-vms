@@ -404,6 +404,25 @@
   box-shadow: var(--shadow-sm);
 }
 
+/* A row of pills (search, buttons, segmented control): one height */
+.pill-row :is(.btn, .segmented, .input, .select) {
+  height: 2.25rem;
+}
+
+.pill-row .select {
+  --radius-field: var(--radius-pill);
+}
+
+.pill-row .segmented-item {
+  height: 1.75rem;
+}
+
+/* Search field beside pill buttons */
+.input-pill {
+  --radius-field: var(--radius-pill);
+  padding-left: 2.25rem;
+}
+
 /* ── Tabs (underline) ────────────────────────────────────────────────── */
 .ui-tabs {
   display: flex;

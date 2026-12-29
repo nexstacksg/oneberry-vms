@@ -39,7 +39,7 @@ describe('Streams Page', () => {
   test('should load the streams page correctly', async () => {
     // Check the page title
     const title = await streamsPage.getPageTitleText();
-    expect(title).toBe('Streams');
+    expect(title).toBe('Cameras');
     
     // Check that the Add Stream button exists
     const addButton = await driver.findElement(By.css(streamsPage.addStreamButton));

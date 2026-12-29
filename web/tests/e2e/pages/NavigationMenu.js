@@ -57,7 +57,7 @@ class NavigationMenu {
    * Navigate to the settings page
    */
   async navigateToSettings() {
-    return await this.navigateWithRetry(this.settingsLink, 'h2');
+    return await this.navigateWithRetry(this.settingsLink, '#settings-page');
   }
 
   /**
@@ -78,7 +78,7 @@ class NavigationMenu {
    * Navigate to the system page
    */
   async navigateToSystem() {
-    return await this.navigateWithRetry(this.systemLink, 'h2');
+    return await this.navigateWithRetry(this.systemLink, '#system-page');
   }
 
   /**

@@ -36,8 +36,12 @@ docker compose -f docker-compose.dev.yml exec dev bash
 npm --prefix web run start
 ```
 
-Open <http://127.0.0.1:5173> and sign in with `admin` / `admin` on a fresh
-development database. Vite proxies API requests to port 18080. Docker binds
+Open <http://127.0.0.1:5173> and sign in with `admin` / `testadmin`, the
+shared password for local development and testing. A fresh development
+database starts with `admin` / `admin`; change the password to `testadmin`
+after the first sign-in. Never use it on a real installation. For Playwright
+tests, set `LIGHTNVR_ADMIN_PASSWORD=testadmin` and
+`LIGHTNVR_URL=http://localhost:5173`. Vite proxies API requests to port 18080. Docker binds
 the C backend (18080) and RTSP (18554) to localhost. Vite (5173), go2rtc
 HTTP/WebSockets (11984) and WebRTC (18555 TCP/UDP) listen on all host IPv4
 interfaces. Restrict access to trusted devices because the direct go2rtc

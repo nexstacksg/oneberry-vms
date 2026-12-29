@@ -9,6 +9,10 @@ import { useI18n } from '../../../../i18n.js';
 import { formatExpectedFps } from '../ProfileMetadata.jsx';
 import { formatBytes } from '../../system/SystemUtils.js';
 import { LiveHere } from '../list/StreamSignals.jsx';
+import { CameraSearch } from '../list/CameraSearch.jsx';
+import { SegmentedControl, Select } from '../../../ui/index.js';
+import { matchCameraSearch, parseCameraSearch } from '../../../../utils/camera-search-utils.js';
+import { HEALTH_FILTERS, compareProblems } from '../../../../utils/health-filter-utils.js';
 import { Sparkline } from './Sparkline.jsx';
 import { useOnScreen } from './useOnScreen.js';
 
@@ -202,8 +206,11 @@ function FleetSummary({ health }) {
     );
 }
 
-export function HealthView() {
+export function HealthView({ cameras = [] }) {
     const { t } = useI18n();
+    const [search, setSearch] = useState('');
+    const [filter, setFilter] = useState('all');
+    const [sort, setSort] = useState('problems');
     const [expandedStream, setExpandedStream] = useState(null);
     const toggleExpanded = useCallback(
         (name) => setExpandedStream(current => (current === name ? null : name)), []);
@@ -238,6 +245,16 @@ export function HealthView() {
         return list.sort((a, b) => nameCollator.compare(String(a.name || ''), String(b.name || '')));
     }, [health?.streams_detail]);
 
+    const terms = useMemo(() => parseCameraSearch(search), [search]);
+    // The health data has no address or tags: search the camera list's entry
+    const found = useMemo(() => {
+        if (!terms.length) return streamsDetail;
+        const byName = new Map(cameras.map(camera => [camera.name, camera]));
+        return streamsDetail.filter(stream => matchCameraSearch(byName.get(stream.name) || stream, terms));
+    }, [streamsDetail, cameras, terms]);
+    const visible = found.filter(HEALTH_FILTERS[filter]);
+    if (sort === 'problems') visible.sort(compareProblems); // equal ones stay in name order
+
     if (isLoading && !health) {
         return (
             <div>
@@ -263,8 +280,36 @@ export function HealthView() {
                     {t('streamHealth.noStreams')}
                 </div>
             ) : (
+                <>
+                <div class="pill-row mb-4 flex flex-wrap items-center gap-3">
+                    <CameraSearch value={search} onChange={setSearch} testId="health-search" />
+                    <div class="max-w-full overflow-x-auto">
+                        <SegmentedControl
+                            label={t('streamHealth.filter')}
+                            value={filter}
+                            onChange={setFilter}
+                            options={Object.entries(HEALTH_FILTERS).map(([value, matches]) => ({
+                                value, label: `${t(`streamHealth.filter.${value}`)} ${found.filter(matches).length}`,
+                            }))}
+                        />
+                    </div>
+                    <Select size="sm" class="!w-auto lg:ml-auto" aria-label={t('streamHealth.sort')} value={sort}
+                        onChange={(event) => setSort(event.currentTarget.value)}>
+                        <option value="problems">{t('streamHealth.sort.problems')}</option>
+                        <option value="name">{t('streamHealth.sort.name')}</option>
+                    </Select>
+                </div>
+                {visible.length === 0 && (
+                    <div class="text-center text-muted-foreground py-12" data-testid="health-no-match">
+                        {t('streamHealth.noMatch')}{' '}
+                        <button type="button" class="font-medium text-primary hover:underline"
+                            onClick={() => { setSearch(''); setFilter('all'); }}>
+                            {t('streamHealth.showAll')}
+                        </button>
+                    </div>
+                )}
                 <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                    {streamsDetail.map(stream => (
+                    {visible.map(stream => (
                         <StreamCardSlot
                             key={stream.name}
                             stream={stream}
@@ -273,6 +318,7 @@ export function HealthView() {
                         />
                     ))}
                 </div>
+                </>
             )}
         </div>
     );

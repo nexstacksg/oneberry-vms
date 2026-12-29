@@ -558,10 +558,6 @@ export function SettingsView() {
   if (isViewer) {
     return (
       <section id="settings-page" class="page">
-        <div class="ui-card page-header flex justify-between items-center mb-4 p-4">
-          <h2 class="text-xl font-bold">{t('settings.title')}</h2>
-        </div>
-
         <div class="settings-container space-y-6">
           {showThemeCustomization && (
             <div class="ui-card settings-group p-4">
@@ -600,16 +596,9 @@ export function SettingsView() {
 
   return (
     <section id="settings-page" class="page">
-      <div class="ui-card page-header flex justify-between items-center mb-4 p-4">
-        <h2 class="text-xl font-bold">{t('settings.title')}</h2>
-        <div class="controls flex items-center gap-4">
-          {!canModifySettings && userRole && (
-            <span class="text-sm text-muted-foreground italic">
-              {t('settings.readOnly')}
-            </span>
-          )}
-        </div>
-      </div>
+      {!canModifySettings && userRole && (
+        <p class="mb-4 text-sm text-muted-foreground italic">{t('settings.readOnly')}</p>
+      )}
 
       <ContentLoader
         isLoading={isLoading}

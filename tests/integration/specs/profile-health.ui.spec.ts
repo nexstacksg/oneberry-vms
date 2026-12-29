@@ -44,3 +44,37 @@ test('separates stale secondary metadata and missing samples from zero @ui', asy
   await expect(panel).toContainText('— / 10');
   await expect(panel).toContainText('No recent segments');
 });
+
+test('health tab: search, filters with counts and worst first @ui', async ({ page }) => {
+  await login(page, USERS.admin);
+  const cameras = [
+    ['Alpha', 'up', false], ['Bravo', 'up', true], ['Charlie', 'degraded', false], ['Delta', 'down', false],
+  ].map(([name, status, stalled], i) => ({
+    camera_uuid: `uuid-${i}`, name, status, url: `rtsp://192.0.2.${i + 1}/main`, tags: i === 0 ? 'yard' : '',
+    enabled: true, streaming_enabled: true, recording_stalled: stalled, profiles: { main: { status } },
+  }));
+  await page.route(/\/api\/streams(\?.*)?$/, route => route.fulfill({ json: cameras }));
+  await page.route('**/api/health?sparklines=true', route => route.fulfill({ json: {
+    status: 'degraded', streams: { total: 4, up: 2, down: 1, degraded: 1 },
+    // As the server sends it: without address or tags
+    streams_detail: cameras.map(({ url: _url, tags: _tags, ...rest }) => rest),
+  } }));
+  await page.goto('/streams.html');
+  await expect(page.locator('#streams-panel #add-stream-btn')).toBeVisible();
+  await page.locator('#health-tab').click();
+  await expect(page.locator('#add-stream-btn')).toHaveCount(0);
+  const names = page.locator('#health-panel h3');
+  await expect(names).toHaveText(['Delta', 'Bravo', 'Charlie', 'Alpha']);
+  await page.getByLabel('Sort').selectOption('name');
+  await expect(names).toHaveText(['Alpha', 'Bravo', 'Charlie', 'Delta']);
+  await page.getByRole('button', { name: 'Problems 3' }).click();
+  await expect(names).toHaveText(['Bravo', 'Charlie', 'Delta']);
+  await page.getByRole('button', { name: 'Not saving footage 1' }).click();
+  await expect(names).toHaveText(['Bravo']);
+  // Found by tag and by address; the counts follow the search
+  await page.getByTestId('health-search').fill('yard');
+  await expect(page.getByTestId('health-no-match')).toBeVisible();
+  await page.getByTestId('health-search').fill('192.0.2.4');
+  await page.getByRole('button', { name: 'All 1' }).click();
+  await expect(names).toHaveText(['Delta']);
+});

@@ -232,6 +232,26 @@ test.describe('Live View status and stream choice @ui @liveview', () => {
     });
   }
 
+  for (const count of [1, 9, 25]) {
+    test(`the info button mirrors the button bar and lights up, ${count} cameras`, async ({ page }) => {
+      const wall = new Wall(page, count);
+      await wall.open();
+      const tile = wall.tile(0);
+      await tile.hover();
+      const info = tile.getByTestId('tile-info');
+      // The bar slides in
+      await expect(tile.locator('.stream-controls')).toHaveCSS('transform', /none|matrix\(1, 0, 0, 1, 0, 0\)/);
+      const [cell, left, right] = await Promise.all(
+        [tile, info, tile.locator('.stream-controls')].map(async (part) => (await part.boundingBox())!));
+      expect(Math.abs((left.x - cell.x) - (cell.x + cell.width - right.x - right.width))).toBeLessThan(1);
+      expect(Math.abs((left.y + left.height) - (right.y + right.height))).toBeLessThan(1);
+      expect(left.x + left.width).toBeLessThanOrEqual(right.x);
+      await expect(info).toHaveCSS('background-image', 'none');
+      await info.hover();
+      await expect(info).toHaveCSS('background-image', /rgba\(255, 255, 255, 0\.14\)/);
+    });
+  }
+
   test('a frozen picture: spinner, then an amber glow', async ({ page }) => {
     const wall = new Wall(page, 1);
     await wall.open();

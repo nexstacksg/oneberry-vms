@@ -1,5 +1,12 @@
 import { useI18n } from "../../../../i18n.js";
-import { Button, Checkbox, Icon } from "../../../ui/index.js";
+import { Button, Checkbox, Icon, SegmentedControl } from "../../../ui/index.js";
+import { CameraSearch } from "./CameraSearch.jsx";
+
+const ViewIcon = ({ path }) => (
+  <svg className="mr-1.5 h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d={path} />
+  </svg>
+);
 
 export function StreamsToolbar({
   canModifyStreams,
@@ -20,11 +27,12 @@ export function StreamsToolbar({
   setStreamsViewMode,
   streamSearch,
   setStreamSearch,
+  addButton,
 }) {
   const { t } = useI18n();
   return (
     <>
-      <div className="flex flex-col gap-3 border-b border-border px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="pill-row flex flex-col gap-3 border-b border-border px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <div
             className="text-sm font-semibold text-foreground"
@@ -40,67 +48,10 @@ export function StreamsToolbar({
               : "Table view for dense comparison"}
           </div>
         </div>
-        {/* Search by name, IP address, RTSP link or tag (never by password) */}
-        <div className="relative w-full lg:max-w-md lg:flex-1" role="search">
-          <svg
-            className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            aria-hidden="true"
-          >
-            <circle cx="7" cy="7" r="4.5" strokeWidth="1.5" />
-            <path
-              d="M10.5 10.5L14 14"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
-          </svg>
-          <input
-            type="search"
-            value={streamSearch}
-            onInput={(e) => setStreamSearch(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                setStreamSearch("");
-              }
-            }}
-            placeholder="Search name, IP, RTSP link or tag"
-            aria-label="Search cameras by name, IP address, RTSP link or tag"
-            data-testid="streams-search"
-            autoComplete="off"
-            spellCheck={false}
-            className="input streams-search-input w-full"
-          />
-          {streamSearch && (
-            <button
-              type="button"
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-              aria-label="Clear search"
-              title="Clear search"
-              onClick={() => setStreamSearch("")}
-            >
-              <svg
-                className="h-3.5 w-3.5"
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                aria-hidden="true"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeWidth="1.6"
-                  d="M4.5 4.5l7 7M11.5 4.5l-7 7"
-                />
-              </svg>
-            </button>
-          )}
-        </div>
+        <CameraSearch value={streamSearch} onChange={setStreamSearch} testId="streams-search" />
         <div className="flex flex-wrap items-center gap-2">
           {canModifyStreams && (
             <Button
-              variant="ghost"
               size="sm"
               icon={<Icon name="select" />}
               pressed={selectionMode}
@@ -114,62 +65,16 @@ export function StreamsToolbar({
               {t("streams.select")}
             </Button>
           )}
-          <div className="inline-flex w-fit rounded-md border border-border bg-muted/30 p-1">
-            <button
-              type="button"
-              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-sm font-medium transition-colors ${
-                streamsViewMode === "table"
-                  ? "bg-card text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-              aria-pressed={streamsViewMode === "table"}
-              onClick={() => setStreamsViewMode("table")}
-              title="Table view"
-            >
-              <svg
-                className="h-4 w-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                aria-hidden="true"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M4 6h16M4 12h16M4 18h16"
-                />
-              </svg>
-              Table
-            </button>
-            <button
-              type="button"
-              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-sm font-medium transition-colors ${
-                streamsViewMode === "grid"
-                  ? "bg-card text-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
-              aria-pressed={streamsViewMode === "grid"}
-              onClick={() => setStreamsViewMode("grid")}
-              title="Grid view"
-            >
-              <svg
-                className="h-4 w-4"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                aria-hidden="true"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M4 4h7v7H4V4Zm9 0h7v7h-7V4ZM4 13h7v7H4v-7Zm9 0h7v7h-7v-7Z"
-                />
-              </svg>
-              Grid
-            </button>
-          </div>
+          <SegmentedControl
+            label="View"
+            value={streamsViewMode}
+            onChange={setStreamsViewMode}
+            options={[
+              { value: "table", label: <><ViewIcon path="M4 6h16M4 12h16M4 18h16" />Table</>, title: "Table view" },
+              { value: "grid", label: <><ViewIcon path="M4 4h7v7H4V4Zm9 0h7v7h-7V4ZM4 13h7v7H4v-7Zm9 0h7v7h-7v-7Z" />Grid</>, title: "Grid view" },
+            ]}
+          />
+          {addButton}
         </div>
       </div>
       {/* Bulk action toolbar — opens under the Select button, right above the list */}

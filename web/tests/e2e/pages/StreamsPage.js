@@ -7,7 +7,7 @@ class StreamsPage {
   }
 
   // Selectors
-  get pageTitle() { return '.page-header h2'; }
+  get pageTitle() { return '#streams-tab'; }
   get addStreamButton() { return '#add-stream-btn'; }
   get streamsTable() { return '#streams-table'; }
   get streamRows() { return '#streams-table tbody tr'; }

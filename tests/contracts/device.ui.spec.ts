@@ -48,7 +48,7 @@ test('Add Camera binds logins to the scan, restores safely and preserves typed U
     await page.route('**/api/streams', route => {
       if (route.request().method() !== 'POST') return route.continue();
       created.push(route.request().postDataJSON());
-      return route.fulfill({json: {success: true}});
+      return route.fulfill({json: {success: true, camera_uuid: 'camera', location_uuid: 'location'}});
     });
     await page.goto('/streams.html', {waitUntil: 'domcontentloaded'});
     await page.locator('#add-stream-btn').click();
@@ -57,24 +57,25 @@ test('Add Camera binds logins to the scan, restores safely and preserves typed U
     await dialog.locator('#add-camera-scan-btn').click();
     await expect(dialog.getByText('Ready', {exact: true})).toBeVisible();
     await dialog.locator('#add-camera-password').fill('next');
-    await dialog.getByLabel('Select all', {exact: true}).check();
     const add = dialog.locator('#add-camera-add-selected-btn');
     await add.click();
-    await dialog.locator('#add-camera-credential-password').fill('corrected');
-    await dialog.getByRole('button', {name: 'Use login'}).click();
-    await dialog.getByLabel('Main stream path for 192.168.1.21').fill('video');
-    await dialog.getByRole('button', {name: 'Test', exact: true}).click();
+    await dialog.getByRole('button', {name: 'Needs login 1'}).click();
+    await dialog.locator('#add-camera-group-password').fill('corrected');
+    await dialog.getByRole('button', {name: 'Try on 1 camera'}).click();
+    await dialog.getByRole('button', {name: 'Needs stream path 1'}).click();
+    await dialog.getByLabel('Main stream path').fill('video');
+    await dialog.getByRole('button', {name: 'Test on 1 camera'}).click();
     await add.click();
     await expect.poll(() => created.length).toBe(2);
     expect(created[0]).toMatchObject({
       url: 'rtsp://admin:first@192.168.1.20/main', secondary_url: 'rtsp://admin:first@192.168.1.20/sub',
-      onvif_port: 8080, onvif_password: 'first', record: true,
+      onvif_port: 8080, onvif_password: 'first', record: false,
     });
     expect(tested[0]).toBe('rtsp://admin:corrected@192.168.1.21:554/video');
     expect(created[1].url).toBe(tested[0]);
     await dialog.getByRole('button', {name: 'Close', exact: true}).click();
     await page.locator('#add-stream-btn').click();
-    await expect(dialog.getByText('Login required', {exact: true})).toBeVisible();
+    await expect(dialog.getByText('Login required', {exact: true}).first()).toBeVisible();
     await dialog.locator('#add-camera-manual-link').click();
     await dialog.getByRole('button', { name: 'RTSP URL', exact: true }).click();
     const url = 'rtsp://viewer:own@192.168.1.22/main';

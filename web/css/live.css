@@ -1721,11 +1721,11 @@ body.is-scene-resizing-nesw * {
 }
 
 .video-cell .stream-controls:not(.stream-controls-fullscreen) {
-    right: clamp(4px, 1.4cqw, 10px) !important;
+    right: 14px !important; /* as far in as the info button on the left */
     bottom: clamp(4px, 1.4cqw, 10px) !important;
     gap: clamp(2px, 1cqw, 8px) !important;
     padding: clamp(2px, 0.6cqw, 5px) !important;
-    max-width: calc(100% - 8px);
+    max-width: calc(100% - 28px);
     min-width: 0 !important;
     align-items: center;
 }
@@ -2448,7 +2448,7 @@ body.is-scene-resizing-nesw * {
 /* While the pointer is on the tile: the camera's name and the info button */
 .tile-name, .tile-info {
     position: absolute;
-    left: 14px; /* beside the corners that resize the tile */
+    left: 14px; /* beside the corners that resize the tile; the button bar matches */
     border: 1px solid hsl(var(--on-overlay) / 0.16);
     border-radius: 6px;
     background: hsl(var(--overlay) / 0.68);
@@ -2468,7 +2468,7 @@ body.is-scene-resizing-nesw * {
     pointer-events: none;
 }
 .tile-info {
-    bottom: calc(var(--fullscreen-timeline-dock-height, 0px) + clamp(4px, 1.4cqw, 12px));
+    bottom: clamp(4px, 1.4cqw, 10px);
     z-index: 36; /* above the button bar, which is as wide as the screen in fullscreen */
     display: grid;
     place-items: center;
@@ -2476,7 +2476,14 @@ body.is-scene-resizing-nesw * {
     height: clamp(20px, 6cqw, 30px);
 }
 .video-cell:hover :is(.tile-name, .tile-info), .video-cell:focus-within :is(.tile-name, .tile-info), .tile-info.is-open { opacity: 1; }
-.tile-info:hover, .tile-info.is-open { background: hsl(var(--overlay) / 0.9); }
+/* Lighter, like the other buttons: darker would not show on black bars */
+.tile-info:hover { background-image: linear-gradient(hsl(var(--on-overlay) / 0.14) 0 0); }
+.tile-info.is-open { background-image: linear-gradient(hsl(var(--on-overlay) / 0.25) 0 0); }
+/* Fullscreen: level with its button bar */
+.video-cell:has(.stream-controls-fullscreen) .tile-info {
+    left: 1rem;
+    bottom: calc(var(--fullscreen-timeline-dock-height, 0px) + 0.75rem);
+}
 
 .tile-details {
     position: fixed;

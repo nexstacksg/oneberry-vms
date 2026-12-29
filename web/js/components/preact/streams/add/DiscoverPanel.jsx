@@ -22,9 +22,11 @@ import {
   connectSelectedDevices,
   devicePortLabel,
   deviceStatusLabel,
-  isDeviceSelectable,
-  requiresLogin,
+  SCAN_GROUPS,
+  describeMoves,
   restoreScanDevice,
+  runLimited,
+  scanGroup,
   validateIpRange,
   validatePort,
 } from '../../../../utils/subnet-scan-utils.js';
@@ -36,10 +38,11 @@ import {
   suggestDeviceNames,
   validateNewCameraNames,
 } from '../../../../utils/add-camera-utils.js';
-import { CredentialDialog } from './CredentialDialog.jsx';
+import { ScanGroupActions } from './ScanGroupActions.jsx';
 
 const SCAN_API = '/api/discovery/subnet-scan';
 const POLL_INTERVAL_MS = 1000;
+const BULK_LIMIT = 3; // cameras checked at a time
 
 // Badge tone by status label (see deviceStatusLabel)
 const STATUS_TONE = {
@@ -63,38 +66,7 @@ function StatusBadge({ label }) {
   );
 }
 
-/** Inline main/sub stream fields for a camera whose stream path was not found */
-function RtspPathEditor({ device, edit, onChange, onTest, disabled }) {
-  const port = device.rtspPort || DEFAULT_RTSP_PORT;
-  return (
-    <div className="mt-2 space-y-2 max-w-md" data-testid="add-camera-path-editor">
-      <p className="text-xs text-muted-foreground">
-        The login works, but the stream path is not a known one. Enter the path or full URL from the camera's manual.
-      </p>
-      <div className="flex items-center gap-2">
-        <span className="text-xs text-muted-foreground font-mono whitespace-nowrap">rtsp://{device.ip}:{port}/</span>
-        <Input size="sm" aria-label={`Main stream path for ${device.ip}`} placeholder="Main stream, e.g. stream1"
-          value={edit.main || ''} disabled={disabled || edit.testing}
-          onInput={(event) => onChange({ main: event.currentTarget.value })} />
-      </div>
-      <div className="flex items-center gap-2">
-        <span className="text-xs text-muted-foreground font-mono whitespace-nowrap invisible" aria-hidden="true">rtsp://{device.ip}:{port}/</span>
-        <Input size="sm" aria-label={`Sub stream path for ${device.ip}`} placeholder="Sub stream (optional)"
-          value={edit.sub || ''} disabled={disabled || edit.testing}
-          onInput={(event) => onChange({ sub: event.currentTarget.value })} />
-      </div>
-      <div className="flex items-center gap-2">
-        <Button size="sm" loading={edit.testing} disabled={disabled || edit.testing || !String(edit.main || '').trim()}
-          onClick={onTest}>
-          {edit.testing ? 'Testing…' : 'Test'}
-        </Button>
-        {edit.error && <span className="text-xs text-destructive">{edit.error}</span>}
-      </div>
-    </div>
-  );
-}
-
-export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded, onEditCamera, onManual, isOpen }) {
+export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamerasAdded, onEditCamera, onManual, isOpen, refreshKey }) {
   const [mode, setMode] = useState('auto');
   const [networks, setNetworks] = useState(null);      // null = loading
   const [networksError, setNetworksError] = useState('');
@@ -111,18 +83,18 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
   const [serverDevices, setServerDevices] = useState([]);
   const [overrides, setOverrides] = useState({});     // ip -> fields typed here (RTSP paths)
   const [names, setNames] = useState({});             // ip -> camera name
-  const [pathEdits, setPathEdits] = useState({});     // ip -> {main, sub, testing, error}
-  const [selected, setSelected] = useState(() => new Set());
+  const [group, setGroup] = useState(null);           // null = the first one with cameras
+  const [unticked, setUnticked] = useState(() => new Set());
+  const [working, setWorking] = useState(() => new Set()); // IPs a bulk action is checking
+  const [rowErrors, setRowErrors] = useState({});     // ip -> why the last bulk action failed
+  const [notice, setNotice] = useState('');           // what the last bulk action did
   const [connections, setConnections] = useState({}); // ip -> {state, message, name}
   const [connecting, setConnecting] = useState(false);
-  const [credentialRequest, setCredentialRequest] = useState(null);
-  const credentialResolver = useRef(null);
-  const rowCredentials = useRef({});                  // ip -> {username, password} confirmed on the row
+  const rowCredentials = useRef({});                  // ip -> {username, password} that this camera accepted
   const scanLogin = useRef(null);
   const pollTimer = useRef(null);
   const pollVersion = useRef(0);
   const [starting, setStarting] = useState(false);
-  const [retrying, setRetrying] = useState(false);
 
   const scanning = scan?.running === true;
   const devices = useMemo(
@@ -185,6 +157,13 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
     return stopPolling;
   }, [isOpen, poll]);
 
+  // A camera added by address may be one of the results
+  useEffect(() => {
+    if (!refreshKey) return;
+    stopPolling();
+    poll();
+  }, [refreshKey, poll]);
+
   // Suggest a name for each new camera; names already shown (or edited) stay
   useEffect(() => {
     setNames((current) => suggestDeviceNames(serverDevices, current, existingNames));
@@ -202,12 +181,14 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
     if (mode === 'range' && !rangeCheck.valid) { setFormError(rangeCheck.error); return; }
     if (!portCheck.valid) { setFormError(portCheck.error); return; }
     setFormError('');
-    setSelected(new Set());
+    setGroup(null);
+    setUnticked(new Set());
+    setRowErrors({});
+    setNotice('');
     setServerDevices([]);
     scanLogin.current = null;
     setConnections({});
     setOverrides({});
-    setPathEdits({});
     rowCredentials.current = {};
     stopPolling();
     const version = pollVersion.current;
@@ -263,123 +244,117 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
     });
   };
 
-  // Ask for a login; resolves with {username, password, applyToOthers} or null
-  const requestCredentials = (device, error, showApplyToOthers = false) => new Promise((resolve) => {
-    credentialResolver.current = resolve;
-    setCredentialRequest({ device, error, showApplyToOthers, username: username.trim() });
+  const inGroup = (value) => devices.filter((device) => scanGroup(device, connections[device.ip], scanning) === value);
+  const counts = Object.fromEntries(SCAN_GROUPS.map(({ value }) => [value, inGroup(value).length]));
+  const activeGroup = group || SCAN_GROUPS.find(({ value }) => counts[value] > 0)?.value || 'ready';
+  const rows = inGroup(activeGroup);
+  const ticked = (list) => list.filter((device) => !unticked.has(device.ip));
+  const tickedRows = ticked(rows);
+  const readyTicked = ticked(inGroup('ready'));
+
+  const setTicked = (ips, on) => setUnticked((current) => {
+    const next = new Set(current);
+    ips.forEach((ip) => (on ? next.delete(ip) : next.add(ip)));
+    return next;
   });
 
-  const finishCredentialRequest = (value) => {
-    const resolve = credentialResolver.current;
-    credentialResolver.current = null;
-    setCredentialRequest(null);
-    if (resolve) resolve(value);
-  };
+  const setConnection = (ip, value) => setConnections((current) => ({ ...current, [ip]: value }));
 
-  // Row action: give one camera its own login
-  const retryRowCredentials = async (device) => {
-    let error = device.message;
-    for (;;) {
-      const entered = await requestCredentials(device, error);
-      if (!entered) return;
+  // Run one action on every ticked camera of the group. The task returns the
+  // group the camera is in now; an error stays on its row.
+  const runOnTicked = async (task) => {
+    const targets = tickedRows;
+    setGroup(activeGroup);
+    setNotice('');
+    setRowErrors({});
+    setWorking(new Set(targets.map((device) => device.ip)));
+    const groups = await runLimited(targets, BULK_LIMIT, async (device) => {
       try {
-        setRetrying(true);
-        const updated = await authenticate(device.ip, entered);
-        updateDevice(updated);
-        if (updated.authStatus === 'ready' || updated.authStatus === 'needs_rtsp_path') {
-          rowCredentials.current[device.ip] = { username: entered.username, password: entered.password };
-        }
-        if (updated.authStatus === 'ready') {
-          setSelected((current) => new Set(current).add(device.ip));
-          return;
-        }
-        if (updated.authStatus !== 'credentials_failed') return; // e.g. needs an RTSP path now
-        error = updated.message || 'The camera rejected this login';
-      } catch (retryError) {
-        error = retryError.message;
+        return await task(device);
+      } catch (error) {
+        setRowErrors((current) => ({ ...current, [device.ip]: error.message || 'The camera could not be checked' }));
+        return '';
       } finally {
-        setRetrying(false);
+        setWorking((current) => {
+          const next = new Set(current);
+          next.delete(device.ip);
+          return next;
+        });
       }
-    }
-  };
-
-  // Row action: test typed RTSP paths; on success the row becomes Ready
-  const testRtspPath = async (device) => {
-    const edit = pathEdits[device.ip] || {};
-    const port = device.rtspPort || DEFAULT_RTSP_PORT;
-    const mainUrl = buildRtspUrlFromPath(device.ip, port, edit.main);
-    const subUrl = buildRtspUrlFromPath(device.ip, port, edit.sub);
-    const credentials = rowCredentials.current[device.ip] || scanLogin.current?.credentials;
-    if (!credentials) return;
-    const setEdit = (fields) => setPathEdits((current) => ({ ...current, [device.ip]: { ...current[device.ip], ...fields } }));
-    setEdit({ testing: true, error: '' });
-    try {
-      const data = await fetchJSON('/api/streams/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: applyCredentialsToStreamUrl(mainUrl, credentials.username, credentials.password, true),
-          protocol: 0,
-        }),
-        timeout: 30000,
-        retries: 0,
-      });
-      if (!data?.success) {
-        setEdit({ testing: false, error: data?.message || 'The camera did not send video on this path' });
-        return;
-      }
-      setOverrides((current) => ({
-        ...current,
-        [device.ip]: {
-          authStatus: 'ready',
-          streamUrl: mainUrl,
-          typedPath: true,
-          subStreamUrl: subUrl,
-          width: data.info?.width || 0,
-          height: data.info?.height || 0,
-          message: 'Stream path entered here',
-        },
-      }));
-      setEdit({ testing: false, error: '' });
-      setSelected((current) => new Set(current).add(device.ip));
-    } catch (error) {
-      setEdit({ testing: false, error: error.message || 'Could not test the stream' });
-    }
-  };
-
-  const selectableDevices = useMemo(
-    () => devices.filter((device) => isDeviceSelectable(device, connections[device.ip])),
-    [devices, connections]
-  );
-  const allSelected = selectableDevices.length > 0 && selectableDevices.every((device) => selected.has(device.ip));
-
-  const toggleAll = () => {
-    setSelected(allSelected ? new Set() : new Set(selectableDevices.map((device) => device.ip)));
-  };
-  const toggleOne = (ip) => {
-    setSelected((current) => {
-      const next = new Set(current);
-      if (next.has(ip)) next.delete(ip); else next.add(ip);
-      return next;
     });
+    setNotice(describeMoves(groups, activeGroup));
   };
 
-  const addSelected = async () => {
-    const chosen = devices.filter((device) => selected.has(device.ip) && isDeviceSelectable(device, connections[device.ip]));
+  const checkLogin = async (device, credentials) => {
+    const updated = await authenticate(device.ip, credentials);
+    if (updated.authStatus !== 'credentials_failed') rowCredentials.current[device.ip] = credentials;
+    updateDevice(updated);
+    setConnection(device.ip, null);
+    return scanGroup(updated);
+  };
+
+  const tryLogin = (credentials) => runOnTicked((device) => checkLogin(device, credentials));
+
+  const tryAgain = () => runOnTicked((device) => {
+    // A path entered here is known to work: only adding the camera failed
+    if (overrides[device.ip]) {
+      setConnection(device.ip, null);
+      return 'ready';
+    }
+    const credentials = rowCredentials.current[device.ip] || scanLogin.current?.credentials;
+    if (credentials) return checkLogin(device, credentials);
+    updateDevice({ ...device, authStatus: 'login_required', message: 'Enter the camera login to check it again.' });
+    setConnection(device.ip, null);
+    return 'login';
+  });
+
+  const testPath = ({ main, sub }) => runOnTicked(async (device) => {
+    const port = device.rtspPort || DEFAULT_RTSP_PORT;
+    const mainUrl = buildRtspUrlFromPath(device.ip, port, main);
+    const credentials = rowCredentials.current[device.ip] || scanLogin.current?.credentials;
+    if (!credentials) throw new Error('Scan again to enter the camera login');
+    const data = await fetchJSON('/api/streams/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: applyCredentialsToStreamUrl(mainUrl, credentials.username, credentials.password, true),
+        protocol: 0,
+      }),
+      timeout: 30000,
+      retries: 0,
+    });
+    if (!data?.success) throw new Error(data?.message || 'The camera did not send video on this path');
+    setOverrides((current) => ({
+      ...current,
+      [device.ip]: {
+        authStatus: 'ready',
+        streamUrl: mainUrl,
+        typedPath: true,
+        subStreamUrl: buildRtspUrlFromPath(device.ip, port, sub),
+        width: data.info?.width || 0,
+        height: data.info?.height || 0,
+        message: 'Stream path entered here',
+      },
+    }));
+    return 'ready';
+  });
+
+  const addReady = async () => {
+    const chosen = readyTicked;
     if (chosen.length === 0) return;
     const chosenNames = {};
     chosen.forEach((device) => { chosenNames[device.ip] = String(names[device.ip] || '').trim(); });
+    setGroup('ready');
+    setNotice('');
     const nameError = validateNewCameraNames(Object.values(chosenNames), existingNames);
     if (nameError) { setFormError(nameError); return; }
     setFormError('');
     setConnecting(true);
-    const failedCount = chosen.filter(requiresLogin).length;
 
     const results = await connectSelectedDevices(chosen, {
       commonCredentials: scanLogin.current?.credentials,
       existingNames,
       deviceNames: chosenNames,
-      authenticate,
       deviceCredentials: rowCredentials.current,
       createStream: (payload) => fetchJSON('/api/streams', {
         method: 'POST',
@@ -388,19 +363,12 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
         timeout: 45000,
         retries: 0,
       }),
-      requestCredentials: (device, error) => requestCredentials(device, error, failedCount > 1),
-      onUpdate: (ip, result) => {
-        setConnections((current) => ({
-          ...current,
-          [ip]: result.state === 'needs_rtsp_path' ? null : result,
-        }));
-        if (result.device && !overrides[ip]) updateDevice(result.device);
-      },
+      onUpdate: setConnection,
     });
 
     setConnecting(false);
-    setSelected(new Set());
     const added = Object.values(results).filter((result) => result.state === 'connected').map((result) => result.name);
+    setNotice(describeMoves(Object.values(results).map(({ state }) => (state === 'failed' ? 'check' : 'added')), 'ready'));
     if (added.length > 0) {
       await onCamerasAdded?.(added, folderId);
     }
@@ -412,12 +380,11 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
     const checking = scan.candidates ? scan.processed / scan.candidates : (scan.phase === 'done' ? 1 : 0);
     return Math.round((scan.phase === 'probing' ? probing * 0.6 : 0.6 + checking * 0.4) * 100);
   })();
-  const selectedCount = selectableDevices.filter((device) => selected.has(device.ip)).length;
-  const addedCount = devices.filter((device) => device.alreadyAdded || connections[device.ip]?.state === 'connected').length;
-  const attentionCount = devices.filter((device) => !device.alreadyAdded && !connections[device.ip] && device.authStatus !== 'ready').length;
+  const attentionCount = counts.login + counts.path + counts.check;
+  const pendingCount = devices.length - Object.values(counts).reduce((sum, count) => sum + count, 0);
   const rangeError = startIp && endIp && !rangeCheck.valid ? rangeCheck.error : '';
   const probingDone = scan?.phase !== 'probing';
-  const busy = starting || scanning || connecting || retrying || Object.values(pathEdits).some((edit) => edit.testing);
+  const busy = starting || scanning || connecting || working.size > 0;
 
   const autoHint = networks === null
     ? 'Looking up this server\'s networks…'
@@ -435,7 +402,7 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
               { value: 'auto', label: 'Auto' },
               { value: 'range', label: 'IP range' },
             ]} />
-          <Button variant="ghost" size="sm" id="add-camera-manual-link" onClick={onManual} disabled={busy}>
+          <Button variant="ghost" size="sm" id="add-camera-manual-link" onClick={() => onManual()} disabled={busy}>
             Enter address manually
           </Button>
         </div>
@@ -466,7 +433,7 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
           )}
 
           <Field label="Camera login" htmlFor="add-camera-username"
-            hint="Tried on every camera found. Cameras that reject it can be given their own login.">
+            hint="Tried on every camera found. Cameras that reject it can get another login after the scan.">
             <div className="grid grid-cols-2 gap-2">
               <Input id="add-camera-username" placeholder="Username" autoComplete="off" value={username} disabled={busy}
                 aria-label="Username" onInput={(event) => setUsername(event.currentTarget.value)} />
@@ -538,7 +505,7 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
         {scan?.completed && devices.length === 0 && !scan.cancelled && !scan.error && (
           <EmptyState title="No cameras found.">
             Check that the cameras are powered on and reachable from this server, try an IP range, or{' '}
-            <button type="button" className="underline hover:text-foreground" onClick={onManual}>enter an address</button>.
+            <button type="button" className="underline hover:text-foreground" onClick={() => onManual()}>enter an address</button>.
           </EmptyState>
         )}
 
@@ -549,17 +516,34 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
                 {devices.length} camera{devices.length === 1 ? '' : 's'} found
                 {scan?.startIp ? <span className="font-normal text-muted-foreground"> in {scan.startIp} – {scan.endIp}</span> : null}
               </h4>
-              {addedCount > 0 && <Badge tone="muted">{addedCount} added</Badge>}
-              {attentionCount > 0 && <Badge tone="warning">{attentionCount} need attention</Badge>}
+              {pendingCount > 0 && <Badge tone="muted">{pendingCount} still being checked</Badge>}
             </div>
 
+            <div className="mb-3 max-w-full overflow-x-auto">
+              <SegmentedControl label="Camera groups" value={activeGroup} disabled={working.size > 0}
+                onChange={(value) => { setGroup(value); setNotice(''); }}
+                options={SCAN_GROUPS.map(({ value, label }) => ({ value, label: `${label} ${counts[value]}` }))} />
+            </div>
+
+            {rows.length > 0 && (
+              <ScanGroupActions key={activeGroup} group={activeGroup} count={tickedRows.length} disabled={busy}
+                working={working.size > 0} username={username} onLogin={tryLogin} onPath={testPath} onRetry={tryAgain} />
+            )}
+            {notice && <p className="mb-3 text-sm" data-testid="add-camera-notice">{notice}</p>}
+
+            {rows.length === 0 ? (
+              <p className="py-8 text-center text-sm text-muted-foreground" data-testid="add-camera-group-empty">No cameras here.</p>
+            ) : (
             <div className="overflow-x-auto rounded-lg border border-border">
               <table className="ui-table min-w-full" data-testid="add-camera-results">
                 <thead>
                   <tr>
                     <th className="w-10">
-                      <Checkbox aria-label="Select all" checked={allSelected}
-                        disabled={selectableDevices.length === 0 || busy} onChange={toggleAll} />
+                      {activeGroup !== 'added' && (
+                        <Checkbox aria-label="Select all" checked={tickedRows.length === rows.length}
+                          indeterminate={tickedRows.length > 0 && tickedRows.length < rows.length} disabled={busy}
+                          onChange={() => setTicked(rows.map((device) => device.ip), tickedRows.length < rows.length)} />
+                      )}
                     </th>
                     <th>Name</th>
                     <th>Camera</th>
@@ -568,22 +552,20 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
                   </tr>
                 </thead>
                 <tbody>
-                  {devices.map((device) => {
+                  {rows.map((device) => {
                     const connection = connections[device.ip];
-                    const selectable = isDeviceSelectable(device, connection);
-                    const isSelected = selectable && selected.has(device.ip);
-                    const label = deviceStatusLabel(device, connection);
+                    const label = working.has(device.ip) ? 'Checking…' : deviceStatusLabel(device, connection);
                     const addedName = connection?.state === 'connected' ? connection.name : (device.alreadyAdded ? device.alreadyAddedAs : '');
-                    const detail = connection?.state === 'failed' ? connection.message : (addedName ? '' : device.message);
+                    const detail = addedName ? '' : rowErrors[device.ip] || (connection?.state === 'failed' ? connection.message : device.message);
                     const brandKnown = device.brand && device.brand !== 'Unknown';
                     const modelKnown = device.model && device.model !== 'Unknown';
-                    const canFixLogin = requiresLogin(device) && !device.alreadyAdded && !connection && !scanning;
-                    const needsPath = device.authStatus === 'needs_rtsp_path' && !device.alreadyAdded && !connection && !scanning;
                     return (
                       <tr key={device.ip} data-ip={device.ip} className={addedName ? 'text-muted-foreground' : ''}>
                         <td className="align-top">
-                          <Checkbox aria-label={`Select ${device.ip}`} checked={isSelected}
-                            disabled={!selectable || busy} onChange={() => toggleOne(device.ip)} />
+                          {activeGroup !== 'added' && (
+                            <Checkbox aria-label={`Select ${device.ip}`} checked={!unticked.has(device.ip)}
+                              disabled={busy} onChange={() => setTicked([device.ip], unticked.has(device.ip))} />
+                          )}
                         </td>
                         <td className="align-top min-w-[12rem]">
                           {addedName ? (
@@ -617,16 +599,11 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
                         <td className="align-top">
                           <StatusBadge label={label} />
                           {detail && <p className="mt-1 text-xs text-muted-foreground max-w-sm leading-snug">{detail}</p>}
-                          {canFixLogin && (
-                            <Button size="xs" class="mt-2" icon={<Icon name="key" size={14} />} disabled={busy}
-                              onClick={() => retryRowCredentials(device)}>
-                              Enter login
-                            </Button>
-                          )}
-                          {needsPath && (
-                            <RtspPathEditor device={device} edit={pathEdits[device.ip] || {}} disabled={busy}
-                              onChange={(fields) => setPathEdits((current) => ({ ...current, [device.ip]: { ...current[device.ip], ...fields } }))}
-                              onTest={() => testRtspPath(device)} />
+                          {activeGroup === 'check' && (
+                            <button type="button" className="mt-1 text-xs text-primary hover:underline" disabled={busy}
+                              onClick={() => onManual(device.ip)}>
+                              Enter address manually
+                            </button>
                           )}
                         </td>
                       </tr>
@@ -635,13 +612,14 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
                 </tbody>
               </table>
             </div>
+            )}
           </section>
         )}
       </DialogBody>
 
       <DialogFooter align="between">
         <div className="flex items-center gap-3 text-sm text-muted-foreground">
-          {devices.length > 0 && <span>{connecting ? 'Adding cameras…' : `${selectedCount} of ${selectableDevices.length} selected`}</span>}
+          {devices.length > 0 && <span>{connecting ? 'Adding cameras…' : attentionCount ? `${attentionCount} more need${attentionCount === 1 ? 's' : ''} attention` : ''}</span>}
           {devices.length > 0 && folders.length > 0 && (
             <label className="flex items-center gap-2">
               <span>Folder</span>
@@ -654,16 +632,10 @@ export function DiscoverPanel({ existingNames, folders, initialFolderId, onCamer
           )}
         </div>
         <Button variant="primary" id="add-camera-add-selected-btn" loading={connecting} icon={<Icon name="plus" />}
-          disabled={selectedCount === 0 || busy} onClick={addSelected}>
-          {connecting ? 'Adding…' : selectedCount ? `Add ${selectedCount} camera${selectedCount === 1 ? '' : 's'}` : 'Add cameras'}
+          disabled={readyTicked.length === 0 || busy} onClick={addReady}>
+          {connecting ? 'Adding…' : readyTicked.length ? `Add ${readyTicked.length} ready camera${readyTicked.length === 1 ? '' : 's'}` : 'Add cameras'}
         </Button>
       </DialogFooter>
-
-      <CredentialDialog
-        request={credentialRequest}
-        onSubmit={(value) => finishCredentialRequest(value)}
-        onCancel={() => finishCredentialRequest(null)}
-      />
     </>
   );
 }

@@ -79,10 +79,7 @@ describe('Navigation', () => {
     const currentUrl = await navMenu.getCurrentUrl();
     expect(currentUrl).toContain('streams.html');
     
-    // Verify the page title is correct
-    const pageTitle = await driver.findElement(By.css('.page-header h2'));
-    const titleText = await pageTitle.getText();
-    expect(titleText).toBe('Streams');
+    await driver.findElement(By.css('#streams-page #streams-tab'));
   });
   
   test('should navigate to recordings page from index page', async () => {

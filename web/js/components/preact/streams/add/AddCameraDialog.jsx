@@ -3,13 +3,13 @@
  *
  *   Discover (default)  Auto (a network this server is on: ONVIF multicast +
  *                       ONVIF/RTSP sweep) or an IP range. One shared login is
- *                       tried on every camera; any that reject it get their
- *                       own login on the row. Nothing runs until Scan.
+ *                       tried on every camera; the results are grouped
+ *                       by what each camera needs next. Nothing runs until Scan.
  *   Enter address       Name, address and login: ONVIF first (main + sub
  *                       stream), else known RTSP paths; or full RTSP URLs.
  *
- * Cameras are created through POST /api/streams with default settings (record
- * 24/7 from the main stream, no detection); everything else is set later in
+ * Cameras are created through POST /api/streams with default settings (no
+ * recording, no detection); everything else is set later in
  * Edit.
  */
 
@@ -36,9 +36,23 @@ export function AddCameraDialog({
 }) {
   const [view, setView] = useState(initialView === 'manual' ? 'manual' : 'discover');
 
+  // Address to fill in the manual view, from a camera the scan could not check
+  const [manualHost, setManualHost] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
+
   useEffect(() => {
     if (isOpen) setView(initialView === 'manual' ? 'manual' : 'discover');
   }, [isOpen, initialView]);
+  useEffect(() => { if (!isOpen) setManualHost(''); }, [isOpen]);
+
+  const openManual = (host = '') => {
+    if (host) setManualHost(host);
+    setView('manual');
+  };
+  const addedManually = async (...args) => {
+    await onCamerasAdded?.(...args);
+    setRefreshKey((key) => key + 1);
+  };
 
   if (!isOpen) return null;
 
@@ -51,11 +65,11 @@ export function AddCameraDialog({
       {/* Both stay mounted so switching views keeps scan results and typed values */}
       <div className={view === 'discover' ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>
         <DiscoverPanel isOpen={isOpen} existingNames={existingNames} folders={folders} initialFolderId={initialFolderId}
-          onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onManual={() => setView('manual')} />
+          onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onManual={openManual} refreshKey={refreshKey} />
       </div>
       <div className={view === 'manual' ? 'flex flex-col flex-1 min-h-0' : 'hidden'}>
-        <ManualPanel existingNames={existingNames} folders={folders} initialHost={initialHost} initialFolderId={initialFolderId}
-          onCamerasAdded={onCamerasAdded} onEditCamera={onEditCamera} onBack={() => setView('discover')} />
+        <ManualPanel key={manualHost} existingNames={existingNames} folders={folders} initialHost={manualHost || initialHost} initialFolderId={initialFolderId}
+          onCamerasAdded={addedManually} onEditCamera={onEditCamera} onBack={() => setView('discover')} />
       </div>
     </Dialog>
   );

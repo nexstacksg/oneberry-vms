@@ -37,22 +37,17 @@ export function SystemControls({ onRestartConfirm, isRestarting, canControlSyste
 
   return (
     <>
-      <div className="ui-card page-header flex justify-between items-center mb-4 p-4">
-        <h2 className="text-xl font-bold">{t('system.system')}</h2>
-        <div className="controls space-x-2">
-          {canControlSystem && (
-            <button
-              id="restart-btn"
-              className="btn btn-warning"
-              style={{ '--tw-ring-color': 'hsl(var(--warning))' }}
-              onClick={handleRestartClick}
-              disabled={isRestarting}
-            >
-              {t('system.restartLightNvr')}
-            </button>
-          )}
-        </div>
-      </div>
+      {canControlSystem && (
+        <button
+          id="restart-btn"
+          className="btn btn-warning"
+          style={{ '--tw-ring-color': 'hsl(var(--warning))' }}
+          onClick={handleRestartClick}
+          disabled={isRestarting}
+        >
+          {t('system.restartLightNvr')}
+        </button>
+      )}
 
       <RestartModal
         isOpen={showRestartModal}
