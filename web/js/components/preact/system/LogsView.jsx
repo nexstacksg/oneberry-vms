@@ -78,10 +78,10 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
   const { t } = useI18n();
 
   return (
-    <div className="ui-card p-4 mb-4">
-      <div className="flex justify-between items-center mb-4 pb-2 border-b border-border">
+    <div className="ui-block p-4 mb-4">
+      <div className="flex flex-wrap justify-between items-center gap-3 mb-4 pb-2 border-b border-border">
         <h3 className="text-lg font-semibold">{t('system.systemLogs')}</h3>
-        <div className="flex space-x-2">
+        <div className="flex flex-wrap gap-2">
           <select
             id="log-level"
             className="select"
@@ -148,7 +148,7 @@ export function LogsView({ logs, logLevel, logCount, pollingInterval, setLogLeve
             <div key={index} className="log-entry mb-1 last:mb-0">
               <span className="text-muted-foreground">{log.timestamp}</span>
               <span className="mx-2">{formatLogLevel(log.level, t)}</span>
-              <span className={`log-message ${log.level === 'error' ? 'text-danger' : ''}`}>
+              <span className={`log-message [overflow-wrap:anywhere] ${log.level === 'error' ? 'text-danger' : ''}`}>
                 {log.message}
               </span>
             </div>

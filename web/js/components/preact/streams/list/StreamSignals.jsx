@@ -21,7 +21,8 @@ export function CameraReason({ stream }) {
   return <p class="mt-1 max-w-[16rem] whitespace-normal text-xs text-muted-foreground" data-testid="camera-reason">{t(camera.reason)}</p>;
 }
 
-export function LastRecording({ stream }) {
+/** showFailure: also say that nothing is being saved, where no badge beside it does */
+export function LastRecording({ stream, showFailure = true }) {
   const { t } = useI18n();
   const { row, ageMs, recording } = useCameraHealth(stream);
   const at = row?.last_write_at || stream.last_write_at || 0;
@@ -31,7 +32,7 @@ export function LastRecording({ stream }) {
   const seconds = row && recording.state !== 'unknown' ? row.server_time - at + ageMs / 1000 : NaN;
   return (
     <span data-testid="last-recording" data-state={recording.state} title={at ? formatLocalDateTime(at) : undefined} class={isFailing ? 'text-danger font-medium' : undefined}>
-      {isFailing && <span class="block text-xs">{t(`health.recording.${recording.state}`)}</span>}
+      {isFailing && showFailure && <span class="block text-xs">{t(`health.recording.${recording.state}`)}</span>}
       {!at ? '—' : seconds < 86400 ? age(t, Math.max(0, seconds)) : formatLocalDateTime(at)}
     </span>
   );

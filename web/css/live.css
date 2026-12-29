@@ -132,9 +132,8 @@
     /* No edge of its own: the pictures get the space, their gap keeps them off the edge */
     padding: var(--cell-pad-y, 0px) var(--cell-pad-x, 0px);
     border-radius: 0 0 0.75rem 0.75rem;
-    background:
-        linear-gradient(180deg, hsl(var(--muted) / 0.46), hsl(var(--background) / 0.92)),
-        hsl(var(--background));
+    /* The selected layout tab has this shade too */
+    background: hsl(var(--background));
     min-height: calc(100dvh - 2.15rem - 11px - var(--live-timeline-height, 0px));
 }
 
@@ -168,7 +167,8 @@
     border-bottom: 0;
     border-radius: 0.5rem 0.5rem 0 0;
     background: hsl(var(--card) / 0.94);
-    padding: 1px 4px;
+    /* The tabs stand on the bottom edge; room at the left for the curve of the first */
+    padding: 2px 4px 0 8px;
 }
 
 .live-workspace-title {
@@ -1082,7 +1082,7 @@
         align-items: center;
         flex-direction: row;
         min-height: 0;
-        padding: 0 0.4rem;
+        padding: 0 0.4rem 0 8px;
     }
 
     .live-workspace-header-actions {
@@ -1237,7 +1237,9 @@
         gap: 0.5rem;
     }
 
+    /* No gap below: the selected tab opens into the video area */
     .live-workspace-header {
+        margin-bottom: -0.5rem;
         border-radius: 0.5rem 0.5rem 0 0;
     }
 
@@ -1593,9 +1595,7 @@
 
 
 .live-scene-viewport {
-    background:
-        linear-gradient(180deg, hsl(var(--muted) / 0.46), hsl(var(--background) / 0.92)),
-        hsl(var(--background));
+    background: hsl(var(--background));
 }
 
 .live-scene-viewport > .video-container.is-workspace-grid {
@@ -1829,7 +1829,8 @@ body.is-scene-resizing-nesw * {
     pointer-events: none;
 }
 
-/* Layout tabs (Nx Witness style): one tab per open layout, "*" = unsaved draft */
+/* Layout tabs (Nx Witness style): one tab per open layout, "*" = unsaved draft.
+   A folder like .folder-tabs, but as low as possible to leave the video its room */
 .live-layout-tabs {
     display: flex;
     flex: 1 1 auto;
@@ -1839,8 +1840,12 @@ body.is-scene-resizing-nesw * {
     min-width: 0;
     overflow-x: auto;
     overflow-y: hidden;
-    scrollbar-width: thin;
+    scrollbar-width: none;
     padding-top: 4px;
+}
+
+.live-layout-tabs::-webkit-scrollbar {
+    display: none;
 }
 
 .live-layout-tab {
@@ -1853,39 +1858,88 @@ body.is-scene-resizing-nesw * {
     max-width: 14rem;
     height: 1.9rem;
     padding: 0 0.3rem 0 0.7rem;
-    border: 1px solid transparent;
-    border-bottom: 0;
-    border-radius: 0.45rem 0.45rem 0 0;
-    background: hsl(var(--muted) / 0.45);
+    isolation: isolate;
     color: hsl(var(--muted-foreground));
     font-size: var(--text-caption);
     font-weight: 600;
     cursor: pointer;
     user-select: none;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition: color var(--duration-fast) var(--ease-out);
 }
 
-.live-layout-tab:hover {
-    background: hsl(var(--muted) / 0.8);
-    color: hsl(var(--foreground));
-}
-
-.live-layout-tab.is-active {
-    border-color: hsl(var(--border-color) / 0.8);
-    background: hsl(var(--background));
-    color: hsl(var(--foreground));
-    font-weight: 700;
-}
-
-.live-layout-tab.is-active::after {
+/* Shade that sets the tabs apart; the selected one has the outline instead */
+.live-layout-tab::before {
     content: '';
     position: absolute;
-    left: 0.5rem;
-    right: 0.5rem;
-    top: -1px;
-    height: 2px;
-    border-radius: 2px;
-    background: hsl(var(--primary));
+    inset: 3px 1px;
+    z-index: -1;
+    border-radius: 0.45rem;
+    background: hsl(var(--secondary) / 0.55);
+    transition: opacity var(--duration-fast) var(--ease-out);
+}
+
+.live-layout-tab:hover,
+.live-layout-tab.is-active {
+    color: hsl(var(--foreground));
+}
+
+.live-layout-tab.is-active::before {
+    opacity: 0;
+}
+
+/* The outline of the selected tab, which has the shade of the video area */
+.live-layout-outline {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
+}
+
+.live-layout-outline-fill {
+    fill: hsl(var(--background));
+}
+
+.live-layout-outline-line {
+    fill: none;
+    stroke: hsl(var(--border-color));
+}
+
+.live-layout-glide {
+    position: absolute;
+    bottom: 3px;
+    left: 0;
+    height: calc(1.9rem - 6px);
+    border-radius: 0.45rem;
+    background: hsl(var(--secondary));
+    opacity: 0;
+    pointer-events: none;
+    transition: transform var(--duration-base) var(--ease-out), width var(--duration-base) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
+}
+
+/* The light shades are too close together: a grey bar makes the selected tab,
+   as bright as the video area, stand out */
+:root[data-theme="light"] .live-workspace-header {
+    background: hsl(220 13% 88%);
+}
+
+:root[data-theme="light"] .live-layout-outline-line {
+    stroke: hsl(220 10% 62%);
+}
+
+:root[data-theme="light"] .live-layout-tab::before {
+    background: hsl(0 0% 100% / 0.35);
+}
+
+:root[data-theme="light"] .live-layout-glide {
+    background: hsl(0 0% 100% / 0.6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .live-layout-glide {
+        transition: none;
+    }
 }
 
 .live-layout-tab-name {

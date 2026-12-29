@@ -9,6 +9,10 @@
     --timeline-panel-muted: hsl(var(--muted-foreground));
 }
 
+.timeline-review-page > .folder-tabs {
+    margin-bottom: 0.75rem;
+}
+
 .timeline-review-header {
     border-radius: 0.75rem;
 }

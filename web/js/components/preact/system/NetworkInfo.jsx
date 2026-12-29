@@ -15,7 +15,7 @@ export function NetworkInfo({ systemInfo }) {
   const { t } = useI18n();
 
   return (
-    <div className="ui-card p-4">
+    <div className="ui-block p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.networkInterfaces')}</h3>
       <div className="space-y-2">
         {systemInfo.network?.interfaces?.length ? (

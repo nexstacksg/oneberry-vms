@@ -9,7 +9,7 @@ import { showStatusMessage } from './ToastContainer.jsx';
 import { showVideoModal, DeleteConfirmationModal, ModalContext } from './UI.jsx';
 import { BatchDownloadModal } from './BatchDownloadModal.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
-import { Tabs } from '../ui/index.js';
+import { FolderTabs } from '../ui/index.js';
 import { clearThumbnailQueue } from '../../request-queue.js';
 import { useI18n } from '../../i18n.js';
 
@@ -896,9 +896,8 @@ export function RecordingsView() {
   return (
     <section id="recordings-page" class="page">
       {/* Timeline is a separate page, shown here as one more tab */}
-      <Tabs
-        variant="page"
-        class="mb-4"
+      <FolderTabs
+        slideKey="recordings"
         label={t('recordings.views')}
         value={viewMode}
         onChange={handleViewModeChange}
@@ -914,7 +913,7 @@ export function RecordingsView() {
         ]}
       />
 
-      <div class="recordings-layout flex flex-col md:flex-row gap-4 w-full">
+      <div class="recordings-layout mt-3 flex flex-col md:flex-row gap-3 w-full">
         {!collapsed && (
           <FiltersSidebar
             toggleCollapsed={toggleCollapsed}

@@ -459,46 +459,120 @@
   box-shadow: inset 0 -2px 0 hsl(var(--primary));
 }
 
-/* ── Tabs (page) ─────────────────────────────────────────────────────── */
-.page-tabs {
+/* ── Tabs (folder) ───────────────────────────────────────────────────
+   One line, as wide as the content below, that rises around the selected tab.
+   It sits higher than the page padding (--page-pad, layout.css) allows. */
+.folder-tabs {
+  position: relative;
   display: flex;
-  gap: 0.25rem;
-  overflow-x: auto;
-  padding: 0.3rem;
-  border-radius: 0.6rem;
-  background: hsl(var(--card));
-  box-shadow: 0 1px 2px hsl(var(--shadow-color) / 0.06);
-  scrollbar-width: thin;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  height: 2.375rem;
+  margin-top: calc(0.75rem - var(--page-pad));
 }
 
-.page-tab {
+.folder-tabs-line {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.folder-tabs-line path {
+  fill: none;
+  stroke: hsl(var(--border-color));
+}
+
+.folder-tabs-glide {
+  position: absolute;
+  top: 0.25rem;
+  bottom: 0.25rem;
+  left: 0;
+  border-radius: var(--radius);
+  background: hsl(var(--secondary));
+  opacity: 0;
+  transition: transform var(--duration-base) var(--ease-out), width var(--duration-base) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
+}
+
+.folder-tabs-list {
+  display: flex;
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.folder-tabs-list::-webkit-scrollbar {
+  display: none;
+}
+
+.folder-tabs-end {
+  position: relative;
   flex: 0 0 auto;
-  padding: 0.5rem 0.95rem;
+}
+
+.folder-tab {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  height: 100%;
+  padding: 0 1.125rem;
   border: 0;
-  border-radius: 0.45rem;
   background: transparent;
   color: hsl(var(--muted-foreground));
   font-size: var(--text-body);
-  font-weight: 600;
+  font-weight: 500;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: color var(--duration-fast) var(--ease-out);
 }
 
-.page-tab:hover {
-  background: hsl(var(--muted) / 0.7);
+.folder-tab:hover,
+.folder-tab[aria-selected="true"] {
   color: hsl(var(--foreground));
 }
 
-.page-tab[aria-selected="true"] {
-  background: hsl(var(--primary));
-  color: hsl(var(--primary-foreground));
+.folder-tab:focus-visible {
+  outline: 2px solid hsl(var(--primary));
+  outline-offset: -5px;
+  border-radius: var(--radius-lg);
 }
 
-.page-tab:focus-visible {
-  outline: 2px solid hsl(var(--primary));
-  outline-offset: 2px;
+/* Clear of the top bar that replaces the sidebar */
+@media (max-width: 1023px) {
+  .folder-tabs {
+    margin-top: calc(1.25rem - var(--page-pad));
+  }
+}
+
+@media (max-width: 640px) {
+  .folder-tab {
+    padding: 0 0.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .folder-tabs-glide {
+    transition: none;
+  }
+}
+
+/* A row of page-wide information or controls, closed by a line */
+.page-strip {
+  padding-block: 0.75rem;
+  border-bottom: 1px solid hsl(var(--border-color));
+}
+
+/* A section on the page background: set apart by its shade, not an outline */
+.ui-block {
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  border-radius: var(--radius-lg);
 }
 
 /* ── Tables ──────────────────────────────────────────────────────────── */

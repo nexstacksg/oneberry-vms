@@ -12,7 +12,7 @@ import { useState, useEffect } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
 import { useQuery, useMutation, useQueryClient, fetchJSON } from '../../query-client.js';
-import { Banner, Tabs, ThemeToggle } from '../ui/index.js';
+import { Banner, FolderTabs, ThemeToggle } from '../ui/index.js';
 import { NasStorageSettings } from './NasStorageSettings.jsx';
 import { CloudStorageSettings } from './CloudStorageSettings.jsx';
 import { validateSession } from '../../utils/auth-utils.js';
@@ -560,7 +560,7 @@ export function SettingsView() {
       <section id="settings-page" class="page">
         <div class="settings-container space-y-6">
           {showThemeCustomization && (
-            <div class="ui-card settings-group p-4">
+            <div class="ui-block settings-group p-4">
               <button
                 onClick={toggleAppearance}
                 class="w-full flex items-center justify-between pb-2 border-b border-border mb-4 group"
@@ -584,7 +584,7 @@ export function SettingsView() {
             </div>
           )}
 
-          <div class="ui-card settings-group p-4">
+          <div class="ui-block settings-group p-4">
             <p class="text-muted-foreground">
               {t('settings.adminOnly')}
             </p>
@@ -596,8 +596,16 @@ export function SettingsView() {
 
   return (
     <section id="settings-page" class="page">
+      {/* One tab per area; all tabs are one form, saved together */}
+      <FolderTabs
+        label={t('settings.title')}
+        testId="settings-tabs"
+        value={activeSettingsTab}
+        onChange={selectSettingsTab}
+        items={SETTINGS_TABS.map((tab) => ({ value: tab.id, label: t(tab.label), id: `settings-tab-${tab.id}` }))}
+      />
       {!canModifySettings && userRole && (
-        <p class="mb-4 text-sm text-muted-foreground italic">{t('settings.readOnly')}</p>
+        <p class="mt-3 text-sm text-muted-foreground italic">{t('settings.readOnly')}</p>
       )}
 
       <ContentLoader
@@ -606,7 +614,7 @@ export function SettingsView() {
         loadingMessage={t('settings.loading')}
         emptyMessage={t('settings.empty')}
       >
-        <div class="settings-container space-y-6">
+        <div class="settings-container space-y-3 pt-3">
           {restartNotice && (
             <div class="rounded-lg border border-warning bg-warning-muted text-warning-muted-foreground shadow p-4">
               <div class="flex items-start gap-3">
@@ -624,18 +632,8 @@ export function SettingsView() {
             </div>
           )}
 
-          {/* One tab per area; all tabs are one form, saved together */}
-          <Tabs
-            variant="page"
-            label={t('settings.title')}
-            testId="settings-tabs"
-            value={activeSettingsTab}
-            onChange={selectSettingsTab}
-            items={SETTINGS_TABS.map((tab) => ({ value: tab.id, label: t(tab.label), id: `settings-tab-${tab.id}` }))}
-          />
-
           {showThemeCustomization && (
-            <div class="ui-card settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
+            <div class="ui-block settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
               <button
                 onClick={toggleAppearance}
                 class="w-full flex items-center justify-between pb-2 border-b border-border mb-4 group"
@@ -659,7 +657,7 @@ export function SettingsView() {
             </div>
           )}
 
-          <div class="ui-card settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="general" style={settingsTabStyle('general')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.general')}</h3>
             <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
               <label for="setting-log-level" class="font-medium">{t('settings.logLevel')}</label>
@@ -739,7 +737,7 @@ export function SettingsView() {
             </>
           )}
           </div>
-          <div class="ui-card settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.localRecording')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-start mb-4">
             <label for="setting-storage-path" class="font-medium">{t('settings.recordingLocation')}</label>
@@ -845,7 +843,7 @@ export function SettingsView() {
             </>
           )}
           </div>
-          <div class="ui-card settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="storage" style={settingsTabStyle('storage')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.cacheAndDatabase')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-storage-path-hls" class="font-medium">{t('settings.hlsStoragePath')}</label>
@@ -941,13 +939,13 @@ export function SettingsView() {
           </div>
 
           {userRole === 'admin' && (
-            <div data-settings-tab="storage" style={settingsTabStyle('storage')} class="space-y-6">
+            <div data-settings-tab="storage" style={settingsTabStyle('storage')} class="space-y-3">
               <NasStorageSettings canModify={canModifySettings} />
               <CloudStorageSettings canModify={canModifySettings} />
             </div>
           )}
           
-          <div class="ui-card settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.webInterface')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-live-layout-max-items" class="font-medium">Cameras per layout</label>
@@ -1171,7 +1169,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="ui-card settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.sessionAndDeviceManagement')}</h3>
           <div class="mb-6">
             <h4 class="font-medium mb-2">{t('settings.activeSessions')}</h4>
@@ -1237,7 +1235,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="ui-card settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="web" style={settingsTabStyle('web')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.loginSecurity')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-force-mfa" class="font-medium">{t('settings.forceMfaOnLogin')}</label>
@@ -1305,7 +1303,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="ui-card settings-group p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.memoryOptimization')}</h3>
           <div class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
             <label for="setting-buffer-size" class="font-medium">{t('settings.bufferSizeKb')}</label>
@@ -1350,7 +1348,7 @@ export function SettingsView() {
           </div>
           </div>
 
-          <div class="ui-card settings-group p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="recording" style={settingsTabStyle('recording')}>
           <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.detectionBasedRecording')}</h3>
           <div class="setting mb-4">
             <p class="setting-description mb-2 text-foreground">
@@ -1493,7 +1491,7 @@ export function SettingsView() {
           </div>
 
           {/* go2rtc Settings */}
-          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.go2rtcIntegration')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.go2rtcIntegrationDescription')}
@@ -1696,7 +1694,7 @@ export function SettingsView() {
           </div>
 
           {/* MQTT Settings */}
-          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="mqtt" style={settingsTabStyle('mqtt')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="mqtt" style={settingsTabStyle('mqtt')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.mqttEventStreaming')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.mqttEventStreamingDescription')}
@@ -1937,7 +1935,7 @@ export function SettingsView() {
           </div>
 
           {/* TURN Server Settings */}
-          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.webrtcTurnServer')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.webrtcTurnServerDescription')}
@@ -2008,7 +2006,7 @@ export function SettingsView() {
           </div>
 
           {/* ONVIF Discovery Settings */}
-          <div class="ui-card settings-group p-6 mb-6" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
+          <div class="ui-block settings-group p-4" data-settings-tab="streaming" style={settingsTabStyle('streaming')}>
             <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('settings.onvifDiscovery')}</h3>
             <p class="text-sm text-muted-foreground mb-4">
               {t('settings.onvifDiscoveryDescription')}

@@ -6,7 +6,7 @@
 import { useState, useEffect, useRef, useCallback } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.jsx';
 import { ContentLoader } from './LoadingIndicator.jsx';
-import { Tabs } from '../ui/index.js';
+import { FolderTabs } from '../ui/index.js';
 import { useQuery, useMutation, fetchJSON } from '../../query-client.js';
 import { useSessionRole } from '../../hooks/use-session-role.js';
 import { useI18n } from '../../i18n.js';
@@ -234,24 +234,21 @@ export function SystemView() {
   return (
     <section id="system-page" className="page">
       {/* Outside the loader: a restart must stay possible when the information fails to load */}
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <Tabs
-          variant="page"
-          class="min-w-0 flex-1"
-          label={t('system.sections')}
-          value={activeTab}
-          onChange={setActiveTab}
-          items={[
-            { value: 'system', label: t('system.system'), id: 'system-tab', controls: 'system-panel', testId: 'system-tab' },
-            { value: 'versions', label: t('system.versions'), id: 'versions-tab', controls: 'versions-panel', testId: 'versions-tab' },
-          ]}
-        />
+      <FolderTabs
+        label={t('system.sections')}
+        value={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { value: 'system', label: t('system.system'), id: 'system-tab', controls: 'system-panel', testId: 'system-tab' },
+          { value: 'versions', label: t('system.versions'), id: 'versions-tab', controls: 'versions-panel', testId: 'versions-tab' },
+        ]}
+      >
         <SystemControls
           onRestartConfirm={handleRestartConfirm}
           isRestarting={isRestarting}
           canControlSystem={canControlSystem}
         />
-      </div>
+      </FolderTabs>
 
       <ContentLoader
         isLoading={isLoading}
@@ -260,22 +257,22 @@ export function SystemView() {
         emptyMessage={t('system.systemInformationUnavailable')}
       >
         {activeTab === 'system' ? (
-          <div role="tabpanel" id="system-panel" aria-labelledby="system-tab">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+          <div role="tabpanel" id="system-panel" className="pt-3" aria-labelledby="system-tab">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
               <SystemInfo systemInfo={systemInfo} formatUptime={formatUptime} />
               <MemoryStorage systemInfo={systemInfo} formatBytes={formatBytes} />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
               <StreamsInfo systemInfo={systemInfo} formatBytes={formatBytes} />
               <StorageHealth formatBytes={formatBytes} />
             </div>
 
-            <div className="mb-4">
+            <div className="mb-3">
               <StreamStorage systemInfo={systemInfo} formatBytes={formatBytes} />
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
               <NetworkInfo systemInfo={systemInfo} />
               <WebServiceInfo systemInfo={systemInfo} />
             </div>
@@ -305,7 +302,7 @@ export function SystemView() {
             />
           </div>
         ) : (
-          <div role="tabpanel" id="versions-panel" aria-labelledby="versions-tab">
+          <div role="tabpanel" id="versions-panel" className="pt-3" aria-labelledby="versions-tab">
             <VersionsTable versions={systemInfo.versions} />
           </div>
         )}

@@ -18,7 +18,7 @@ export function StreamsInfo({ systemInfo, formatBytes }) {
   const configuredStreams = systemInfo.streams?.configured ?? systemInfo.streams?.total ?? 0;
 
   return (
-    <div className="ui-card p-4">
+    <div className="ui-block p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.streamsAndRecordings')}</h3>
       <div className="space-y-2">
         <div className="flex justify-between">

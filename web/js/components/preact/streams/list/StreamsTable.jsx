@@ -3,7 +3,7 @@ import { memo } from 'preact/compat';
 import { ProfileMetadata } from '../ProfileMetadata.jsx';
 import { StreamActions } from './StreamActions.jsx';
 import { StreamUrl } from './StreamUrl.jsx';
-import { RecordingState } from '../../recording/RecordingState.jsx';
+import { RecordingDetails, RecordingState } from '../../recording/RecordingState.jsx';
 import { CameraReason, LastRecording, LiveHere } from './StreamSignals.jsx';
 import { useI18n } from '../../../../i18n.js';
 
@@ -28,7 +28,7 @@ export function StreamsTable({
         <thead className="bg-muted">
           <tr>
             {selectionMode && (
-              <th className="w-8 px-3 py-3">
+              <th className="col-select w-8 px-3 py-3">
                 <input
                   type="checkbox"
                   className="checkbox checkbox-sm"
@@ -43,16 +43,16 @@ export function StreamsTable({
             {[
               { key: 'name',       label: t('common.name') },
               { key: 'status',     label: t('common.status') },
-              { key: 'url',        label: t('common.url') },
-              { key: 'resolution', label: t('streams.resolution') },
-              { key: 'fps',        label: t('streams.fps') },
-              { key: 'recording',  label: t('streams.recording') },
-              { label: t('health.lastRecording') },
-              { label: t('health.liveHere'), hint: t('health.liveHereHint') },
-            ].map(({ key, label, hint }) => (key ? (
+              { key: 'url',        label: t('common.url'), extra: true },
+              { key: 'resolution', label: t('streams.resolution'), extra: true },
+              { key: 'fps',        label: t('streams.fps'), extra: true },
+              { key: 'recording',  label: t('streams.recording'), extra: true },
+              { label: t('health.lastRecording'), extra: true },
+              { label: t('health.liveHere'), hint: t('health.liveHereHint'), extra: true },
+            ].map(({ key, label, hint, extra }) => (key ? (
               <th
                 key={key}
-                className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider cursor-pointer select-none hover:text-foreground"
+                className={`${extra ? 'col-extra ' : ''}px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider cursor-pointer select-none hover:text-foreground`}
                 onClick={() => handleSort(key)}
               >
                 <span className="inline-flex items-center gap-1">
@@ -64,7 +64,7 @@ export function StreamsTable({
                 </span>
               </th>
             ) : (
-              <th key={label} className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider" title={hint}>{label}</th>
+              <th key={label} className="col-extra px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider" title={hint}>{label}</th>
             )))}
             <th className="px-6 py-3 text-left text-xs font-medium text-muted-foreground uppercase tracking-wider">{t('common.actions')}</th>
           </tr>
@@ -112,7 +112,7 @@ const StreamRow = memo(function StreamRow({
         {/* Bulk-select checkbox — only in selection mode. No handler:
             its click reaches the row, which selects */}
         {selectionMode && (
-          <td className="w-8 px-3 py-4">
+          <td className="col-select w-8 px-3 py-4">
             <input
               type="checkbox"
               className="checkbox checkbox-sm"
@@ -151,14 +151,14 @@ const StreamRow = memo(function StreamRow({
           <CameraReason stream={stream} />
         </td>
         {/* While selecting, the URL and actions are inert: a click there selects the row */}
-        <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
+        <td className="col-extra px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
           <div inert={selectionMode}>
             <StreamUrl stream={stream} revealed={isRevealed} shouldHideCredentials={shouldHideCredentials} toggleUrlReveal={handlers.toggleUrlReveal} />
           </div>
         </td>
-        <td className="px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="resolution" /></td>
-        <td className="px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="fps" /></td>
-        <td className="min-w-[11rem] px-6 py-4">
+        <td className="col-extra px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="resolution" /></td>
+        <td className="col-extra px-6 py-4 whitespace-nowrap"><ProfileMetadata profiles={stream.profiles} column="fps" /></td>
+        <td className="col-extra min-w-[11rem] px-6 py-4">
           <RecordingState stream={stream} />
           {/* Deferred for this version: detection UI hidden, backend kept */}
           {
@@ -169,8 +169,8 @@ const StreamRow = memo(function StreamRow({
           //   : ''}
           }
         </td>
-        <td className="px-6 py-4 whitespace-nowrap"><LastRecording stream={stream} /></td>
-        <td className="px-6 py-4 whitespace-nowrap"><LiveHere stream={stream} /></td>
+        <td className="col-extra px-6 py-4 whitespace-nowrap"><LastRecording stream={stream} /></td>
+        <td className="col-extra px-6 py-4 whitespace-nowrap"><LiveHere stream={stream} /></td>
         <td className="px-6 py-4 whitespace-nowrap" onClick={selectionMode ? undefined : (e) => e.stopPropagation()}>
           <div inert={selectionMode} className={selectionMode ? 'opacity-40' : ''}>
             <StreamActions stream={stream} isEnabling={isEnabling} canModifyStreams={canModifyStreams} canCreateStreams={canCreateStreams} shouldHideCredentials={shouldHideCredentials} {...handlers} />
@@ -179,27 +179,31 @@ const StreamRow = memo(function StreamRow({
       </tr>
       {/* Expandable detail row */}
       {isExpanded && (
-        <tr className="bg-muted/30">
+        <tr className="stream-detail bg-muted/30">
           <td colSpan={selectionMode ? 11 : 10} className="px-6 py-3">
-            <div className="flex flex-wrap gap-4 text-sm">
+            <div className="flex flex-wrap items-baseline gap-x-4 gap-y-2 text-sm">
               {/* Enabled */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-baseline gap-1.5">
                 <span className="font-medium text-muted-foreground">{t('common.enabled')}:</span>
                 <span style={{color: stream.enabled ? 'hsl(var(--success))' : 'hsl(var(--danger))'}}>
                   {stream.enabled ? t('common.yes') : t('common.no')}
                 </span>
               </div>
               {/* Streaming */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-baseline gap-1.5">
                 <span className="font-medium text-muted-foreground">{t('streams.streaming')}:</span>
                 <span style={{color: stream.streaming_enabled ? 'hsl(var(--success))' : 'hsl(var(--muted-foreground))'}}>
                   {stream.streaming_enabled ? t('common.active') : t('streams.off')}
                 </span>
               </div>
               {/* Recording */}
-              <div className="flex items-start gap-1.5">
+              <div className="flex items-baseline gap-1.5">
                 <span className="font-medium text-muted-foreground">{t('streams.recording')}:</span>
-                <RecordingState stream={stream} detailed />
+                <RecordingState stream={stream} />
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <span className="font-medium text-muted-foreground">{t('health.lastRecording')}:</span>
+                <LastRecording stream={stream} showFailure={false} />
               </div>
               {/* Deferred for this version: detection UI hidden, backend kept */}
               {
@@ -216,9 +220,14 @@ const StreamRow = memo(function StreamRow({
               // </div>
               }
               {/* Codec */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-baseline gap-1.5">
                 <span className="font-medium text-muted-foreground">{t('streams.codec')}:</span>
                 <span>{stream.codec || t('streams.notAvailable')}</span>
+              </div>
+              {/* On a phone the table has no room for this column */}
+              <div className="phone-only flex items-baseline gap-1.5">
+                <span className="font-medium text-muted-foreground">{t('health.liveHere')}:</span>
+                <LiveHere stream={stream} />
               </div>
               {/* Hidden for this version: stream priority is saved but never used */}
               {
@@ -229,6 +238,8 @@ const StreamRow = memo(function StreamRow({
               // </div>
               }
             </div>
+            {/* Below the row, so that a long message moves none of the items above */}
+            <RecordingDetails stream={stream} lastSaved={false} class="mt-2" />
           </td>
         </tr>
       )}

@@ -18,6 +18,7 @@ import { ProblemIcon } from './TileHealth.jsx';
 import { useCameraHealth } from './useCameraHealth.js';
 import { cameraKind } from '../../utils/live-health.js';
 import { CameraDialogs } from './streams/CameraDialogs.jsx';
+import { useSelectionBox } from './useSelectionBox.js';
 import { setLiveAccount } from '../../utils/live-sessions.js';
 import { getAuthHeaders, isDemoMode, validateSession } from '../../utils/auth-utils.js';
 import { navigateToAppPage } from '../../utils/navigation-utils.js';
@@ -453,6 +454,10 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
       detail: { cameraNames: [...selection.selected] },
     }));
   }, []);
+  const selectionBox = useSelectionBox({
+    getSelected: () => cameraSelectionRef.current.selected,
+    onSelect: (names, anchor) => selectCameras({ ...EMPTY_SELECTION, selected: new Set(names), anchor }),
+  });
   // What Live View shows, and the layouts with changes that are not saved
   const [liveCameras, setLiveCameras] = useState({ cameraNames: new Set(), unsavedLayoutIds: new Set() });
   // Add, edit or delete a camera in a dialog over Live View
@@ -2038,6 +2043,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
           </div>
         </div>
         <div
+          {...selectionBox.listProps}
           className="sidebar-panel-list"
           onContextMenu={(event) => {
             // Empty space: what the + button offers
@@ -2052,6 +2058,7 @@ export function Header({ version = VERSION, activeNav: activeNavProp }) {
             </div>
           )}
           {sidebarView === 'layouts' ? [layoutsPart, camerasPart] : [camerasPart, layoutsPart]}
+          <div ref={selectionBox.boxRef} className="sidebar-selection-box" data-testid="sidebar-selection-box" aria-hidden="true" />
         </div>
         {selectedCameraNames.size > 1 && (
           <div className="sidebar-selection-bar" data-testid="sidebar-selection-bar" role="status">

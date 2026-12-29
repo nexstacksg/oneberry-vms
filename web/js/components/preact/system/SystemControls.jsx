@@ -40,7 +40,7 @@ export function SystemControls({ onRestartConfirm, isRestarting, canControlSyste
       {canControlSystem && (
         <button
           id="restart-btn"
-          className="btn btn-warning"
+          className="btn btn-sm btn-warning"
           style={{ '--tw-ring-color': 'hsl(var(--warning))' }}
           onClick={handleRestartClick}
           disabled={isRestarting}

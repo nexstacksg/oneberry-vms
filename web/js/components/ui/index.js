@@ -10,6 +10,7 @@ export { Badge, StatusDot, streamStatusTone } from './Badge.jsx';
 export { Card, SectionTitle, PageHeader } from './Card.jsx';
 export { Field, Input, PasswordInput, Select, Textarea, Checkbox, Radio, Switch } from './Field.jsx';
 export { SegmentedControl, Tabs } from './SegmentedControl.jsx';
+export { FolderTabs } from './FolderTabs.jsx';
 export { Chip, Spinner } from './Chip.jsx';
 export { Icon } from './Icon.jsx';
 export { Dialog, DialogBody, DialogFooter, ConfirmDialog } from './Dialog.jsx';

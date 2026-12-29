@@ -8,7 +8,7 @@ import { StreamsTable } from './list/StreamsTable.jsx';
 import { StreamCard } from './list/StreamCard.jsx';
 import { useState, useEffect, useMemo } from 'preact/hooks';
 import { ContentLoader } from '../LoadingIndicator.jsx';
-import { Button, ConfirmDialog, Icon, Tabs } from '../../ui/index.js';
+import { Button, ConfirmDialog, Icon, FolderTabs } from '../../ui/index.js';
 import { useCameraDialogs } from './useCameraDialogs.jsx';
 import { HealthView } from './health/HealthView.jsx';
 import { useSessionRole } from '../../../hooks/use-session-role.js';
@@ -191,36 +191,32 @@ export function StreamsView() {
 
   return (
     <section id="streams-page" className="page">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <Tabs
-          variant="page"
-          class="min-w-0 flex-1"
-          label={t('nav.streams')}
-          value={activeTab}
-          onChange={setActiveTab}
-          items={[
-            { value: 'streams', label: t('nav.streams'), id: 'streams-tab', controls: 'streams-panel' },
-            { value: 'health', label: t('nav.health'), id: 'health-tab', controls: 'health-panel' },
-          ]}
-        />
-        {!canModifyStreams && userRole && (
-          <span className="text-sm text-muted-foreground italic">
-            {t('streams.readOnlyInsufficientPermissions')}
-          </span>
-        )}
-        {canModifyStreams && !canCreateStreams && userRole === 'user' && (
-          <span className="text-sm text-muted-foreground italic">
-            {t('streams.createStreamRestricted')}
-          </span>
-        )}
-      </div>
+      <FolderTabs
+        label={t('nav.streams')}
+        value={activeTab}
+        onChange={setActiveTab}
+        items={[
+          { value: 'streams', label: t('nav.streams'), id: 'streams-tab', controls: 'streams-panel' },
+          { value: 'health', label: t('nav.health'), id: 'health-tab', controls: 'health-panel' },
+        ]}
+      />
+      {!canModifyStreams && userRole && (
+        <p className="mt-3 text-sm text-muted-foreground italic">
+          {t('streams.readOnlyInsufficientPermissions')}
+        </p>
+      )}
+      {canModifyStreams && !canCreateStreams && userRole === 'user' && (
+        <p className="mt-3 text-sm text-muted-foreground italic">
+          {t('streams.createStreamRestricted')}
+        </p>
+      )}
 
       {activeTab === 'health' ? (
-        <div role="tabpanel" id="health-panel" aria-labelledby="health-tab">
+        <div role="tabpanel" id="health-panel" className="pt-3" aria-labelledby="health-tab">
           <HealthView cameras={inventory} />
         </div>
       ) : (
-        <div role="tabpanel" id="streams-panel" aria-labelledby="streams-tab">
+        <div role="tabpanel" id="streams-panel" className="pt-3" aria-labelledby="streams-tab">
           <ContentLoader
             isLoading={isLoading}
             hasData={hasData}

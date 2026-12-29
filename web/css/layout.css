@@ -29,7 +29,8 @@ body > .container {
   max-width: 100%;
   min-width: 0;
   min-height: 100vh;
-  padding: 0.75rem;
+  --page-pad: 0.75rem;
+  padding: var(--page-pad);
   overflow-x: hidden;
   transition: padding-left 180ms ease;
 }
@@ -90,26 +91,9 @@ body > .container {
   margin: 0 !important;
 }
 
-.page > [role="tablist"] {
-  margin-bottom: 1rem !important;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.page > [role="tablist"]::-webkit-scrollbar {
-  display: none;
-}
-
-.page > [role="tablist"] > .flex {
-  min-width: max-content;
-}
-
 .streams-container,
 .recordings-container,
-.settings-group,
-.filters-sidebar,
-#system-page [role="tabpanel"] > .grid > *,
-#system-page [role="tabpanel"] > .mb-4 {
+.filters-sidebar {
   border: 1px solid hsl(var(--border-color) / 0.85);
   box-shadow: 0 14px 34px -32px hsl(var(--shadow-color) / 0.5);
 }
@@ -543,7 +527,20 @@ body > .container {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 0 0.5rem 0.75rem;
+  position: relative;
+  /* Below the last row there is always room to start a selection box */
+  padding: 0 0.5rem 2.5rem;
+}
+
+/* Drag on empty space, as on the video grid */
+.sidebar-selection-box {
+  position: absolute;
+  z-index: 5;
+  display: none;
+  border: 1px solid hsl(var(--primary));
+  border-radius: 2px;
+  background: hsl(var(--primary) / 0.12);
+  pointer-events: none;
 }
 
 .sidebar-panel-list > .is-out-of-sight {
@@ -998,7 +995,7 @@ body > .container {
 
   #main-content {
     min-height: calc(100dvh - 4rem);
-    padding: 0.5rem;
+    --page-pad: 0.5rem;
   }
 
   #main-content > .page {
@@ -1022,7 +1019,7 @@ body > .container {
 
 @media (max-width: 480px) {
   #main-content {
-    padding: 0.25rem;
+    --page-pad: 0.25rem;
   }
 
   .page-header {
@@ -1049,7 +1046,8 @@ body > .container {
 
 @media (min-width: 1024px) {
   #main-content {
-    padding: 1.5rem 1.5rem 1.5rem calc(var(--dashboard-sidebar-width) + 1.5rem);
+    --page-pad: 1.5rem;
+    padding-left: calc(var(--dashboard-sidebar-width) + var(--page-pad));
   }
 
   .app-header.dashboard-sidebar {
@@ -1194,51 +1192,53 @@ body > .container {
     justify-content: center;
   }
 
-  #streams-table {
-    min-width: 0 !important;
-    table-layout: fixed;
+  /* Each row is a grid: name and status, with the actions on a second line.
+     The other columns (.col-extra) are left to the expanded row */
+  #streams-table,
+  #streams-table thead,
+  #streams-table tbody {
+    display: block;
+    min-width: 0;
+  }
+
+  #streams-table tr {
+    display: grid;
+    grid-template-columns: 1rem minmax(0, 1fr) fit-content(9rem);
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.625rem 0.75rem;
+  }
+
+  #streams-table tr:has(.col-select) {
+    grid-template-columns: 1.25rem 1rem minmax(0, 1fr) fit-content(9rem);
+  }
+
+  #streams-table .col-extra {
+    display: none;
   }
 
   #streams-table th,
   #streams-table td {
-    padding: 0.75rem 0.6rem !important;
+    width: auto;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
-  #streams-table th:nth-child(4),
-  #streams-table th:nth-child(5),
-  #streams-table th:nth-child(6),
-  #streams-table th:nth-child(7),
-  #streams-table td:nth-child(4),
-  #streams-table td:nth-child(5),
-  #streams-table td:nth-child(6),
-  #streams-table td:nth-child(7) {
+  #streams-table td[colspan] {
+    grid-column: 1 / -1;
+  }
+
+  #streams-table thead th:last-child {
     display: none;
   }
 
-  #streams-table th:nth-child(1),
-  #streams-table td:nth-child(1) {
-    width: 2.25rem;
-  }
-
-  #streams-table th:nth-child(2),
-  #streams-table td:nth-child(2) {
-    width: 34%;
-  }
-
-  #streams-table th:nth-child(3),
-  #streams-table td:nth-child(3) {
-    width: 7.25rem;
-  }
-
-  #streams-table th:last-child,
-  #streams-table td:last-child {
-    width: 6.5rem;
-  }
-
-  #streams-table td:last-child > div {
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 0.2rem;
+  /* Lined up with the name, less the padding inside each button */
+  #streams-table tr:not(.stream-detail) > td:last-child:not([colspan]) {
+    grid-column: -3 / -1;
+    margin-left: -0.25rem;
   }
 
   #streams-page .streams-container .overflow-x-auto {
@@ -1248,6 +1248,12 @@ body > .container {
   footer {
     margin-top: 1rem;
     border-radius: 0;
+  }
+}
+
+@media (min-width: 641px) {
+  #streams-table .phone-only {
+    display: none;
   }
 }
 

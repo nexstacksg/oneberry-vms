@@ -137,10 +137,6 @@
 }
 
 @media (max-width: 768px) {
-    #recordings-page.page {
-        @apply px-2;
-    }
-
     #recordings-page .page-header {
         @apply flex-col items-stretch gap-3 p-3;
     }

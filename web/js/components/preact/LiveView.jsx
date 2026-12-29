@@ -24,6 +24,7 @@ import { GridPicker, computeOptimalGrid, MAX_GRID_CELLS } from './GridPicker.jsx
 import { buildBuildingTree } from '../../utils/building-hierarchy.js';
 import { getAuthHeaders } from '../../utils/auth-utils.js';
 import { useI18n } from '../../i18n.js';
+import { LiveTabHeader } from './LiveTabHeader.jsx';
 import { Button, ConfirmDialog, Dialog, DialogBody, DialogFooter, Field, Input } from '../ui/index.js';
 
 import { normalizeItemQuality } from './useItemQuality.js';
@@ -3195,57 +3196,29 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
 
       <div className="live-workspace-shell">
         <div className="live-workspace-main">
-          <div className="live-workspace-header">
-            {/* Layout tabs (Nx Witness): one per open layout, * = unsaved changes */}
-            <div className="live-layout-tabs" role="tablist" aria-label="Open layouts" data-testid="layout-tabs">
-              {layoutTabs.map((tab) => {
-                const isActive = tab.key === activeTabKey;
-                const tabLayout = tab.layoutId ? liveLayouts.layouts.find((layout) => layout.id === tab.layoutId) : null;
-                const name = tabLayout?.name || tab.title || UNSAVED_LAYOUT_TITLE;
-                const isMain = tab.key === MAIN_TAB_KEY;
-                const isDraft = !isMain && (isActive ? isActiveDraft : Boolean(tab.draft));
-                return (
-                  <div
-                    key={tab.key}
-                    role="tab"
-                    tabIndex={isActive ? 0 : -1}
-                    aria-selected={isActive}
-                    data-tab-key={tab.key}
-                    data-layout-id={tab.layoutId || ''}
-                    className={`live-layout-tab ${isActive ? 'is-active' : ''} ${isDraft ? 'is-draft' : ''} ${tab.temporary && !isDraft ? 'is-temporary' : ''}`}
-                    title={isDraft ? `${name} (unsaved changes)` : tab.temporary ? `${name}. The next layout you open replaces this tab. Double-click to keep it.` : name}
-                    onClick={() => switchToLayoutTab(tab.key)}
-                    onDblClick={() => setLayoutTabs((tabs) => keepTab(tabs, tab.key))}
-                    onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeLayoutTab(tab.key); } }}
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      if (!isActive) switchToLayoutTab(tab.key);
-                      setTabContextMenu(getMenuPlace(event));
-                    }}
-                  >
-                    {tabLayout?.locked && (
-                      <svg className="live-layout-tab-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-label="Locked">
-                        <rect x="3.5" y="7" width="9" height="6.5" rx="1.2" strokeWidth="1.4" />
-                        <path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7" strokeWidth="1.4" />
-                      </svg>
-                    )}
-                    <span className="live-layout-tab-name">{name}</span>
-                    {isDraft && <span className="live-layout-tab-draft" aria-label="Unsaved changes">*</span>}
-                    {!isMain && <button
-                      type="button"
-                      className="live-layout-tab-close"
-                      aria-label={`Close ${name}`}
-                      title="Close"
-                      onClick={(event) => { event.stopPropagation(); closeLayoutTab(tab.key); }}
-                    >
-                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
-                        <path strokeLinecap="round" strokeWidth="1.8" d="M4.5 4.5l7 7M11.5 4.5l-7 7" />
-                      </svg>
-                    </button>}
-                  </div>
-                );
-              })}
-            </div>
+          <LiveTabHeader
+            tabs={layoutTabs.map((tab) => {
+              const tabLayout = tab.layoutId ? liveLayouts.layouts.find((layout) => layout.id === tab.layoutId) : null;
+              const isMain = tab.key === MAIN_TAB_KEY;
+              return {
+                key: tab.key,
+                layoutId: tab.layoutId,
+                name: tabLayout?.name || tab.title || UNSAVED_LAYOUT_TITLE,
+                isMain,
+                isDraft: !isMain && (tab.key === activeTabKey ? isActiveDraft : Boolean(tab.draft)),
+                isTemporary: tab.temporary,
+                isLocked: tabLayout?.locked,
+              };
+            })}
+            activeKey={activeTabKey}
+            onSelect={switchToLayoutTab}
+            onKeep={(key) => setLayoutTabs((tabs) => keepTab(tabs, key))}
+            onClose={closeLayoutTab}
+            onMenu={(event, key) => {
+              if (key !== activeTabKey) switchToLayoutTab(key);
+              setTabContextMenu(getMenuPlace(event));
+            }}
+          >
             <div className="live-workspace-header-actions">
               {isSharedLayout ? (
                 <span className="live-layout-status" title="Shared with you: view only. Use Save a copy in the layout list to make your own.">View only</span>
@@ -3325,7 +3298,7 @@ export function LiveView({ isWebRTCDisabled, mode = 'hls' }) {
                 )}
               </div>
             </div>
-          </div>
+          </LiveTabHeader>
 
         <input
           ref={backgroundInputRef}

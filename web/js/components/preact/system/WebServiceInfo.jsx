@@ -46,7 +46,7 @@ export function WebServiceInfo({ systemInfo }) {
     : null;
 
   return (
-    <div className="ui-card p-4">
+    <div className="ui-block p-4">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.webService')}</h3>
 
       {isLoading ? (

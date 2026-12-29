@@ -324,7 +324,7 @@ export function NasStorageSettings({ canModify }) {
   const noCamerasChosen = cameraMode === 'selected' && backup.cameras.length === 0;
 
   return (
-    <div class="ui-card settings-group p-4" data-testid="nas-settings">
+    <div class="ui-block settings-group p-4" data-testid="nas-settings">
       <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">Network Storage (NAS)</h3>
 
       <div data-testid="nas-status" data-state={enabled ? status.state : 'disabled'} data-role={enabled ? 'backup' : ''}

@@ -129,7 +129,7 @@ const StreamCard = memo(function StreamCard({ stream, expanded, onToggle }) {
     const { t } = useI18n();
 
     return (
-        <div class="ui-card h-full p-4 cursor-pointer hover:shadow-md transition-shadow"
+        <div class="ui-block h-full p-4 cursor-pointer hover:shadow-md transition-shadow"
              onClick={() => onToggle(stream.name)}>
             {/* Header */}
             <div class="flex items-center justify-between mb-2">
@@ -172,7 +172,7 @@ function FleetSummary({ health }) {
         : 0;
 
     return (
-        <div class="ui-card p-4 mb-6">
+        <div class="page-strip -mt-3">
             <div class="flex flex-wrap items-center gap-6">
                 <div class="flex items-center gap-2">
                     <span class="text-sm text-muted-foreground">{t('streamHealth.overallStatus')}:</span>
@@ -281,7 +281,7 @@ export function HealthView({ cameras = [] }) {
                 </div>
             ) : (
                 <>
-                <div class="pill-row mb-4 flex flex-wrap items-center gap-3">
+                <div class="pill-row page-strip mb-3 flex flex-wrap items-center gap-3">
                     <CameraSearch value={search} onChange={setSearch} testId="health-search" />
                     <div class="max-w-full overflow-x-auto">
                         <SegmentedControl
@@ -308,7 +308,7 @@ export function HealthView({ cameras = [] }) {
                         </button>
                     </div>
                 )}
-                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
                     {visible.map(stream => (
                         <StreamCardSlot
                             key={stream.name}

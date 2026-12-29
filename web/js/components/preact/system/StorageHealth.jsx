@@ -105,7 +105,7 @@ export function StorageHealth({ formatBytes }) {
 
   if (isLoading) {
     return (
-      <div className="ui-card p-4 h-full">
+      <div className="ui-block p-4 h-full">
         <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.storageHealth')}</h3>
         <div className="text-muted-foreground text-center py-4">{t('common.loading')}</div>
       </div>
@@ -114,7 +114,7 @@ export function StorageHealth({ formatBytes }) {
 
   if (error || !health) {
     return (
-      <div className="ui-card p-4 h-full">
+      <div className="ui-block p-4 h-full">
         <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.storageHealth')}</h3>
         <div className="text-muted-foreground text-center py-4">
           {t('system.storageHealthUnavailable')}
@@ -130,7 +130,7 @@ export function StorageHealth({ formatBytes }) {
   const isElevated = health.pressure_level !== 'NORMAL';
 
   return (
-    <div className="ui-card p-4 h-full">
+    <div className="ui-block p-4 h-full">
       <h3 className="text-lg font-semibold mb-4 pb-2 border-b border-border">{t('system.storageHealth')}</h3>
       <div className="space-y-3">
         {/* Pressure level badge */}

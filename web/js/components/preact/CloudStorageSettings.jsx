@@ -203,7 +203,7 @@ export function CloudStorageSettings({ canModify }) {
   const disabled = !canModify || Boolean(busy);
 
   return (
-    <div class="ui-card settings-group p-4" data-testid="cloud-settings">
+    <div class="ui-block settings-group p-4" data-testid="cloud-settings">
       <h3 class="text-lg font-semibold mb-4 pb-2 border-b border-border">Cloud Storage</h3>
 
       <div data-testid="cloud-status" data-state={enabled ? status.state : 'disabled'}

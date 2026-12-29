@@ -13,7 +13,7 @@ import { TimelineBarBody } from './TimelineBarBody.jsx';
 import { BatchDownloadModal } from '../BatchDownloadModal.jsx';
 import { showStatusMessage } from '../ToastContainer.jsx';
 import { LoadingIndicator } from '../LoadingIndicator.jsx';
-import { Tabs } from '../../ui/index.js';
+import { FolderTabs } from '../../ui/index.js';
 import { useQuery } from '../../../query-client.js';
 import { useI18n } from '../../../i18n.js';
 import { navigateToAppPage } from '../../../utils/navigation-utils.js';
@@ -1347,9 +1347,8 @@ export function TimelinePage() {
 
   return (
     <div className="timeline-page timeline-review-page w-full pb-8">
-      <Tabs
-        variant="page"
-        class="mb-4"
+      <FolderTabs
+        slideKey="recordings"
         label={t('recordings.views')}
         value="timeline"
         items={[
