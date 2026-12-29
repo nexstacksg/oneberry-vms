@@ -65,7 +65,7 @@ test('health tab: search, filters with counts and worst first @ui', async ({ pag
   await expect(page.locator('#add-stream-btn')).toHaveCount(0);
   const names = page.locator('#health-panel h3');
   await expect(names).toHaveText(['Delta', 'Bravo', 'Charlie', 'Alpha']);
-  await page.getByLabel('Sort').selectOption('name');
+  await page.getByLabel('Sort by').selectOption('name');
   await expect(names).toHaveText(['Alpha', 'Bravo', 'Charlie', 'Delta']);
   await page.getByRole('button', { name: 'Problems 3' }).click();
   await expect(names).toHaveText(['Bravo', 'Charlie', 'Delta']);

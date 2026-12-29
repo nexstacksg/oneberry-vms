@@ -7,7 +7,6 @@ import { memo } from 'preact/compat';
 import { useQuery } from '../../../../query-client.js';
 import { useI18n } from '../../../../i18n.js';
 import { formatExpectedFps } from '../ProfileMetadata.jsx';
-import { formatBytes } from '../../system/SystemUtils.js';
 import { LiveHere } from '../list/StreamSignals.jsx';
 import { CameraSearch } from '../list/CameraSearch.jsx';
 import { SegmentedControl, Select } from '../../../ui/index.js';
@@ -165,11 +164,7 @@ const StreamCard = memo(function StreamCard({ stream, expanded, onToggle }) {
 function FleetSummary({ health }) {
     const { t } = useI18n();
     const streams = health?.streams || { total: 0, up: 0, degraded: 0, down: 0 };
-    const storage = health?.storage || {};
     const overallStatus = health?.status || 'healthy';
-    const storagePercent = storage.used_bytes && storage.available_bytes
-        ? ((storage.used_bytes / (storage.used_bytes + storage.available_bytes)) * 100).toFixed(1)
-        : 0;
 
     return (
         <div class="page-strip -mt-3">
@@ -194,13 +189,6 @@ function FleetSummary({ health }) {
                         <span class="font-semibold" style="color: hsl(0 84% 40%)">{streams.down}</span>
                     </div>
                 )}
-                <div class="text-sm ml-auto">
-                    <span class="text-muted-foreground">{t('streamHealth.storage')}:</span>{' '}
-                    <span class="font-semibold text-foreground">
-                        {formatBytes(storage.used_bytes || 0)} / {formatBytes((storage.used_bytes || 0) + (storage.available_bytes || 0))}
-                        {' '}({storagePercent}%)
-                    </span>
-                </div>
             </div>
         </div>
     );
@@ -293,11 +281,14 @@ export function HealthView({ cameras = [] }) {
                             }))}
                         />
                     </div>
-                    <Select size="sm" class="!w-auto lg:ml-auto" aria-label={t('streamHealth.sort')} value={sort}
-                        onChange={(event) => setSort(event.currentTarget.value)}>
-                        <option value="problems">{t('streamHealth.sort.problems')}</option>
-                        <option value="name">{t('streamHealth.sort.name')}</option>
-                    </Select>
+                    <label class="flex items-center gap-2 whitespace-nowrap text-sm text-muted-foreground lg:ml-auto">
+                        {t('streamHealth.sort')}
+                        <Select size="sm" class="!w-auto" value={sort} data-testid="health-sort"
+                            onChange={(event) => setSort(event.currentTarget.value)}>
+                            <option value="problems">{t('streamHealth.sort.status')}</option>
+                            <option value="name">{t('streamHealth.sort.name')}</option>
+                        </Select>
+                    </label>
                 </div>
                 {visible.length === 0 && (
                     <div class="text-center text-muted-foreground py-12" data-testid="health-no-match">

@@ -375,7 +375,7 @@
   "streamHealth.filter.degraded": "低下",
   "streamHealth.filter.notSaving": "映像を保存していません",
   "streamHealth.sort": "並べ替え",
-  "streamHealth.sort.problems": "問題を先に表示",
+  "streamHealth.sort.status": "状態",
   "streamHealth.sort.name": "名前",
   "streamHealth.noMatch": "一致するカメラがありません。",
   "streamHealth.showAll": "すべて表示",

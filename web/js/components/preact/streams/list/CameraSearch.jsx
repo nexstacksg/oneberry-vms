@@ -31,7 +31,7 @@ export function CameraSearch({ value, onChange, testId }) {
         data-testid={testId}
         autoComplete="off"
         spellCheck={false}
-        className="input input-pill streams-search-input w-full"
+        className="input streams-search-input w-full pl-9"
       />
       {value && (
         <button

@@ -404,23 +404,14 @@
   box-shadow: var(--shadow-sm);
 }
 
-/* A row of pills (search, buttons, segmented control): one height */
+/* A toolbar row: one height. Pills are for what you click (buttons, segmented
+ * control); fields you type in or choose from keep the standard field shape. */
 .pill-row :is(.btn, .segmented, .input, .select) {
   height: 2.25rem;
 }
 
-.pill-row .select {
-  --radius-field: var(--radius-pill);
-}
-
 .pill-row .segmented-item {
   height: 1.75rem;
-}
-
-/* Search field beside pill buttons */
-.input-pill {
-  --radius-field: var(--radius-pill);
-  padding-left: 2.25rem;
 }
 
 /* ── Tabs (underline) ────────────────────────────────────────────────── */
