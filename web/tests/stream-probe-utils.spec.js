@@ -1,4 +1,5 @@
 import {
+  codecLabel,
   detectedInfoToFormFields,
   formatDetectedSummary,
   isProbeableStreamUrl,
@@ -62,4 +63,11 @@ describe('stream-probe-utils', () => {
       expect(formatDetectedSummary({})).toBe('');
     });
   });
+});
+
+test('codecLabel names a codec the way people know it', () => {
+  expect(codecLabel('hevc')).toBe('H.265');
+  expect(codecLabel('H264')).toBe('H.264');
+  expect(codecLabel('av1')).toBe('AV1');
+  expect(codecLabel(undefined)).toBe('');
 });

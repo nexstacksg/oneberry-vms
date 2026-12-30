@@ -28,6 +28,13 @@ export function normalizeDetectedCodec(name) {
   return null;
 }
 
+const CODEC_LABELS = { h264: 'H.264', h265: 'H.265', mjpeg: 'MJPEG' };
+
+/** Codec as shown to people: "hevc" is "H.265"; empty when unknown */
+export function codecLabel(name) {
+  return CODEC_LABELS[normalizeDetectedCodec(name)] || String(name || '').toUpperCase();
+}
+
 /**
  * Turn the probe's `info` object into form fields. Only values the probe
  * actually detected are returned, so unknown values never overwrite the form.
@@ -63,6 +70,6 @@ export function formatDetectedSummary(fields) {
   const parts = [];
   if (fields.width && fields.height) parts.push(`${fields.width}x${fields.height}`);
   if (fields.fps) parts.push(`${fields.fps} fps`);
-  if (fields.codec) parts.push({ h264: 'H.264', h265: 'H.265', mjpeg: 'MJPEG' }[fields.codec]);
+  if (fields.codec) parts.push(codecLabel(fields.codec));
   return parts.join(' · ');
 }

@@ -7,6 +7,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useI18n } from '../../i18n.js';
+import { codecLabel } from '../../utils/stream-probe-utils.js';
 import { liveHealth, nextProblemAt, tileProblems } from '../../utils/live-health.js';
 import { cx } from '../ui/cx.js';
 import { useCameraHealth } from './useCameraHealth.js';
@@ -163,7 +164,11 @@ function DetailsCard({ row, ageMs, signals, problems, player, connectionNote, bu
   }, []);
 
   const isLow = player?.profile === 'low';
-  const fps = row?.profiles?.[isLow ? 'secondary' : 'main']?.current_fps;
+  const profile = row?.profiles?.[isLow ? 'secondary' : 'main'];
+  const fps = profile?.current_fps;
+  const codec = codecLabel(profile?.codec);
+  // A converted copy: what the camera sends, and what this browser gets
+  const isConverted = player?.transport === 'h264' && codec && codec !== 'H.264';
   const isPlaying = player?.state === 'streaming';
   const wait = Math.ceil(((player?.retryAt || 0) - Date.now()) / 1000);
   const ago = (key, seconds) => t(key, { age: age(t, Math.max(0, seconds)) });
@@ -174,7 +179,8 @@ function DetailsCard({ row, ageMs, signals, problems, player, connectionNote, bu
     live: [
       isPlaying && [
         t(isLow ? 'health.profile.low' : 'health.profile.main'),
-        PROTOCOLS[player.transport],
+        isConverted ? PROTOCOLS.webrtc : PROTOCOLS[player.transport],
+        isConverted ? `${codec} → H.264` : codec,
         player.width > 0 && `${player.width}×${player.height}`,
         fps > 0 && `${fps.toFixed(fps < 10 ? 1 : 0)} fps`,
       ].filter(Boolean).join(' · '),
