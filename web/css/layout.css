@@ -31,7 +31,8 @@ body > .container {
   min-height: 100vh;
   --page-pad: 0.75rem;
   padding: var(--page-pad);
-  overflow-x: hidden;
+  /* Not hidden: that would stop the tabs from being sticky */
+  overflow-x: clip;
   transition: padding-left 180ms ease;
 }
 
@@ -996,6 +997,11 @@ body > .container {
   body > .container {
     max-width: 100vw !important;
     overflow-x: hidden;
+  }
+
+  /* The top bar and the tabs below it stay in view */
+  body > .container:has(.folder-tabs) {
+    overflow-x: clip;
   }
 
   #main-content {

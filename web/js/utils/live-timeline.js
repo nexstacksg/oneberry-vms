@@ -195,6 +195,45 @@ export function zoomAround(left, span, nextSpan, position, now) {
   return Math.min(left + position * (span - nextSpan), now - nextSpan * LIVE_POSITION);
 }
 
+const WHEEL_LINE_PX = 16;
+
+/**
+ * How far a wheel event moves the view sideways, in pixels: a trackpad swipe, a
+ * side wheel, or Shift + wheel. 0 for one that is mostly up or down.
+ */
+export function wheelPan({ deltaX, deltaY, deltaMode, shiftKey }, width) {
+  const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : shiftKey ? deltaY : 0;
+  return delta * (deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? width : 1);
+}
+
+// The speed of a drag is that of its last moments; one held still has none
+const FLICK_SAMPLE_MS = 80;
+const FLICK_REST_MS = 50;
+const FLICK_MIN_SPEED = 0.3; // px per ms
+const FLICK_MAX_SPEED = 4;
+// Higher glides further and longer
+const GLIDE_MS = 200;
+const GLIDE_END_SPEED = 0.02;
+
+/**
+ * Speed at which a drag was let go, in pixels per ms; 0 if it was too slow to
+ * glide on. moves are the { x, at } of the pointer, oldest first.
+ */
+export function flickSpeed(moves, releasedAt) {
+  const last = moves[moves.length - 1];
+  if (!last || releasedAt - last.at > FLICK_REST_MS) return 0;
+  const first = moves.find((move) => last.at - move.at <= FLICK_SAMPLE_MS);
+  if (last.at <= first.at) return 0;
+  const speed = (last.x - first.x) / (last.at - first.at);
+  return Math.abs(speed) < FLICK_MIN_SPEED ? 0 : clamp(speed, -FLICK_MAX_SPEED, FLICK_MAX_SPEED);
+}
+
+/** How far a drag let go at this speed has glided on after a while, slowing down */
+export function glideAt(speed, elapsed) {
+  const rest = Math.exp(-Math.max(0, elapsed) / GLIDE_MS);
+  return { distance: speed * GLIDE_MS * (1 - rest), done: Math.abs(speed) * rest < GLIDE_END_SPEED };
+}
+
 /** Left edge of the view that keeps the marker visible, without empty future */
 export function keepMarkerInView(left, span, time, now) {
   return Math.min(followMarker(left, span, time), now - span * LIVE_POSITION);

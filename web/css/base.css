@@ -23,7 +23,6 @@
   body {
     width: 100%;
     max-width: 100%;
-    overflow-x: hidden;
   }
 
   *,
@@ -32,7 +31,11 @@
     box-sizing: border-box;
   }
 
+  /* Only the window scrolls: with overflow of its own on the body, nothing in
+     the page could be sticky */
   html {
+    overflow-x: hidden;
+    overflow-y: scroll;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -43,7 +46,7 @@
     font-size: var(--text-body);
     line-height: var(--text-body-lh);
     letter-spacing: -0.005em;
-    overflow-y: scroll;
+    overflow-x: clip;
     background: hsl(var(--background));
     color: hsl(var(--foreground));
   }

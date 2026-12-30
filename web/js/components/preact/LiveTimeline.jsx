@@ -1,7 +1,7 @@
 /**
  * Timeline under the Live View tiles. It shows the recordings of the tile that was
  * clicked, or of all cameras together. Click it to play all tiles from that time,
- * drag it to look around, or drag the marker to move through the recordings.
+ * drag it or scroll sideways to look around, or drag the marker to move through the recordings.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -15,9 +15,12 @@ import {
   combineFootage,
   findFootageAt,
   findGapAt,
+  flickSpeed,
+  glideAt,
   keepMarkerInView,
   layoutFootage,
   timelineTicks,
+  wheelPan,
   zoomAround,
 } from '../../utils/live-timeline.js';
 import {
@@ -49,6 +52,8 @@ const DRAG_THRESHOLD_PX = 4;
 // does not load must not hold up the others for longer than this
 const SCRUB_MS = 120;
 const SCRUB_WAIT_MS = 800;
+// Wheel events closer together than this are one gesture
+const WHEEL_GESTURE_MS = 150;
 
 const clock = (time) => dayjs.unix(time).format('HH:mm:ss');
 
@@ -79,6 +84,14 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
   const awayRef = useRef(false);
   const shownSeekRef = useRef(0);
   const pickRef = useRef(0);
+  const glideRef = useRef(0); // The frame of the glide after a fast drag, or 0
+  const stopGlide = () => {
+    const wasGliding = glideRef.current !== 0;
+    window.cancelAnimationFrame(glideRef.current);
+    glideRef.current = 0;
+    return wasGliding;
+  };
+  useEffect(() => stopGlide, []);
 
   useEffect(() => {
     if (!isMoving) return undefined;
@@ -175,6 +188,7 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
   };
   // Move all tiles to a time; at or past what can be played it is live
   const goTo = async (target, changes) => {
+    stopGlide();
     pickRef.current += 1;
     const pick = pickRef.current;
     const isPlayable = target < edge || (target < recordingNow() && target < await openPlayableEdge());
@@ -188,6 +202,7 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
     redraw({});
   };
   const goLive = () => {
+    stopGlide();
     pickRef.current += 1;
     awayRef.current = false;
     returnToLive();
@@ -206,6 +221,7 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
   };
   // Zoom buttons: the marker stays where it is on screen
   const zoomTo = (nextSpan) => {
+    stopGlide();
     const next = clampTimelineSpan(nextSpan);
     if (!isLive && !awayRef.current) leftRef.current = time - ((time - left) / span) * next;
     awayRef.current = false;
@@ -226,16 +242,52 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
     setSpan(next);
   };
 
+  // Sideways: only the view moves, as when it is dragged. False once it can't go further.
+  const panBy = (pixels) => {
+    if (dragRef.current || !hasCameras || !scale) return false;
+    // Not past now
+    const wanted = leftRef.current + pixels / scale;
+    leftRef.current = Math.min(wanted, recordingNow() - LIVE_POSITION * span);
+    awayRef.current = isAway(leftRef.current, span);
+    redraw({});
+    return leftRef.current === wanted;
+  };
+  // Let go in a fast drag: the view glides on and slows down
+  const glide = (speed) => {
+    if (!speed || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const start = performance.now();
+    let gone = 0;
+    const move = (at) => {
+      const { distance, done } = glideAt(speed, at - start);
+      const canGoOn = actionsRef.current.panBy(gone - distance);
+      gone = distance;
+      glideRef.current = canGoOn && !done ? window.requestAnimationFrame(move) : 0;
+    };
+    glideRef.current = window.requestAnimationFrame(move);
+  };
+
   const actionsRef = useRef({});
-  actionsRef.current = { step, togglePlay, zoomAtPointer };
+  actionsRef.current = { step, togglePlay, zoomAtPointer, panBy };
 
   useEffect(() => {
     const track = trackRef.current;
     if (!track) return undefined;
+    let lastWheelAt = -Infinity;
+    let isPanning = false;
     const onWheel = (event) => {
-      if (event.deltaY === 0) return;
+      if (event.deltaX === 0 && event.deltaY === 0) return;
+      // Also keeps a sideways swipe from going back a page
       event.preventDefault();
-      actionsRef.current.zoomAtPointer(event);
+      stopGlide();
+      const pan = wheelPan(event, track.clientWidth);
+      // A swipe is never perfectly level: it must not zoom halfway
+      if (event.timeStamp - lastWheelAt > WHEEL_GESTURE_MS) isPanning = pan !== 0;
+      lastWheelAt = event.timeStamp;
+      if (!isPanning) {
+        if (event.deltaY !== 0) actionsRef.current.zoomAtPointer(event);
+      } else if (pan !== 0) {
+        actionsRef.current.panBy(pan);
+      }
     };
     track.addEventListener('wheel', onWheel, { passive: false });
     return () => track.removeEventListener('wheel', onWheel);
@@ -269,10 +321,11 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
   // stays at its time. A click moves the marker.
   const handlePointerDown = (event) => {
     if (!hasCameras || event.button !== 0) return;
+    const stoppedGlide = stopGlide();
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const isMarker = Boolean(event.target.closest?.('.live-timeline-marker'));
     dragRef.current = {
-      x: event.clientX, left, moved: false, isMarker, time, resume: isLive || Boolean(playback.playing), soughtAt: 0,
+      x: event.clientX, left: leftRef.current, moved: false, stoppedGlide, moves: [], isMarker, time, resume: isLive || Boolean(playback.playing), soughtAt: 0,
     };
   };
   const handlePointerMove = (event) => {
@@ -291,6 +344,7 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
       return;
     }
     setIsDragging(true);
+    drag.moves = [...drag.moves.slice(-19), { x: event.clientX, at: event.timeStamp }];
     // Not past now
     leftRef.current = Math.min(drag.left - dx / scale, recordingNow() - LIVE_POSITION * span);
     redraw({});
@@ -334,7 +388,9 @@ export function LiveTimeline({ cameras, cameraName, groupName = 'All cameras', m
       setIsDragging(false);
       awayRef.current = isAway(leftRef.current, span);
       redraw({});
-    } else if (!cancelled) {
+      if (!cancelled) glide(flickSpeed(drag.moves, event.timeStamp));
+    } else if (!cancelled && !drag.stoppedGlide) {
+      // A press that only stopped the glide does not move the marker
       goTo(left + pointerX(event) / scale);
     }
   };

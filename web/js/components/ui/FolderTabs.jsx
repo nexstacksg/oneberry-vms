@@ -20,6 +20,12 @@ export function FolderTabs({ items, value, onChange, label, testId, slideKey, ch
     class: 'folder-tab',
   });
 
+  // The tabs stay in view while the page scrolls: another tab starts at its top
+  const select = (next) => {
+    if (next !== value) window.scrollTo(0, 0);
+    onChange?.(next);
+  };
+
   return (
     <div ref={bar} class="folder-tabs">
       <svg class="folder-tabs-line" aria-hidden="true"><path ref={line} /></svg>
@@ -31,7 +37,7 @@ export function FolderTabs({ items, value, onChange, label, testId, slideKey, ch
               {item.label}
             </a>
           ) : (
-            <button key={item.value} type="button" {...tabProps(item)} onClick={() => onChange?.(item.value)}>
+            <button key={item.value} type="button" {...tabProps(item)} onClick={() => select(item.value)}>
               {item.label}
             </button>
           )

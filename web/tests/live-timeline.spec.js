@@ -5,12 +5,15 @@ import {
   findFootageAt,
   findGapAt,
   findNextClip,
+  flickSpeed,
   followClock,
+  glideAt,
   keepMarkerInView,
   layoutFootage,
   mergeFootage,
   playableEdge,
   timelineTicks,
+  wheelPan,
   zoomAround,
 } from '../js/utils/live-timeline.js';
 
@@ -135,4 +138,41 @@ test('zoomAround keeps the time under the pointer in place', () => {
   expect(left + 0.25 * 3600).toBeCloseTo(T + 0.25 * 86400);
   // Zooming out never shows an empty future
   expect(zoomAround(now - 3600, 3600, 86400, 0.1, now)).toBeCloseTo(now - 0.94 * 86400);
+});
+
+test('wheelPan takes sideways scrolling and leaves up and down for zooming', () => {
+  const wheel = (deltaX, deltaY, extra = {}) => wheelPan({ deltaX, deltaY, deltaMode: 0, shiftKey: false, ...extra }, 1000);
+  expect(wheel(30, 4)).toBe(30);
+  expect(wheel(-30, 4)).toBe(-30);
+  expect(wheel(4, 30)).toBe(0);
+  expect(wheel(0, 100)).toBe(0);
+  expect(wheel(0, 100, { shiftKey: true })).toBe(100);
+  // Browsers that count in lines or pages
+  expect(wheel(3, 0, { deltaMode: 1 })).toBe(48);
+  expect(wheel(1, 0, { deltaMode: 2 })).toBe(1000);
+});
+
+describe('glide after a fast drag', () => {
+  const moves = (...items) => items.map(([x, at]) => ({ x, at }));
+
+  test('takes the speed of the last moments of the drag', () => {
+    expect(flickSpeed(moves([0, 0], [10, 500], [50, 540], [90, 580]), 585)).toBeCloseTo(1);
+    expect(flickSpeed(moves([90, 0], [10, 40]), 45)).toBeCloseTo(-2);
+    expect(flickSpeed(moves([0, 0], [1000, 40]), 45)).toBe(4);
+  });
+
+  test('a slow drag, or one held still before letting go, stays where it is', () => {
+    expect(flickSpeed(moves([0, 0], [8, 40], [16, 80]), 85)).toBe(0);
+    expect(flickSpeed(moves([0, 0], [100, 40]), 200)).toBe(0);
+    expect(flickSpeed(moves([5, 0]), 5)).toBe(0);
+    expect(flickSpeed([], 5)).toBe(0);
+  });
+
+  test('slows down and ends, further for a faster one', () => {
+    expect(glideAt(2, 0)).toEqual({ distance: 0, done: false });
+    const [early, later] = [glideAt(2, 100).distance, glideAt(2, 200).distance];
+    expect(later - early).toBeLessThan(early);
+    expect(glideAt(4, 1100).done).toBe(true);
+    expect(glideAt(-4, 1100).distance).toBeLessThan(glideAt(-1, 1100).distance);
+  });
 });

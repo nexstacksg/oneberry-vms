@@ -159,7 +159,7 @@ export function FiltersSidebar({
   return (
     <aside
       id="filters-sidebar"
-      className="ui-card filters-sidebar md:sticky md:top-4 md:self-start transition-all duration-300 w-full md:w-64"
+      className="ui-card filters-sidebar md:self-start transition-all duration-300 w-full md:w-64"
     >
       <div className="flex items-center justify-between px-3 py-2.5 border-b border-border">
         <h3 className="text-sm font-bold text-foreground uppercase tracking-wider">{t('recordings.filters')}</h3>

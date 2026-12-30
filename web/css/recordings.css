@@ -136,6 +136,24 @@
     @apply bg-muted;
 }
 
+/* Beside the list: stays in view below the tabs, and scrolls by itself when it
+   is taller than the window */
+@media (min-width: 769px) {
+    .filters-sidebar {
+        --filters-top: 8rem;
+        position: sticky;
+        top: var(--filters-top);
+        max-height: calc(100dvh - var(--filters-top) - 1rem);
+        overflow-y: auto;
+    }
+}
+
+@media (min-width: 1024px) {
+    .filters-sidebar {
+        --filters-top: 4rem;
+    }
+}
+
 @media (max-width: 768px) {
     #recordings-page .page-header {
         @apply flex-col items-stretch gap-3 p-3;

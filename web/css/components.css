@@ -452,15 +452,28 @@
 
 /* ── Tabs (folder) ───────────────────────────────────────────────────
    One line, as wide as the content below, that rises around the selected tab.
-   It sits higher than the page padding (--page-pad, layout.css) allows. */
+   It sits higher than the page padding (--page-pad, layout.css) allows, and
+   stays there while the page scrolls: above the page, below its dialogs (50). */
 .folder-tabs {
-  position: relative;
+  --folder-tabs-top: 0.75rem;
+  position: sticky;
+  top: var(--folder-tabs-top);
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
   height: 2.375rem;
   margin-top: calc(0.75rem - var(--page-pad));
+}
+
+/* Hides what scrolls past behind the tabs and above them */
+.folder-tabs::before {
+  content: "";
+  position: absolute;
+  inset: -0.75rem -0.25rem 0;
+  z-index: -1;
+  background: hsl(var(--background));
 }
 
 .folder-tabs-line {
@@ -537,6 +550,7 @@
 /* Clear of the top bar that replaces the sidebar */
 @media (max-width: 1023px) {
   .folder-tabs {
+    --folder-tabs-top: 4.75rem;
     margin-top: calc(1.25rem - var(--page-pad));
   }
 }
